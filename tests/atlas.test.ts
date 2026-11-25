@@ -16,9 +16,7 @@ type Host = { runtime: Ctx['runtime']; url: string; problems: string[]; stop(): 
 function install(home: string) {
   const dir = join(home, 'plugins', 'memory-atlas');
   mkdirSync(dir, { recursive: true });
-  for (const path of ['index.ts', 'package.json', 'src', 'console', 'web']) {
-    if (existsSync(join(repo, path))) cpSync(join(repo, path), join(dir, path), { recursive: true });
-  }
+  for (const path of ['index.ts', 'package.json', 'src', 'console', 'web']) cpSync(join(repo, path), join(dir, path), { recursive: true });
   assert.equal(existsSync(join(dir, 'node_modules')), false);
   return dir;
 }
@@ -97,7 +95,23 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     const stamp = await memory.saveNote({ topicId: topic.id, who: 'Tester', text: 'notebefore' });
 
     await select(host, 'atlas');
-    assert.deepEqual((await memory.status()).modes.map(({ id }) => id), ['atlas', 'entity', 'timeline', 'lexical']);
+    const status = await memory.status();
+    assert.deepEqual(status.modes.map(({ id }) => id), ['atlas', 'entity', 'timeline', 'lexical']);
+    const pageUrl = status.engines.find(({ id }) => id === 'atlas')?.manageUrl;
+    assert.equal(pageUrl, '/memory-ui/atlas/');
+    const page = await request(host, pageUrl!);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /id="workspace"/);
+    for (const [file, mime] of [['atlas.mjs', /javascript/], ['graph.mjs', /javascript/], ['atlas.css', /css/]] as const) {
+      const asset = await request(host, pageUrl + file);
+      assert.equal(asset.status, 200);
+      assert.match(asset.headers.get('content-type') ?? '', mime);
+    }
+    const pdl = await read(host, '/api/console/pdl/memory-atlas');
+    assert.equal(pdl.views['atlas.summary'].vm, 'plugin:memory-atlas/overview');
+    assert.match(pdl.components.module, /memory-atlas\/overview/);
+    const fragments = await read(host, '/api/console/pdl');
+    assert.equal(fragments['memory-atlas'].inserts[0].anchor, 'memory.engine.slot');
     const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
     assert.equal(scoped.hits[0]?.where.label, 'files/handbook.md §Rollback L4–L5');
     assert.equal((await search(host, 'files/handbook.md')).by, 'exact');

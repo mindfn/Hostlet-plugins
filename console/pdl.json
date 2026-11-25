@@ -1,0 +1,22 @@
+{
+  "views": {
+    "atlas.summary": {
+      "vm": "plugin:memory-atlas/overview",
+      "bare": true,
+      "blocks": [
+        { "type": "text", "variant": "meta", "text": "$.coverage", "when": "$.active" },
+        {
+          "type": "list", "id": "atlas-recent", "from": "$.recent", "when": "$.hasRecent",
+          "row": { "key": "@id", "title": "@title", "sub": "@sub", "layout": "two" }
+        }
+      ]
+    }
+  },
+  "inserts": [{
+    "id": "atlas.memory.overview",
+    "anchor": "memory.engine.slot",
+    "at": "inside",
+    "part": "blocks",
+    "node": { "type": "box", "blocks": [{ "type": "view", "id": "atlas.summary" }] }
+  }]
+}

@@ -1,4 +1,6 @@
-import type { Caller, Home, Op, Plugin, Schema } from 'hostlet/sdk';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { Caller, ConsoleFragment, Disposer, Home, Op, Plugin, Schema, Services } from 'hostlet/sdk';
 import { Knowledge } from './src/knowledge.ts';
 import type { EntityArgs, EventArgs, Paging, ProfileArgs } from './src/knowledge.ts';
 import { dimensions, entityTypes, eventKinds } from './src/model.ts';
@@ -37,6 +39,14 @@ export default function memoryAtlas(home: Home): Plugin {
       ctx.hook('memory.engines', () => atlas.index);
       ctx.on('members.changed', () => atlas.changed());
       ctx.effect(entry.group('memory_atlas', '认知图谱、人物画像、实体与事件'));
+      ctx.effect(entry.files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
+      const fragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
+      fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
+      let unregister: Disposer | undefined;
+      const register = (registry: Services['console']) => { unregister = registry.register(ctx.name, fragment); };
+      ctx.on('console.pdl.ready', register);
+      if (ctx.runtime.has('console')) register(ctx.get('console'));
+      ctx.effect(() => unregister?.());
 
       const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run']) =>
         ctx.effect(entry.op({ name: 'memory_atlas.' + name, http: route, about, input, run }));
