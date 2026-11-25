@@ -8,9 +8,9 @@
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "typeRoots": ["./.hostlet-dev/node_modules/@types"],
+    "typeRoots": ["../multi-me/node_modules/@types"],
     "types": ["node"],
-    "paths": { "hostlet/sdk": ["./.hostlet-dev/dist/sdk/index.d.ts"] }
+    "paths": { "hostlet/sdk": ["../multi-me/dist/sdk/index.d.ts"] }
   },
   "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

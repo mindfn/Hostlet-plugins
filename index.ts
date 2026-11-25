@@ -32,7 +32,7 @@ export default function memoryAtlas(home: Home): Plugin {
     group: '给成员的工具',
     needs: ['memory', 'entry', 'members', 'topics', 'messages', 'a2a', 'tools'],
     start(ctx) {
-      const atlas = new Knowledge(ctx, home.path('plugins', 'memory-atlas', 'store'));
+      const atlas = new Knowledge(ctx, home.path('plugins', 'memory', 'atlas-store'));
       const entry = ctx.get('entry');
       const notify = () => ctx.runtime.emit('memory.changed', {});
       ctx.effect(notify);

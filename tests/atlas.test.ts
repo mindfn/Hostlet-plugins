@@ -10,16 +10,8 @@ import { Ledger, revise } from '../src/ledger.ts';
 import type { Revision } from '../src/ledger.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-const hostRepo = realpathSync(join(repo, '.hostlet-dev'));
+const hostRepo = realpathSync(join(repo, '..', 'multi-me'));
 type Host = { runtime: Ctx['runtime']; url: string; problems: string[]; stop(): Promise<void> };
-
-function install(home: string) {
-  const dir = join(home, 'plugins', 'memory-atlas');
-  mkdirSync(dir, { recursive: true });
-  for (const path of ['index.ts', 'package.json', 'src', 'console', 'web']) cpSync(join(repo, path), join(dir, path), { recursive: true });
-  assert.equal(existsSync(join(dir, 'node_modules')), false);
-  return dir;
-}
 
 const api = '/api/memory-atlas';
 const request = async (host: Host, path: string, method = 'GET', body?: object) =>
@@ -30,6 +22,11 @@ async function read<T = any>(host: Host, path: string, method = 'GET', body?: ob
   const payload = await res.text();
   assert.equal(res.status, 200, method + ' ' + path + '\n' + payload);
   return JSON.parse(payload) as T;
+}
+async function installPlugin(host: Host, replace = false) {
+  const installed = await read(host, '/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: repo }, ...(replace ? { replace: true } : {}) });
+  assert.equal(installed.name, 'memory-atlas');
+  return installed;
 }
 const query = (opts: Record<string, string>) => '?' + new URLSearchParams(opts);
 const select = (host: Host, id: string) => read(host, '/api/memory/engine', 'POST', { id });
@@ -74,9 +71,7 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     const memory = runtime.get('memory');
     assert.equal((await memory.status()).engineId, 'fts-tree');
     assert.equal((await request(host, api + '/overview')).status, 404);
-    const dir = install(home);
-    const scanned = await read(host, '/api/plugins/scan', 'POST');
-    assert.deepEqual(scanned.loaded, ['memory-atlas']);
+    await installPlugin(host);
 
     const topics = runtime.get('topics'), messages = runtime.get('messages');
     const origin = topics.create({ title: 'Logistics' });
@@ -202,7 +197,9 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     const db = new DatabaseSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), { readOnly: true });
     assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE family <> 'corpus'").get()?.n, 2);
     db.close();
-    assert.ok(readFileSync(join(dir, 'store', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
+    assert.ok(readFileSync(join(home, 'plugins', 'memory', 'atlas-store', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
+    await read(host, '/api/plugins/memory-atlas/update', 'POST');
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
     const visitor = (await read(host, api + '/profiles', 'POST', { subject: 'Juno', dimension: 'habit', text: 'Uses mirrors', source: src })).record;
     await read(host, api + '/profiles/' + visitor.id, 'PATCH', { baseVersion: 1, subject: 'Juno', text: 'Checks mirrors' });
     const guest = (await read(host, api + '/events', 'POST', { who: 'Silas', kind: 'decision', title: 'Review first', summary: 'A guest decision', source: src })).record;
@@ -219,10 +216,10 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
 
 test('the built host loads the same external TypeScript plugin and preserves durable facts after restart', async () => {
   const home = mkdtempSync(join(tmpdir(), 'atlas-package-'));
-  install(home);
   const first = await hostAt(home, true);
   let record: { id: string };
   try {
+    await installPlugin(first);
     const made = await read(first, '/api/topics', 'POST', { title: 'Packaged host', summary: 'Confirmed the next release.' });
     record = (await read(first, api + '/events', 'POST', { kind: 'decision', title: 'Release', summary: 'Confirmed', source: { topicId: made.id, doc: 'summary.md' } })).record;
     await select(first, 'atlas');
