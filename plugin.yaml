@@ -1,5 +1,5 @@
 pluginId: weixin
-version: 0.1.0
+version: 0.1.1
 name: 微信个人号
 description: 扫码将微信机器人私聊绑定到 Hostlet 主题，双向收发文本。
 steps:

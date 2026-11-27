@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-interface Pending { id: string; floor: string | null }
+interface Pending { id: string; floor: string | null; retryScheduled: number }
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -28,6 +28,10 @@ export class Store {
           provider_id TEXT UNIQUE, done INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (done);
+        CREATE TABLE IF NOT EXISTS outbox_failures (
+          id TEXT PRIMARY KEY REFERENCES outbox (id) ON DELETE CASCADE,
+          reason TEXT
+        );
       `);
       if (this.db.prepare('SELECT session FROM state WHERE slot = 1').get()?.session !== sessionId) {
         this.transaction(() => {
@@ -83,14 +87,32 @@ export class Store {
   }
 
   pending(): Pending | undefined {
-    return this.db.prepare('SELECT id, floor FROM outbox WHERE done = 0 ORDER BY rowid LIMIT 1').get() as Pending | undefined;
+    return this.db.prepare(`
+      SELECT id, floor, EXISTS (SELECT 1 FROM outbox_failures WHERE id = outbox.id) AS retryScheduled
+      FROM outbox WHERE done = 0 ORDER BY rowid LIMIT 1
+    `).get() as Pending | undefined;
   }
 
-  settle(id: string, providerId?: string) {
-    this.db.prepare(`
-      UPDATE outbox SET done = 1, floor = NULL, provider_id = ?,
-        credential = CASE WHEN ? IS NULL THEN NULL ELSE credential END WHERE id = ?
-    `).run(providerId ?? null, providerId ?? null, id);
+  scheduleRetry(id: string) {
+    this.db.prepare('INSERT INTO outbox_failures (id) VALUES (?)').run(id);
+  }
+
+  settle(id: string, { providerId, failure }: { providerId?: string; failure?: string } = {}) {
+    this.transaction(() => {
+      this.db.prepare(`
+        UPDATE outbox SET done = 1, floor = NULL, provider_id = ?,
+          credential = CASE WHEN ? IS NULL THEN NULL ELSE credential END WHERE id = ?
+      `).run(providerId ?? null, providerId ?? null, id);
+      this.db.prepare('DELETE FROM outbox_failures WHERE id = ?').run(id);
+      if (failure !== undefined) {
+        this.db.prepare('INSERT INTO outbox_failures (id, reason) VALUES (?, ?)').run(id, failure);
+      }
+    });
+  }
+
+  lastFailure(): string | undefined {
+    return this.db.prepare('SELECT reason FROM outbox_failures WHERE reason IS NOT NULL ORDER BY rowid DESC LIMIT 1')
+      .get()?.reason as string | undefined;
   }
 
   quoted(providerId: string) {

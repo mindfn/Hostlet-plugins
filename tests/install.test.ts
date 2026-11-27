@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ilinkFixture, inbound, pin, token } from './ilink-fixture.ts';
+import { getUpdates } from '../src/ilink.ts';
+import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../hostlet', import.meta.url));
@@ -22,7 +23,7 @@ async function until(check: () => unknown | Promise<unknown>, label: string) {
   assert.fail('Timed out: ' + label);
 }
 
-test('an installed archive scans, bridges both Hostlet paths, scopes delivery and resumes accepted messages', async () => {
+test('an installed archive scans, bridges both Hostlet paths, scopes delivery and recovers the send queue', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'hostlet-weixin-'));
   process.env.HOSTLET_HOST = '127.0.0.1';
   process.env.HOSTLET_PORT = process.env.HOSTLET_TEST_PORT ?? '0';
@@ -33,9 +34,9 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
   let host: Awaited<ReturnType<typeof startHost>> | undefined;
   try {
     const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' })) as
-      { filename: string; bundled: string[] }[];
+      { filename: string; version: string; bundled: string[] }[];
     assert.ok(packed[0]!.bundled.includes('qrcode'));
-    const { filename } = packed[0]!;
+    const { filename, version } = packed[0]!;
     const archive = new Uint8Array(readFileSync(join(root, filename)));
     host = await startHost(['--home', home]);
     assert.deepEqual(host.problems, []);
@@ -50,13 +51,18 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       assert.equal(response.status, 200, JSON.stringify(data));
       return data as T;
     };
-    const install = (replace = false) => call('/api/plugins/install/archive?filename=' + filename + (replace ? '&replace=1' : ''), archive);
+    const install = (replace = false, name = filename, file = archive) =>
+      call('/api/plugins/install/archive?filename=' + name + (replace ? '&replace=1' : ''), file);
     const status = () => call('/api/weixin/status');
     const get = () => host!.runtime;
     const members = () => get().get('members');
     const topics = () => get().get('topics');
     const messages = () => get().get('messages');
-    assert.equal((await install()).state, 'started');
+    const previous = process.env.WEIXIN_PREVIOUS_ARCHIVE;
+    const installed = previous ? await install(false, basename(previous), new Uint8Array(readFileSync(previous))) : await install();
+    assert.equal(installed.state, 'started');
+    if (previous) assert.notEqual(installed.version, version);
+    else assert.equal(installed.version, version);
     assert.equal((await status()).state, 'idle');
     const echo = members().save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
     const target = topics().create({ title: 'WeChat acceptance', defaultMember: echo.id });
@@ -129,10 +135,21 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await delay(650);
     assert.equal(provider.attempts.length, 4);
 
-    provider.pause(true);
-    await call('/api/topics/' + target.id + '/messages', { targets: [weixin.id], content: 'Survives reload' });
-    await until(() => provider.attempts.length > 4, 'temporary send failure');
-    const retryId = provider.attempts[4]!.client_id;
+    const send = async (content: string) => (await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
+      targets: [weixin.id], content,
+    })).message.id;
+    const attempts = (id: string) => provider.attempts.filter((message) => message.client_id === 'hostlet-' + id);
+    const reachedWeChat = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
+
+    let blocked: string | undefined;
+    if (previous) {
+      provider.sendErrors.set('Blocked on the previous version', { ret: -3 });
+      blocked = await send('Blocked on the previous version');
+    } else {
+      provider.pause(true);
+    }
+    const resumed = await send('Survives reload');
+    await until(async () => attempts(blocked ?? resumed).length === 1 && (await status()).state === 'recovering', 'a queued send failed before replacing the archive');
     await call('/api/plugins/weixin/switch', { action: 'disable' });
     assert.equal(members().canReceive(weixin.id), false);
     await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Wrote while disabled' });
@@ -141,11 +158,20 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.deepEqual(host.problems, []);
     assert.equal(members().canReceive(weixin.id), false);
     provider.pause(false);
-    assert.equal((await install(true)).state, 'stopped');
+    const upgraded = await install(true);
+    assert.equal(upgraded.state, 'stopped');
+    assert.equal(upgraded.version, version);
     await call('/api/plugins/weixin/switch', { action: 'enable' });
     await until(() => provider.sent.length === 5, 'outbox resumed after stop, restart and overwrite');
-    assert.equal(provider.sent[4]!.client_id, retryId);
+    assert.equal(provider.sent[4]!.client_id, 'hostlet-' + resumed);
     assert.match(sentText(provider.sent[4]!), /Survives reload/);
+    if (blocked) {
+      assert.equal(attempts(blocked).length, 2);
+      assert.equal(reachedWeChat(blocked), false);
+      assert.equal((await status()).error, `微信消息 ${blocked} 发送失败（iLink sendmessage 返回错误 -3）`);
+    } else {
+      assert.equal(attempts(resumed).length, 2);
+    }
     assert.equal(provider.cursors.at(-1), 'cursor-two');
 
     const quoteAnchor = provider.receipts.get(provider.sent[3]!.client_id)!;
@@ -160,9 +186,53 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       weixin.id, direct.message.id, direct.message.id, [direct.message.id],
     ]);
 
-    // A remote account expiration stops egress until the owner pairs again.
+    await t.test('a permanent rejection is recorded once and does not block the next message', async () => {
+      provider.sendErrors.set('Rejected text', { ret: -3, errmsg: 'private provider detail' });
+      const rejected = await send('Rejected text');
+      const following = await send('After the rejection');
+      await until(() => reachedWeChat(following), 'later message after permanent error');
+      assert.equal(attempts(rejected).length, 1);
+      assert.equal(reachedWeChat(rejected), false);
+      const failure = await status();
+      assert.equal(failure.state, 'bound');
+      assert.equal(failure.error, `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -3）`);
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await status()).error, failure.error);
+    });
+
+    await t.test('a temporary error gets only one retry across a restart', async () => {
+      provider.sendErrors.set('Temporary failure', { ret: 0, errcode: -2, errmsg: 'please retry' });
+      const rejected = await send('Temporary failure');
+      const following = await send('After the retry limit');
+      await until(async () => attempts(rejected).length === 1 && (await status()).state === 'recovering', 'first retryable failure recorded');
+      await host!.stop();
+      assert.equal(attempts(rejected).length, 1);
+      host = await startHost(['--home', home]);
+      assert.deepEqual(host.problems, []);
+      await until(() => reachedWeChat(following), 'later message after retry limit');
+      assert.equal(attempts(rejected).length, 2);
+      assert.equal(reachedWeChat(rejected), false);
+      const failure = await status();
+      assert.equal(failure.state, 'bound');
+      assert.equal(failure.error, `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -2）`);
+    });
+
+    await t.test('iLink unknown error -2 expires the session and pauses delivery', async () => {
+      provider.sendErrors.set('Stale session', { ret: -2, errmsg: 'Unknown Error' });
+      const rejected = await send('Stale session');
+      const following = await send('After the session expired');
+      await until(async () => (await status()).state === 'expired', 'expired provider credential');
+      assert.equal((await status()).error, 'iLink sendmessage 返回错误 -2');
+      await delay(1_050);
+      assert.equal(attempts(rejected).length, 1);
+      assert.equal(attempts(following).length, 0);
+    });
+
     provider.expire();
-    await until(async () => (await status()).state === 'expired', 'expired provider credential');
+    await assert.rejects(
+      getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),
+      { kind: 'expired', message: 'iLink getupdates 返回错误 -14' },
+    );
     assert.equal((await call('/api/weixin/disconnect', {})).state, 'idle');
     assert.equal((await status()).state, 'idle');
     assert.equal(members().canReceive(weixin.id), false);

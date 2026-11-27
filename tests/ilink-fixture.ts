@@ -26,6 +26,7 @@ export async function ilinkFixture() {
   const sent: Sent[] = [];
   const receipts = new Map<string, string>();
   const batches = new Map<string, { cursor: string; messages: ReturnType<typeof inbound>[] }>();
+  const sendErrors = new Map<string, { ret?: number; errcode?: number; errmsg?: string }>();
   const faults: unknown[] = [];
   let paused = false;
   let expired = false;
@@ -73,13 +74,17 @@ export async function ilinkFixture() {
           return json({ ret: 0, msgs: batch?.messages ?? [], get_updates_buf: batch?.cursor ?? cursor });
         }
         case '/ilink/bot/sendmessage': {
+          const message = body.msg as Sent;
           assert.equal(req.headers.authorization, 'Bearer ' + token);
-          assert.equal(body.msg.to_user_id, peer);
-          attempts.push(body.msg);
+          assert.equal(message.to_user_id, peer);
+          attempts.push(message);
+          const text = message.item_list[0]!.text_item.text;
+          const error = sendErrors.get(text.slice(text.indexOf('\n') + 1));
+          if (error) return json(error);
           if (paused) return json({ ret: -2 });
-          sent.push(body.msg);
-          const id = receipts.get(body.msg.client_id) ?? String(18446744073709551000n + BigInt(receipts.size));
-          receipts.set(body.msg.client_id, id);
+          sent.push(message);
+          const id = receipts.get(message.client_id) ?? String(18446744073709551000n + BigInt(receipts.size));
+          receipts.set(message.client_id, id);
           return json({ ret: 0, message_id: id });
         }
         default: throw new Error('Unexpected iLink path');
@@ -100,7 +105,7 @@ export async function ilinkFixture() {
     return realFetch(input, init);
   };
   return {
-    batches, attempts, sent, receipts, cursors, faults,
+    batches, attempts, sent, receipts, cursors, faults, sendErrors,
     pause(value: boolean) { paused = value; },
     expire() { expired = true; },
     async close() {

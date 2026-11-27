@@ -3,11 +3,11 @@ import { randomInt } from 'node:crypto';
 
 const ORIGIN = 'https://ilinkai.weixin.qq.com';
 const VERSION = '2.4.8';
-const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.0' };
+const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.1' };
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x020408) };
 const ID_FIELDS = new Set(['message_id', 'svr_id']);
 
-interface ProviderError { ret?: number; errcode?: number }
+interface ProviderError { ret?: number; errcode?: number; errmsg?: string }
 interface CodeResponse extends ProviderError { qrcode?: string; qrcode_img_content?: string }
 interface ScanResponse extends ProviderError {
   status?: string | number;
@@ -50,12 +50,14 @@ export type Scan =
   | { state: 'redirect'; origin: string }
   | { state: 'confirmed'; account: Account };
 
-export class ILinkError extends Error {
-  readonly expired: boolean;
+type ErrorKind = 'expired' | 'retryable' | 'rejected';
 
-  constructor(message: string, expired = false) {
+export class ILinkError extends Error {
+  readonly kind: ErrorKind;
+
+  constructor(message: string, kind: ErrorKind = 'rejected') {
     super(message);
-    this.expired = expired;
+    this.kind = kind;
   }
 }
 
@@ -89,7 +91,8 @@ async function request<T extends ProviderError>(url: URL, init: RequestInit, sig
     throw new ILinkError(`iLink ${operation} 请求未完成`);
   }
   if (!response.ok) {
-    throw new ILinkError(`iLink ${operation} HTTP ${response.status}`, response.status === 401 || response.status === 403);
+    const kind = response.status === 401 || response.status === 403 ? 'expired' : 'rejected';
+    throw new ILinkError(`iLink ${operation} HTTP ${response.status}`, kind);
   }
   const raw = await response.text();
   let data: T;
@@ -103,7 +106,14 @@ async function request<T extends ProviderError>(url: URL, init: RequestInit, sig
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ILinkError(`iLink ${operation} 返回了无效响应`);
   const code = data.errcode || data.ret;
-  if (code) throw new ILinkError(`iLink ${operation} 返回错误 ${Number(code)}`, data.errcode === -14 || data.ret === -14);
+  if (code) {
+    let kind: ErrorKind = 'rejected';
+    if (data.errcode === -14 || data.ret === -14) kind = 'expired';
+    else if (operation === 'sendmessage' && code === -2) {
+      kind = typeof data.errmsg === 'string' && /unknown error/i.test(data.errmsg) ? 'expired' : 'retryable';
+    }
+    throw new ILinkError(`iLink ${operation} 返回错误 ${Number(code)}`, kind);
+  }
   return data;
 }
 

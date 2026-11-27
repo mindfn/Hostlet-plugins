@@ -4,6 +4,8 @@ import { getUpdates, ILinkError, sendText } from './ilink.ts';
 import type { Account } from './ilink.ts';
 import type { Store } from './store.ts';
 
+const SEND_RETRY_DELAY_MS = 1_000;
+
 export interface Binding extends Account {
   sessionId: string;
   topicId: string;
@@ -26,7 +28,7 @@ function canForward(message: Message, memberId: string): boolean {
 export function bridge(binding: Binding, member: PluginMember, host: Host, store: Store) {
   const controller = new AbortController();
   const { signal } = controller;
-  let expired = false;
+  let expired: string | undefined;
   let pollingError: string | undefined;
   let sendingError: string | undefined;
 
@@ -39,8 +41,8 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
   const describe = (error: unknown, fallback: string) => error instanceof ILinkError ? error.message : fallback;
 
   function expire(error: unknown): boolean {
-    if (!(error instanceof ILinkError) || !error.expired) return false;
-    expired = true;
+    if (!(error instanceof ILinkError) || error.kind !== 'expired') return false;
+    expired = error.message;
     controller.abort();
     return true;
   }
@@ -86,7 +88,6 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
   }
 
   async function deliver() {
-    let backoff = 1_000;
     while (!signal.aborted) {
       const item = activeTopic() && store.pending();
       if (!item) {
@@ -96,6 +97,7 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
       const message = host.messages.get(item.id);
       if (!message || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
         store.settle(item.id);
+        sendingError = undefined;
         continue;
       }
       const { context } = store.session();
@@ -104,18 +106,25 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
         continue;
       }
       const name = host.members.get(message.from.id)?.name ?? message.from.id;
+      let providerId: string | undefined;
       try {
-        const providerId = await sendText(binding, 'hostlet-' + item.id, `【${name}】\n${message.content.trim()}`, context, signal);
-        store.settle(item.id, providerId);
-        sendingError = undefined;
-        backoff = 1_000;
+        providerId = await sendText(binding, 'hostlet-' + item.id, `【${name}】\n${message.content.trim()}`, context, signal);
       } catch (error) {
         if (signal.aborted || expire(error)) return;
-        sendingError = describe(error, '微信消息发送未完成');
+        const reason = describe(error, '请求未完成');
         if (!(error instanceof ILinkError)) console.error('[weixin] outbound delivery:', error);
-        await sleep(backoff);
-        backoff = Math.min(backoff * 2, 30_000);
+        if (error instanceof ILinkError && error.kind === 'retryable' && !item.retryScheduled) {
+          store.scheduleRetry(item.id);
+          sendingError = reason;
+          await sleep(SEND_RETRY_DELAY_MS);
+        } else {
+          store.settle(item.id, { failure: `微信消息 ${item.id} 发送失败（${reason}）` });
+          sendingError = undefined;
+        }
+        continue;
       }
+      store.settle(item.id, { providerId });
+      sendingError = undefined;
     }
   }
 
@@ -144,7 +153,7 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
       return {
         state: expired ? 'expired' : !activeTopic() ? 'topic_unavailable' : pollingError || sendingError ? 'recovering' : 'bound',
         contextReady: !!store.session().context,
-        error: pollingError ?? sendingError,
+        error: expired ?? pollingError ?? sendingError ?? store.lastFailure(),
       };
     },
     async stop() {
