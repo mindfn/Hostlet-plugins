@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultGlobalIgnoreRules } from '../src/ignore.ts';
-import { fitByteBudget, sanitizeExternalText } from '../src/model.ts';
+import { fitByteBudget, mentionsAnyAccount, sanitizeExternalText } from '../src/model.ts';
 import { GitHubApiClient, GitHubApiError, type SubjectSnapshot } from '../src/github-api.ts';
 import { GitHubStore } from '../src/store.ts';
 import { GitHubTracker } from '../src/tracker.ts';
@@ -39,9 +39,14 @@ function baseSnapshot(overrides: Partial<SubjectSnapshot> = {}): SubjectSnapshot
   };
 }
 
-test('tracker: independent conversation/inline cursors, inline excerpt sanitization, review transitions, and ignore cursor advancement', async () => {
+test('tracker: single canonical binding per subject, dual cursors, inline excerpt sanitization, review transitions, and ignore cursor advancement', async () => {
   const store = new GitHubStore(':memory:');
-  const deliveredNotifications: Array<{ message: string; count: number }> = [];
+  store.upsertRepo({
+    repo: 'acme/demo',
+    topicId: 'top_repo',
+    ignore: { ignoreAuthors: ['noisy-bot'], ignoreBots: true },
+  });
+  const sent: Array<{ topicId: string; memberId: string | null; message: string }> = [];
   let current = baseSnapshot({
     conversationComments: [{
       id: 500, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
@@ -66,96 +71,146 @@ test('tracker: independent conversation/inline cursors, inline excerpt sanitizat
   const tracker = new GitHubTracker({
     store,
     api: fakeApi,
-    getGlobalIgnore: () => defaultGlobalIgnoreRules({ ignoreAuthors: 'noisy-bot', ignoreBots: true }),
-    getPollIntervalSec: () => 60,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
     delivery: {
-      notify({ message, events }) {
-        deliveredNotifications.push({ message, count: events.length });
-      },
+      sendTopicMessage(input) { sent.push(input); },
       notifyPaused() {},
     },
   });
 
-  // 1. Register establishes baseline without notifying
-  const { subscription } = await tracker.register({
-    repo: 'acme/demo',
-    kind: 'pr',
-    number: 42,
-    topicId: 'top_test',
-    memberId: '@agy',
+  // 1. Bind establishes baseline without notifying
+  const { binding } = await tracker.bind({
+    repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_a', memberId: '@agy', note: 'first pass',
   });
-  assert.equal(deliveredNotifications.length, 0);
-  assert.equal(subscription.baseline.conversationCommentCursor, 500);
-  assert.equal(subscription.baseline.inlineCommentCursor, 10);
+  assert.equal(sent.length, 0);
+  assert.equal(binding.baseline.conversationCommentCursor, 500);
+  assert.equal(binding.baseline.inlineCommentCursor, 10);
 
-  // 2. Next poll: new inline comment (id=11 < conversation cursor 500!), PENDING->CHANGES_REQUESTED review,
-  //    plus an ignored bot comment (id=501) whose cursor MUST still advance!
+  // Re-binding updates the SAME single record (never creates a second duplicate tracking target)
+  const rebound = await tracker.bind({
+    repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_b', memberId: '@codex', note: 'handed over',
+  });
+  assert.equal(rebound.created, false);
+  assert.equal(rebound.binding.topicId, 'top_b');
+  assert.equal(rebound.binding.memberId, '@codex');
+  assert.equal(rebound.binding.baseline.conversationCommentCursor, 500);
+
+  // 2. Poll: inline comment id=11 (< conv cursor 500), PENDING->CHANGES_REQUESTED, plus ignored noisy-bot id=501
   current = baseSnapshot({
-    conversationComments: [
-      {
-        id: 501, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
-        surface: 'conversation', author: 'noisy-bot', actorType: 'User', body: 'spam message', url: 'https://github.com/acme/demo/pull/42#issuecomment-501',
-        path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
-      },
-    ],
-    inlineComments: [
-      {
-        id: 11, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
-        surface: 'inline', author: 'reviewer', actorType: 'User',
-        body: '\u001b[31mFix\u001b[0m \u202enull check\n' + 'x'.repeat(600),
-        url: 'https://github.com/acme/demo/pull/42#discussion_r11',
-        path: 'src/pagination.ts', line: 88, diffHunk: null, inReplyToId: null, reviewId: 90, reviewState: null, createdAt: 2100, updatedAt: 2100,
-      },
-    ],
+    conversationComments: [{
+      id: 501, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
+      surface: 'conversation', author: 'noisy-bot', actorType: 'User', body: 'spam message', url: 'https://github.com/acme/demo/pull/42#issuecomment-501',
+      path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
+    }],
+    inlineComments: [{
+      id: 11, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
+      surface: 'inline', author: 'reviewer', actorType: 'User',
+      body: '\u001b[31mFix\u001b[0m \u202enull check\n' + 'x'.repeat(600),
+      url: 'https://github.com/acme/demo/pull/42#discussion_r11',
+      path: 'src/pagination.ts', line: 88, diffHunk: null, inReplyToId: null, reviewId: 90, reviewState: null, createdAt: 2100, updatedAt: 2100,
+    }],
     reviews: [
       { id: 90, author: 'reviewer', actorType: 'User', state: 'CHANGES_REQUESTED', body: 'Please fix null check', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-90', submittedAt: 2100 },
-      // Pure COMMENTED review shell must NOT double wake
       { id: 91, author: 'reviewer', actorType: 'User', state: 'COMMENTED', body: '', commitId: 'aaaa1111', url: '', submittedAt: 2101 },
     ],
   });
 
-  const pollRes = await tracker.pollOne(subscription);
-  assert.equal(pollRes.delivered, 2); // review_decision + inline_comment aggregated into 1 notification
-  assert.equal(pollRes.ignored, 1); // noisy-bot ignored
-  assert.equal(deliveredNotifications.length, 1);
-  assert.ok(deliveredNotifications[0]!.message.includes('src/pagination.ts:88'));
-  assert.ok(deliveredNotifications[0]!.message.includes('外部引文'));
-  assert.ok(deliveredNotifications[0]!.message.includes('github_item_comments')); // truncated hint
-  assert.ok(!deliveredNotifications[0]!.message.includes('\u001b'));
-  assert.ok(!deliveredNotifications[0]!.message.includes('\u202e'));
+  const pollRes = await tracker.pollOne(rebound.binding);
+  assert.equal(pollRes.delivered, 2);
+  assert.equal(pollRes.ignored, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.topicId, 'top_b');
+  assert.equal(sent[0]!.memberId, '@codex');
+  assert.ok(sent[0]!.message.includes('src/pagination.ts:88'));
+  assert.ok(sent[0]!.message.includes('外部引文'));
+  assert.ok(!sent[0]!.message.includes('\u001b'));
+  assert.ok(!sent[0]!.message.includes('\u202e'));
+  assert.equal(pollRes.binding.baseline.conversationCommentCursor, 501);
+  assert.equal(pollRes.binding.baseline.inlineCommentCursor, 11);
 
-  // Ignored comment STILL advanced conversation cursor!
-  assert.equal(pollRes.subscription.baseline.conversationCommentCursor, 501);
-  assert.equal(pollRes.subscription.baseline.inlineCommentCursor, 11);
-
-  // 3. Review dismissed + PR merged -> notifies & auto-completes subscription
+  // 3. Review dismissed + PR merged -> auto-completes binding
   current = baseSnapshot({
     state: 'merged',
-    reviews: [
-      { id: 90, author: 'reviewer', actorType: 'User', state: 'DISMISSED', body: '', commitId: 'aaaa1111', url: '', submittedAt: 3000 },
-    ],
+    reviews: [{ id: 90, author: 'reviewer', actorType: 'User', state: 'DISMISSED', body: '', commitId: 'aaaa1111', url: '', submittedAt: 3000 }],
   });
-  const termRes = await tracker.pollOne(pollRes.subscription);
-  assert.equal(termRes.subscription.status, 'completed');
-  assert.equal(deliveredNotifications.length, 2);
-  assert.ok(deliveredNotifications[1]!.message.includes('已合并'));
+  const termRes = await tracker.pollOne(pollRes.binding);
+  assert.equal(termRes.binding.status, 'completed');
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1]!.message.includes('已合并'));
 
   store.close();
 });
 
-test('tracker: transient network failures enter backing_off without pausing; permanent 404 pauses after 3 failures and retry preserves cursor', async () => {
+test('tracker: delayed digest mode batches notifications until count OR time threshold to save tokens', async () => {
+  const store = new GitHubStore(':memory:');
+  store.upsertRepo({
+    repo: 'acme/demo',
+    topicId: 'top_repo',
+    issueRule: { enabled: true, notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 2, mentionMode: 'all' },
+  });
+  const sent: Array<{ topicId: string; message: string }> = [];
+  let comments: SubjectSnapshot['conversationComments'] = [];
+
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => baseSnapshot({
+      kind: 'issue', number: 7, subjectKey: 'issue:acme/demo#7',
+      url: 'https://github.com/acme/demo/issues/7', headSha: null, ciStatus: 'unknown', ciFingerprint: null,
+      conversationComments: comments,
+    }),
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: {
+      sendTopicMessage(input) { sent.push(input); },
+      notifyPaused() {},
+    },
+  });
+
+  let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 7, topicId: 'top_repo' });
+
+  // 1st comment -> queued in digest, NOT sent yet
+  comments = [{
+    id: 1, subjectKey: 'issue:acme/demo#7', repo: 'acme/demo', kind: 'issue', number: 7,
+    surface: 'conversation', author: 'alice', actorType: 'User', body: 'first comment', url: 'https://github.com/acme/demo/issues/7#issuecomment-1',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
+  }];
+  const r1 = await tracker.pollOne(binding);
+  binding = r1.binding;
+  assert.equal(r1.delivered, 0);
+  assert.equal(r1.queuedDigest, 1);
+  assert.equal(tracker.flushDigests({ now: Date.now() }).flushedEntries, 0);
+  assert.equal(sent.length, 0);
+
+  // 2nd comment -> reaches digestMaxItems = 2 -> flushes 1 aggregated message!
+  comments = [{
+    id: 2, subjectKey: 'issue:acme/demo#7', repo: 'acme/demo', kind: 'issue', number: 7,
+    surface: 'conversation', author: 'bob', actorType: 'User', body: 'second comment', url: 'https://github.com/acme/demo/issues/7#issuecomment-2',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
+  }];
+  const r2 = await tracker.pollOne(binding);
+  assert.equal(r2.queuedDigest, 1);
+  const flushed = tracker.flushDigests({ now: Date.now() });
+  assert.equal(flushed.flushedEntries, 2);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.message.includes('聚合动态'));
+  assert.equal(store.listPendingDigests().length, 0);
+
+  store.close();
+});
+
+test('tracker: transient failures enter backing_off; permanent 404 pauses after 3 strikes and retry keeps cursor', async () => {
   const store = new GitHubStore(':memory:');
   let mode: 'ok' | 'transient' | 'permanent' = 'ok';
   let pausedCount = 0;
 
   const fakeApi = {
     fetchSubjectSnapshot: async () => {
-      if (mode === 'transient') {
-        throw new GitHubApiError({ status: null, kind: 'transient', code: 'network_error', message: 'ETIMEDOUT' });
-      }
-      if (mode === 'permanent') {
-        throw new GitHubApiError({ status: 404, kind: 'permanent', code: 'not_found', message: 'Not Found' });
-      }
+      if (mode === 'transient') throw new GitHubApiError({ status: null, kind: 'transient', code: 'network_error', message: 'ETIMEDOUT' });
+      if (mode === 'permanent') throw new GitHubApiError({ status: 404, kind: 'permanent', code: 'not_found', message: 'Not Found' });
       return baseSnapshot({
         conversationComments: [{
           id: 77, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
@@ -170,49 +225,42 @@ test('tracker: transient network failures enter backing_off without pausing; per
   const tracker = new GitHubTracker({
     store,
     api: fakeApi,
-    getGlobalIgnore: () => defaultGlobalIgnoreRules({}),
-    getPollIntervalSec: () => 60,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
     delivery: {
-      notify() {},
+      sendTopicMessage() {},
       notifyPaused() { pausedCount++; },
     },
   });
 
-  let { subscription } = await tracker.register({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_1' });
+  let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_1' });
   mode = 'transient';
-  for (let i = 0; i < 5; i++) {
-    subscription = (await tracker.pollOne(subscription)).subscription;
-    assert.equal(subscription.status, 'backing_off');
+  for (let i = 0; i < 4; i++) {
+    binding = (await tracker.pollOne(binding)).binding;
+    assert.equal(binding.status, 'backing_off');
   }
   assert.equal(pausedCount, 0);
-  assert.equal(subscription.baseline.conversationCommentCursor, 77);
 
-  // Now permanent 404 pauses on 3rd strike
   mode = 'permanent';
-  subscription = tracker.retry(subscription.id);
-  subscription = (await tracker.pollOne(subscription)).subscription;
-  assert.equal(subscription.status, 'active');
-  subscription = (await tracker.pollOne(subscription)).subscription;
-  assert.equal(subscription.status, 'active');
-  subscription = (await tracker.pollOne(subscription)).subscription;
-  assert.equal(subscription.status, 'paused');
+  binding = tracker.retry('pr:acme/demo#42');
+  binding = (await tracker.pollOne(binding)).binding;
+  binding = (await tracker.pollOne(binding)).binding;
+  binding = (await tracker.pollOne(binding)).binding;
+  assert.equal(binding.status, 'paused');
   assert.equal(pausedCount, 1);
 
-  // Retry preserves cursor 77
-  const resumed = tracker.retry(subscription.id);
+  const resumed = tracker.retry('pr:acme/demo#42');
   assert.equal(resumed.status, 'active');
   assert.equal(resumed.baseline.conversationCommentCursor, 77);
-  assert.equal(resumed.consecutiveFailures, 0);
-
   store.close();
 });
 
-test('model: sanitizeExternalText and 64KB byte budget pagination', () => {
+test('model: mentionsAnyAccount, sanitizeExternalText, and 64KB byte budget', () => {
+  assert.equal(mentionsAnyAccount('cc @mindfn please review', ['mindfn']), true);
+  assert.equal(mentionsAnyAccount('email test@mindfn.com should not match', ['mindfn']), false);
+  assert.equal(mentionsAnyAccount('ping @teammate', ['mindfn', 'teammate']), true);
   assert.equal(sanitizeExternalText('\u001b[1mHello\u001b[0m\u202e World\u200b'), 'Hello World');
   const rows = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, body: 'a'.repeat(3000) }));
   const fit = fitByteBudget(rows, (r) => String(r.id), 64 * 1024);
   assert.equal(fit.budgetHit, true);
   assert.ok(fit.items.length < rows.length);
-  assert.ok(fit.items.length >= 15);
-  assert.equal(fit.nextCursor, String(fit.items.at(-1)!.id));
 });

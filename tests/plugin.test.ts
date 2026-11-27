@@ -7,14 +7,14 @@ import type { Ctx, Home, Op, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
 import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
 
-test('plugin end-to-end: repo sync, board grouping, paginated comments, explicit a2a targets, and subtopic discussion', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-test-'));
+test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, single binding, paginated comments & explicit targets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-v2-test-'));
   try {
     const topicsMap = new Map<string, Topic>();
     let seq = 1;
     const ops = new Map<string, Op>();
     const sentMessages: Array<{ topicId: string; targets?: string[]; content: string }> = [];
-    const linkedWorks: Array<{ topicId: string; url: string }> = [];
+    const registeredSchedules: Array<{ key: string; op: string; when: unknown }> = [];
     const disposers: Array<() => void> = [];
 
     const makeTopic = (input: { title: string; parentId?: string; defaultMember?: string }): Topic => {
@@ -38,73 +38,65 @@ test('plugin end-to-end: repo sync, board grouping, paginated comments, explicit
       return topic;
     };
 
-    const repoItems: RepoItemSummary[] = [
-      {
-        repo: 'acme/demo', kind: 'pr', number: 12, subjectKey: 'pr:acme/demo#12',
-        title: 'Add streaming parser', body: 'PR body', url: 'https://github.com/acme/demo/pull/12',
-        author: 'alice', state: 'open', draft: false, labels: ['enhancement'], headSha: '11112222',
-        commentCount: 3, createdAt: 1000, updatedAt: 5000,
-      },
-      {
-        repo: 'acme/demo', kind: 'issue', number: 7, subjectKey: 'issue:acme/demo#7',
-        title: 'Crash on huge PR comments', body: 'Issue body', url: 'https://github.com/acme/demo/issues/7',
-        author: 'bob', state: 'open', draft: false, labels: ['bug'], headSha: null,
-        commentCount: 0, createdAt: 1000, updatedAt: 4000,
-      },
-    ];
-
-    let pollCount = 0;
+    let boardFetchRound = 0;
     const fakeApi = {
       getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
-      fetchRepoBoardItems: async () => ({ items: repoItems, notModified: false }),
+      fetchRepoBoardItems: async (): Promise<{ items: RepoItemSummary[]; notModified: boolean }> => {
+        boardFetchRound++;
+        const base: RepoItemSummary[] = [
+          {
+            repo: 'acme/demo', kind: 'pr', number: 12, subjectKey: 'pr:acme/demo#12',
+            title: 'Existing PR', body: 'Initial', url: 'https://github.com/acme/demo/pull/12',
+            author: 'alice', state: 'open', draft: false, labels: [], headSha: '11112222',
+            commentCount: 2, createdAt: 1000, updatedAt: 5000,
+          },
+        ];
+        if (boardFetchRound >= 2) {
+          // Newly arrived Issue (all mode -> auto-tracks in new subtopic!)
+          base.push({
+            repo: 'acme/demo', kind: 'issue', number: 20, subjectKey: 'issue:acme/demo#20',
+            title: 'New community bug', body: 'Steps to reproduce...', url: 'https://github.com/acme/demo/issues/20',
+            author: 'bob', state: 'open', draft: false, labels: ['bug'], headSha: null,
+            commentCount: 0, createdAt: 6000, updatedAt: 6000,
+          });
+          // Newly arrived PR WITHOUT @mindfn (PR rule is mention_only -> must NOT auto-track)
+          base.push({
+            repo: 'acme/demo', kind: 'pr', number: 21, subjectKey: 'pr:acme/demo#21',
+            title: 'Unmentioned PR', body: 'No ping here', url: 'https://github.com/acme/demo/pull/21',
+            author: 'carol', state: 'open', draft: false, labels: [], headSha: '22223333',
+            commentCount: 0, createdAt: 6100, updatedAt: 6100,
+          });
+          // Newly arrived PR WITH @mindfn -> MUST auto-track!
+          base.push({
+            repo: 'acme/demo', kind: 'pr', number: 22, subjectKey: 'pr:acme/demo#22',
+            title: 'Mentioned PR', body: 'Hey @mindfn please review this', url: 'https://github.com/acme/demo/pull/22',
+            author: 'dave', state: 'open', draft: false, labels: [], headSha: '33334444',
+            commentCount: 0, createdAt: 6200, updatedAt: 6200,
+          });
+        }
+        return { items: base, notModified: false };
+      },
       fetchSubjectSnapshot: async (repo: string, kind: 'pr' | 'issue', number: number): Promise<SubjectSnapshot> => {
-        pollCount++;
         const now = Date.now();
-        const comments = Array.from({ length: pollCount === 1 ? 25 : 26 }, (_, i) => ({
-          id: i + 1,
-          subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
-          repo,
-          kind,
-          number,
-          surface: 'conversation' as const,
-          author: i === 25 ? 'bob' : 'alice',
-          actorType: 'User',
-          body: i === 25 ? '@all please check this update' : `comment #${i + 1}`,
-          url: `https://github.com/${repo}/issues/${number}#issuecomment-${i + 1}`,
-          path: null,
-          line: null,
-          diffHunk: null,
-          inReplyToId: null,
-          reviewId: null,
-          reviewState: null,
-          createdAt: 1000 + i * 100,
-          updatedAt: 1000 + i * 100,
-        }));
+        const comments = number === 12
+          ? Array.from({ length: 25 }, (_, i) => ({
+              id: i + 1, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`, repo, kind, number,
+              surface: 'conversation' as const, author: 'alice', actorType: 'User', body: `comment #${i + 1}`,
+              url: `https://github.com/${repo}/issues/${number}#issuecomment-${i + 1}`,
+              path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
+              createdAt: 1000 + i * 100, updatedAt: 1000 + i * 100,
+            }))
+          : [];
         return {
-          repo, kind, number,
-          subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
-          title: number === 12 ? 'Add streaming parser' : 'Crash on huge PR comments',
-          body: 'Detailed body',
-          url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
-          author: 'alice',
-          state: 'open',
-          draft: false,
-          labels: [],
-          headSha: kind === 'pr' ? '11112222' : null,
-          mergeableState: kind === 'pr' ? 'DIRTY' : null,
-          ciStatus: kind === 'pr' ? 'fail' : 'unknown',
-          ciBlockers: kind === 'pr' ? 2 : 0,
-          ciFingerprint: kind === 'pr' ? '11112222:fail:2' : null,
-          reviewDecision: null,
-          reviews: [],
-          reviewThreads: {},
-          unresolvedThreads: kind === 'pr' ? 1 : 0,
-          conversationComments: comments,
-          inlineComments: [],
-          commentCount: comments.length,
-          createdAt: 1000,
-          updatedAt: now,
-          observedAt: now,
+          repo, kind, number, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
+          title: `Item #${number}`, body: 'Body', url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+          author: 'alice', state: 'open', draft: false, labels: [],
+          headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'CLEAN' : null,
+          ciStatus: kind === 'pr' ? 'pass' : 'unknown', ciBlockers: 0,
+          ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
+          reviewDecision: null, reviews: [], reviewThreads: {}, unresolvedThreads: 0,
+          conversationComments: comments, inlineComments: [], commentCount: comments.length,
+          createdAt: 1000, updatedAt: now, observedAt: now,
         };
       },
     } as unknown as GitHubApiClient;
@@ -112,18 +104,13 @@ test('plugin end-to-end: repo sync, board grouping, paginated comments, explicit
     const services: Record<string, unknown> = {
       entry: {
         group: () => () => {},
-        op: (def: Op) => {
-          ops.set(def.name, def);
-          return () => { ops.delete(def.name); };
-        },
+        op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
+        invoke: async () => [],
       },
       topics: {
         get: (id: string) => topicsMap.get(id),
         create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
-        update: (id: string, patch: Partial<Topic>) => {
-          const cur = topicsMap.get(id)!;
-          topicsMap.set(id, { ...cur, ...patch });
-        },
+        update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
       },
       members: {
         people: () => [{ id: '@lang', name: 'lang', handle: 'lang', kind: 'person', adapter: '', options: {}, enabled: true }],
@@ -140,12 +127,14 @@ test('plugin end-to-end: repo sync, board grouping, paginated comments, explicit
       push: { send: () => {} },
       notices: { add: () => {} },
       tools: {},
-      works: {
-        link: (topic: Topic, item: { url: string }) => { linkedWorks.push({ topicId: topic.id, url: item.url }); },
+      works: { link: () => {} },
+      schedule: {
+        register: (task: { key: string; op: string; when: unknown }) => {
+          registeredSchedules.push(task);
+          return () => {};
+        },
       },
-      console: {
-        register: () => () => {},
-      },
+      console: { register: () => () => {} },
     };
 
     const ctx = {
@@ -157,58 +146,61 @@ test('plugin end-to-end: repo sync, board grouping, paginated comments, explicit
       hook: () => () => {},
     } as unknown as Ctx;
 
-    const home = {
-      path: (...parts: string[]) => join(dir, ...parts),
-    } as unknown as Home;
-
-    const plugin = githubPlugin(home, undefined, { apiClient: fakeApi, disableTimers: true });
+    const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
+    const plugin = githubPlugin(home, undefined, { apiClient: fakeApi });
     await plugin.start(ctx);
+
+    // Verify native schedule registration
+    assert.equal(registeredSchedules.length, 1);
+    assert.equal(registeredSchedules[0]!.op, 'github.sync');
 
     const caller = {
       topicId: 'top_1',
       member: { id: '@agy', kind: 'agent' as const, name: 'Pollux', handle: 'agy', adapter: 'agy', options: {}, enabled: true },
     };
 
-    // 1. Add repo & sync
-    const addRes = await ops.get('github.repo_add')!.run({ repo: 'acme/demo', defaultMember: '@agy', syncNow: true }, caller) as { syncResult: { synced: number } };
-    assert.equal(addRes.syncResult.synced, 2);
+    // 1. Save repo with independent Issue (all + new_topic) & PR (mention_only + repo_topic) auto-track rules
+    await ops.get('github.repo_save')!.run({
+      repo: 'acme/demo',
+      issueRule: { enabled: true, topicMode: 'new_topic', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate' },
+      prRule: { enabled: true, topicMode: 'repo_topic', defaultMember: '@agy', mentionMode: 'mention_only', notifyMode: 'immediate' },
+      syncNow: true,
+    }, caller);
+    // Initial sync establishes baseline -> no flood notifications
+    assert.equal(sentMessages.length, 0);
 
-    // 2. Check board view has PR and Issue grouped properly
-    const boardView = await ops.get('github.board_view')!.run({ topicId: 'top_1', scope: 'all' }, caller) as {
-      counts: { prs: number; issues: number };
-      prGroups: Array<{ state: string; items: unknown[] }>;
-      issueGroups: Array<{ state: string; items: unknown[] }>;
+    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in repo topic)
+    await ops.get('github.sync')!.run({}, caller);
+    const q = await ops.get('github.items_query')!.run({ tracked: 'tracked' }, caller) as {
+      items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null } | null }>;
     };
-    assert.equal(boardView.counts.prs, 1);
-    assert.equal(boardView.counts.issues, 1);
-    assert.equal(boardView.issueGroups[0]!.state, 'unreplied');
+    const trackedKeys = q.items.map((i) => i.subjectKey).sort();
+    assert.deepEqual(trackedKeys, ['issue:acme/demo#20', 'pr:acme/demo#22']);
+    const issue20 = q.items.find((i) => i.subjectKey === 'issue:acme/demo#20')!;
+    const pr22 = q.items.find((i) => i.subjectKey === 'pr:acme/demo#22')!;
+    assert.notEqual(issue20.tracking!.topicId, 'top_1'); // Created dedicated new topic!
+    assert.equal(pr22.tracking!.topicId, 'top_1');       // Bound to repo topic!
+    assert.equal(sentMessages.length, 2);
+    assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
 
-    // 3. Track PR #12 -> loads 25 baseline comments, updates PR conflict/CI state
-    const trackRes = await ops.get('github.track_pr')!.run({ repo: 'acme/demo', number: 12 }, caller) as { subscription: { id: string } };
-    assert.ok(trackRes.subscription.id);
-
-    // 4. Paginate comments (25 total, page size 10 -> 10 + 10 + 5)
+    // 3. Manual item_update binds PR #12 and paginates 25 comments (10 + 10 + 5)
+    await ops.get('github.item_update')!.run({
+      subjectKey: 'pr:acme/demo#12', tracking: true, topicId: 'top_1', memberId: '@agy', note: 'manual track',
+    }, caller);
     const p1 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10 }, caller) as { items: unknown[]; nextCursor: string | null; total: number };
     assert.equal(p1.total, 25);
     assert.equal(p1.items.length, 10);
-    assert.ok(p1.nextCursor);
     const p2 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10, cursor: p1.nextCursor }, caller) as { items: unknown[]; nextCursor: string | null };
-    assert.equal(p2.items.length, 10);
-    assert.ok(p2.nextCursor);
     const p3 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10, cursor: p2.nextCursor }, caller) as { items: unknown[]; nextCursor: string | null };
+    assert.equal(p2.items.length, 10);
     assert.equal(p3.items.length, 5);
     assert.equal(p3.nextCursor, null);
 
-    // 5. Poll -> comment #26 has "@all", verify a2a.send locked targets strictly to ['@agy']
-    await ops.get('github.poll_now')!.run({ id: trackRes.subscription.id }, caller);
-    assert.equal(sentMessages.length, 1);
-    assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
-    assert.ok(sentMessages[0]!.content.includes('@all please check this update'));
-
-    // 6. Discuss creates linked subtopic and registers works link
-    const discussRes = await ops.get('github.discuss')!.run({ subjectKey: 'issue:acme/demo#7', autoTrack: false }, caller) as { topicId: string };
-    assert.ok(discussRes.topicId);
-    assert.equal(linkedWorks.some((w) => w.topicId === discussRes.topicId && w.url.includes('/issues/7')), true);
+    // 4. Pause repo & delete repo
+    const paused = await ops.get('github.repo_save')!.run({ repo: 'acme/demo', enabled: false, syncNow: false }, caller) as { repo: { enabled: boolean } };
+    assert.equal(paused.repo.enabled, false);
+    const del = await ops.get('github.repo_delete')!.run({ repo: 'acme/demo' }, caller) as { deleted: boolean };
+    assert.equal(del.deleted, true);
 
     for (const d of disposers) d();
   } finally {

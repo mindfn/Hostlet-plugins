@@ -1,78 +1,38 @@
 pluginId: github
-version: 0.1.0
+version: 0.2.0
 name: GitHub 协作
 description:
-  default: 跟踪 GitHub PR 与 Issue（含行内审查评论、CI、冲突与多层 Ignore 过滤），并提供多仓库社区看板与分页评论阅读。
+  default: 跟踪 GitHub 仓库的 PR 与 Issue（含行内审查评论、唯一归属路由、延迟聚合通知与分页评论阅读）。
   translations:
-    zh: 跟踪 GitHub PR 与 Issue（含行内审查评论、CI、冲突与多层 Ignore 过滤），并提供多仓库社区看板与分页评论阅读。
-    en: Track GitHub PRs and issues (including inline review comments, CI, conflicts, and configurable ignore rules) with a multi-repo community board and paginated comments.
+    zh: 跟踪 GitHub 仓库的 PR 与 Issue（含行内审查评论、唯一归属路由、延迟聚合通知与分页评论阅读）。
+    en: Track GitHub repository PRs and issues with single-owner routing, maintainer digest notifications, and paginated comments.
 steps:
-  - text: 本机已完成 `gh auth login` 时无需填写令牌，插件会自动复用 `gh` 登录凭证；也可在下方填入个人访问令牌（PAT）覆盖。
-  - text: 启用后打开侧栏置顶的「GitHub」主题（或在任意项目主题切换主视图为「GitHub」），在「仓库与规则」页添加需要跟踪的 `owner/repo`。
-  - text: 成员可通过 `github` MCP 工具组登记 PR / Issue 跟踪、分页查看评论、同步仓库及更新看板状态。
+  - text: 本机已完成 `gh auth login` 时无需填写令牌，插件自动复用 `gh` 凭据；也可在下方填入个人访问令牌（PAT）覆盖。
+  - text: 在置顶的「GitHub」主题（或任意关联仓库的项目主题）的「仓库」页添加 `owner/repo`，并配置定时拉取周期与 Issue / PR 跟踪规则。
+  - text: 看板中每条 PR / Issue 最多归属一个 Tracking 主题与负责成员，既支持 Agent 注册也支持手动编辑。
 configuration:
   - key: token
     label: GitHub 访问令牌（可选）
     kind: secret
     required: false
     description: 留空则自动复用本机 `gh auth token`。填写后优先使用该令牌访问 GitHub API。
-  - key: ignoreAuthors
-    label: 忽略作者黑名单
-    kind: string
-    required: false
-    default: ""
-    description: 忽略这些 GitHub 登录名的评论与审查通知（逗号或空格分隔，不区分大小写，黑名单优先）。不影响游标推进。
-  - key: allowAuthors
-    label: 仅接收作者白名单
-    kind: string
-    required: false
-    default: ""
-    description: 留空不限；填写后仅接收这些登录名的评论与审查通知（逗号或空格分隔）。
-  - key: ignoreBots
-    label: 默认忽略 Bot 账号
+  - key: defaultIgnoreBots
+    label: 新建仓库默认忽略 Bot
     kind: boolean
     required: false
     default: true
-    description: 忽略 GitHub `Bot` 类型账号或 `[bot]` 后缀账号的评论与审查通知。可在下方白名单放行特定 bot。
-  - key: botAllowlist
-    label: 放行的 Bot 白名单
-    kind: string
-    required: false
-    default: ""
-    description: 开启「默认忽略 Bot」时仍希望接收通知的 bot 登录名（逗号或空格分隔，例如 chatgpt-codex-connector[bot]）。
-  - key: ignoreSelf
-    label: 忽略当前账号自身回声
+    description: 作为添加仓库时的默认过滤项，具体仓库可在仓库编辑中独立调整。
+  - key: defaultIgnoreSelf
+    label: 新建仓库默认忽略自身回声
     kind: boolean
     required: false
     default: true
-    description: 忽略当前认证 GitHub 账号自己发表的评论和审查，避免自唤醒。
-  - key: ignorePatterns
-    label: 忽略正文规则（正则/关键词）
+    description: 默认忽略当前认证 GitHub 账号自己发表的评论和审查。
+  - key: defaultIgnorePatterns
+    label: 新建仓库默认忽略正文正则
     kind: string
     required: false
     default: "^@(codex|copilot)\\s+review$"
-    description: 按换行或逗号分隔多个正则（不区分大小写）。命中时忽略该条评论通知，例如纯触发命令。
-  - key: ignoreEventKinds
-    label: 全局忽略事件类型
-    kind: string
-    required: false
-    default: ""
-    description: 可选，逗号分隔：conversation_comment, inline_comment, review_decision, review_thread, head_changed, ci_terminal, conflict, issue_comment, state_changed。
-  - key: trackingPollSec
-    label: 活跃跟踪轮询间隔（秒）
-    kind: number
-    required: false
-    minimum: 30
-    maximum: 3600
-    default: 60
-    description: 已登记的 PR / Issue 活跃订阅轮询周期，默认 60 秒。
-  - key: repoSyncSec
-    label: 仓库看板同步间隔（秒）
-    kind: number
-    required: false
-    minimum: 60
-    maximum: 86400
-    default: 300
-    description: 已配置仓库的 PR / Issue 看板后台同步周期，默认 300 秒。
+    description: 按换行或逗号分隔，作为新建仓库时的默认正文忽略规则。
 runtime:
   entrypoint: index.ts

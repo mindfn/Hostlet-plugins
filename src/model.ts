@@ -1,7 +1,6 @@
 export type ItemKind = 'pr' | 'issue';
 export type ProviderState = 'open' | 'closed' | 'merged';
 export type CiStatus = 'pass' | 'fail' | 'pending' | 'unknown';
-export type AutoTrackMode = 'manual' | 'new_items';
 
 export type PrBoardState = 'has_conflict' | 'needs_review' | 'in_review' | 'awaiting_external' | 'merged' | 'closed';
 export type IssueBoardState = 'unreplied' | 'discussing' | 'awaiting_external' | 'accepted' | 'closed';
@@ -67,13 +66,74 @@ export interface EffectiveIgnoreRules {
   ignoreEventKinds: EventKind[];
 }
 
+export type TopicRouteMode = 'repo_topic' | 'new_topic';
+export type MentionMode = 'all' | 'mention_only';
+export type NotifyMode = 'immediate' | 'digest';
+
+export interface AutoTrackRule {
+  enabled: boolean;
+  topicMode: TopicRouteMode;
+  defaultMember: string | null;
+  mentionMode: MentionMode;
+  mentionAccounts: string[];
+  notifyMode: NotifyMode;
+  digestMinutes: number;
+  digestMaxItems: number;
+}
+
+export type AutoTrackRulePatch = Partial<AutoTrackRule>;
+
+export function defaultIssueRule(selfLogin?: string | null): AutoTrackRule {
+  return {
+    enabled: false,
+    topicMode: 'repo_topic',
+    defaultMember: null,
+    mentionMode: 'all',
+    mentionAccounts: selfLogin ? [selfLogin] : [],
+    notifyMode: 'immediate',
+    digestMinutes: 30,
+    digestMaxItems: 10,
+  };
+}
+
+export function defaultPrRule(selfLogin?: string | null): AutoTrackRule {
+  return {
+    enabled: false,
+    topicMode: 'repo_topic',
+    defaultMember: null,
+    mentionMode: 'mention_only',
+    mentionAccounts: selfLogin ? [selfLogin] : [],
+    notifyMode: 'immediate',
+    digestMinutes: 30,
+    digestMaxItems: 10,
+  };
+}
+
+export function normalizeAutoTrackRule(
+  base: AutoTrackRule,
+  patch?: AutoTrackRulePatch | null,
+): AutoTrackRule {
+  if (!patch) return { ...base, mentionAccounts: [...base.mentionAccounts] };
+  const minutes = patch.digestMinutes !== undefined ? Number(patch.digestMinutes) : base.digestMinutes;
+  const maxItems = patch.digestMaxItems !== undefined ? Number(patch.digestMaxItems) : base.digestMaxItems;
+  return {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
+    topicMode: patch.topicMode === 'new_topic' ? 'new_topic' : patch.topicMode === 'repo_topic' ? 'repo_topic' : base.topicMode,
+    defaultMember: patch.defaultMember !== undefined ? (patch.defaultMember ? patch.defaultMember.trim() : null) : base.defaultMember,
+    mentionMode: patch.mentionMode === 'mention_only' ? 'mention_only' : patch.mentionMode === 'all' ? 'all' : base.mentionMode,
+    mentionAccounts: patch.mentionAccounts !== undefined ? splitTokens(patch.mentionAccounts) : [...base.mentionAccounts],
+    notifyMode: patch.notifyMode === 'digest' ? 'digest' : patch.notifyMode === 'immediate' ? 'immediate' : base.notifyMode,
+    digestMinutes: Number.isFinite(minutes) ? Math.max(5, Math.min(1440, Math.round(minutes))) : base.digestMinutes,
+    digestMaxItems: Number.isFinite(maxItems) ? Math.max(1, Math.min(100, Math.round(maxItems))) : base.digestMaxItems,
+  };
+}
+
 export interface RepoConfig {
   repo: string;
   topicId: string;
-  defaultMember: string | null;
-  autoTrack: AutoTrackMode;
-  pollIntervalSec: number;
   enabled: boolean;
+  issueRule: AutoTrackRule;
+  prRule: AutoTrackRule;
   ignore: IgnoreRulePatch;
   lastSyncedAt: number | null;
   lastError: string | null;
@@ -102,14 +162,12 @@ export interface TrackedItem {
   commentCount: number;
   boardState: BoardState;
   manualBoardState: BoardState | null;
-  linkedTopicId: string | null;
-  assigneeMember: string | null;
   createdAt: number;
   updatedAt: number;
   syncedAt: number;
 }
 
-export type SubscriptionStatus = 'active' | 'paused' | 'backing_off' | 'completed' | 'canceled';
+export type TrackingStatus = 'active' | 'backing_off' | 'paused' | 'completed';
 
 export interface ReviewThreadSnapshot {
   resolved: boolean;
@@ -138,19 +196,20 @@ export interface TrackingError {
   at: number;
 }
 
-export interface Subscription {
-  id: string;
+/**
+ * Single canonical tracking binding per PR/Issue (`subjectKey` is unique).
+ * Guarantees a PR/Issue notifies at most one topic and stays visible to every member.
+ */
+export interface TrackingBinding {
   subjectKey: string;
   repo: string;
   kind: ItemKind;
   number: number;
   topicId: string;
   memberId: string | null;
-  status: SubscriptionStatus;
-  autoRenew: boolean;
+  note: string | null;
+  status: TrackingStatus;
   coalesceHeadWithCi: boolean;
-  ignore: IgnoreRulePatch;
-  nextStep: string | null;
   baseline: TrackingBaseline;
   nextPollAt: number;
   consecutiveFailures: number;
@@ -158,6 +217,21 @@ export interface Subscription {
   lastError: TrackingError | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PendingDigestEntry {
+  id: number;
+  repo: string;
+  kind: ItemKind;
+  topicId: string;
+  memberId: string | null;
+  subjectKey: string;
+  title: string;
+  url: string;
+  summary: string;
+  excerpt: string | null;
+  actor: string;
+  createdAt: number;
 }
 
 export type CommentSurface = 'conversation' | 'inline' | 'review';
@@ -206,8 +280,15 @@ export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const SUBJECT_RE = /^(pr|issue):([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
 
 export function normalizeRepo(repo: string): string {
-  const trimmed = repo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
-  if (!REPO_RE.test(trimmed)) throw new Error(`无效仓库名（应为 owner/repo）：${repo}`);
+  const trimmed = repo
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .slice(0, 2)
+    .join('/');
+  if (!REPO_RE.test(trimmed)) throw new Error(`无效仓库名（应为 owner/repo，例如 mindfn/hostlet）：${repo}`);
   return trimmed;
 }
 
@@ -228,7 +309,7 @@ export function splitTokens(raw: string | string[] | undefined | null): string[]
   const seen = new Set<string>();
   const out: string[] = [];
   for (const entry of list) {
-    const clean = entry.trim();
+    const clean = entry.trim().replace(/^@/, '');
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
@@ -244,10 +325,19 @@ export function splitPatterns(raw: string | string[] | undefined | null): string
   return list.map((s) => s.trim()).filter(Boolean);
 }
 
-/**
- * Strip ANSI escape sequences, bidirectional spoofing chars, and non-printable control chars
- * while preserving readable plain text (newlines & tabs).
- */
+/** Check whether text explicitly `@mentions` any of the configured GitHub logins. */
+export function mentionsAnyAccount(text: string | null | undefined, accounts: readonly string[]): boolean {
+  if (!text || !accounts.length) return false;
+  const targets = new Set(accounts.map((a) => a.trim().replace(/^@/, '').toLowerCase()).filter(Boolean));
+  if (!targets.size) return false;
+  const re = /(?:^|[^A-Za-z0-9_-])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?)(?![A-Za-z0-9_-])/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (targets.has(match[1]!.toLowerCase())) return true;
+  }
+  return false;
+}
+
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 // eslint-disable-next-line no-control-regex
@@ -286,10 +376,6 @@ export function redactErrorMessage(input: unknown, maxChars = 1200): string {
   return truncateText(redacted, maxChars).text;
 }
 
-/**
- * Enforce a strict UTF-8 byte budget on paginated arrays returned to LLM tools.
- * Always emits at least 1 item if items is non-empty (unless empty) so pagination can progress.
- */
 export function fitByteBudget<T>(
   items: readonly T[],
   cursorOf: (item: T) => string,
@@ -298,7 +384,7 @@ export function fitByteBudget<T>(
 ): { items: T[]; nextCursor: string | null; budgetHit: boolean } {
   const budget = Math.max(2048, maxBytes - overheadBytes);
   const kept: T[] = [];
-  let used = 2; // []
+  let used = 2;
   for (let i = 0; i < items.length; i++) {
     const entry = items[i]!;
     const size = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;

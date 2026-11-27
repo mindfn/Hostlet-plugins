@@ -2,9 +2,13 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  defaultIssueRule,
+  defaultPrRule,
   emptyBaseline,
+  normalizeAutoTrackRule,
   normalizeRepo,
-  type AutoTrackMode,
+  type AutoTrackRule,
+  type AutoTrackRulePatch,
   type BoardState,
   type CachedComment,
   type CiStatus,
@@ -13,13 +17,14 @@ import {
   type IgnoreRulePatch,
   type ItemKind,
   type ObservationEvent,
+  type PendingDigestEntry,
   type ProviderState,
   type RepoConfig,
-  type Subscription,
-  type SubscriptionStatus,
   type TrackedItem,
   type TrackingBaseline,
+  type TrackingBinding,
   type TrackingError,
+  type TrackingStatus,
 } from './model.ts';
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -37,9 +42,8 @@ export interface ListItemsFilter {
   kind?: ItemKind;
   boardState?: BoardState;
   state?: ProviderState;
-  assigneeMember?: string;
+  tracked?: 'tracked' | 'untracked' | 'all';
   q?: string;
-  sinceDays?: number;
   limit?: number;
   cursor?: string;
 }
@@ -64,10 +68,9 @@ export class GitHubStore {
       CREATE TABLE IF NOT EXISTS repos (
         repo TEXT PRIMARY KEY,
         topic_id TEXT NOT NULL,
-        default_member TEXT,
-        auto_track TEXT NOT NULL DEFAULT 'manual',
-        poll_interval_sec INTEGER NOT NULL DEFAULT 300,
         enabled INTEGER NOT NULL DEFAULT 1,
+        issue_rule_json TEXT NOT NULL DEFAULT '{}',
+        pr_rule_json TEXT NOT NULL DEFAULT '{}',
         ignore_json TEXT NOT NULL DEFAULT '{}',
         last_synced_at INTEGER,
         last_error TEXT,
@@ -96,8 +99,6 @@ export class GitHubStore {
         comment_count INTEGER NOT NULL DEFAULT 0,
         board_state TEXT NOT NULL,
         manual_board_state TEXT,
-        linked_topic_id TEXT,
-        assignee_member TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         synced_at INTEGER NOT NULL
@@ -105,31 +106,45 @@ export class GitHubStore {
       CREATE INDEX IF NOT EXISTS idx_items_repo_kind_updated ON items(repo, kind, updated_at DESC, number DESC);
       CREATE INDEX IF NOT EXISTS idx_items_board_state ON items(kind, board_state, updated_at DESC);
 
-      CREATE TABLE IF NOT EXISTS subscriptions (
-        id TEXT PRIMARY KEY,
-        subject_key TEXT NOT NULL,
+      -- Canonical single tracking binding per PR/Issue (subject_key is PRIMARY KEY).
+      CREATE TABLE IF NOT EXISTS tracking (
+        subject_key TEXT PRIMARY KEY,
         repo TEXT NOT NULL,
         kind TEXT NOT NULL,
         number INTEGER NOT NULL,
         topic_id TEXT NOT NULL,
         member_id TEXT,
+        note TEXT,
         status TEXT NOT NULL DEFAULT 'active',
-        auto_renew INTEGER NOT NULL DEFAULT 1,
         coalesce_head_with_ci INTEGER NOT NULL DEFAULT 1,
-        ignore_json TEXT NOT NULL DEFAULT '{}',
-        next_step TEXT,
         baseline_json TEXT NOT NULL,
         next_poll_at INTEGER NOT NULL,
         consecutive_failures INTEGER NOT NULL DEFAULT 0,
         last_polled_at INTEGER,
         last_error_json TEXT,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        UNIQUE(subject_key, topic_id, member_id)
+        updated_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_subs_due ON subscriptions(status, next_poll_at ASC);
-      CREATE INDEX IF NOT EXISTS idx_subs_subject ON subscriptions(subject_key);
-      CREATE INDEX IF NOT EXISTS idx_subs_repo ON subscriptions(repo);
+      CREATE INDEX IF NOT EXISTS idx_tracking_due ON tracking(status, next_poll_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_tracking_repo ON tracking(repo);
+      CREATE INDEX IF NOT EXISTS idx_tracking_topic ON tracking(topic_id);
+
+      -- Pending delayed/batched notifications for maintainer digest mode.
+      CREATE TABLE IF NOT EXISTS pending_digests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        topic_id TEXT NOT NULL,
+        member_id TEXT,
+        subject_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        excerpt TEXT,
+        actor TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_digests_group ON pending_digests(repo, kind, topic_id, created_at ASC);
 
       CREATE TABLE IF NOT EXISTS comments (
         id INTEGER NOT NULL,
@@ -174,7 +189,6 @@ export class GitHubStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_subject_id ON events(subject_key, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_events_source_ref ON events(subject_key, source_ref);
 
       CREATE TABLE IF NOT EXISTS http_cache (
         cache_key TEXT PRIMARY KEY,
@@ -182,6 +196,17 @@ export class GitHubStore {
         updated_at INTEGER NOT NULL
       );
     `);
+
+    // Smooth column upgrade if opening a v0.1.0 database file.
+    this.ensureColumn('repos', 'issue_rule_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('repos', 'pr_rule_json', "TEXT NOT NULL DEFAULT '{}'");
+  }
+
+  private ensureColumn(table: string, column: string, def: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+    }
   }
 
   close(): void {
@@ -205,13 +230,14 @@ export class GitHubStore {
   // ---- Repos ----
 
   private mapRepo(row: Record<string, unknown>): RepoConfig {
+    const rawIssue = parseJson<AutoTrackRulePatch>(row.issue_rule_json, {});
+    const rawPr = parseJson<AutoTrackRulePatch>(row.pr_rule_json, {});
     return {
       repo: String(row.repo),
       topicId: String(row.topic_id),
-      defaultMember: row.default_member ? String(row.default_member) : null,
-      autoTrack: (row.auto_track === 'new_items' ? 'new_items' : 'manual') as AutoTrackMode,
-      pollIntervalSec: Number(row.poll_interval_sec ?? 300),
       enabled: Number(row.enabled ?? 1) === 1,
+      issueRule: normalizeAutoTrackRule(defaultIssueRule(), rawIssue),
+      prRule: normalizeAutoTrackRule(defaultPrRule(), rawPr),
       ignore: parseJson<IgnoreRulePatch>(row.ignore_json, {}),
       lastSyncedAt: row.last_synced_at != null ? Number(row.last_synced_at) : null,
       lastError: row.last_error ? String(row.last_error) : null,
@@ -241,47 +267,47 @@ export class GitHubStore {
 
   upsertRepo(input: {
     repo: string;
-    topicId: string;
-    defaultMember?: string | null;
-    autoTrack?: AutoTrackMode;
-    pollIntervalSec?: number;
+    topicId?: string;
     enabled?: boolean;
+    issueRule?: AutoTrackRulePatch;
+    prRule?: AutoTrackRulePatch;
     ignore?: IgnoreRulePatch;
+    defaultIgnore?: IgnoreRulePatch;
+    selfLogin?: string | null;
   }): RepoConfig {
     const repo = normalizeRepo(input.repo);
     const existing = this.getRepo(repo);
     const now = Date.now();
+    const issueBase: AutoTrackRule = existing?.issueRule ?? defaultIssueRule(input.selfLogin);
+    const prBase: AutoTrackRule = existing?.prRule ?? defaultPrRule(input.selfLogin);
     const record: RepoConfig = {
       repo: existing?.repo ?? repo,
-      topicId: input.topicId,
-      defaultMember: input.defaultMember !== undefined ? (input.defaultMember || null) : (existing?.defaultMember ?? null),
-      autoTrack: input.autoTrack ?? existing?.autoTrack ?? 'manual',
-      pollIntervalSec: Math.max(60, Math.min(86400, input.pollIntervalSec ?? existing?.pollIntervalSec ?? 300)),
+      topicId: input.topicId ?? existing?.topicId ?? '',
       enabled: input.enabled ?? existing?.enabled ?? true,
-      ignore: input.ignore ?? existing?.ignore ?? {},
+      issueRule: normalizeAutoTrackRule(issueBase, input.issueRule),
+      prRule: normalizeAutoTrackRule(prBase, input.prRule),
+      ignore: input.ignore ?? existing?.ignore ?? input.defaultIgnore ?? {},
       lastSyncedAt: existing?.lastSyncedAt ?? null,
       lastError: existing?.lastError ?? null,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
     this.db.prepare(`
-      INSERT INTO repos(repo, topic_id, default_member, auto_track, poll_interval_sec, enabled, ignore_json, last_synced_at, last_error, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO repos(repo, topic_id, enabled, issue_rule_json, pr_rule_json, ignore_json, last_synced_at, last_error, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(repo) DO UPDATE SET
         topic_id = excluded.topic_id,
-        default_member = excluded.default_member,
-        auto_track = excluded.auto_track,
-        poll_interval_sec = excluded.poll_interval_sec,
         enabled = excluded.enabled,
+        issue_rule_json = excluded.issue_rule_json,
+        pr_rule_json = excluded.pr_rule_json,
         ignore_json = excluded.ignore_json,
         updated_at = excluded.updated_at
     `).run(
       record.repo,
       record.topicId,
-      record.defaultMember,
-      record.autoTrack,
-      record.pollIntervalSec,
       record.enabled ? 1 : 0,
+      JSON.stringify(record.issueRule),
+      JSON.stringify(record.prRule),
       JSON.stringify(record.ignore),
       record.lastSyncedAt,
       record.lastError,
@@ -311,7 +337,7 @@ export class GitHubStore {
     return Number(res.changes) > 0;
   }
 
-  // ---- Items (PR / Issue board snapshots) ----
+  // ---- Items ----
 
   private mapItem(row: Record<string, unknown>): TrackedItem {
     return {
@@ -335,8 +361,6 @@ export class GitHubStore {
       commentCount: Number(row.comment_count ?? 0),
       boardState: String(row.board_state) as BoardState,
       manualBoardState: row.manual_board_state ? (String(row.manual_board_state) as BoardState) : null,
-      linkedTopicId: row.linked_topic_id ? String(row.linked_topic_id) : null,
-      assigneeMember: row.assignee_member ? String(row.assignee_member) : null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       syncedAt: Number(row.synced_at),
@@ -354,15 +378,13 @@ export class GitHubStore {
       ...item,
       subjectKey: item.subjectKey.toLowerCase(),
       manualBoardState: item.manualBoardState ?? existing?.manualBoardState ?? null,
-      linkedTopicId: item.linkedTopicId ?? existing?.linkedTopicId ?? null,
-      assigneeMember: item.assigneeMember ?? existing?.assigneeMember ?? null,
     };
     this.db.prepare(`
       INSERT INTO items(
         subject_key, repo, kind, number, title, body, url, author, state, draft, labels_json,
         head_sha, mergeable_state, ci_status, ci_blockers, review_decision, unresolved_threads, comment_count,
-        board_state, manual_board_state, linked_topic_id, assignee_member, created_at, updated_at, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        board_state, manual_board_state, created_at, updated_at, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(subject_key) DO UPDATE SET
         title = excluded.title,
         body = excluded.body,
@@ -380,8 +402,6 @@ export class GitHubStore {
         comment_count = excluded.comment_count,
         board_state = excluded.board_state,
         manual_board_state = excluded.manual_board_state,
-        linked_topic_id = excluded.linked_topic_id,
-        assignee_member = excluded.assignee_member,
         updated_at = excluded.updated_at,
         synced_at = excluded.synced_at
     `).run(
@@ -405,8 +425,6 @@ export class GitHubStore {
       merged.commentCount,
       merged.boardState,
       merged.manualBoardState,
-      merged.linkedTopicId,
-      merged.assigneeMember,
       merged.createdAt,
       merged.updatedAt,
       merged.syncedAt,
@@ -414,21 +432,14 @@ export class GitHubStore {
     return this.getItem(merged.subjectKey)!;
   }
 
-  patchItemMeta(subjectKey: string, patch: {
-    boardState?: BoardState;
-    manualBoardState?: BoardState | null;
-    linkedTopicId?: string | null;
-    assigneeMember?: string | null;
-  }): TrackedItem | null {
+  patchItemBoardState(subjectKey: string, boardState: BoardState, manualBoardState: BoardState | null): TrackedItem | null {
     const existing = this.getItem(subjectKey);
     if (!existing) return null;
-    const nextBoard = patch.boardState ?? (patch.manualBoardState ?? existing.boardState);
-    const nextManual = patch.manualBoardState !== undefined ? patch.manualBoardState : existing.manualBoardState;
-    const nextTopic = patch.linkedTopicId !== undefined ? patch.linkedTopicId : existing.linkedTopicId;
-    const nextMember = patch.assigneeMember !== undefined ? patch.assigneeMember : existing.assigneeMember;
-    this.db.prepare(`
-      UPDATE items SET board_state = ?, manual_board_state = ?, linked_topic_id = ?, assignee_member = ? WHERE subject_key = ?
-    `).run(nextBoard, nextManual, nextTopic, nextMember, existing.subjectKey);
+    this.db.prepare('UPDATE items SET board_state = ?, manual_board_state = ? WHERE subject_key = ?').run(
+      boardState,
+      manualBoardState,
+      existing.subjectKey,
+    );
     return this.getItem(existing.subjectKey);
   }
 
@@ -436,41 +447,40 @@ export class GitHubStore {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (filter.repo) {
-      clauses.push('lower(repo) = ?');
+      clauses.push('lower(i.repo) = ?');
       params.push(filter.repo.toLowerCase());
     }
     if (filter.repos?.length) {
-      clauses.push(`lower(repo) IN (${filter.repos.map(() => '?').join(',')})`);
+      clauses.push(`lower(i.repo) IN (${filter.repos.map(() => '?').join(',')})`);
       params.push(...filter.repos.map((r) => r.toLowerCase()));
     }
     if (filter.kind) {
-      clauses.push('kind = ?');
+      clauses.push('i.kind = ?');
       params.push(filter.kind);
     }
     if (filter.boardState) {
-      clauses.push('board_state = ?');
+      clauses.push('i.board_state = ?');
       params.push(filter.boardState);
     }
     if (filter.state) {
-      clauses.push('state = ?');
+      clauses.push('i.state = ?');
       params.push(filter.state);
     }
-    if (filter.assigneeMember) {
-      clauses.push('assignee_member = ?');
-      params.push(filter.assigneeMember);
-    }
-    if (filter.sinceDays && filter.sinceDays > 0) {
-      clauses.push('updated_at >= ?');
-      params.push(Date.now() - filter.sinceDays * 86_400_000);
+    if (filter.tracked === 'tracked') {
+      clauses.push('t.subject_key IS NOT NULL');
+    } else if (filter.tracked === 'untracked') {
+      clauses.push('t.subject_key IS NULL');
     }
     if (filter.q?.trim()) {
-      const like = `%${filter.q.trim().toLowerCase()}%`;
-      clauses.push('(lower(title) LIKE ? OR lower(author) LIKE ? OR CAST(number AS TEXT) = ? OR lower(repo) LIKE ?)');
-      params.push(like, like, filter.q.trim().replace(/^#/, ''), like);
+      const q = filter.q.trim();
+      const like = `%${q.toLowerCase()}%`;
+      clauses.push('(lower(i.title) LIKE ? OR lower(i.author) LIKE ? OR CAST(i.number AS TEXT) = ? OR lower(i.repo) LIKE ?)');
+      params.push(like, like, q.replace(/^#/, ''), like);
     }
 
+    const from = 'FROM items i LEFT JOIN tracking t ON t.subject_key = i.subject_key';
     const baseWhere = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS n FROM items ${baseWhere}`).get(...params) as { n?: number };
+    const totalRow = this.db.prepare(`SELECT COUNT(*) AS n ${from} ${baseWhere}`).get(...params) as { n?: number };
     const total = Number(totalRow?.n ?? 0);
 
     const pageClauses = [...clauses];
@@ -479,14 +489,14 @@ export class GitHubStore {
       const [tsRaw, key] = filter.cursor.split('|');
       const ts = Number(tsRaw);
       if (Number.isFinite(ts) && key) {
-        pageClauses.push('(updated_at < ? OR (updated_at = ? AND subject_key < ?))');
+        pageClauses.push('(i.updated_at < ? OR (i.updated_at = ? AND i.subject_key < ?))');
         pageParams.push(ts, ts, key);
       }
     }
     const pageWhere = pageClauses.length ? `WHERE ${pageClauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(100, filter.limit ?? 50));
     const rows = this.db.prepare(
-      `SELECT * FROM items ${pageWhere} ORDER BY updated_at DESC, subject_key DESC LIMIT ?`,
+      `SELECT i.* ${from} ${pageWhere} ORDER BY i.updated_at DESC, i.subject_key DESC LIMIT ?`,
     ).all(...pageParams, limit + 1) as Record<string, unknown>[];
 
     const hasMore = rows.length > limit;
@@ -500,22 +510,19 @@ export class GitHubStore {
     };
   }
 
-  // ---- Subscriptions ----
+  // ---- Canonical Single Tracking Binding per PR/Issue ----
 
-  private mapSubscription(row: Record<string, unknown>): Subscription {
+  private mapTracking(row: Record<string, unknown>): TrackingBinding {
     return {
-      id: String(row.id),
       subjectKey: String(row.subject_key),
       repo: String(row.repo),
       kind: (row.kind === 'pr' ? 'pr' : 'issue') as ItemKind,
       number: Number(row.number),
       topicId: String(row.topic_id),
       memberId: row.member_id ? String(row.member_id) : null,
-      status: String(row.status) as SubscriptionStatus,
-      autoRenew: Number(row.auto_renew ?? 1) === 1,
+      note: row.note ? String(row.note) : null,
+      status: String(row.status) as TrackingStatus,
       coalesceHeadWithCi: Number(row.coalesce_head_with_ci ?? 1) === 1,
-      ignore: parseJson<IgnoreRulePatch>(row.ignore_json, {}),
-      nextStep: row.next_step ? String(row.next_step) : null,
       baseline: parseJson<TrackingBaseline>(row.baseline_json, emptyBaseline()),
       nextPollAt: Number(row.next_poll_at),
       consecutiveFailures: Number(row.consecutive_failures ?? 0),
@@ -526,32 +533,24 @@ export class GitHubStore {
     };
   }
 
-  getSubscriptionById(id: string): Subscription | null {
-    const row = this.db.prepare('SELECT * FROM subscriptions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapSubscription(row) : null;
+  getTracking(subjectKey: string): TrackingBinding | null {
+    const row = this.db.prepare('SELECT * FROM tracking WHERE subject_key = ?').get(subjectKey.toLowerCase()) as Record<string, unknown> | undefined;
+    return row ? this.mapTracking(row) : null;
   }
 
-  findSubscription(subjectKey: string, topicId: string, memberId: string | null): Subscription | null {
-    const key = subjectKey.toLowerCase();
-    const row = memberId === null
-      ? (this.db.prepare('SELECT * FROM subscriptions WHERE subject_key = ? AND topic_id = ? AND member_id IS NULL').get(key, topicId) as Record<string, unknown> | undefined)
-      : (this.db.prepare('SELECT * FROM subscriptions WHERE subject_key = ? AND topic_id = ? AND member_id = ?').get(key, topicId, memberId) as Record<string, unknown> | undefined);
-    return row ? this.mapSubscription(row) : null;
-  }
-
-  saveSubscription(sub: Subscription): Subscription {
-    const key = sub.subjectKey.toLowerCase();
+  saveTracking(binding: TrackingBinding): TrackingBinding {
+    const key = binding.subjectKey.toLowerCase();
     this.db.prepare(`
-      INSERT INTO subscriptions(
-        id, subject_key, repo, kind, number, topic_id, member_id, status, auto_renew, coalesce_head_with_ci,
-        ignore_json, next_step, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO tracking(
+        subject_key, repo, kind, number, topic_id, member_id, note, status, coalesce_head_with_ci,
+        baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(subject_key) DO UPDATE SET
+        topic_id = excluded.topic_id,
+        member_id = excluded.member_id,
+        note = excluded.note,
         status = excluded.status,
-        auto_renew = excluded.auto_renew,
         coalesce_head_with_ci = excluded.coalesce_head_with_ci,
-        ignore_json = excluded.ignore_json,
-        next_step = excluded.next_step,
         baseline_json = excluded.baseline_json,
         next_poll_at = excluded.next_poll_at,
         consecutive_failures = excluded.consecutive_failures,
@@ -559,112 +558,105 @@ export class GitHubStore {
         last_error_json = excluded.last_error_json,
         updated_at = excluded.updated_at
     `).run(
-      sub.id,
       key,
-      sub.repo,
-      sub.kind,
-      sub.number,
-      sub.topicId,
-      sub.memberId,
-      sub.status,
-      sub.autoRenew ? 1 : 0,
-      sub.coalesceHeadWithCi ? 1 : 0,
-      JSON.stringify(sub.ignore),
-      sub.nextStep,
-      JSON.stringify(sub.baseline),
-      sub.nextPollAt,
-      sub.consecutiveFailures,
-      sub.lastPolledAt,
-      sub.lastError ? JSON.stringify(sub.lastError) : null,
-      sub.createdAt,
-      sub.updatedAt,
+      binding.repo,
+      binding.kind,
+      binding.number,
+      binding.topicId,
+      binding.memberId,
+      binding.note,
+      binding.status,
+      binding.coalesceHeadWithCi ? 1 : 0,
+      JSON.stringify(binding.baseline),
+      binding.nextPollAt,
+      binding.consecutiveFailures,
+      binding.lastPolledAt,
+      binding.lastError ? JSON.stringify(binding.lastError) : null,
+      binding.createdAt,
+      binding.updatedAt,
     );
-    return this.getSubscriptionById(sub.id)!;
+    return this.getTracking(key)!;
   }
 
-  listSubscriptions(filter: {
-    repo?: string;
-    topicId?: string;
-    memberId?: string;
-    subjectKey?: string;
-    status?: SubscriptionStatus | 'open_only';
-    limit?: number;
-    cursor?: string;
-  } = {}): PageResult<Subscription> {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (filter.repo) {
-      clauses.push('lower(repo) = ?');
-      params.push(filter.repo.toLowerCase());
-    }
-    if (filter.topicId) {
-      clauses.push('topic_id = ?');
-      params.push(filter.topicId);
-    }
-    if (filter.memberId) {
-      clauses.push('member_id = ?');
-      params.push(filter.memberId);
-    }
-    if (filter.subjectKey) {
-      clauses.push('subject_key = ?');
-      params.push(filter.subjectKey.toLowerCase());
-    }
-    if (filter.status === 'open_only') {
-      clauses.push("status IN ('active', 'backing_off', 'paused')");
-    } else if (filter.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
+  deleteTracking(subjectKey: string): boolean {
+    const res = this.db.prepare('DELETE FROM tracking WHERE subject_key = ?').run(subjectKey.toLowerCase());
+    return Number(res.changes) > 0;
+  }
 
-    const baseWhere = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const totalRow = this.db.prepare(`SELECT COUNT(*) AS n FROM subscriptions ${baseWhere}`).get(...params) as { n?: number };
-    const total = Number(totalRow?.n ?? 0);
-
-    const pageClauses = [...clauses];
-    const pageParams = [...params];
-    if (filter.cursor) {
-      const [tsRaw, id] = filter.cursor.split('|');
-      const ts = Number(tsRaw);
-      if (Number.isFinite(ts) && id) {
-        pageClauses.push('(updated_at < ? OR (updated_at = ? AND id < ?))');
-        pageParams.push(ts, ts, id);
-      }
-    }
-    const pageWhere = pageClauses.length ? `WHERE ${pageClauses.join(' AND ')}` : '';
-    const limit = Math.max(1, Math.min(50, filter.limit ?? 20));
+  listTrackingByKeys(keys: readonly string[]): Map<string, TrackingBinding> {
+    const map = new Map<string, TrackingBinding>();
+    if (!keys.length) return map;
+    const lowered = keys.map((k) => k.toLowerCase());
     const rows = this.db.prepare(
-      `SELECT * FROM subscriptions ${pageWhere} ORDER BY updated_at DESC, id DESC LIMIT ?`,
-    ).all(...pageParams, limit + 1) as Record<string, unknown>[];
+      `SELECT * FROM tracking WHERE subject_key IN (${lowered.map(() => '?').join(',')})`,
+    ).all(...lowered) as Record<string, unknown>[];
+    for (const r of rows) {
+      const b = this.mapTracking(r);
+      map.set(b.subjectKey, b);
+    }
+    return map;
+  }
 
-    const hasMore = rows.length > limit;
-    const sliced = hasMore ? rows.slice(0, limit) : rows;
-    const items = sliced.map((r) => this.mapSubscription(r));
-    const last = items.at(-1);
+  listDueTracking(now: number, limit = 25): TrackingBinding[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM tracking
+      WHERE status IN ('active', 'backing_off') AND next_poll_at <= ?
+      ORDER BY next_poll_at ASC, subject_key ASC
+      LIMIT ?
+    `).all(now, Math.max(1, Math.min(50, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTracking(r));
+  }
+
+  // ---- Pending Digests (delayed & batched notifications) ----
+
+  private mapDigest(row: Record<string, unknown>): PendingDigestEntry {
     return {
-      items,
-      nextCursor: hasMore && last ? `${last.updatedAt}|${last.id}` : null,
-      total,
+      id: Number(row.id),
+      repo: String(row.repo),
+      kind: (row.kind === 'pr' ? 'pr' : 'issue') as ItemKind,
+      topicId: String(row.topic_id),
+      memberId: row.member_id ? String(row.member_id) : null,
+      subjectKey: String(row.subject_key),
+      title: String(row.title),
+      url: String(row.url),
+      summary: String(row.summary),
+      excerpt: row.excerpt ? String(row.excerpt) : null,
+      actor: String(row.actor),
+      createdAt: Number(row.created_at),
     };
   }
 
-  listDueSubscriptions(now: number, limit = 20): Subscription[] {
-    const rows = this.db.prepare(`
-      SELECT * FROM subscriptions
-      WHERE status IN ('active', 'backing_off') AND next_poll_at <= ?
-      ORDER BY next_poll_at ASC, id ASC
-      LIMIT ?
-    `).all(now, Math.max(1, Math.min(50, limit))) as Record<string, unknown>[];
-    return rows.map((r) => this.mapSubscription(r));
+  enqueueDigest(entry: Omit<PendingDigestEntry, 'id'>): PendingDigestEntry {
+    const res = this.db.prepare(`
+      INSERT INTO pending_digests(repo, kind, topic_id, member_id, subject_key, title, url, summary, excerpt, actor, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entry.repo,
+      entry.kind,
+      entry.topicId,
+      entry.memberId,
+      entry.subjectKey.toLowerCase(),
+      entry.title,
+      entry.url,
+      entry.summary,
+      entry.excerpt,
+      entry.actor,
+      entry.createdAt,
+    );
+    return { ...entry, id: Number(res.lastInsertRowid) };
   }
 
-  activeSubscriptionSubjects(): Set<string> {
-    const rows = this.db.prepare(`
-      SELECT DISTINCT subject_key FROM subscriptions WHERE status IN ('active', 'backing_off', 'paused')
-    `).all() as { subject_key: string }[];
-    return new Set(rows.map((r) => r.subject_key));
+  listPendingDigests(): PendingDigestEntry[] {
+    const rows = this.db.prepare('SELECT * FROM pending_digests ORDER BY created_at ASC, id ASC').all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapDigest(r));
   }
 
-  // ---- Comments (true cursor pagination) ----
+  deletePendingDigests(ids: readonly number[]): void {
+    if (!ids.length) return;
+    this.db.prepare(`DELETE FROM pending_digests WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+  }
+
+  // ---- Comments ----
 
   private mapComment(row: Record<string, unknown>): CachedComment {
     return {
@@ -782,15 +774,6 @@ export class GitHubStore {
       nextCursor: hasMore && last ? `${last.createdAt}|${last.id}` : null,
       total,
     };
-  }
-
-  latestCommentCursor(subjectKey: string, surface: CommentSurface): { id: number; createdAt: number | null } {
-    const row = this.db.prepare(`
-      SELECT id, created_at FROM comments
-      WHERE subject_key = ? AND surface = ?
-      ORDER BY id DESC LIMIT 1
-    `).get(subjectKey.toLowerCase(), surface) as { id?: number; created_at?: number } | undefined;
-    return { id: Number(row?.id ?? 0), createdAt: row?.created_at != null ? Number(row.created_at) : null };
   }
 
   // ---- Events ----

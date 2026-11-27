@@ -1,8 +1,10 @@
 import {
   ISSUE_BOARD_STATES,
   PR_BOARD_STATES,
+  mentionsAnyAccount,
   normalizeRepo,
   redactErrorMessage,
+  type AutoTrackRule,
   type BoardState,
   type CommentSurface,
   type IssueBoardState,
@@ -11,7 +13,7 @@ import {
   type RepoConfig,
   type TrackedItem,
 } from './model.ts';
-import type { GitHubApiClient } from './github-api.ts';
+import type { GitHubApiClient, RepoItemSummary } from './github-api.ts';
 import type { GitHubStore } from './store.ts';
 import type { GitHubTracker } from './tracker.ts';
 
@@ -32,7 +34,6 @@ export function deriveBoardState(item: Pick<
     return 'in_review';
   }
 
-  // Issue
   if (item.state === 'closed') return 'closed';
   if (item.manualBoardState && (ISSUE_BOARD_STATES as readonly string[]).includes(item.manualBoardState)) {
     return item.manualBoardState;
@@ -46,23 +47,91 @@ export function isValidBoardState(kind: ItemKind, state: string): state is Board
     : (ISSUE_BOARD_STATES as readonly string[]).includes(state);
 }
 
+export interface BoardCallbacks {
+  createTopicForItem(input: {
+    repo: RepoConfig;
+    item: RepoItemSummary;
+    memberId: string | null;
+  }): string;
+  sendNewItemNotification(input: {
+    topicId: string;
+    memberId: string | null;
+    item: RepoItemSummary;
+  }): void;
+  onChanged?(): void;
+}
+
 export class GitHubBoardService {
   private readonly store: GitHubStore;
   private readonly api: GitHubApiClient;
   private readonly tracker: GitHubTracker;
-  private readonly onChanged?: () => void;
+  private readonly callbacks: BoardCallbacks;
   private syncingRepos = new Set<string>();
 
   constructor(opts: {
     store: GitHubStore;
     api: GitHubApiClient;
     tracker: GitHubTracker;
-    onChanged?: () => void;
+    callbacks: BoardCallbacks;
   }) {
     this.store = opts.store;
     this.api = opts.api;
     this.tracker = opts.tracker;
-    this.onChanged = opts.onChanged;
+    this.callbacks = opts.callbacks;
+  }
+
+  private async handleAutoTrackNewItem(
+    config: RepoConfig,
+    summary: RepoItemSummary,
+    rule: AutoTrackRule,
+    selfLogin: string | null,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!rule.enabled || summary.state !== 'open') return false;
+    if (this.store.getTracking(summary.subjectKey)) return false;
+
+    if (rule.mentionMode === 'mention_only') {
+      const accounts = rule.mentionAccounts.length ? rule.mentionAccounts : (selfLogin ? [selfLogin] : []);
+      if (accounts.length && !mentionsAnyAccount(`${summary.title}\n${summary.body}`, accounts)) {
+        return false;
+      }
+    }
+
+    const topicId = rule.topicMode === 'new_topic'
+      ? this.callbacks.createTopicForItem({ repo: config, item: summary, memberId: rule.defaultMember })
+      : config.topicId;
+
+    await this.tracker.bind({
+      repo: config.repo,
+      kind: summary.kind,
+      number: summary.number,
+      topicId,
+      memberId: rule.defaultMember,
+      signal,
+    });
+
+    if (rule.notifyMode === 'digest') {
+      this.store.enqueueDigest({
+        repo: config.repo,
+        kind: summary.kind,
+        topicId,
+        memberId: rule.defaultMember,
+        subjectKey: summary.subjectKey,
+        title: `${config.repo}#${summary.number} ${summary.title}`,
+        url: summary.url,
+        summary: `新增 ${summary.kind.toUpperCase()}（由 @${summary.author} 创建）`,
+        excerpt: summary.body || null,
+        actor: summary.author,
+        createdAt: Date.now(),
+      });
+    } else {
+      this.callbacks.sendNewItemNotification({
+        topicId,
+        memberId: rule.defaultMember,
+        item: summary,
+      });
+    }
+    return true;
   }
 
   async syncRepo(repoName: string, signal?: AbortSignal): Promise<{
@@ -82,6 +151,9 @@ export class GitHubBoardService {
     const firstSync = config.lastSyncedAt === null;
     try {
       const { items, notModified } = await this.api.fetchRepoBoardItems(config.repo, { signal });
+      const selfLogin = !firstSync && (config.issueRule.enabled || config.prRule.enabled)
+        ? await this.api.getSelfLogin(signal).then((r) => r.login).catch(() => null)
+        : null;
       const now = Date.now();
       let autoTracked = 0;
 
@@ -108,8 +180,6 @@ export class GitHubBoardService {
           commentCount: summary.commentCount,
           boardState: existing?.boardState ?? (summary.kind === 'pr' ? 'in_review' : 'unreplied'),
           manualBoardState: existing?.manualBoardState ?? null,
-          linkedTopicId: existing?.linkedTopicId ?? null,
-          assigneeMember: existing?.assigneeMember ?? config.defaultMember,
           createdAt: summary.createdAt,
           updatedAt: summary.updatedAt,
           syncedAt: now,
@@ -117,60 +187,48 @@ export class GitHubBoardService {
         draft.boardState = deriveBoardState(draft);
         this.store.upsertItem(draft);
 
-        // Auto-track only newly discovered open items after initial baseline sync.
-        if (
-          !firstSync &&
-          !existing &&
-          config.autoTrack === 'new_items' &&
-          summary.state === 'open' &&
-          autoTracked < 5
-        ) {
+        // Auto-track only newly discovered items after the initial baseline sync.
+        if (!firstSync && !existing && autoTracked < 10) {
+          const rule = summary.kind === 'issue' ? config.issueRule : config.prRule;
           try {
-            await this.tracker.register({
-              repo: config.repo,
-              kind: summary.kind,
-              number: summary.number,
-              topicId: config.topicId,
-              memberId: config.defaultMember,
-              signal,
-            });
-            autoTracked++;
+            if (await this.handleAutoTrackNewItem(config, summary, rule, selfLogin, signal)) {
+              autoTracked++;
+            }
           } catch {
-            // Do not fail entire repo sync if one auto-track fails.
+            // Keep syncing remaining items if one auto-track fails.
           }
         }
       }
 
       this.store.updateRepoSync(config.repo, { syncedAt: now, error: null });
-      this.onChanged?.();
+      this.callbacks.onChanged?.();
       return { repo: config.repo, synced: items.length, notModified, autoTracked };
     } catch (error) {
       this.store.updateRepoSync(config.repo, { error: redactErrorMessage(error) });
-      this.onChanged?.();
+      this.callbacks.onChanged?.();
       throw error;
     } finally {
       this.syncingRepos.delete(lockKey);
     }
   }
 
-  async syncDueRepos(signal?: AbortSignal): Promise<{ syncedRepos: number; items: number }> {
+  async syncAllEnabledRepos(signal?: AbortSignal): Promise<{ syncedRepos: number; items: number; autoTracked: number }> {
     const repos = this.store.listRepos({ enabledOnly: true });
-    const now = Date.now();
     let syncedRepos = 0;
     let items = 0;
+    let autoTracked = 0;
     for (const repo of repos) {
       if (signal?.aborted) break;
-      const dueAt = (repo.lastSyncedAt ?? 0) + repo.pollIntervalSec * 1000;
-      if (now < dueAt) continue;
       try {
         const res = await this.syncRepo(repo.repo, signal);
         syncedRepos++;
         items += res.synced;
+        autoTracked += res.autoTracked;
       } catch {
-        // Error persisted on repo record; continue syncing other repos.
+        // Repo error already recorded; continue other repos.
       }
     }
-    return { syncedRepos, items };
+    return { syncedRepos, items, autoTracked };
   }
 
   async refreshItemDetail(
@@ -184,65 +242,9 @@ export class GitHubBoardService {
       tailOnly: true,
       signal,
     });
-    const reviewComments = snapshot.reviews
-      .filter((r) => r.body.trim().length > 0)
-      .map((r) => ({
-        id: r.id,
-        subjectKey: snapshot.subjectKey,
-        repo: snapshot.repo,
-        kind: snapshot.kind,
-        number: snapshot.number,
-        surface: 'review' as const,
-        author: r.author,
-        actorType: r.actorType,
-        body: r.body,
-        url: r.url,
-        path: null,
-        line: null,
-        diffHunk: null,
-        inReplyToId: null,
-        reviewId: r.id,
-        reviewState: r.state,
-        createdAt: r.submittedAt,
-        updatedAt: r.submittedAt,
-      }));
-    this.store.upsertComments([
-      ...snapshot.conversationComments,
-      ...snapshot.inlineComments,
-      ...reviewComments,
-    ]);
-    const existing = this.store.getItem(snapshot.subjectKey);
-    const next: TrackedItem = {
-      subjectKey: snapshot.subjectKey,
-      repo: snapshot.repo,
-      kind: snapshot.kind,
-      number: snapshot.number,
-      title: snapshot.title,
-      body: snapshot.body,
-      url: snapshot.url,
-      author: snapshot.author,
-      state: snapshot.state,
-      draft: snapshot.draft,
-      labels: snapshot.labels,
-      headSha: snapshot.headSha,
-      mergeableState: snapshot.mergeableState,
-      ciStatus: snapshot.ciStatus,
-      ciBlockers: snapshot.ciBlockers,
-      reviewDecision: snapshot.reviewDecision,
-      unresolvedThreads: snapshot.unresolvedThreads,
-      commentCount: snapshot.commentCount,
-      boardState: existing?.boardState ?? (kind === 'pr' ? 'in_review' : 'unreplied'),
-      manualBoardState: existing?.manualBoardState ?? null,
-      linkedTopicId: existing?.linkedTopicId ?? null,
-      assigneeMember: existing?.assigneeMember ?? null,
-      createdAt: snapshot.createdAt,
-      updatedAt: snapshot.updatedAt,
-      syncedAt: snapshot.observedAt,
-    };
-    next.boardState = deriveBoardState(next);
-    const saved = this.store.upsertItem(next);
-    this.onChanged?.();
-    return saved;
+    this.tracker.persistSnapshotToBoard(snapshot);
+    this.callbacks.onChanged?.();
+    return this.store.getItem(snapshot.subjectKey)!;
   }
 
   async getCommentsPage(
@@ -272,11 +274,8 @@ export class GitHubBoardService {
       throw new Error(`${existing.kind} 不支持看板状态：${state}`);
     }
     const derived = state ?? deriveBoardState({ ...existing, manualBoardState: null });
-    const updated = this.store.patchItemMeta(subjectKey, {
-      boardState: derived,
-      manualBoardState: state,
-    })!;
-    this.onChanged?.();
+    const updated = this.store.patchItemBoardState(subjectKey, derived, state)!;
+    this.callbacks.onChanged?.();
     return updated;
   }
 
@@ -285,8 +284,18 @@ export class GitHubBoardService {
     return this.store.listRepos({ topicId });
   }
 
-  groupItemsByBoardState(kind: ItemKind, items: readonly TrackedItem[]): Array<{ state: BoardState; items: TrackedItem[] }> {
-    const order: readonly BoardState[] = kind === 'pr' ? (PR_BOARD_STATES as readonly PrBoardState[]) : (ISSUE_BOARD_STATES as readonly IssueBoardState[]);
+  groupItemsByBoardState(items: readonly TrackedItem[]): Array<{ state: BoardState; items: TrackedItem[] }> {
+    const order: readonly BoardState[] = [
+      'has_conflict',
+      'needs_review',
+      'unreplied',
+      'in_review',
+      'discussing',
+      'awaiting_external',
+      'accepted',
+      'merged',
+      'closed',
+    ];
     const buckets = new Map<BoardState, TrackedItem[]>(order.map((s) => [s, []]));
     for (const item of items) {
       const bucket = buckets.get(item.boardState);

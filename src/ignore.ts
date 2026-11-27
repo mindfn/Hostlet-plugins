@@ -16,17 +16,25 @@ export function parseEventKinds(raw: string | string[] | undefined | null): Even
 }
 
 export function defaultGlobalIgnoreRules(config: Record<string, unknown> = {}): EffectiveIgnoreRules {
+  const ignoreBots = typeof config.defaultIgnoreBots === 'boolean'
+    ? config.defaultIgnoreBots
+    : typeof config.ignoreBots === 'boolean'
+      ? config.ignoreBots
+      : true;
+  const ignoreSelf = typeof config.defaultIgnoreSelf === 'boolean'
+    ? config.defaultIgnoreSelf
+    : typeof config.ignoreSelf === 'boolean'
+      ? config.ignoreSelf
+      : true;
+  const patternsRaw = config.defaultIgnorePatterns ?? config.ignorePatterns ?? '^@(codex|copilot)\\s+review$';
+
   return {
     ignoreAuthors: splitTokens(config.ignoreAuthors as string | string[] | undefined),
     allowAuthors: splitTokens(config.allowAuthors as string | string[] | undefined),
-    ignoreBots: typeof config.ignoreBots === 'boolean' ? config.ignoreBots : true,
+    ignoreBots,
     botAllowlist: splitTokens(config.botAllowlist as string | string[] | undefined),
-    ignoreSelf: typeof config.ignoreSelf === 'boolean' ? config.ignoreSelf : true,
-    ignorePatterns: splitPatterns(
-      config.ignorePatterns !== undefined
-        ? (config.ignorePatterns as string | string[])
-        : '^@(codex|copilot)\\s+review$',
-    ),
+    ignoreSelf,
+    ignorePatterns: splitPatterns(patternsRaw as string | string[]),
     ignoreEventKinds: parseEventKinds(config.ignoreEventKinds as string | string[] | undefined),
   };
 }
@@ -45,35 +53,31 @@ function dedupeLower(list: readonly string[]): string[] {
   return out;
 }
 
-/**
- * Merge Global -> Repo -> Subscription ignore rules.
- * - Blocklists / patterns / ignored event kinds are additive across layers.
- * - Allowlists override parent when explicitly non-empty.
- * - Booleans override parent when explicitly specified.
- */
 export function mergeIgnoreRules(
-  globalRules: EffectiveIgnoreRules,
+  defaults: EffectiveIgnoreRules,
   ...patches: (IgnoreRulePatch | undefined | null)[]
 ): EffectiveIgnoreRules {
   let result: EffectiveIgnoreRules = {
-    ignoreAuthors: [...globalRules.ignoreAuthors],
-    allowAuthors: [...globalRules.allowAuthors],
-    ignoreBots: globalRules.ignoreBots,
-    botAllowlist: [...globalRules.botAllowlist],
-    ignoreSelf: globalRules.ignoreSelf,
-    ignorePatterns: [...globalRules.ignorePatterns],
-    ignoreEventKinds: [...globalRules.ignoreEventKinds],
+    ignoreAuthors: [...defaults.ignoreAuthors],
+    allowAuthors: [...defaults.allowAuthors],
+    ignoreBots: defaults.ignoreBots,
+    botAllowlist: [...defaults.botAllowlist],
+    ignoreSelf: defaults.ignoreSelf,
+    ignorePatterns: [...defaults.ignorePatterns],
+    ignoreEventKinds: [...defaults.ignoreEventKinds],
   };
   for (const patch of patches) {
     if (!patch) continue;
     result = {
-      ignoreAuthors: dedupeLower([...result.ignoreAuthors, ...(patch.ignoreAuthors ?? [])]),
-      allowAuthors: patch.allowAuthors?.length ? dedupeLower(patch.allowAuthors) : result.allowAuthors,
+      ignoreAuthors: patch.ignoreAuthors !== undefined ? dedupeLower(patch.ignoreAuthors) : result.ignoreAuthors,
+      allowAuthors: patch.allowAuthors !== undefined ? dedupeLower(patch.allowAuthors) : result.allowAuthors,
       ignoreBots: patch.ignoreBots !== undefined ? patch.ignoreBots : result.ignoreBots,
-      botAllowlist: patch.botAllowlist?.length ? dedupeLower(patch.botAllowlist) : result.botAllowlist,
+      botAllowlist: patch.botAllowlist !== undefined ? dedupeLower(patch.botAllowlist) : result.botAllowlist,
       ignoreSelf: patch.ignoreSelf !== undefined ? patch.ignoreSelf : result.ignoreSelf,
-      ignorePatterns: [...new Set([...result.ignorePatterns, ...(patch.ignorePatterns ?? [])].filter(Boolean))],
-      ignoreEventKinds: dedupeLower([...result.ignoreEventKinds, ...(patch.ignoreEventKinds ?? [])]) as EventKind[],
+      ignorePatterns: patch.ignorePatterns !== undefined ? [...new Set(patch.ignorePatterns.filter(Boolean))] : result.ignorePatterns,
+      ignoreEventKinds: patch.ignoreEventKinds !== undefined
+        ? (dedupeLower(patch.ignoreEventKinds) as EventKind[])
+        : result.ignoreEventKinds,
     };
   }
   return result;
@@ -144,7 +148,6 @@ export function evaluateIgnore(
     if (rules.ignoreSelf && selfLogin && actor.toLowerCase() === selfLogin.trim().toLowerCase()) {
       return { ignored: true, reason: 'self_echo' };
     }
-    // Blocklist always takes priority over allowlist.
     if (rules.ignoreAuthors.length && inList(actor, rules.ignoreAuthors)) {
       return { ignored: true, reason: `author_blocklist:${actor}` };
     }

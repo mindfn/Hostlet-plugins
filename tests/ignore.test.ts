@@ -2,18 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultGlobalIgnoreRules, evaluateIgnore, mergeIgnoreRules } from '../src/ignore.ts';
 
-test('ignore engine: blocklist wins over allowlist and merges additively across layers', () => {
-  const globalRules = defaultGlobalIgnoreRules({
-    ignoreAuthors: 'spam-user, noisy',
-    allowAuthors: 'alice, bob, spam-user',
-    ignoreBots: true,
-    botAllowlist: 'chatgpt-codex-connector[bot]',
-    ignorePatterns: '^@(codex|copilot)\\s+review$',
+test('ignore engine: repo-level rules override defaults cleanly and blocklist wins over allowlist', () => {
+  const defaults = defaultGlobalIgnoreRules({
+    defaultIgnoreBots: true,
+    defaultIgnoreSelf: true,
+    defaultIgnorePatterns: '^@(codex|copilot)\\s+review$',
   });
   const merged = mergeIgnoreRules(
-    globalRules,
-    { ignoreAuthors: ['repo-spam'] },
-    { ignorePatterns: ['^/lgtm$'] },
+    defaults,
+    {
+      ignoreAuthors: ['spam-user', 'repo-spam'],
+      allowAuthors: ['alice', 'bob', 'spam-user'],
+      botAllowlist: ['chatgpt-codex-connector[bot]'],
+      ignorePatterns: ['^@(codex|copilot)\\s+review$', '^/lgtm$'],
+    },
   );
 
   assert.equal(evaluateIgnore({ eventType: 'inline_comment', actor: 'spam-user', body: 'hi' }, merged, 'me').ignored, true);
