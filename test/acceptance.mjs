@@ -1,4 +1,4 @@
-// node --require ./test/loopback.cjs test/acceptance.mjs <packed.tgz> [host-port] [webhook-port]
+// node --require ./test/loopback.cjs test/acceptance.mjs <packed.tgz> [host-port] [webhook-port] [previous.tgz]
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -17,8 +17,9 @@ const Frame = sdkDeps('protobufjs').parse(
   'syntax="proto2";message Header{required string key=1;required string value=2;}' +
   'message Frame{required uint64 SeqID=1;required uint64 LogID=2;required int32 service=3;' +
   'required int32 method=4;repeated Header headers=5;optional bytes payload=8;}', { keepCase: true }).root.lookupType('Frame');
-const [, , archivePath, hostPort = '0', hookPort = '4518'] = process.argv;
+const [, , archivePath, hostPort = '0', hookPort = '4518', previousPath] = process.argv;
 const archive = await readFile(archivePath);
+const firstArchive = previousPath ? await readFile(previousPath) : archive;
 const home = await mkdtemp(join(tmpdir(), 'hostlet-feishu-verification-'));
 process.env.HOSTLET_HOST = '127.0.0.1';
 process.env.HOSTLET_PORT = hostPort;
@@ -79,7 +80,7 @@ const http = async (path, body) => {
 };
 async function install(replace = false) {
   const res = await fetch(host.url + '/api/plugins/install/archive?filename=feishu.tgz' + (replace ? '&replace=1' : ''), {
-    method: 'POST', headers: { origin: host.url, 'content-type': 'application/octet-stream' }, body: archive,
+    method: 'POST', headers: { origin: host.url, 'content-type': 'application/octet-stream' }, body: replace ? archive : firstArchive,
   });
   assert.equal(res.status, 200, await res.text());
   assert.equal((await http('/api/plugins/feishu')).state, 'started');
@@ -148,6 +149,10 @@ try {
   const question = await until(() => outbound('请点名协作者'), 'directed send');
   assert.equal(question.parent, 'om_in');
   await install(true);
+  if (previousPath) {
+    assert.equal((await http('/api/plugins/feishu')).version, '0.1.1');
+    passed('从 0.1.0 实际覆盖升级至 0.1.1');
+  }
   assert.equal((await status()).bindings.find((b) => b.topicId === one).memberId, dm);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
@@ -158,6 +163,23 @@ try {
   await push('om_cross', 'oc_group', '@_user_1 错误的引用', question.id, true);
   assert.equal(timeline(two).length, 1); assert.equal(sent.filter((m) => m.id === question.id).length, 1);
   passed('点名投递只发一次、覆盖安装后引用回原楼、多次回复与跨会话隔离');
+
+  await push('om_unbridged_reply', 'oc_group', '@_user_1 引用旧群消息提问', 'om_before_install', true);
+  await push('om_unbridged_reply', 'oc_group', '@_user_1 引用旧群消息提问', 'om_before_install', true);
+  const incomingQuotes = timeline(two).filter((m) => m.content.includes('引用旧群消息提问'));
+  assert.equal(incomingQuotes.length, 1, 'a new group question may quote a message predating the bridge');
+  assert.equal(incomingQuotes[0].from.id, group);
+  assert.equal(incomingQuotes[0].replyTo, null);
+  assert.equal(incomingQuotes[0].thread, null);
+  host.runtime.get('messages').remove(incomingQuotes[0].id, 'owner');
+  await push('om_withdrawn_quote', 'oc_group', '@_user_1 引用已撤回来源', 'om_unbridged_reply', true);
+  assert.ok(!timeline(two).some((m) => m.content.includes('引用已撤回来源')));
+  const previousTopic = topics.create({ title: '重新绑定目标' }).id;
+  await configure({ bindings: JSON.stringify([routes[0], { ...routes[1], topicId: previousTopic }]) });
+  await push('om_previous_topic_quote', 'oc_group', '@_user_1 引用旧主题来源', 'om_group', true);
+  assert.equal(timeline(previousTopic).length, 0);
+  await configure({ bindings: JSON.stringify(routes) });
+  passed('未知的被引群消息投主线且只投一次，已撤回、跨会话及改绑前的已知引用不投递');
 
   const a2a = host.runtime.get('a2a');
   a2a.send({ topicId: one, from: owner, targets: [], visibility: ['owner'], content: '机主限定' });

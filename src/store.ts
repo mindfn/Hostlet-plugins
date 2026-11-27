@@ -21,10 +21,12 @@ export class BridgeStore {
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS inbound(member TEXT, external TEXT, topic TEXT NOT NULL, host TEXT, seq INTEGER, hash TEXT, PRIMARY KEY(member,external));' +
       'CREATE INDEX IF NOT EXISTS inbound_host ON inbound(member,host);' +
+      'CREATE INDEX IF NOT EXISTS inbound_external ON inbound(external);' +
       'CREATE TABLE IF NOT EXISTS outbound(member TEXT, host TEXT, topic TEXT NOT NULL, text TEXT NOT NULL, credential TEXT, used TEXT,' +
       "state TEXT DEFAULT 'queued', attempts INTEGER DEFAULT 0, firstTry INTEGER, due INTEGER DEFAULT 0, error TEXT, PRIMARY KEY(member,host));" +
       'CREATE INDEX IF NOT EXISTS outbound_due ON outbound(state,due);' +
-      'CREATE TABLE IF NOT EXISTS sent(member TEXT, host TEXT, part INTEGER, external TEXT NOT NULL, PRIMARY KEY(member,host,part), UNIQUE(member,external));'
+      'CREATE TABLE IF NOT EXISTS sent(member TEXT, host TEXT, part INTEGER, external TEXT NOT NULL, PRIMARY KEY(member,host,part), UNIQUE(member,external));' +
+      'CREATE INDEX IF NOT EXISTS sent_external ON sent(external);'
     );
   }
   close() { this.db.close(); }
@@ -48,6 +50,10 @@ export class BridgeStore {
     return (this.db.prepare('SELECT o.topic,o.host,o.credential,o.used FROM sent s JOIN outbound o USING(member,host) WHERE s.member=? AND s.external=?')
       .get(member, external) ?? this.db.prepare('SELECT topic,host,NULL AS credential,NULL AS used FROM inbound WHERE member=? AND external=? AND host IS NOT NULL')
       .get(member, external)) as Anchor | undefined;
+  }
+  knowsExternal(external: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM inbound WHERE external=? UNION ALL SELECT 1 FROM sent WHERE external=? LIMIT 1')
+      .get(external, external);
   }
   useGrant(member: string, host: string, external: string) {
     this.db.prepare('UPDATE outbound SET used=? WHERE member=? AND host=? AND used IS NULL').run(external, member, host);

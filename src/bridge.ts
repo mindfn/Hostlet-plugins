@@ -81,8 +81,9 @@ export class Bridge {
       return;
     }
     const anchor = input.parent ? this.store.anchor(member.id, input.parent) : undefined;
-    // A quote can refer to a previous binding, a withdrawn message or a different audience.
-    if (input.parent && (!anchor || anchor.topic !== binding.topicId)) return;
+    // An unbridged Feishu parent has no Hostlet floor. A known foreign or unsettled parent must stay scoped.
+    if (input.parent && !anchor && this.store.knowsExternal(input.parent)) return;
+    if (anchor && anchor.topic !== binding.topicId) return;
     const source = anchor && this.reader(route).get(anchor.host);
     if (anchor && (!source || source.topicId !== binding.topicId)) return;
     const credential = anchor?.credential && (!anchor.used || anchor.used === input.id) ? anchor.credential : undefined;
