@@ -30,22 +30,29 @@ export default function memoryAtlas(home: Home): Plugin {
     title: '认知图谱记忆',
     about: '从出处组织人物画像、实体别名、事件时间线和文档关系。',
     group: '给成员的工具',
-    needs: ['memory', 'entry', 'members', 'topics', 'messages', 'a2a', 'tools'],
+    needs: ['memory', 'entry', 'members', 'topics', 'messages', 'a2a', 'tools', 'push'],
     start(ctx) {
       const atlas = new Knowledge(ctx, home.path('plugins', 'memory', 'atlas-store'));
       const entry = ctx.get('entry');
-      const notify = () => ctx.runtime.emit('memory.changed', {});
-      ctx.effect(notify);
       ctx.hook('memory.engines', () => atlas.index);
       ctx.on('members.changed', () => atlas.changed());
       ctx.effect(entry.group('memory_atlas', '认知图谱、人物画像、实体与事件'));
       ctx.effect(entry.files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
       const fragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
-      fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
-      let unregister: Disposer | undefined;
-      const register = (registry: Services['console']) => { unregister = registry.register(ctx.name, fragment); };
-      ctx.on('console.pdl.ready', register);
-      if (ctx.runtime.has('console')) register(ctx.get('console'));
+      fragment.components = {
+        module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8'),
+        js: [readFileSync(new URL('./console/node-drag.js', import.meta.url), 'utf8')],
+      };
+      let console: Services['console'] | undefined, unregister: Disposer | undefined;
+      const register = () => {
+        const registry = ctx.runtime.has('console') ? ctx.get('console') : undefined;
+        if (registry === console) return;
+        unregister?.();
+        console = registry;
+        unregister = registry?.register(ctx.name, fragment);
+      };
+      ctx.on('plugin.changed', register);
+      register();
       ctx.effect(() => unregister?.());
 
       const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run']) =>
@@ -125,7 +132,6 @@ export default function memoryAtlas(home: Home): Plugin {
         requiredId(args);
         return atlas.saveEvent({ ...args, ...(args.action === 'retire' ? { state: 'retired' } : {}) }, caller);
       });
-      notify();
     },
   };
 }

@@ -73,7 +73,6 @@ export class AtlasIndex implements MemoryEngine {
   readonly id = 'atlas';
   readonly title = '认知图谱记忆';
   readonly about = '从出处检索人物画像、认知事件、文档和关系。';
-  readonly manageUrl = '/memory-ui/atlas/';
   private readonly facts: () => Facts;
   private db?: DatabaseSync;
   private filename = '';

@@ -1,40 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>认知图谱 · 记忆</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/memory-ui/atlas/atlas.css">
-  <script type="module" src="/memory-ui/atlas/atlas.mjs"></script>
-</head>
-<body>
-  <header class="mast">
-    <div class="shell mast-row">
-      <div>
-        <a class="back" href="/#memory">← 记忆</a>
-        <h1>认知图谱</h1>
-      </div>
-      <span class="status" id="index-status">正在读取索引</span>
-    </div>
-    <nav class="shell tabs" aria-label="认知图谱视图">
-      <a href="#profiles">人物与画像</a>
-      <a href="#entities">实体与别名</a>
-      <a href="#events">事件时间线</a>
-      <a href="#graph">知识图谱</a>
-      <a href="#health">索引与健康度</a>
-    </nav>
-  </header>
-  <main class="shell workspace" id="workspace" tabindex="-1"></main>
-  <div id="notice" class="toast" role="status" hidden></div>
-  <dialog id="editor" aria-labelledby="editor-title">
-    <form id="editor-form">
-      <div class="dialog-head"><h2 id="editor-title"></h2><button type="button" id="editor-close" aria-label="关闭">×</button></div>
-      <div id="editor-fields" class="editor-fields"></div>
-      <p class="error" id="editor-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" id="editor-cancel">取消</button><button type="submit" class="primary" id="editor-submit">保存</button></div>
-    </form>
-  </dialog>
-</body>
+<meta charset="utf-8">
+<title>Atlas · 记忆</title>
+<script>
+  location.replace('/?memory-atlas=' + encodeURIComponent(location.hash.slice(1)) + '#memory');
+</script>
+<a href="/#memory">在记忆中打开 Atlas</a>
 </html>

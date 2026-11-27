@@ -55,7 +55,7 @@ export class Knowledge {
 
   changed(): void {
     this.index.invalidate();
-    this.ctx.runtime.emit('memory.changed', {});
+    this.ctx.get('push').send('memory-atlas.changed', {});
   }
 
   private sourceExists(source: Source): boolean {

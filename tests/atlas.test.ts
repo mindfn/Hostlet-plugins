@@ -72,6 +72,18 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     assert.equal((await memory.status()).engineId, 'fts-tree');
     assert.equal((await request(host, api + '/overview')).status, 404);
     await installPlugin(host);
+    assert.equal((await memory.status()).engineId, 'fts-tree');
+    const page = await request(host, '/memory-ui/atlas/');
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /location\.replace\('\/\?memory-atlas=.*#memory/);
+    const pdl = await read(host, '/api/console/pdl/memory-atlas');
+    assert.equal(pdl.views['atlas.memory'].vm, 'plugin:memory-atlas/view');
+    assert.match(pdl.components.js[0], /plugin:memory-atlas\/nodeDragGraph/);
+    const fragments = await read(host, '/api/console/pdl');
+    const insert = fragments['memory-atlas'].inserts[0];
+    assert.equal(insert.anchor, 'memory.engine.slot');
+    assert.equal(insert.at, 'after');
+    assert.equal(insert.node.blocks[0].id, 'atlas.memory');
 
     const topics = runtime.get('topics'), messages = runtime.get('messages');
     const origin = topics.create({ title: 'Logistics' });
@@ -92,21 +104,7 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     await select(host, 'atlas');
     const status = await memory.status();
     assert.deepEqual(status.modes.map(({ id }) => id), ['atlas', 'entity', 'timeline', 'lexical']);
-    const pageUrl = status.engines.find(({ id }) => id === 'atlas')?.manageUrl;
-    assert.equal(pageUrl, '/memory-ui/atlas/');
-    const page = await request(host, pageUrl!);
-    assert.equal(page.status, 200);
-    assert.match(await page.text(), /id="workspace"/);
-    for (const [file, mime] of [['atlas.mjs', /javascript/], ['graph.mjs', /javascript/], ['atlas.css', /css/]] as const) {
-      const asset = await request(host, pageUrl + file);
-      assert.equal(asset.status, 200);
-      assert.match(asset.headers.get('content-type') ?? '', mime);
-    }
-    const pdl = await read(host, '/api/console/pdl/memory-atlas');
-    assert.equal(pdl.views['atlas.summary'].vm, 'plugin:memory-atlas/overview');
-    assert.match(pdl.components.module, /memory-atlas\/overview/);
-    const fragments = await read(host, '/api/console/pdl');
-    assert.equal(fragments['memory-atlas'].inserts[0].anchor, 'memory.engine.slot');
+    assert.equal(status.engines.find(({ id }) => id === 'atlas')?.manageUrl, undefined);
     const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
     assert.equal(scoped.hits[0]?.where.label, 'files/handbook.md §Rollback L4–L5');
     assert.equal((await search(host, 'files/handbook.md')).by, 'exact');
@@ -183,6 +181,10 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     assert.match(answer.content[0].text, /认知事件/);
 
     await select(host, 'fts-tree');
+    assert.equal((await read(host, api + '/overview')).available, false);
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].title, 'Use the stable relay');
+    assert.deepEqual(await read(host, api + '/graph?depth=2'), { focus: null, nodes: [], edges: [] });
     messages.revise(evidence.id, { content: 'Vega uses a reversible path updatedcorpusmarker', parts: [] });
     messages.remove(dropped.id, 'owner');
     writeFileSync(file, '# Intro\n## Changed\nupdatedcorpusmarker vega_probe\n');
@@ -208,6 +210,11 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     assert.equal((await read(host, api + '/profiles?subject=Juno')).items[0].subjectName, 'Juno');
     assert.equal((await read(host, api + '/events?who=Silas')).items[0].whoName, 'Silas');
     assert.ok((await search(host, 'Juno', { mode: 'entity' })).hits.some(({ text }) => text.includes('Checks mirrors')));
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
+    assert.equal((await request(host, '/api/console/pdl')).status, 404);
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
+    assert.ok((await read(host, '/api/console/pdl'))['memory-atlas']);
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });

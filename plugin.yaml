@@ -3,8 +3,8 @@ version: 0.1.0
 name: 认知图谱记忆
 description: 从出处组织人物画像、实体别名、认知事件时间线和交互知识图谱。
 steps:
-  - text: 安装后前往「记忆」页（#memory），在顶部引擎下拉中切换到「认知图谱记忆」。
-  - text: 点击「打开管理页」进入人物与画像、实体与别名、事件时间线、知识图谱与索引健康度视图。
+  - text: 在「记忆」页或主题工作台的「记忆」里点「打开 Atlas」，浏览人物画像、实体与别名和事件时间线。
+  - text: 在记忆页选用「认知图谱记忆」并等待同步后，可浏览关系图和重建 Atlas 索引。
   - text: 成员通过 memory-atlas MCP 服务的 atlas_entity、atlas_profile、atlas_event 维护带出处的结构化认知记忆。
 runtime:
   entrypoint: index.ts
