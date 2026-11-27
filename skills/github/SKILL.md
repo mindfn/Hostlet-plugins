@@ -16,9 +16,9 @@ description: 使用 Hostlet GitHub 协作插件管理多仓库 PR/Issue 看板�
 ## 8 个统一工具
 
 1. `github_items_query`：分页查询看板 PR / Issue（支持 `repo` / `kind` / `boardState` / `tracked` / `q` / `cursor`）。
-2. `github_item_get`：查单条 PR / Issue 详情、唯一 Tracking 归属与观察/过滤事件流水。
+2. `github_item_get`：传 `subjectKey` 或完整 GitHub `url`，查单条 PR / Issue 详情、唯一 Tracking 归属与观察/过滤事件流水。
 3. `github_item_comments`：真游标分页读取评论与行内审查评论（`surface: "all" | "inline" | "conversation" | "review"`）。
-4. `github_item_update`：**统一登记与修改**：为某条 PR / Issue 开启、改派、重试或取消唯一 Tracking 归属（`tracking`、`topicId`、`createTopic`、`memberId`、`note`、`onlyMentioned`、`mentionAccounts`、`autoReply`、`retry`），以及调整 `boardState`。
+4. `github_item_update`：为某条 PR / Issue 开启、改派、重试或取消唯一 Tracking 归属（`tracking`、`topicId`、`createTopic`、`memberId`、`note`、`onlyMentioned`、`mentionAccounts`、`autoReply`、`retry`），以及调整 `boardState`。支持 `subjectKey`、完整 GitHub `url` 或 `repo` / `kind` / `number`。
 5. `github_repos_list`：查询已配置仓库列表、Issue/PR 独立通知策略（含游标）、仓库级过滤规则与全局定时拉取任务状态。
 6. `github_repo_save`：新增或修改仓库配置（独立的 `issueRule` / `prRule`——各自可指定 `linked_topic` 的关联主题或 `new_topic`、触发范围、通知策略与 `autoReply`，以及仓库级 `ignore` 默认规则如 `onlyMentioned`）。
 7. `github_repo_delete`：删除已配置仓库。

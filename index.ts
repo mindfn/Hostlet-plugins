@@ -9,6 +9,7 @@ import {
   fitByteBudget,
   normalizeRepo,
   parseSubjectKey,
+  parseSubjectUrl,
   redactErrorMessage,
   splitPatterns,
   splitTokens,
@@ -359,6 +360,11 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         };
       };
 
+      const repoDefaultsFor = (repo: string) => {
+        const ignore = store.getRepo(repo)?.ignore;
+        return { onlyMentioned: Boolean(ignore?.onlyMentioned), mentionAccounts: ignore?.mentionAccounts ?? [] };
+      };
+
       // Non-blocking auto-refresh when opening or searching the board (at most once per 60s).
       let lastAutoRefreshAt = 0;
       const maybeAutoRefreshBoard = (repoName?: string) => {
@@ -390,7 +396,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
 
       op('board_view', ['GET', `${API}/board`], '读取控制台两层 GitHub 视图（看板 / 仓库）与选中详情。', object({
         topicId: string,
-        scope: string,
+        scope: enumeration(['topic', 'lineage', 'all']),
         tab: string,
         repo: string,
         kind: string,
@@ -400,13 +406,15 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         selected: string,
         surface: string,
         commentLimit: string,
-      }), async (args: Record<string, string | undefined>) => {
+      }), async (args: Record<string, string | undefined> & { scope?: 'topic' | 'lineage' | 'all' }) => {
         const topicId = args.topicId || hubId;
         const scope = args.scope || (topicId === hubId ? 'all' : 'topic');
         const tab = args.tab === 'repos' ? 'repos' : 'board';
         const allRepos = store.listRepos();
-        const scopedRepos = board.reposForScope(topicId, hubId, scope);
-        const scopedRepoNames = scopedRepos.map((r) => r.repo);
+        const topicIds = scope === 'all' ? undefined : topics.scopeIds(topicId, scope);
+        const scopedConfigs = topicIds ? store.listRepos({ topicIds }) : allRepos;
+        const repoOptions = new Map(store.listTrackedRepoNames(topicIds).map((repo) => [repo.toLowerCase(), repo]));
+        for (const { repo } of scopedConfigs) repoOptions.set(repo.toLowerCase(), repo);
         const selectedRepo = args.repo && args.repo !== 'all' ? args.repo : undefined;
         const kindFilter = args.kind === 'pr' || args.kind === 'issue' ? (args.kind as ItemKind) : undefined;
         const trackedFilter = args.tracked === 'tracked' || args.tracked === 'untracked' ? args.tracked : 'all';
@@ -415,17 +423,15 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           maybeAutoRefreshBoard(selectedRepo);
         }
 
-        const page = selectedRepo || scopedRepoNames.length
-          ? store.listItems({
-              repo: selectedRepo,
-              repos: selectedRepo ? undefined : scopedRepoNames,
-              kind: kindFilter,
-              boardState: args.state && args.state !== 'all' ? (args.state as BoardState) : undefined,
-              tracked: trackedFilter,
-              q: args.q,
-              limit: 100,
-            })
-          : { items: [], nextCursor: null, total: 0 };
+        const page = store.listItems({
+          repo: selectedRepo,
+          boardScope: { repos: scopedConfigs.map((r) => r.repo), topicIds },
+          kind: kindFilter,
+          boardState: args.state && args.state !== 'all' ? (args.state as BoardState) : undefined,
+          tracked: trackedFilter,
+          q: args.q,
+          limit: 100,
+        });
 
         const bindings = store.listTrackingByKeys(page.items.map((i) => i.subjectKey));
         const groups = board.groupItemsByBoardState(page.items).map((g) => ({
@@ -439,17 +445,13 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           if (item) {
             const binding = store.getTracking(item.subjectKey);
             const map = new Map(binding ? [[item.subjectKey, binding]] : []);
-            const repoCfg = store.getRepo(item.repo);
             const commentLimit = Math.max(10, Math.min(50, Number(args.commentLimit ?? 20) || 20));
             const surface = (args.surface as CommentSurface | 'all' | undefined) ?? 'all';
             const commentsPage = store.listComments(item.subjectKey, { surface, limit: commentLimit, order: 'newest' });
             const eventsPage = store.listEvents(item.subjectKey, { limit: 20 });
             detail = {
               ...decorateItem(item, map),
-              repoDefaults: {
-                onlyMentioned: Boolean(repoCfg?.ignore?.onlyMentioned),
-                mentionAccounts: repoCfg?.ignore?.mentionAccounts ?? [],
-              },
+              repoDefaults: repoDefaultsFor(item.repo),
               comments: commentsPage.items,
               commentsTotal: commentsPage.total,
               commentsNextCursor: commentsPage.nextCursor,
@@ -475,7 +477,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
             issueTopicTitle: r.issueRule.topicId ? (topics.get(r.issueRule.topicId)?.title ?? r.issueRule.topicId) : null,
             prTopicTitle: r.prRule.topicId ? (topics.get(r.prRule.topicId)?.title ?? r.prRule.topicId) : null,
           })),
-          scopedRepos: scopedRepos.map((r) => ({ repo: r.repo, enabled: r.enabled })),
+          repoOptions: [...repoOptions.values()].sort((a, b) => a.localeCompare(b)),
           totalItems: page.total,
           groups,
           detail,
@@ -526,10 +528,11 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       op(
         'item_get',
         ['GET', `${API}/item`],
-        '读取单个 PR / Issue 的只读详情、唯一 Tracking 归属与近期观察/过滤事件，可选实时刷新。',
-        object({ subjectKey: string, refresh: boolean }, ['subjectKey']),
-        async (args: { subjectKey: string; refresh?: boolean }) => {
-          const parsed = parseSubjectKey(args.subjectKey);
+        '以 subjectKey 或完整 GitHub URL 读取 PR / Issue 的详情、唯一 Tracking 归属与近期事件，可选实时刷新。',
+        object({ subjectKey: string, url: string, refresh: boolean }),
+        async (args: { subjectKey?: string; url?: string; refresh?: boolean }) => {
+          if (args.subjectKey === undefined && args.url === undefined) throw new Error('请提供 subjectKey 或完整的 GitHub PR / Issue 链接');
+          const parsed = args.subjectKey !== undefined ? parseSubjectKey(args.subjectKey) : parseSubjectUrl(args.url!);
           const key = subjectKeyOf(parsed.kind, parsed.repo, parsed.number);
           const item = args.refresh || !store.getItem(key)
             ? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number)
@@ -537,7 +540,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           const binding = store.getTracking(key);
           const map = new Map(binding ? [[key, binding]] : []);
           const events = store.listEvents(key, { limit: 20 }).items;
-          return { item: decorateItem(item, map), events };
+          return { item: { ...decorateItem(item, map), repoDefaults: repoDefaultsFor(item.repo) }, events };
         },
         { agent: true, toolName: 'github_item_get' },
       );
@@ -589,9 +592,10 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       op(
         'item_update',
         ['POST', `${API}/item`],
-        '统一修改或登记单个 PR / Issue：可修改看板状态，并注册、改派、重试或取消其唯一 Tracking 归属（归属 Topic、负责成员、备注、单条只看@覆写与自动回复）。保证每个 PR/Issue 最多只通知一处且全员可见。',
+        '用 subjectKey、完整 GitHub URL 或 repo/kind/number 修改、登记、重试或取消 PR / Issue 的唯一 Tracking 归属，也可修改看板状态。',
         object({
           subjectKey: string,
+          url: string,
           repo: string,
           kind: enumeration(['pr', 'issue']),
           number: integer,
@@ -608,6 +612,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         }),
         async (args: {
           subjectKey?: string;
+          url?: string;
           repo?: string;
           kind?: ItemKind;
           number?: number;
@@ -622,11 +627,13 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           autoReply?: boolean;
           retry?: boolean;
         }, caller) => {
-          const parsed = args.subjectKey
+          const parsed = args.subjectKey !== undefined
             ? parseSubjectKey(args.subjectKey)
-            : args.repo && args.kind && args.number
-              ? { kind: args.kind, repo: normalizeRepo(args.repo), number: args.number }
-              : (() => { throw new Error('请提供 subjectKey，或同时提供 repo、kind 和 number'); })();
+            : args.url !== undefined
+              ? parseSubjectUrl(args.url)
+              : args.repo && args.kind && args.number !== undefined
+                ? { kind: args.kind, repo: normalizeRepo(args.repo), number: args.number }
+                : (() => { throw new Error('请提供 subjectKey、完整的 GitHub PR / Issue 链接，或同时提供 repo、kind 和 number'); })();
           const key = subjectKeyOf(parsed.kind, parsed.repo, parsed.number);
           let item = store.getItem(key);
           if (!item) {
@@ -708,7 +715,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         object({ topicId: string }),
         async (args: { topicId?: string }) => ({
           hubId,
-          repos: store.listRepos({ topicId: args.topicId }),
+          repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
           schedule: await scheduleTask(),
           pendingDigests: store.listPendingDigests().length,
         }),

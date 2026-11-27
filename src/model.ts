@@ -331,6 +331,17 @@ export function parseSubjectKey(subjectKey: string): { kind: ItemKind; repo: str
   return { kind: match[1] as ItemKind, repo: match[2]!, number: Number(match[3]!) };
 }
 
+export function parseSubjectUrl(value: string): { kind: ItemKind; repo: string; number: number } {
+  const url = URL.parse(value.trim());
+  const match = url && /^https?:\/\/github\.com$/.test(url.origin) && !url.username && !url.password
+    && /^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues)\/([1-9][0-9]*)(?:\/|$)/.exec(url.pathname);
+  const number = match ? Number(match[3]) : NaN;
+  if (!match || !Number.isSafeInteger(number)) {
+    throw new Error('请输入完整的 GitHub PR 或 Issue 链接，例如 https://github.com/owner/repo/pull/123 或 https://github.com/owner/repo/issues/456');
+  }
+  return { kind: match[2] === 'pull' ? 'pr' : 'issue', repo: match[1]!, number };
+}
+
 export function splitTokens(raw: string | string[] | undefined | null): string[] {
   if (!raw) return [];
   const list = Array.isArray(raw) ? raw : raw.split(/[\s,]+/);

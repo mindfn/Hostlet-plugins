@@ -10,11 +10,14 @@
       "tabRepos": "仓库",
       "addRepo": "添加仓库",
       "editRepo": "编辑仓库",
+      "repoBasic": "基础信息",
       "pauseRepo": "暂停",
       "resumeRepo": "恢复",
       "deleteRepo": "删除",
       "addTrackItem": "登记 PR / Issue",
-      "allRepos": "全部仓库",
+      "openTrackItem": "继续",
+      "itemUrl": "GitHub PR / Issue 链接",
+      "itemUrlHelp": "也可粘贴 Issue 链接，例如 https://github.com/owner/repo/issues/456。",
       "searchBoard": "搜索编号、标题或作者…",
       "filterRepo": "仓库",
       "filterKind": "类型",
@@ -24,7 +27,7 @@
       "kindIssue": "Issue",
       "trackedYes": "已跟踪",
       "trackedNo": "未跟踪",
-      "emptyBoard": "还没有同步到 PR 或 Issue，请先点击「添加仓库」配置 GitHub 仓库。",
+      "emptyBoard": "暂无 PR 或 Issue。请前往「仓库」添加仓库并同步，或点击「登记 PR / Issue」直接添加。",
       "emptyRepos": "还没有配置 GitHub 仓库，点击右上角「添加仓库」开始。",
       "schedule": "定时拉取",
       "scheduleMissing": "未登记",
@@ -62,11 +65,14 @@
       "tabRepos": "Repositories",
       "addRepo": "Add repository",
       "editRepo": "Edit repository",
+      "repoBasic": "Basic information",
       "pauseRepo": "Pause",
       "resumeRepo": "Resume",
       "deleteRepo": "Delete",
       "addTrackItem": "Track PR / Issue",
-      "allRepos": "All repos",
+      "openTrackItem": "Continue",
+      "itemUrl": "GitHub PR / Issue URL",
+      "itemUrlHelp": "Issue links also work, for example https://github.com/owner/repo/issues/456.",
       "searchBoard": "Search #number, title or author…",
       "filterRepo": "Repo",
       "filterKind": "Type",
@@ -76,7 +82,7 @@
       "kindIssue": "Issue",
       "trackedYes": "Tracked",
       "trackedNo": "Untracked",
-      "emptyBoard": "No PRs or issues yet. Click Add repository to get started.",
+      "emptyBoard": "No PRs or issues yet. Add and sync a repository from Repositories, or add a link with Track PR / Issue.",
       "emptyRepos": "No repositories configured yet.",
       "schedule": "Scheduled pull",
       "scheduleMissing": "Not registered",
@@ -242,23 +248,6 @@
           "when": "$.banner",
           "tone": "$.bannerTone",
           "text": "$.banner"
-        },
-        {
-          "type": "toolbar",
-          "when": ["!$.detailOpen", "!$.showRepos"],
-          "items": [
-            {
-              "type": "seg",
-              "value": "$.quickRepo",
-              "act": "plugin:github/pickQuickRepo",
-              "options": "$.quickRepoOptions"
-            },
-            {
-              "type": "button",
-              "label": "t:github.addRepo",
-              "act": "plugin:github/addRepo"
-            }
-          ]
         },
         {
           "type": "component",

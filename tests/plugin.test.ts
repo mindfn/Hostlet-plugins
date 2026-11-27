@@ -109,6 +109,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       },
       topics: {
         get: (id: string) => topicsMap.get(id),
+        scopeIds: (id: string) => topicsMap.has(id) ? [id] : [],
         create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
         update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
       },
@@ -194,7 +195,18 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(reposList.repos[0]!.lastIssueNumber, 20);
     assert.equal(reposList.repos[0]!.lastPrNumber, 22);
 
-    // 3. Manual item_update binds PR #12 with per-item onlyMentioned & autoReply and paginates 25 comments (10 + 10 + 5)
+    // 3. A pasted URL resolves the kind, repository and defaults used by the shared editor.
+    const get = ops.get('github.item_get')!;
+    const update = ops.get('github.item_update')!;
+    const prByUrl = await get.run({ url: ' https://github.com/acme/demo/pull/12/files?diff=split#diff-abc ' }, caller) as {
+      item: { subjectKey: string; repoDefaults: { onlyMentioned: boolean } };
+    };
+    assert.equal(prByUrl.item.subjectKey, 'pr:acme/demo#12');
+    assert.equal(prByUrl.item.repoDefaults.onlyMentioned, false);
+    await assert.rejects(async () => get.run({ url: 'https://github.com.example.org/acme/demo/pull/12' }, caller), /完整的 GitHub PR 或 Issue 链接/);
+    await assert.rejects(async () => get.run({ url: 'https://github.com/acme/demo/issues/9007199254740992' }, caller), /完整的 GitHub PR 或 Issue 链接/);
+
+    // 4. Manual item_update binds PR #12 and paginates 25 comments (10 + 10 + 5).
     await ops.get('github.item_update')!.run({
       subjectKey: 'pr:acme/demo#12', tracking: true, topicId: 'top_1', memberId: '@agy', note: 'manual track',
       onlyMentioned: true, mentionAccounts: ['mindfn'], autoReply: true,
@@ -208,11 +220,30 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(p3.items.length, 5);
     assert.equal(p3.nextCursor, null);
 
-    // 4. Pause repo & delete repo
+    // 5. Pause and delete the repository, then register an individual Issue without adding a repository.
     const paused = await ops.get('github.repo_save')!.run({ repo: 'acme/demo', enabled: false, syncNow: false }, caller) as { repo: { enabled: boolean } };
     assert.equal(paused.repo.enabled, false);
     const del = await ops.get('github.repo_delete')!.run({ repo: 'acme/demo' }, caller) as { deleted: boolean };
     assert.equal(del.deleted, true);
+
+    const standalone = 'https://github.com/acme/standalone/issues/31#issuecomment-42';
+    const issueByUrl = await get.run({ url: standalone }, caller) as { item: { subjectKey: string; tracking: null } };
+    assert.equal(issueByUrl.item.subjectKey, 'issue:acme/standalone#31');
+    assert.equal(issueByUrl.item.tracking, null);
+    await get.run({ url: 'https://github.com/acme/standalone/issues/32' }, caller);
+    await update.run({ url: standalone, tracking: true, topicId: 'top_1', note: 'standalone' }, caller);
+    const updated = await get.run({ subjectKey: issueByUrl.item.subjectKey }, caller) as {
+      item: { tracking: { topicId: string; note: string } };
+    };
+    assert.equal(updated.item.tracking.topicId, 'top_1');
+    assert.equal(updated.item.tracking.note, 'standalone');
+    for (const scope of ['topic', 'all']) {
+      const standaloneBoard = await ops.get('github.board_view')!.run({ scope, repo: 'acme/standalone', kind: 'issue' }, caller) as {
+        totalItems: number; repoOptions: string[];
+      };
+      assert.equal(standaloneBoard.totalItems, 1);
+      assert.ok(standaloneBoard.repoOptions.includes('acme/standalone'));
+    }
 
     for (const d of disposers) d();
   } finally {

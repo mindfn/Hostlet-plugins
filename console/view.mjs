@@ -143,7 +143,7 @@ export default function (ui) {
     const selfHint = f.selfLogin ? `${f.selfLogin}, teammate` : 'github-login';
 
     const fields = [
-      // Pane 1: 基础与过滤 (merged repo address + repo-level default filter rules)
+      // Repo address and default filters
       {
         pane: 'basic', id: 'repo', label: '仓库地址', value: f.repo, req: true,
         disabled: f.isEdit, mono: true,
@@ -302,7 +302,7 @@ export default function (ui) {
       panes: {
         cur: 'basic',
         items: [
-          { v: 'basic', label: '基础与过滤' },
+          { v: 'basic', label: t('repoBasic') },
           { v: 'issue', label: 'Issue 通知' },
           { v: 'pr', label: 'PR 通知' },
         ],
@@ -397,6 +397,47 @@ export default function (ui) {
     ];
   }
 
+  function openItemDialog(st, item, registering = false) {
+    const hubId = st._hubId || HL.topic.id;
+    const tr = item.tracking;
+    const initialTopic = tr?.topicId || HL.topic.id;
+    const defaultAccounts = item.repoDefaults?.mentionAccounts;
+    itemForm = {
+      kind: item.kind,
+      hubId,
+      selfLogin: st._selfLogin || '',
+      edTrack: registering || !!tr,
+      edTopic: initialTopic === hubId ? '' : initialTopic,
+      edMem: tr?.memberId || '',
+      edOnlyMention: tr?.onlyMentioned ?? !!item.repoDefaults?.onlyMentioned,
+      edMentionAccts: (tr?.mentionAccounts?.length ? tr.mentionAccounts : defaultAccounts)?.join(', ') || st._selfLogin || '',
+      edAutoReply: !!tr?.autoReply,
+      edNote: tr?.note || '',
+      edState: item.manualBoardState || '',
+    };
+
+    ui.dialog({
+      title: t(registering ? 'addTrackItem' : 'editTracking'),
+      ok: tc('common.save'),
+      fields: buildItemFields(itemForm),
+      on: () => {
+        syncItemFormFromDom();
+        const f = itemForm;
+        const body = { subjectKey: item.subjectKey, boardState: f.edState || null, tracking: f.edTrack };
+        if (f.edTrack) {
+          if (f.edTopic === '__new__') body.createTopic = true;
+          else body.topicId = f.edTopic || f.hubId;
+          body.memberId = f.edMem || null;
+          body.note = f.edNote.trim() || null;
+          body.onlyMentioned = f.edOnlyMention;
+          body.mentionAccounts = f.edOnlyMention ? f.edMentionAccts.split(/[\s,]+/).filter(Boolean) : null;
+          body.autoReply = f.edAutoReply;
+        }
+        return ui.request('POST', endpoint('item'), body);
+      },
+    });
+  }
+
   async function runBusy(fn) {
     const st = stateFor(HL.topic.id);
     st.busy = true;
@@ -411,7 +452,8 @@ export default function (ui) {
     }
   }
 
-  function searchProps(key, scopedRepos) {
+  function searchProps(key, repoOptions) {
+    const repoIcon = ui.key('github');
     return {
       key,
       inputId: 'gh-board-search',
@@ -420,22 +462,22 @@ export default function (ui) {
         {
           id: 'repo',
           label: t('filterRepo'),
-          icon: 'github',
-          values: scopedRepos.map((r) => ({ id: r.repo, label: r.repo })),
+          icon: repoIcon,
+          values: repoOptions.map((repo) => ({ id: repo, label: repo, icon: repoIcon })),
         },
         {
           id: 'kind',
           label: t('filterKind'),
-          icon: 'filter',
+          icon: 'tag',
           values: [
-            { id: 'pr', label: t('kindPr') },
-            { id: 'issue', label: t('kindIssue') },
+            { id: 'pr', label: t('kindPr'), icon: 'pr' },
+            { id: 'issue', label: t('kindIssue'), icon: 'issue' },
           ],
         },
         {
           id: 'state',
           label: t('filterState'),
-          icon: 'filter',
+          icon: 'flag',
           values: ALL_STATES.map((s) => ({ id: s, label: stateLabel(s) })),
         },
         {
@@ -462,13 +504,11 @@ export default function (ui) {
         const key = `github:${topicId}:board`;
         const { q, conds } = labelSearchValue(key, { defaultScope: allTopics ? false : 'topic' });
         const condMap = Object.fromEntries(conds.map(({ type, id }) => [type, id]));
-        const scope = condMap.scope ?? (allTopics ? 'all' : 'topic');
-        const repo = condMap.repo ?? (st.quickRepo && st.quickRepo !== 'all' ? st.quickRepo : 'all');
 
         Object.assign(st, {
           tab,
-          scope,
-          repo,
+          scope: condMap.scope ?? 'all',
+          repo: condMap.repo ?? 'all',
           kind: condMap.kind || '',
           state: condMap.state || 'all',
           tracked: condMap.tracked || 'all',
@@ -479,16 +519,10 @@ export default function (ui) {
 
         const { board, load, pending } = VM.plugin('github', { board: 'board' });
         const hubId = board?.hubId || topicId;
-        const scopedRepos = board?.scopedRepos ?? [];
         st._repos = board?.repos ?? [];
         st._hubId = hubId;
         st._selfLogin = board?.selfLogin || '';
         st._defaultIgnore = board?.defaultIgnore || {};
-
-        const quickRepoOptions = [
-          { v: 'all', label: t('allRepos') },
-          ...scopedRepos.map((r) => ({ v: r.repo, label: r.repo.split('/')[1] || r.repo })),
-        ];
 
         const groups = (board?.groups ?? []).map((g) => ({
           title: `${stateLabel(g.state)}（${g.items.length}）`,
@@ -567,9 +601,7 @@ export default function (ui) {
           showRepos,
           tabBoardLabel: `${t('tabBoard')} (${board?.totalItems ?? 0})`,
           tabReposLabel: `${t('tabRepos')} (${repos.length})`,
-          quickRepo: repo,
-          quickRepoOptions,
-          search: searchProps(key, scopedRepos),
+          search: searchProps(key, board?.repoOptions ?? []),
           groups,
           repos,
           management,
@@ -586,11 +618,6 @@ export default function (ui) {
       },
     },
     actions: {
-      pickQuickRepo({ v }) {
-        const st = stateFor(HL.topic.id);
-        st.quickRepo = v || 'all';
-        render(true);
-      },
       selectItem({ subjectKey }) {
         const st = stateFor(HL.topic.id);
         st.selected = subjectKey;
@@ -683,38 +710,23 @@ export default function (ui) {
         });
       },
       openRegisterDialog() {
-        const st = stateFor(HL.topic.id);
-        const firstRepo = st._repos?.[0]?.repo || '';
-        const hubId = st._hubId || HL.topic.id;
+        const topicId = HL.topic.id;
+        const st = stateFor(topicId);
         ui.dialog({
           title: t('addTrackItem'),
-          ok: tc('common.save'),
-          fields: [
-            { id: 'gh-reg-repo', label: '仓库地址', value: firstRepo, req: true, mono: true, placeholder: 'https://github.com/xx/xxx.git' },
-            { id: 'gh-reg-kind', label: '类型', value: 'pr', options: [['pr', 'PR'], ['issue', 'Issue']] },
-            { id: 'gh-reg-num', label: '编号', type: 'number', min: 1, value: '', req: true },
-            {
-              id: 'gh-reg-topic', label: '关联主题',
-              value: HL.topic.id === hubId ? '' : HL.topic.id,
-              options: [['', t('globalTopic')], ['__new__', '新建专属子主题'], ...topicOptions(hubId)],
-            },
-            { id: 'gh-reg-mem', label: '负责成员', value: '', members: agentMembers(), none: t('noMember') },
-            { id: 'gh-reg-note', label: '备注', value: '', placeholder: '可选，跟踪目标或下一步说明' },
-          ],
-          on: () => {
-            const number = Number(val('gh-reg-num'));
-            if (!Number.isSafeInteger(number) || number < 1) throw new Error('请输入有效的正整数编号');
-            const topicChoice = val('gh-reg-topic');
-            return hlSave(ui.request('POST', endpoint('item'), {
-              repo: val('gh-reg-repo').trim(),
-              kind: val('gh-reg-kind') === 'issue' ? 'issue' : 'pr',
-              number,
-              tracking: true,
-              createTopic: topicChoice === '__new__',
-              topicId: topicChoice === '__new__' ? undefined : (topicChoice || hubId),
-              memberId: val('gh-reg-mem') || null,
-              note: val('gh-reg-note').trim() || null,
-            }));
+          ok: t('openTrackItem'),
+          fields: [{
+            id: 'gh-item-url', label: t('itemUrl'), type: 'url', req: true, mono: true,
+            placeholder: 'https://github.com/owner/repo/pull/123',
+            foot: t('itemUrlHelp'),
+          }],
+          on: async () => {
+            const qs = new URLSearchParams({ url: val('gh-item-url').trim() });
+            const { item } = await ui.request('GET', endpoint('item?' + qs));
+            if (HL.topic?.id !== topicId || S.dialog) return;
+            st.selected = item.subjectKey;
+            st.surface = 'all';
+            openItemDialog(st, item, true);
           },
         });
       },
@@ -722,51 +734,7 @@ export default function (ui) {
         const st = stateFor(HL.topic.id);
         const item = st._detail;
         if (!item || item.subjectKey !== subjectKey) return;
-        const hubId = st._hubId || HL.topic.id;
-        const tr = item.tracking;
-        const defaultMention = tr?.onlyMentioned !== null && tr?.onlyMentioned !== undefined
-          ? tr.onlyMentioned
-          : !!item.repoDefaults?.onlyMentioned;
-        const defaultAccts = tr?.mentionAccounts?.length
-          ? tr.mentionAccounts.join(', ')
-          : (item.repoDefaults?.mentionAccounts?.length ? item.repoDefaults.mentionAccounts.join(', ') : (st._selfLogin || ''));
-
-        itemForm = {
-          subjectKey,
-          kind: item.kind,
-          hubId,
-          selfLogin: st._selfLogin || '',
-          edTrack: !!tr,
-          edTopic: tr ? (tr.topicId === hubId ? '' : tr.topicId) : (HL.topic.id === hubId ? '' : HL.topic.id),
-          edMem: tr?.memberId || '',
-          edOnlyMention: defaultMention,
-          edMentionAccts: defaultAccts,
-          edAutoReply: !!tr?.autoReply,
-          edNote: tr?.note || '',
-          edState: item.manualBoardState || '',
-        };
-
-        ui.dialog({
-          title: t('editTracking'),
-          ok: tc('common.save'),
-          fields: buildItemFields(itemForm),
-          on: () => {
-            syncItemFormFromDom();
-            const f = itemForm;
-            const splitCsv = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
-            const body = { subjectKey, boardState: f.edState || null, tracking: f.edTrack };
-            if (f.edTrack) {
-              if (f.edTopic === '__new__') body.createTopic = true;
-              else body.topicId = f.edTopic || f.hubId;
-              body.memberId = f.edMem || null;
-              body.note = f.edNote.trim() || null;
-              body.onlyMentioned = f.edOnlyMention;
-              body.mentionAccounts = f.edOnlyMention ? splitCsv(f.edMentionAccts) : null;
-              body.autoReply = f.edAutoReply;
-            }
-            return hlSave(ui.request('POST', endpoint('item'), body));
-          },
-        });
+        openItemDialog(st, item);
       },
       async retryItem({ subjectKey }) {
         await runBusy(async () => {

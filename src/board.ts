@@ -304,11 +304,6 @@ export class GitHubBoardService {
     return updated;
   }
 
-  reposForScope(topicId: string, hubTopicId: string, scope: string): RepoConfig[] {
-    if (scope === 'all' || topicId === hubTopicId) return this.store.listRepos();
-    return this.store.listRepos({ topicId });
-  }
-
   groupItemsByBoardState(items: readonly TrackedItem[]): Array<{ state: BoardState; items: TrackedItem[] }> {
     const order: readonly BoardState[] = [
       'has_conflict',

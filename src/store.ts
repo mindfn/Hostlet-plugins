@@ -38,7 +38,7 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 
 export interface ListItemsFilter {
   repo?: string;
-  repos?: string[];
+  boardScope?: { repos: readonly string[]; topicIds?: readonly string[] };
   kind?: ItemKind;
   boardState?: BoardState;
   state?: ProviderState;
@@ -60,11 +60,24 @@ export class GitHubStore {
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
+    try {
+      this.db.exec(`
+        PRAGMA busy_timeout = 5000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        BEGIN IMMEDIATE;
+      `);
+      this.initSchema();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      // Closing rolls back an unfinished SQLite transaction and releases the write lock.
+      this.db.close();
+      throw error;
+    }
+  }
 
+  private initSchema(): void {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS repos (
         repo TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL DEFAULT 1,
@@ -206,6 +219,16 @@ export class GitHubStore {
     this.ensureColumn('repos', 'pr_rule_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('repos', 'last_issue_number', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('repos', 'last_pr_number', 'INTEGER NOT NULL DEFAULT 0');
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('repos') WHERE name = 'topic_id'").get()) {
+      // Preserve the former fallback route without overriding either rule's explicit topic.
+      this.db.exec(`
+        UPDATE repos
+        SET issue_rule_json = json_insert(issue_rule_json, '$.topicId', topic_id),
+            pr_rule_json = json_insert(pr_rule_json, '$.topicId', topic_id)
+        WHERE topic_id <> '';
+        ALTER TABLE repos DROP COLUMN topic_id;
+      `);
+    }
     this.ensureColumn('tracking', 'only_mentioned', 'INTEGER');
     this.ensureColumn('tracking', 'mention_accounts_json', 'TEXT');
     this.ensureColumn('tracking', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
@@ -240,14 +263,13 @@ export class GitHubStore {
   // ---- Repos ----
 
   private mapRepo(row: Record<string, unknown>): RepoConfig {
-    const legacyTopic = row.topic_id ? String(row.topic_id) : null;
     const rawIssue = parseJson<AutoTrackRulePatch>(row.issue_rule_json, {});
     const rawPr = parseJson<AutoTrackRulePatch>(row.pr_rule_json, {});
     return {
       repo: String(row.repo),
       enabled: Number(row.enabled ?? 1) === 1,
-      issueRule: normalizeAutoTrackRule(defaultIssueRule(null, legacyTopic), rawIssue),
-      prRule: normalizeAutoTrackRule(defaultPrRule(null, legacyTopic), rawPr),
+      issueRule: normalizeAutoTrackRule(defaultIssueRule(), rawIssue),
+      prRule: normalizeAutoTrackRule(defaultPrRule(), rawPr),
       ignore: parseJson<IgnoreRulePatch>(row.ignore_json, {}),
       lastIssueNumber: Number(row.last_issue_number ?? 0),
       lastPrNumber: Number(row.last_pr_number ?? 0),
@@ -258,19 +280,17 @@ export class GitHubStore {
     };
   }
 
-  listRepos(opts: { topicId?: string; enabledOnly?: boolean } = {}): RepoConfig[] {
+  listRepos(opts: { topicIds?: readonly string[]; enabledOnly?: boolean } = {}): RepoConfig[] {
     const where = opts.enabledOnly ? 'WHERE enabled = 1' : '';
     const rows = this.db.prepare(`SELECT * FROM repos ${where} ORDER BY repo ASC`).all() as Record<string, unknown>[];
     const all = rows.map((r) => this.mapRepo(r));
-    if (!opts.topicId) return all;
-    const trackedReposForTopic = new Set(
-      (this.db.prepare('SELECT DISTINCT lower(repo) AS repo FROM tracking WHERE topic_id = ?').all(opts.topicId) as Array<{ repo: string }>)
-        .map((r) => r.repo),
-    );
+    if (!opts.topicIds) return all;
+    const topicIds = new Set<string | null>(opts.topicIds);
+    const trackedRepos = new Set(this.listTrackedRepoNames(opts.topicIds).map((repo) => repo.toLowerCase()));
     return all.filter((r) =>
-      r.issueRule.topicId === opts.topicId ||
-      r.prRule.topicId === opts.topicId ||
-      trackedReposForTopic.has(r.repo.toLowerCase()),
+      topicIds.has(r.issueRule.topicId) ||
+      topicIds.has(r.prRule.topicId) ||
+      trackedRepos.has(r.repo.toLowerCase()),
     );
   }
 
@@ -473,9 +493,20 @@ export class GitHubStore {
       clauses.push('lower(i.repo) = ?');
       params.push(filter.repo.toLowerCase());
     }
-    if (filter.repos?.length) {
-      clauses.push(`lower(i.repo) IN (${filter.repos.map(() => '?').join(',')})`);
-      params.push(...filter.repos.map((r) => r.toLowerCase()));
+    if (filter.boardScope) {
+      const { repos, topicIds } = filter.boardScope;
+      const visible = [];
+      if (repos.length) {
+        visible.push(`lower(i.repo) IN (${repos.map(() => '?').join(',')})`);
+        params.push(...repos.map((repo) => repo.toLowerCase()));
+      }
+      if (!topicIds) {
+        visible.push('t.subject_key IS NOT NULL');
+      } else if (topicIds.length) {
+        visible.push(`t.topic_id IN (${topicIds.map(() => '?').join(',')})`);
+        params.push(...topicIds);
+      }
+      clauses.push(visible.length ? `(${visible.join(' OR ')})` : '0');
     }
     if (filter.kind) {
       clauses.push('i.kind = ?');
@@ -534,6 +565,14 @@ export class GitHubStore {
   }
 
   // ---- Canonical Single Tracking Binding per PR/Issue ----
+
+  listTrackedRepoNames(topicIds?: readonly string[]): string[] {
+    if (topicIds?.length === 0) return [];
+    const where = topicIds ? `WHERE topic_id IN (${topicIds.map(() => '?').join(',')})` : '';
+    const rows = this.db.prepare(`SELECT MIN(repo) AS repo FROM tracking ${where} GROUP BY lower(repo)`)
+      .all(...(topicIds ?? [])) as Array<{ repo: string }>;
+    return rows.map((r) => r.repo);
+  }
 
   private mapTracking(row: Record<string, unknown>): TrackingBinding {
     return {
