@@ -20,6 +20,6 @@ npm test
 npm pack
 ```
 
-`HOSTLET_REPO` 可为测试指定另一个 Hostlet 工作树。测试从离线包实际安装到隔离宿主，通过本地 iLink 响应验证扫码和消息收发。把 `WEIXIN_PREVIOUS_ARCHIVE` 指向 v0.1.0 离线包时，测试会先复现队首卡住，再验证覆盖升级后恢复外发。离线包包含二维码渲染依赖。
+`HOSTLET_REPO` 可为测试指定另一个 Hostlet 工作树。测试从离线包实际安装到隔离宿主，通过本地 iLink 响应验证扫码和消息收发。`WEIXIN_PREVIOUS_ARCHIVE` 可指定已有离线包，验证覆盖升级保留发送队列。离线包包含二维码渲染依赖。
 
 iLink 文本传输参照 [Clowder AI 的微信连接器](https://github.com/zts212653/clowder-ai-plugins/tree/52e8f631/packages/connector-weixin) 与 [腾讯 iLink 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)。

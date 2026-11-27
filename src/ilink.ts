@@ -3,7 +3,7 @@ import { randomInt } from 'node:crypto';
 
 const ORIGIN = 'https://ilinkai.weixin.qq.com';
 const VERSION = '2.4.8';
-const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.1' };
+const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.2' };
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x020408) };
 const ID_FIELDS = new Set(['message_id', 'svr_id']);
 
@@ -50,7 +50,7 @@ export type Scan =
   | { state: 'redirect'; origin: string }
   | { state: 'confirmed'; account: Account };
 
-type ErrorKind = 'expired' | 'retryable' | 'rejected';
+type ErrorKind = 'expired' | 'transport' | 'retryable' | 'rejected';
 
 export class ILinkError extends Error {
   readonly kind: ErrorKind;
@@ -84,17 +84,18 @@ export function providerOrigin(input: string): string {
 async function request<T extends ProviderError>(url: URL, init: RequestInit, signal: AbortSignal, timeout: number): Promise<T> {
   const operation = url.pathname.split('/').at(-1);
   let response: Response;
+  let raw: string;
   try {
     response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]) });
+    raw = response.ok ? await response.text() : '';
   } catch {
     signal.throwIfAborted();
-    throw new ILinkError(`iLink ${operation} 请求未完成`);
+    throw new ILinkError(`iLink ${operation} 请求未完成`, 'transport');
   }
   if (!response.ok) {
-    const kind = response.status === 401 || response.status === 403 ? 'expired' : 'rejected';
+    const kind = response.status === 401 || response.status === 403 ? 'expired' : 'transport';
     throw new ILinkError(`iLink ${operation} HTTP ${response.status}`, kind);
   }
-  const raw = await response.text();
   let data: T;
   try {
     data = JSON.parse(raw, (key: string, value: unknown, context?: { source?: string }) =>
@@ -102,11 +103,14 @@ async function request<T extends ProviderError>(url: URL, init: RequestInit, sig
       ID_FIELDS.has(key) && typeof value === 'number' ? context?.source ?? String(value) : value,
     ) as T;
   } catch {
-    throw new ILinkError(`iLink ${operation} 返回了无效响应`);
+    throw new ILinkError(`iLink ${operation} 返回了无效响应`, 'transport');
   }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ILinkError(`iLink ${operation} 返回了无效响应`);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new ILinkError(`iLink ${operation} 返回了无效响应`, 'transport');
+  }
   const code = data.errcode || data.ret;
   if (code) {
+    if (typeof code !== 'number') throw new ILinkError(`iLink ${operation} 返回了无效响应`, 'transport');
     let kind: ErrorKind = 'rejected';
     if (data.errcode === -14 || data.ret === -14) kind = 'expired';
     else if (operation === 'sendmessage' && code === -2) {

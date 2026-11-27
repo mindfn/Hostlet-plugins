@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { getUpdates } from '../src/ilink.ts';
+import { getUpdates, providerOrigin } from '../src/ilink.ts';
 import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -24,6 +24,9 @@ async function until(check: () => unknown | Promise<unknown>, label: string) {
 }
 
 test('an installed archive scans, bridges both Hostlet paths, scopes delivery and recovers the send queue', async (t) => {
+  assert.equal(providerOrigin('https://api.weixin.qq.com'), 'https://api.weixin.qq.com');
+  assert.throws(() => providerOrigin('http://127.0.0.1:4492'), /无法使用的服务地址/);
+  assert.throws(() => providerOrigin('https://fixture.invalid'), /无法使用的服务地址/);
   const root = mkdtempSync(join(tmpdir(), 'hostlet-weixin-'));
   process.env.HOSTLET_HOST = '127.0.0.1';
   process.env.HOSTLET_PORT = process.env.HOSTLET_TEST_PORT ?? '0';
@@ -142,8 +145,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const reachedWeChat = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
 
     let blocked: string | undefined;
-    if (previous) {
-      provider.sendErrors.set('Blocked on the previous version', { ret: -3 });
+    if (installed.version === '0.1.0') {
+      provider.sendResponses.set('Blocked on the previous version', { ret: -3 });
       blocked = await send('Blocked on the previous version');
     } else {
       provider.pause(true);
@@ -168,7 +171,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     if (blocked) {
       assert.equal(attempts(blocked).length, 2);
       assert.equal(reachedWeChat(blocked), false);
-      assert.equal((await status()).error, `微信消息 ${blocked} 发送失败（iLink sendmessage 返回错误 -3）`);
+      await until(async () => (await status()).error === undefined, 'successful send clears the old queue-head failure');
     } else {
       assert.equal(attempts(resumed).length, 2);
     }
@@ -186,39 +189,64 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       weixin.id, direct.message.id, direct.message.id, [direct.message.id],
     ]);
 
-    await t.test('a permanent rejection is recorded once and does not block the next message', async () => {
-      provider.sendErrors.set('Rejected text', { ret: -3, errmsg: 'private provider detail' });
+    await t.test('a permanent rejection survives reload until the next successful send', async () => {
+      provider.sendResponses.set('Rejected text', { ret: -3, errmsg: 'private provider detail' });
       const rejected = await send('Rejected text');
-      const following = await send('After the rejection');
-      await until(() => reachedWeChat(following), 'later message after permanent error');
+      const failure = `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -3）`;
+      await until(async () => (await status()).error === failure, 'permanent error recorded');
       assert.equal(attempts(rejected).length, 1);
       assert.equal(reachedWeChat(rejected), false);
-      const failure = await status();
-      assert.equal(failure.state, 'bound');
-      assert.equal(failure.error, `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -3）`);
       await call('/api/plugins/weixin/reload', {});
-      assert.equal((await status()).error, failure.error);
+      assert.equal((await status()).error, failure);
+
+      provider.sendResponses.set('After the rejection', 'without-receipt');
+      const following = await send('After the rejection');
+      await until(async () => reachedWeChat(following) && (await status()).error === undefined, 'later success clears the error');
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await status()).error, undefined);
     });
 
-    await t.test('a temporary error gets only one retry across a restart', async () => {
-      provider.sendErrors.set('Temporary failure', { ret: 0, errcode: -2, errmsg: 'please retry' });
+    await t.test('a temporary error keeps its retry limit across a restart and an HTTP outage', async () => {
+      const temporary = { ret: 0, errcode: -2, errmsg: 'please retry' };
+      provider.sendResponses.set('Temporary failure', [temporary, 503, temporary]);
       const rejected = await send('Temporary failure');
-      const following = await send('After the retry limit');
       await until(async () => attempts(rejected).length === 1 && (await status()).state === 'recovering', 'first retryable failure recorded');
       await host!.stop();
       assert.equal(attempts(rejected).length, 1);
       host = await startHost(['--home', home]);
       assert.deepEqual(host.problems, []);
-      await until(() => reachedWeChat(following), 'later message after retry limit');
-      assert.equal(attempts(rejected).length, 2);
+      const failure = `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -2）`;
+      await until(async () => (await status()).error === failure, 'second business rejection uses up the retry');
+      assert.equal(attempts(rejected).length, 3);
       assert.equal(reachedWeChat(rejected), false);
-      const failure = await status();
-      assert.equal(failure.state, 'bound');
-      assert.equal(failure.error, `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -2）`);
+      const following = await send('After the retry limit');
+      await until(async () => reachedWeChat(following) && (await status()).error === undefined, 'later message after retry limit');
+    });
+
+    await t.test('a disconnected socket and HTTP 5xx retain the queue and its business retry', async () => {
+      provider.sendResponses.set('Outage before retry', ['disconnect', 503, { ret: -2 }]);
+      const interrupted = await send('Outage before retry');
+      const following = await send('After the network recovered');
+      await until(async () => (await status()).error === 'iLink sendmessage HTTP 503', 'HTTP outage put the queue in recovery');
+      assert.equal(reachedWeChat(interrupted), false);
+      assert.equal(attempts(following).length, 0);
+      await until(async () => reachedWeChat(interrupted) && reachedWeChat(following) && (await status()).error === undefined,
+        'both messages delivered after the outage');
+      assert.equal(attempts(interrupted).length, 4);
+    });
+
+    await t.test('a fetch timeout and a broken response body are retried with the same client ID', async (subtest) => {
+      const nativeTimeout = AbortSignal.timeout;
+      subtest.mock.method(AbortSignal, 'timeout', (ms: number) => nativeTimeout(ms === 15_000 ? 250 : ms));
+      provider.sendResponses.set('Interrupted response', ['timeout', 'truncated']);
+      const interrupted = await send('Interrupted response');
+      await until(async () => (await status()).state === 'recovering', 'timeout retained the pending send');
+      await until(async () => reachedWeChat(interrupted) && (await status()).error === undefined, 'send survived both connection failures');
+      assert.equal(attempts(interrupted).length, 3);
     });
 
     await t.test('iLink unknown error -2 expires the session and pauses delivery', async () => {
-      provider.sendErrors.set('Stale session', { ret: -2, errmsg: 'Unknown Error' });
+      provider.sendResponses.set('Stale session', { ret: -2, errmsg: 'Unknown Error' });
       const rejected = await send('Stale session');
       const following = await send('After the session expired');
       await until(async () => (await status()).state === 'expired', 'expired provider credential');

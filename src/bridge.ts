@@ -88,6 +88,7 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
   }
 
   async function deliver() {
+    let transportBackoff = SEND_RETRY_DELAY_MS;
     while (!signal.aborted) {
       const item = activeTopic() && store.pending();
       if (!item) {
@@ -98,6 +99,7 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
       if (!message || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
         store.settle(item.id);
         sendingError = undefined;
+        transportBackoff = SEND_RETRY_DELAY_MS;
         continue;
       }
       const { context } = store.session();
@@ -111,20 +113,27 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
         providerId = await sendText(binding, 'hostlet-' + item.id, `【${name}】\n${message.content.trim()}`, context, signal);
       } catch (error) {
         if (signal.aborted || expire(error)) return;
-        const reason = describe(error, '请求未完成');
-        if (!(error instanceof ILinkError)) console.error('[weixin] outbound delivery:', error);
-        if (error instanceof ILinkError && error.kind === 'retryable' && !item.retryScheduled) {
+        if (!(error instanceof ILinkError)) throw error;
+        if (error.kind === 'transport') {
+          sendingError = error.message;
+          await sleep(transportBackoff);
+          transportBackoff = Math.min(transportBackoff * 2, 30_000);
+          continue;
+        }
+        transportBackoff = SEND_RETRY_DELAY_MS;
+        if (error.kind === 'retryable' && !item.retryScheduled) {
           store.scheduleRetry(item.id);
-          sendingError = reason;
+          sendingError = error.message;
           await sleep(SEND_RETRY_DELAY_MS);
         } else {
-          store.settle(item.id, { failure: `微信消息 ${item.id} 发送失败（${reason}）` });
+          store.settle(item.id, { state: 'failed', reason: `微信消息 ${item.id} 发送失败（${error.message}）` });
           sendingError = undefined;
         }
         continue;
       }
-      store.settle(item.id, { providerId });
+      store.settle(item.id, { state: 'sent', providerId });
       sendingError = undefined;
+      transportBackoff = SEND_RETRY_DELAY_MS;
     }
   }
 

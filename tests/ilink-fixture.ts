@@ -19,6 +19,8 @@ interface Sent {
   item_list: { text_item: { text: string } }[];
 }
 
+type SendResponse = { ret?: number; errcode?: number; errmsg?: string } | number | 'disconnect' | 'timeout' | 'truncated' | 'without-receipt';
+
 export async function ilinkFixture() {
   const realFetch = globalThis.fetch;
   const cursors: string[] = [];
@@ -26,7 +28,7 @@ export async function ilinkFixture() {
   const sent: Sent[] = [];
   const receipts = new Map<string, string>();
   const batches = new Map<string, { cursor: string; messages: ReturnType<typeof inbound>[] }>();
-  const sendErrors = new Map<string, { ret?: number; errcode?: number; errmsg?: string }>();
+  const sendResponses = new Map<string, SendResponse | SendResponse[]>();
   const faults: unknown[] = [];
   let paused = false;
   let expired = false;
@@ -79,10 +81,21 @@ export async function ilinkFixture() {
           assert.equal(message.to_user_id, peer);
           attempts.push(message);
           const text = message.item_list[0]!.text_item.text;
-          const error = sendErrors.get(text.slice(text.indexOf('\n') + 1));
-          if (error) return json(error);
+          const programmed = sendResponses.get(text.slice(text.indexOf('\n') + 1));
+          const reply = Array.isArray(programmed) ? programmed.shift() : programmed;
+          if (typeof reply === 'object') return json(reply);
+          if (typeof reply === 'number') return res.writeHead(reply).end();
+          if (reply === 'disconnect') return res.destroy();
+          if (reply === 'timeout') return;
+          if (reply === 'truncated') {
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': 30 });
+            res.flushHeaders();
+            await delay(25);
+            return res.destroy();
+          }
           if (paused) return json({ ret: -2 });
           sent.push(message);
+          if (reply === 'without-receipt') return json({ ret: 0 });
           const id = receipts.get(message.client_id) ?? String(18446744073709551000n + BigInt(receipts.size));
           receipts.set(message.client_id, id);
           return json({ ret: 0, message_id: id });
@@ -105,7 +118,7 @@ export async function ilinkFixture() {
     return realFetch(input, init);
   };
   return {
-    batches, attempts, sent, receipts, cursors, faults, sendErrors,
+    batches, attempts, sent, receipts, cursors, faults, sendResponses,
     pause(value: boolean) { paused = value; },
     expire() { expired = true; },
     async close() {

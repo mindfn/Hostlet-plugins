@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 interface Pending { id: string; floor: string | null; retryScheduled: number }
+type SendResult = { state: 'sent'; providerId?: string } | { state: 'failed'; reason: string };
+const OUTBOX_CLOSED = 1;
+const OUTBOX_SENT = 2;
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -97,22 +100,30 @@ export class Store {
     this.db.prepare('INSERT INTO outbox_failures (id) VALUES (?)').run(id);
   }
 
-  settle(id: string, { providerId, failure }: { providerId?: string; failure?: string } = {}) {
+  settle(id: string, result?: SendResult) {
+    const done = result?.state === 'sent' ? OUTBOX_SENT : OUTBOX_CLOSED;
+    const providerId = result?.state === 'sent' ? result.providerId ?? null : null;
     this.transaction(() => {
       this.db.prepare(`
-        UPDATE outbox SET done = 1, floor = NULL, provider_id = ?,
+        UPDATE outbox SET done = ?, floor = NULL, provider_id = ?,
           credential = CASE WHEN ? IS NULL THEN NULL ELSE credential END WHERE id = ?
-      `).run(providerId ?? null, providerId ?? null, id);
+      `).run(done, providerId, providerId, id);
       this.db.prepare('DELETE FROM outbox_failures WHERE id = ?').run(id);
-      if (failure !== undefined) {
-        this.db.prepare('INSERT INTO outbox_failures (id, reason) VALUES (?, ?)').run(id, failure);
+      if (result?.state === 'failed') {
+        this.db.prepare('INSERT INTO outbox_failures (id, reason) VALUES (?, ?)').run(id, result.reason);
       }
     });
   }
 
   lastFailure(): string | undefined {
-    return this.db.prepare('SELECT reason FROM outbox_failures WHERE reason IS NOT NULL ORDER BY rowid DESC LIMIT 1')
-      .get()?.reason as string | undefined;
+    // Later sends dismiss earlier errors in the status without deleting the failed delivery records.
+    return this.db.prepare(`
+      SELECT failure.reason
+      FROM outbox_failures AS failure JOIN outbox ON outbox.id = failure.id
+      WHERE failure.reason IS NOT NULL
+        AND outbox.rowid > COALESCE((SELECT MAX(rowid) FROM outbox WHERE done = ?), 0)
+      ORDER BY outbox.rowid DESC LIMIT 1
+    `).get(OUTBOX_SENT)?.reason as string | undefined;
   }
 
   quoted(providerId: string) {
