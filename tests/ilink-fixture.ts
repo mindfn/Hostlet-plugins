@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export const peer = 'test-owner@im.wechat';
+export const token = 'fixture-bot-token';
+export const pin = '246810';
+export const inbound = (id: string, text: string, context: string, extra: object = {}) => ({
+  message_id: id, from_user_id: peer, message_type: 1, message_state: 2, context_token: context,
+  item_list: [{ type: 1, text_item: { text } }], ...extra,
+});
+
+interface Sent {
+  client_id: string;
+  to_user_id: string;
+  context_token: string;
+  item_list: { text_item: { text: string } }[];
+}
+
+export async function ilinkFixture() {
+  const realFetch = globalThis.fetch;
+  const cursors: string[] = [];
+  const attempts: Sent[] = [];
+  const sent: Sent[] = [];
+  const receipts = new Map<string, string>();
+  const batches = new Map<string, { cursor: string; messages: ReturnType<typeof inbound>[] }>();
+  const faults: unknown[] = [];
+  let paused = false;
+  let expired = false;
+  let scans = 0;
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url!, 'http://fixture');
+    function json(value: unknown) {
+      const encoded = JSON.stringify(value).replace(/"(message_id|svr_id)":"(\d+)"/g, '"$1":$2');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(encoded);
+    }
+    try {
+      const content = [];
+      for await (const chunk of req) content.push(chunk);
+      const body = content.length ? JSON.parse(Buffer.concat(content).toString()) : undefined;
+      assert.equal(req.headers['ilink-app-id'], 'bot');
+      switch (url.pathname) {
+        case '/ilink/bot/get_bot_qrcode':
+          assert.equal(req.method, 'POST');
+          assert.equal(req.headers.authorization, undefined);
+          assert.deepEqual(body, { local_token_list: [] });
+          return json({ qrcode: 'fixture-challenge', qrcode_img_content: 'https://liteapp.weixin.qq.com/q/fixture' });
+        case '/ilink/bot/get_qrcode_status':
+          assert.equal(req.method, 'GET');
+          assert.equal(url.searchParams.get('qrcode'), 'fixture-challenge');
+          if (url.searchParams.get('verify_code') === pin) {
+            return json({
+              status: 'confirmed', bot_token: token, ilink_bot_id: 'fixture@im.bot',
+              ilink_user_id: peer, baseurl: 'https://api.weixin.qq.com',
+            });
+          }
+          scans++;
+          if (scans === 1) return json({ status: 'wait' });
+          if (scans === 2) return json({ status: 'scaned_but_redirect', redirect_host: 'api.weixin.qq.com' });
+          if (scans === 3) await delay(1_500); // Let the browser display the QR before asking for the PIN.
+          return json({ status: 'scaned_but_need_verifycode' });
+        case '/ilink/bot/getupdates': {
+          assert.equal(req.headers.authorization, 'Bearer ' + token);
+          await delay(65);
+          if (expired) return json({ ret: 0, errcode: -14 });
+          const cursor = body.get_updates_buf as string;
+          cursors.push(cursor);
+          const batch = batches.get(cursor);
+          return json({ ret: 0, msgs: batch?.messages ?? [], get_updates_buf: batch?.cursor ?? cursor });
+        }
+        case '/ilink/bot/sendmessage': {
+          assert.equal(req.headers.authorization, 'Bearer ' + token);
+          assert.equal(body.msg.to_user_id, peer);
+          attempts.push(body.msg);
+          if (paused) return json({ ret: -2 });
+          sent.push(body.msg);
+          const id = receipts.get(body.msg.client_id) ?? String(18446744073709551000n + BigInt(receipts.size));
+          receipts.set(body.msg.client_id, id);
+          return json({ ret: 0, message_id: id });
+        }
+        default: throw new Error('Unexpected iLink path');
+      }
+    } catch (error) {
+      faults.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.hostname.endsWith('.weixin.qq.com') && url.pathname.startsWith('/ilink/bot/')) {
+      return realFetch(new URL(url.pathname + url.search, base), init);
+    }
+    return realFetch(input, init);
+  };
+  return {
+    batches, attempts, sent, receipts, cursors, faults,
+    pause(value: boolean) { paused = value; },
+    expire() { expired = true; },
+    async close() {
+      globalThis.fetch = realFetch;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}

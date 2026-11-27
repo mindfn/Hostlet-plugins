@@ -1,0 +1,14 @@
+pluginId: weixin
+version: 0.1.0
+name: 微信个人号
+description: 扫码将微信机器人私聊绑定到 Hostlet 主题，双向收发文本。
+steps:
+  - text: 在目标主题打开工作台「+ → 微信」，生成登录二维码并用微信扫码。
+  - text: 先从微信发送一条消息，再在 Hostlet 的对应楼内回复，或通过点名菜单选择微信成员。
+configuration:
+  - key: account
+    kind: secret
+    label: 微信扫码凭据
+    description: 由微信工作台的扫码和断开操作维护。
+runtime:
+  entrypoint: index.ts
