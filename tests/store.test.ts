@@ -6,6 +6,45 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { GitHubStore } from '../src/store.ts';
 
+test('upgrades v0.2.3 cached items and derives state from GitHub data', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-item-schema-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'github.db');
+  const before = new GitHubStore(path);
+  const key = 'pr:acme/demo#12';
+  const item = before.upsertItem({
+    subjectKey: key, repo: 'acme/demo', number: 12, kind: 'pr', title: 'Cached PR', body: 'Saved description',
+    url: 'https://github.com/acme/demo/pull/12', author: 'alice', state: 'open', draft: true, labels: [],
+    headSha: 'abc', mergeableState: 'DIRTY', ciStatus: 'fail', ciBlockers: 2, reviewDecision: 'CHANGES_REQUESTED',
+    unresolvedThreads: 1, commentCount: 4, detailSyncedAt: 1300, createdAt: 1000, updatedAt: 1200, syncedAt: 1300,
+  });
+  before.close();
+
+  const legacy = new DatabaseSync(path);
+  try {
+    legacy.exec(`
+      ALTER TABLE items DROP COLUMN detail_synced_at;
+      ALTER TABLE items ADD COLUMN board_state TEXT NOT NULL DEFAULT 'needs_review';
+      ALTER TABLE items ADD COLUMN manual_board_state TEXT;
+      UPDATE items SET manual_board_state = 'awaiting_external';
+      CREATE INDEX idx_items_board_state ON items(kind, board_state, updated_at DESC);
+    `);
+  } finally {
+    legacy.close();
+  }
+
+  const store = new GitHubStore(path);
+  try {
+    assert.deepEqual(store.getItem(key), { ...item, detailSyncedAt: null });
+    assert.equal(store.listItems({ state: 'open' }).total, 0);
+    assert.equal(store.listItems({ state: 'draft' }).total, 1);
+    store.upsertItem({ ...item, state: 'merged', draft: false, updatedAt: 1400 });
+    assert.equal(store.listItems({ state: 'merged' }).total, 1);
+  } finally {
+    store.close();
+  }
+});
+
 test('upgrades the v0.2.0 repos table and can save new and existing repositories', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-legacy-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

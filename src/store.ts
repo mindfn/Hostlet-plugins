@@ -9,13 +9,13 @@ import {
   normalizeRepo,
   type AutoTrackRule,
   type AutoTrackRulePatch,
-  type BoardState,
   type CachedComment,
   type CiStatus,
   type CommentSurface,
   type EventKind,
   type IgnoreRulePatch,
   type ItemKind,
+  type ItemState,
   type ObservationEvent,
   type PendingDigestEntry,
   type ProviderState,
@@ -40,12 +40,12 @@ export interface ListItemsFilter {
   repo?: string;
   boardScope?: { repos: readonly string[]; topicIds?: readonly string[] };
   kind?: ItemKind;
-  boardState?: BoardState;
-  state?: ProviderState;
+  state?: ItemState;
   tracked?: 'tracked' | 'untracked' | 'all';
   q?: string;
   limit?: number;
   cursor?: string;
+  page?: number;
 }
 
 export interface PageResult<T> {
@@ -111,14 +111,12 @@ export class GitHubStore {
         review_decision TEXT,
         unresolved_threads INTEGER NOT NULL DEFAULT 0,
         comment_count INTEGER NOT NULL DEFAULT 0,
-        board_state TEXT NOT NULL,
-        manual_board_state TEXT,
+        detail_synced_at INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         synced_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_items_repo_kind_updated ON items(repo, kind, updated_at DESC, number DESC);
-      CREATE INDEX IF NOT EXISTS idx_items_board_state ON items(kind, board_state, updated_at DESC);
 
       -- Canonical single tracking binding per PR/Issue.
       CREATE TABLE IF NOT EXISTS tracking (
@@ -229,6 +227,14 @@ export class GitHubStore {
         ALTER TABLE repos DROP COLUMN topic_id;
       `);
     }
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = 'board_state'").get()) {
+      this.db.exec(`
+        DROP INDEX IF EXISTS idx_items_board_state;
+        ALTER TABLE items DROP COLUMN board_state;
+        ALTER TABLE items DROP COLUMN manual_board_state;
+      `);
+    }
+    this.ensureColumn('items', 'detail_synced_at', 'INTEGER');
     this.ensureColumn('tracking', 'only_mentioned', 'INTEGER');
     this.ensureColumn('tracking', 'mention_accounts_json', 'TEXT');
     this.ensureColumn('tracking', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
@@ -402,8 +408,7 @@ export class GitHubStore {
       reviewDecision: row.review_decision ? String(row.review_decision) : null,
       unresolvedThreads: Number(row.unresolved_threads ?? 0),
       commentCount: Number(row.comment_count ?? 0),
-      boardState: String(row.board_state) as BoardState,
-      manualBoardState: row.manual_board_state ? (String(row.manual_board_state) as BoardState) : null,
+      detailSyncedAt: row.detail_synced_at == null ? null : Number(row.detail_synced_at),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       syncedAt: Number(row.synced_at),
@@ -416,18 +421,13 @@ export class GitHubStore {
   }
 
   upsertItem(item: TrackedItem): TrackedItem {
-    const existing = this.getItem(item.subjectKey);
-    const merged: TrackedItem = {
-      ...item,
-      subjectKey: item.subjectKey.toLowerCase(),
-      manualBoardState: item.manualBoardState ?? existing?.manualBoardState ?? null,
-    };
+    const subjectKey = item.subjectKey.toLowerCase();
     this.db.prepare(`
       INSERT INTO items(
         subject_key, repo, kind, number, title, body, url, author, state, draft, labels_json,
         head_sha, mergeable_state, ci_status, ci_blockers, review_decision, unresolved_threads, comment_count,
-        board_state, manual_board_state, created_at, updated_at, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        detail_synced_at, created_at, updated_at, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(subject_key) DO UPDATE SET
         title = excluded.title,
         body = excluded.body,
@@ -436,57 +436,45 @@ export class GitHubStore {
         state = excluded.state,
         draft = excluded.draft,
         labels_json = excluded.labels_json,
-        head_sha = COALESCE(excluded.head_sha, items.head_sha),
-        mergeable_state = COALESCE(excluded.mergeable_state, items.mergeable_state),
-        ci_status = CASE WHEN excluded.ci_status != 'unknown' THEN excluded.ci_status ELSE items.ci_status END,
-        ci_blockers = CASE WHEN excluded.ci_status != 'unknown' THEN excluded.ci_blockers ELSE items.ci_blockers END,
-        review_decision = COALESCE(excluded.review_decision, items.review_decision),
+        head_sha = excluded.head_sha,
+        mergeable_state = excluded.mergeable_state,
+        ci_status = excluded.ci_status,
+        ci_blockers = excluded.ci_blockers,
+        review_decision = excluded.review_decision,
         unresolved_threads = excluded.unresolved_threads,
         comment_count = excluded.comment_count,
-        board_state = excluded.board_state,
-        manual_board_state = excluded.manual_board_state,
+        detail_synced_at = excluded.detail_synced_at,
         updated_at = excluded.updated_at,
         synced_at = excluded.synced_at
+      WHERE excluded.updated_at >= items.updated_at
     `).run(
-      merged.subjectKey,
-      merged.repo,
-      merged.kind,
-      merged.number,
-      merged.title,
-      merged.body,
-      merged.url,
-      merged.author,
-      merged.state,
-      merged.draft ? 1 : 0,
-      JSON.stringify(merged.labels),
-      merged.headSha,
-      merged.mergeableState,
-      merged.ciStatus,
-      merged.ciBlockers,
-      merged.reviewDecision,
-      merged.unresolvedThreads,
-      merged.commentCount,
-      merged.boardState,
-      merged.manualBoardState,
-      merged.createdAt,
-      merged.updatedAt,
-      merged.syncedAt,
+      subjectKey,
+      item.repo,
+      item.kind,
+      item.number,
+      item.title,
+      item.body,
+      item.url,
+      item.author,
+      item.state,
+      item.draft ? 1 : 0,
+      JSON.stringify(item.labels),
+      item.headSha,
+      item.mergeableState,
+      item.ciStatus,
+      item.ciBlockers,
+      item.reviewDecision,
+      item.unresolvedThreads,
+      item.commentCount,
+      item.detailSyncedAt,
+      item.createdAt,
+      item.updatedAt,
+      item.syncedAt,
     );
-    return this.getItem(merged.subjectKey)!;
+    return this.getItem(subjectKey)!;
   }
 
-  patchItemBoardState(subjectKey: string, boardState: BoardState, manualBoardState: BoardState | null): TrackedItem | null {
-    const existing = this.getItem(subjectKey);
-    if (!existing) return null;
-    this.db.prepare('UPDATE items SET board_state = ?, manual_board_state = ? WHERE subject_key = ?').run(
-      boardState,
-      manualBoardState,
-      existing.subjectKey,
-    );
-    return this.getItem(existing.subjectKey);
-  }
-
-  listItems(filter: ListItemsFilter = {}): PageResult<TrackedItem> {
+  listItems(filter: ListItemsFilter = {}): PageResult<TrackedItem> & { page: number } {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (filter.repo) {
@@ -512,12 +500,8 @@ export class GitHubStore {
       clauses.push('i.kind = ?');
       params.push(filter.kind);
     }
-    if (filter.boardState) {
-      clauses.push('i.board_state = ?');
-      params.push(filter.boardState);
-    }
     if (filter.state) {
-      clauses.push('i.state = ?');
+      clauses.push("(CASE WHEN i.kind = 'pr' AND i.state = 'open' AND i.draft = 1 THEN 'draft' ELSE i.state END) = ?");
       params.push(filter.state);
     }
     if (filter.tracked === 'tracked') {
@@ -549,9 +533,10 @@ export class GitHubStore {
     }
     const pageWhere = pageClauses.length ? `WHERE ${pageClauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(100, filter.limit ?? 50));
+    const page = Math.max(1, Math.min(filter.page ?? 1, Math.ceil(total / limit)));
     const rows = this.db.prepare(
-      `SELECT i.* ${from} ${pageWhere} ORDER BY i.updated_at DESC, i.subject_key DESC LIMIT ?`,
-    ).all(...pageParams, limit + 1) as Record<string, unknown>[];
+      `SELECT i.* ${from} ${pageWhere} ORDER BY i.updated_at DESC, i.subject_key DESC LIMIT ? OFFSET ?`,
+    ).all(...pageParams, limit + 1, (page - 1) * limit) as Record<string, unknown>[];
 
     const hasMore = rows.length > limit;
     const sliced = hasMore ? rows.slice(0, limit) : rows;
@@ -560,6 +545,7 @@ export class GitHubStore {
     return {
       items,
       nextCursor: hasMore && last ? `${last.updatedAt}|${last.subjectKey}` : null,
+      page,
       total,
     };
   }

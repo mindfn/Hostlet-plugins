@@ -8,9 +8,8 @@ export default function (ui) {
     .filter((topic) => topic.id !== hubId && topic.archivedAt == null)
     .map((topic) => [topic.id, hlTopicPath(topic.id).map((s) => s.title).join(' › ')]);
 
-  const PR_STATES = ['has_conflict', 'needs_review', 'in_review', 'awaiting_external', 'merged', 'closed'];
-  const ISSUE_STATES = ['unreplied', 'discussing', 'awaiting_external', 'accepted', 'closed'];
-  const ALL_STATES = ['has_conflict', 'needs_review', 'unreplied', 'in_review', 'discussing', 'awaiting_external', 'accepted', 'merged', 'closed'];
+  const PR_STATES = ['open', 'draft', 'merged', 'closed'];
+  const ISSUE_STATES = ['open', 'closed'];
   const stateLabel = (s) => t('state_' + s) || s;
 
   // Holds live form draft for dynamic oneOf / Toggle dialogs.
@@ -32,13 +31,6 @@ export default function (ui) {
 
   function decorateRow(item, selectedKey) {
     const kindPrefix = item.kind === 'pr' ? 'PR' : 'Issue';
-    const ciLabel = item.kind === 'pr' && item.ciStatus && item.ciStatus !== 'unknown'
-      ? (item.ciStatus === 'pass' ? 'CI ✓' : item.ciStatus === 'fail' ? `CI ✗(${item.ciBlockers || 1})` : 'CI …')
-      : '';
-    const ciTone = item.ciStatus === 'fail' ? 'danger' : '';
-    const reviewLabel = item.reviewDecision === 'APPROVED' ? 'Approved'
-      : item.reviewDecision === 'CHANGES_REQUESTED' ? 'Changes requested' : '';
-    const reviewTone = item.reviewDecision === 'CHANGES_REQUESTED' ? 'warn' : '';
     const tr = item.tracking;
     const trackingSummary = tr
       ? `跟踪: ${tr.topicTitle}${tr.memberId ? ' · ' + memberName(tr.memberId) : ''}${tr.status === 'paused' ? '（暂停）' : tr.status === 'backing_off' ? '（退避）' : ''}`
@@ -46,31 +38,13 @@ export default function (ui) {
     return {
       ...item,
       titleLine: `[${kindPrefix} #${item.number}] ${item.title}`,
-      stateBadge: stateLabel(item.boardState),
-      ciLabel,
-      ciTone,
-      reviewLabel,
-      reviewTone,
+      authorLabel: `@${item.author}`,
+      stateBadge: stateLabel(item.state),
+      commentLabel: t('commentCount', item.commentCount),
       trackingSummary,
       // Only show jump-to-topic button when the item has a bound topic.
       trackingTopicId: tr?.topicId || '',
       selected: item.subjectKey === selectedKey,
-    };
-  }
-
-  function decorateComment(c) {
-    const surfaceLabel = c.surface === 'inline' ? t('surfaceInline')
-      : c.surface === 'review' ? `${t('surfaceReview')}${c.reviewState ? ' · ' + c.reviewState : ''}`
-      : t('surfaceConv');
-    const loc = c.path ? `${c.path}${c.line ? ':' + c.line : ''}` : '';
-    const diff = c.diffHunk ? `\n\n\`\`\`diff\n${c.diffHunk}\n\`\`\`` : '';
-    return {
-      ...c,
-      commentKey: `${c.surface}:${c.id}`,
-      header: `@${c.author}`,
-      surfaceLabel,
-      loc,
-      body: (c.body || '（无正文）') + diff,
     };
   }
 
@@ -357,11 +331,10 @@ export default function (ui) {
 
   function syncItemFormFromDom() {
     if (!itemForm) return;
-    syncFormFromDialog(['edTopic', 'edMem', 'edNote', 'edMentionAccts', 'edState'], itemForm);
+    syncFormFromDialog(['edTopic', 'edMem', 'edNote', 'edMentionAccts'], itemForm);
   }
 
   function buildItemFields(f) {
-    const stateList = f.kind === 'pr' ? PR_STATES : ISSUE_STATES;
     return [
       toggleField({
         id: 'edTrack', label: '开启 Tracking',
@@ -390,10 +363,6 @@ export default function (ui) {
         }),
         { id: 'edNote', label: '备注信息', value: f.edNote, area: true, rows: 3, placeholder: '记录跟进重点、阻塞原因或交接说明' },
       ] : []),
-      {
-        id: 'edState', label: '看板状态', value: f.edState,
-        options: [['', '自动派生'], ...stateList.map((s) => [s, stateLabel(s)])],
-      },
     ];
   }
 
@@ -403,7 +372,6 @@ export default function (ui) {
     const initialTopic = tr?.topicId || HL.topic.id;
     const defaultAccounts = item.repoDefaults?.mentionAccounts;
     itemForm = {
-      kind: item.kind,
       hubId,
       selfLogin: st._selfLogin || '',
       edTrack: registering || !!tr,
@@ -413,7 +381,6 @@ export default function (ui) {
       edMentionAccts: (tr?.mentionAccounts?.length ? tr.mentionAccounts : defaultAccounts)?.join(', ') || st._selfLogin || '',
       edAutoReply: !!tr?.autoReply,
       edNote: tr?.note || '',
-      edState: item.manualBoardState || '',
     };
 
     ui.dialog({
@@ -423,7 +390,7 @@ export default function (ui) {
       on: () => {
         syncItemFormFromDom();
         const f = itemForm;
-        const body = { subjectKey: item.subjectKey, boardState: f.edState || null, tracking: f.edTrack };
+        const body = { subjectKey: item.subjectKey, tracking: f.edTrack };
         if (f.edTrack) {
           if (f.edTopic === '__new__') body.createTopic = true;
           else body.topicId = f.edTopic || f.hubId;
@@ -433,7 +400,7 @@ export default function (ui) {
           body.mentionAccounts = f.edOnlyMention ? f.edMentionAccts.split(/[\s,]+/).filter(Boolean) : null;
           body.autoReply = f.edAutoReply;
         }
-        return ui.request('POST', endpoint('item'), body);
+        return hlSave(ui.request('POST', endpoint('item'), body));
       },
     });
   }
@@ -452,7 +419,7 @@ export default function (ui) {
     }
   }
 
-  function searchProps(key, repoOptions) {
+  function searchProps(key, repoOptions, kind) {
     const repoIcon = ui.key('github');
     return {
       key,
@@ -478,7 +445,7 @@ export default function (ui) {
           id: 'state',
           label: t('filterState'),
           icon: 'flag',
-          values: ALL_STATES.map((s) => ({ id: s, label: stateLabel(s) })),
+          values: (kind === 'issue' ? ISSUE_STATES : PR_STATES).map((s) => ({ id: s, label: stateLabel(s) })),
         },
         {
           id: 'tracked',
@@ -505,17 +472,16 @@ export default function (ui) {
         const { q, conds } = labelSearchValue(key, { defaultScope: allTopics ? false : 'topic' });
         const condMap = Object.fromEntries(conds.map(({ type, id }) => [type, id]));
 
-        Object.assign(st, {
-          tab,
+        const filters = {
           scope: condMap.scope ?? 'all',
-          repo: condMap.repo ?? 'all',
-          kind: condMap.kind || '',
-          state: condMap.state || 'all',
-          tracked: condMap.tracked || 'all',
+          repo: condMap.repo,
+          kind: condMap.kind,
+          state: condMap.state,
+          tracked: condMap.tracked,
           q: q.trim(),
-          surface: st.surface || 'all',
-          commentLimit: st.commentLimit || 20,
-        });
+        };
+        if (Object.keys(filters).some((key) => st[key] !== filters[key])) st.page = 1;
+        Object.assign(st, filters, { tab });
 
         const { board, load, pending } = VM.plugin('github', { board: 'board' });
         const hubId = board?.hubId || topicId;
@@ -525,7 +491,7 @@ export default function (ui) {
         st._defaultIgnore = board?.defaultIgnore || {};
 
         const groups = (board?.groups ?? []).map((g) => ({
-          title: `${stateLabel(g.state)}（${g.items.length}）`,
+          title: stateLabel(g.state),
           items: g.items.map((item) => decorateRow(item, st.selected)),
         }));
 
@@ -541,20 +507,10 @@ export default function (ui) {
         let detail = null;
         if (st.selected && rawDetail && rawDetail.subjectKey === st.selected) {
           st._detail = rawDetail;
-          const extra = (st.extraComments?.[rawDetail.subjectKey]?.[st.surface]) || [];
-          const seen = new Set(rawDetail.comments.map((c) => `${c.surface}:${c.id}`));
-          const mergedComments = [...rawDetail.comments, ...extra.filter((c) => !seen.has(`${c.surface}:${c.id}`))];
-          const nextCursor = st.extraCursor?.[rawDetail.subjectKey]?.[st.surface] !== undefined
-            ? st.extraCursor[rawDetail.subjectKey][st.surface]
-            : rawDetail.commentsNextCursor;
-
           const tr = rawDetail.tracking;
-          const effectiveOnlyMention = tr?.onlyMentioned !== null && tr?.onlyMentioned !== undefined
-            ? tr.onlyMentioned
-            : rawDetail.repoDefaults?.onlyMentioned;
+          const effectiveOnlyMention = tr?.onlyMentioned ?? rawDetail.repoDefaults?.onlyMentioned;
           const trackingKv = [
-            { k: '看板状态', v: `${stateLabel(rawDetail.boardState)}（GitHub: ${rawDetail.state}）` },
-            { k: '关联主题', v: tr ? tr.topicTitle : '未跟踪（点击编辑可手动绑定）' },
+            { k: '关联主题', v: tr ? tr.topicTitle : t('trackedNo') },
             { k: '负责成员', v: tr?.memberId ? memberName(tr.memberId) : '—' },
             { k: '只看 @ 评论', v: effectiveOnlyMention ? `是（${(tr?.mentionAccounts?.length ? tr.mentionAccounts : rawDetail.repoDefaults?.mentionAccounts || [st._selfLogin]).filter(Boolean).join(', ') || '当前账号'}）` : '否（全部评论）' },
             { k: '自动回复', v: tr?.autoReply ? '已开启' : '关闭' },
@@ -566,33 +522,36 @@ export default function (ui) {
                 : tr.status === 'paused' ? `已暂停（${tr.lastError?.message || ''}）`
                 : '已结束',
             }] : []),
-            ...(rawDetail.kind === 'pr' ? [
-              { k: 'CI 检查', v: rawDetail.ciStatus === 'pass' ? '通过' : rawDetail.ciStatus === 'fail' ? `失败（${rawDetail.ciBlockers}）` : rawDetail.ciStatus },
-              { k: '审查结论', v: rawDetail.reviewDecision || '待定' },
-              { k: '合并状态', v: rawDetail.mergeableState || '—' },
-              { k: '未解决行内讨论', v: String(rawDetail.unresolvedThreads ?? 0) },
-            ] : []),
           ];
 
+          const mergeState = rawDetail.mergeableState;
+          const conflict = ['DIRTY', 'CONFLICTING'].includes(mergeState) ? t('conflicting')
+            : ['CLEAN', 'MERGEABLE', 'BEHIND', 'BLOCKED', 'UNSTABLE', 'HAS_HOOKS'].includes(mergeState) ? t('mergeable')
+              : t('ci_unknown');
+          const review = rawDetail.reviewDecision === 'APPROVED' ? t('reviewApproved')
+            : rawDetail.reviewDecision === 'CHANGES_REQUESTED' ? t('reviewChanges') : t('reviewPending');
           detail = {
             ...rawDetail,
             titleLine: `[${rawDetail.kind === 'pr' ? 'PR' : 'Issue'} #${rawDetail.number}] ${rawDetail.title}`,
-            subLine: `${rawDetail.repo} · @${rawDetail.author} · ${stateLabel(rawDetail.boardState)}`,
-            commentsTitle: `${t('comments')}（${mergedComments.length}/${rawDetail.commentsTotal}）`,
-            comments: mergedComments.map(decorateComment),
-            hasMoreComments: !!nextCursor,
+            subLine: `@${rawDetail.author} · ${rawDetail.repo} · ${stateLabel(rawDetail.state)} · ${t('commentCount', rawDetail.commentCount)}`,
+            prFacts: rawDetail.kind === 'pr' ? [
+              { k: t('ciCheck'), v: t('ci_' + rawDetail.ciStatus, rawDetail.ciBlockers) },
+              { k: t('mergeConflict'), v: conflict },
+              { k: t('reviewDecision'), v: review },
+            ] : null,
             trackingKv,
             trackingTopicId: tr?.topicId || '',
             canRetry: tr?.status === 'paused' || tr?.status === 'backing_off',
             events: (rawDetail.events ?? []).map(decorateEvent),
           };
-          st._nextCursor = nextCursor;
         }
 
         const management = showRepos && board?.management ? {
           schedule: { task: board.management.task, label: t('schedule'), empty: t('scheduleMissing') },
         } : undefined;
 
+        const page = board?.page ?? 1;
+        const totalPages = board?.totalPages ?? 0;
         return {
           load,
           pending,
@@ -601,11 +560,13 @@ export default function (ui) {
           showRepos,
           tabBoardLabel: `${t('tabBoard')} (${board?.totalItems ?? 0})`,
           tabReposLabel: `${t('tabRepos')} (${repos.length})`,
-          search: searchProps(key, board?.repoOptions ?? []),
+          search: searchProps(key, board?.repoOptions ?? [], filters.kind),
           groups,
+          pageInfo: totalPages ? t('pageInfo', page, totalPages, board.totalItems) : '',
+          previousPage: page > 1 ? page - 1 : null,
+          nextPage: page < totalPages ? page + 1 : null,
           repos,
           management,
-          surface: st.surface,
           banner: st.banner || '',
           bannerTone: st.bannerTone || 'info',
           detailOpen: !!st.selected,
@@ -618,39 +579,22 @@ export default function (ui) {
       },
     },
     actions: {
-      selectItem({ subjectKey }) {
+      pageTo({ page }) {
+        if (!page) return;
+        stateFor(HL.topic.id).page = page;
+        render(true);
+      },
+      async selectItem({ subjectKey, refresh }) {
         const st = stateFor(HL.topic.id);
         st.selected = subjectKey;
-        st.surface = 'all';
-        render(true);
+        const query = new URLSearchParams({ subjectKey });
+        if (refresh) query.set('refresh', 'true');
+        await runBusy(() => ui.request('GET', endpoint('item?' + query)));
       },
       closeDetail() {
         const st = stateFor(HL.topic.id);
         delete st.selected;
         render(true);
-      },
-      setSurface({ v }) {
-        const st = stateFor(HL.topic.id);
-        st.surface = v || 'all';
-        render(true);
-      },
-      async loadMoreComments({ subjectKey }) {
-        await runBusy(async (st) => {
-          const surface = st.surface || 'all';
-          const cursor = st._nextCursor;
-          if (!cursor) return;
-          const qs = new URLSearchParams({ subjectKey, surface, limit: '20', cursor }).toString();
-          const page = await ui.request('GET', endpoint('comments?' + qs));
-          st.extraComments ||= Object.create(null);
-          st.extraComments[subjectKey] ||= Object.create(null);
-          st.extraComments[subjectKey][surface] = [
-            ...(st.extraComments[subjectKey][surface] || []),
-            ...(page.items || []),
-          ];
-          st.extraCursor ||= Object.create(null);
-          st.extraCursor[subjectKey] ||= Object.create(null);
-          st.extraCursor[subjectKey][surface] = page.nextCursor;
-        });
       },
       repoToggle({ k }) {
         if (!repoForm || !S.dialog) return;
@@ -725,7 +669,6 @@ export default function (ui) {
             const { item } = await ui.request('GET', endpoint('item?' + qs));
             if (HL.topic?.id !== topicId || S.dialog) return;
             st.selected = item.subjectKey;
-            st.surface = 'all';
             openItemDialog(st, item, true);
           },
         });

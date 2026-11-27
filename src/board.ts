@@ -1,51 +1,17 @@
 import {
-  ISSUE_BOARD_STATES,
-  PR_BOARD_STATES,
   mentionsAnyAccount,
   normalizeRepo,
   redactErrorMessage,
+  subjectKeyOf,
   type AutoTrackRule,
-  type BoardState,
   type CommentSurface,
-  type IssueBoardState,
   type ItemKind,
-  type PrBoardState,
   type RepoConfig,
   type TrackedItem,
 } from './model.ts';
 import type { GitHubApiClient, RepoItemSummary } from './github-api.ts';
 import type { GitHubStore } from './store.ts';
 import type { GitHubTracker } from './tracker.ts';
-
-export function deriveBoardState(item: Pick<
-  TrackedItem,
-  'kind' | 'state' | 'mergeableState' | 'reviewDecision' | 'unresolvedThreads' | 'commentCount' | 'manualBoardState'
->): BoardState {
-  if (item.kind === 'pr') {
-    if (item.state === 'merged') return 'merged';
-    if (item.state === 'closed') return 'closed';
-    if (item.manualBoardState && (PR_BOARD_STATES as readonly string[]).includes(item.manualBoardState)) {
-      return item.manualBoardState;
-    }
-    if (item.mergeableState === 'DIRTY' || item.mergeableState === 'CONFLICTING') return 'has_conflict';
-    if (!item.reviewDecision || item.reviewDecision === 'CHANGES_REQUESTED' || item.unresolvedThreads > 0) {
-      return 'needs_review';
-    }
-    return 'in_review';
-  }
-
-  if (item.state === 'closed') return 'closed';
-  if (item.manualBoardState && (ISSUE_BOARD_STATES as readonly string[]).includes(item.manualBoardState)) {
-    return item.manualBoardState;
-  }
-  return item.commentCount > 0 ? 'discussing' : 'unreplied';
-}
-
-export function isValidBoardState(kind: ItemKind, state: string): state is BoardState {
-  return kind === 'pr'
-    ? (PR_BOARD_STATES as readonly string[]).includes(state)
-    : (ISSUE_BOARD_STATES as readonly string[]).includes(state);
-}
 
 export interface BoardCallbacks {
   fallbackTopicId(): string;
@@ -70,6 +36,7 @@ export class GitHubBoardService {
   private readonly tracker: GitHubTracker;
   private readonly callbacks: BoardCallbacks;
   private syncingRepos = new Set<string>();
+  private readonly refreshingItems = new Map<string, Promise<TrackedItem>>();
 
   constructor(opts: {
     store: GitHubStore;
@@ -179,33 +146,21 @@ export class GitHubBoardService {
           ? summary.number > config.lastIssueNumber
           : summary.number > config.lastPrNumber;
 
-        const draft: TrackedItem = {
-          subjectKey: summary.subjectKey,
+        const detail = existing?.detailSyncedAt != null && existing.updatedAt === summary.updatedAt
+          && existing.state === summary.state && existing.draft === summary.draft ? existing : null;
+        this.store.upsertItem({
+          ...summary,
           repo: config.repo,
-          kind: summary.kind,
-          number: summary.number,
-          title: summary.title,
-          body: summary.body,
-          url: summary.url,
-          author: summary.author,
-          state: summary.state,
-          draft: summary.draft,
-          labels: summary.labels,
-          headSha: summary.headSha ?? existing?.headSha ?? null,
-          mergeableState: existing?.mergeableState ?? null,
-          ciStatus: existing?.ciStatus ?? 'unknown',
-          ciBlockers: existing?.ciBlockers ?? 0,
-          reviewDecision: existing?.reviewDecision ?? null,
-          unresolvedThreads: existing?.unresolvedThreads ?? 0,
-          commentCount: summary.commentCount,
-          boardState: existing?.boardState ?? (summary.kind === 'pr' ? 'in_review' : 'unreplied'),
-          manualBoardState: existing?.manualBoardState ?? null,
-          createdAt: summary.createdAt,
-          updatedAt: summary.updatedAt,
+          headSha: detail?.headSha ?? null,
+          mergeableState: detail?.mergeableState ?? null,
+          ciStatus: detail?.ciStatus ?? 'unknown',
+          ciBlockers: detail?.ciBlockers ?? 0,
+          reviewDecision: detail?.reviewDecision ?? null,
+          unresolvedThreads: detail?.unresolvedThreads ?? 0,
+          commentCount: detail?.commentCount ?? summary.commentCount,
+          detailSyncedAt: detail?.detailSyncedAt ?? null,
           syncedAt: now,
-        };
-        draft.boardState = deriveBoardState(draft);
-        this.store.upsertItem(draft);
+        });
 
         // Detect newly created Issue/PR cleanly via per-repo Issue/PR number cursors after baseline sync.
         if (!firstSync && isBrandNewByCursor && !existing && autoTracked < 10) {
@@ -256,20 +211,25 @@ export class GitHubBoardService {
     return { syncedRepos, items, autoTracked };
   }
 
-  async refreshItemDetail(
+  refreshItemDetail(
     repo: string,
     kind: ItemKind,
     number: number,
     signal?: AbortSignal,
   ): Promise<TrackedItem> {
     const canonical = normalizeRepo(repo);
-    const snapshot = await this.api.fetchSubjectSnapshot(canonical, kind, number, {
-      tailOnly: true,
-      signal,
-    });
-    this.tracker.persistSnapshotToBoard(snapshot);
-    this.callbacks.onChanged?.();
-    return this.store.getItem(snapshot.subjectKey)!;
+    const key = subjectKeyOf(kind, canonical, number);
+    const existing = this.refreshingItems.get(key);
+    if (existing) return existing;
+    const request = this.api.fetchSubjectSnapshot(canonical, kind, number, { tailOnly: true, signal })
+      .then((snapshot) => {
+        this.tracker.persistSnapshotToBoard(snapshot);
+        this.callbacks.onChanged?.();
+        return this.store.getItem(key)!;
+      })
+      .finally(() => this.refreshingItems.delete(key));
+    this.refreshingItems.set(key, request);
+    return request;
   }
 
   async getCommentsPage(
@@ -292,38 +252,4 @@ export class GitHubBoardService {
     return page;
   }
 
-  setBoardState(subjectKey: string, state: BoardState | null): TrackedItem {
-    const existing = this.store.getItem(subjectKey);
-    if (!existing) throw new Error(`找不到条目：${subjectKey}`);
-    if (state !== null && !isValidBoardState(existing.kind, state)) {
-      throw new Error(`${existing.kind} 不支持看板状态：${state}`);
-    }
-    const derived = state ?? deriveBoardState({ ...existing, manualBoardState: null });
-    const updated = this.store.patchItemBoardState(subjectKey, derived, state)!;
-    this.callbacks.onChanged?.();
-    return updated;
-  }
-
-  groupItemsByBoardState(items: readonly TrackedItem[]): Array<{ state: BoardState; items: TrackedItem[] }> {
-    const order: readonly BoardState[] = [
-      'has_conflict',
-      'needs_review',
-      'unreplied',
-      'in_review',
-      'discussing',
-      'awaiting_external',
-      'accepted',
-      'merged',
-      'closed',
-    ];
-    const buckets = new Map<BoardState, TrackedItem[]>(order.map((s) => [s, []]));
-    for (const item of items) {
-      const bucket = buckets.get(item.boardState);
-      if (bucket) bucket.push(item);
-      else buckets.set(item.boardState, [item]);
-    }
-    return [...buckets.entries()]
-      .filter(([, rows]) => rows.length > 0)
-      .map(([state, rows]) => ({ state, items: rows }));
-  }
 }

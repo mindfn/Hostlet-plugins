@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Ctx, Home, Op, Topic } from 'hostlet/sdk';
+import type { Ctx, Home, Op, Schema, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
 import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
 
@@ -39,15 +39,25 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     };
 
     let boardFetchRound = 0;
+    let detailLoads = 0;
     const fakeApi = {
       getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
-      fetchRepoBoardItems: async (): Promise<{ items: RepoItemSummary[]; notModified: boolean }> => {
+      fetchRepoBoardItems: async (repo: string): Promise<{ items: RepoItemSummary[]; notModified: boolean }> => {
+        if (repo === 'acme/paged') {
+          const items: RepoItemSummary[] = Array.from({ length: 42 }, (_, index) => ({
+            repo, kind: 'pr', number: index + 1, subjectKey: `pr:${repo}#${index + 1}`,
+            title: `Paged PR ${index + 1}`, body: 'Body', url: `https://github.com/${repo}/pull/${index + 1}`,
+            author: 'alice', state: index === 0 ? 'merged' : index === 1 ? 'closed' : 'open',
+            draft: index < 3, labels: [], commentCount: index, createdAt: 1000, updatedAt: 1000 + index,
+          }));
+          return { items, notModified: false };
+        }
         boardFetchRound++;
         const base: RepoItemSummary[] = [
           {
             repo: 'acme/demo', kind: 'pr', number: 12, subjectKey: 'pr:acme/demo#12',
             title: 'Existing PR', body: 'Initial', url: 'https://github.com/acme/demo/pull/12',
-            author: 'alice', state: 'open', draft: false, labels: [], headSha: '11112222',
+            author: 'alice', state: 'open', draft: false, labels: [],
             commentCount: 2, createdAt: 1000, updatedAt: 5000,
           },
         ];
@@ -56,27 +66,28 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           base.push({
             repo: 'acme/demo', kind: 'issue', number: 20, subjectKey: 'issue:acme/demo#20',
             title: 'New community bug', body: 'Steps to reproduce...', url: 'https://github.com/acme/demo/issues/20',
-            author: 'bob', state: 'open', draft: false, labels: ['bug'], headSha: null,
+            author: 'bob', state: 'open', draft: false, labels: ['bug'],
             commentCount: 0, createdAt: 6000, updatedAt: 6000,
           });
           // Newly arrived PR WITHOUT @mindfn (PR rule is mention_only -> must NOT auto-track)
           base.push({
             repo: 'acme/demo', kind: 'pr', number: 21, subjectKey: 'pr:acme/demo#21',
             title: 'Unmentioned PR', body: 'No ping here', url: 'https://github.com/acme/demo/pull/21',
-            author: 'carol', state: 'open', draft: false, labels: [], headSha: '22223333',
+            author: 'carol', state: 'open', draft: false, labels: [],
             commentCount: 0, createdAt: 6100, updatedAt: 6100,
           });
           // Newly arrived PR WITH @mindfn -> MUST auto-track!
           base.push({
             repo: 'acme/demo', kind: 'pr', number: 22, subjectKey: 'pr:acme/demo#22',
             title: 'Mentioned PR', body: 'Hey @mindfn please review this', url: 'https://github.com/acme/demo/pull/22',
-            author: 'dave', state: 'open', draft: false, labels: [], headSha: '33334444',
+            author: 'dave', state: 'open', draft: false, labels: [],
             commentCount: 0, createdAt: 6200, updatedAt: 6200,
           });
         }
         return { items: base, notModified: false };
       },
       fetchSubjectSnapshot: async (repo: string, kind: 'pr' | 'issue', number: number): Promise<SubjectSnapshot> => {
+        if (repo === 'acme/demo' && number === 12) detailLoads++;
         const now = Date.now();
         const comments = number === 12
           ? Array.from({ length: 25 }, (_, i) => ({
@@ -91,7 +102,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           repo, kind, number, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
           title: `Item #${number}`, body: 'Body', url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
           author: 'alice', state: 'open', draft: false, labels: [],
-          headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'CLEAN' : null,
+          headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'DIRTY' : null,
           ciStatus: kind === 'pr' ? 'pass' : 'unknown', ciBlockers: 0,
           ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
           reviewDecision: null, reviews: [], reviewThreads: {}, unresolvedThreads: 0,
@@ -151,6 +162,23 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const plugin = githubPlugin(home, undefined, { apiClient: fakeApi, disableAutoBoardRefresh: true });
     await plugin.start(ctx);
 
+    const mcpOps = [...ops.values()].filter((op) => op.tool?.server === 'github');
+    const checkDescriptions = (schema: Schema) => {
+      for (const [name, field] of Object.entries(schema.properties ?? {})) {
+        assert.ok(field.description && field.type, name);
+        checkDescriptions(field);
+      }
+    };
+    assert.equal(mcpOps.length, 8);
+    for (const op of mcpOps) checkDescriptions(op.input!);
+    const updateInput = ops.get('github.item_update')!.input!.properties!;
+    assert.deepEqual(updateInput.note?.type, ['string', 'null']);
+    assert.deepEqual(updateInput.onlyMentioned?.type, ['boolean', 'null']);
+    assert.deepEqual(updateInput.mentionAccounts?.type, ['array', 'null']);
+    assert.equal(updateInput.boardState, undefined);
+    const issueRuleInput = ops.get('github.repo_save')!.input!.properties!.issueRule!.properties!;
+    assert.deepEqual(issueRuleInput.topicMode?.enum, ['linked_topic', 'new_topic']);
+
     // Verify native schedule registration
     assert.equal(registeredSchedules.length, 1);
     assert.equal(registeredSchedules[0]!.op, 'github.sync');
@@ -199,10 +227,16 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const get = ops.get('github.item_get')!;
     const update = ops.get('github.item_update')!;
     const prByUrl = await get.run({ url: ' https://github.com/acme/demo/pull/12/files?diff=split#diff-abc ' }, caller) as {
-      item: { subjectKey: string; repoDefaults: { onlyMentioned: boolean } };
+      item: { subjectKey: string; repoDefaults: { onlyMentioned: boolean }; mergeableState: string; ciStatus: string; commentCount: number };
     };
     assert.equal(prByUrl.item.subjectKey, 'pr:acme/demo#12');
     assert.equal(prByUrl.item.repoDefaults.onlyMentioned, false);
+    assert.deepEqual([prByUrl.item.mergeableState, prByUrl.item.ciStatus, prByUrl.item.commentCount], ['DIRTY', 'pass', 25]);
+    assert.equal(detailLoads, 1);
+    await get.run({ subjectKey: prByUrl.item.subjectKey }, caller);
+    assert.equal(detailLoads, 1);
+    await get.run({ subjectKey: prByUrl.item.subjectKey, refresh: true }, caller);
+    assert.equal(detailLoads, 2);
     await assert.rejects(async () => get.run({ url: 'https://github.com.example.org/acme/demo/pull/12' }, caller), /完整的 GitHub PR 或 Issue 链接/);
     await assert.rejects(async () => get.run({ url: 'https://github.com/acme/demo/issues/9007199254740992' }, caller), /完整的 GitHub PR 或 Issue 链接/);
 
@@ -244,6 +278,31 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       assert.equal(standaloneBoard.totalItems, 1);
       assert.ok(standaloneBoard.repoOptions.includes('acme/standalone'));
     }
+
+    // 6. The board pages globally within the result set and the public state filter agrees.
+    await ops.get('github.repo_save')!.run({ repo: 'acme/paged' }, caller);
+    const view = ops.get('github.board_view')!;
+    const itemsOnPages = [];
+    for (const page of [1, 2, 3]) {
+      const viewPage = await view.run({ scope: 'all', repo: 'acme/paged', page }, caller) as {
+        page: number; totalPages: number; totalItems: number; groups: Array<{ state: string; items: Array<{ subjectKey: string }> }>;
+      };
+      assert.deepEqual([viewPage.page, viewPage.totalPages, viewPage.totalItems], [page, 3, 42]);
+      const rows = viewPage.groups.flatMap((group) => group.items);
+      assert.equal(rows.length, page === 3 ? 2 : 20);
+      itemsOnPages.push(...rows.map((row) => row.subjectKey));
+    }
+    assert.equal(new Set(itemsOnPages).size, 42);
+    const draft = await ops.get('github.items_query')!.run({ repo: 'acme/paged', state: 'draft' }, caller) as {
+      items: Array<{ subjectKey: string; state: string; author: string; commentCount: number }>;
+    };
+    assert.deepEqual(draft.items.map((item) => [item.subjectKey, item.state, item.author, item.commentCount]), [['pr:acme/paged#3', 'draft', 'alice', 2]]);
+    const merged = await view.run({ scope: 'all', repo: 'acme/paged', state: 'merged', page: 3 }, caller) as {
+      page: number; totalItems: number; groups: Array<{ state: string }>;
+    };
+    assert.equal(merged.page, 1);
+    assert.equal(merged.totalItems, 1);
+    assert.equal(merged.groups[0]?.state, 'merged');
 
     for (const d of disposers) d();
   } finally {

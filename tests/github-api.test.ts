@@ -68,19 +68,24 @@ test('github-api: incremental comments enforce since=(created_at-1s), id>sinceId
   assert.ok(res.comments.every((c) => c.id > 150));
 });
 
-test('github-api: caches ETag and honors 304 Not Modified on repo board sync', async () => {
+test('github-api: the repo list includes PR state, draft, author and discussion count and honors 304', async () => {
   const store = new GitHubStore(':memory:');
   let call = 0;
   let sawIfNoneMatch: string | null = null;
   const api = new GitHubApiClient({
     store,
     getConfigToken: () => 'ghp_testtoken1234567890',
-    fetchImpl: async (_input, init) => {
+    fetchImpl: async (input, init) => {
+      assert.match(String(input), /\/issues\?state=all/);
       call++;
       const headers = new Headers(init?.headers);
       if (headers.get('if-none-match')) sawIfNoneMatch = headers.get('if-none-match');
-      if (call <= 2) {
-        return jsonResponse([], { headers: { etag: 'W/"abc123"' } });
+      if (call === 1) {
+        return jsonResponse([
+          { number: 1, state: 'closed', pull_request: { merged_at: '2026-11-27T00:01:02Z' }, comments: 4, user: { login: 'alice' } },
+          { number: 2, state: 'open', pull_request: { merged_at: null }, draft: true, comments: 3, user: { login: 'bob' } },
+          { number: 3, state: 'closed', comments: 1, user: { login: 'carol' } },
+        ], { headers: { etag: 'W/"abc123"' } });
       }
       return new Response(null, { status: 304 });
     },
@@ -88,9 +93,15 @@ test('github-api: caches ETag and honors 304 Not Modified on repo board sync', a
 
   const first = await api.fetchRepoBoardItems('a/b', { maxPages: 1 });
   assert.equal(first.notModified, false);
+  assert.deepEqual(first.items.map(({ kind, state, draft, author, commentCount }) => [kind, state, draft, author, commentCount]), [
+    ['pr', 'merged', false, 'alice', 4],
+    ['pr', 'open', true, 'bob', 3],
+    ['issue', 'closed', false, 'carol', 1],
+  ]);
   const second = await api.fetchRepoBoardItems('a/b', { maxPages: 1 });
   assert.equal(second.notModified, true);
   assert.equal(sawIfNoneMatch, 'W/"abc123"');
+  assert.equal(call, 2);
   store.close();
 });
 

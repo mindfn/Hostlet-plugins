@@ -90,7 +90,6 @@ export interface RepoItemSummary {
   state: ProviderState;
   draft: boolean;
   labels: string[];
-  headSha: string | null;
   commentCount: number;
   createdAt: number;
   updatedAt: number;
@@ -560,6 +559,7 @@ export class GitHubApiClient {
       state?: string;
       draft?: boolean;
       merged_at?: string | null;
+      mergeable?: boolean | null;
       mergeable_state?: string | null;
       comments?: number;
       review_comments?: number;
@@ -651,7 +651,7 @@ export class GitHubApiClient {
       draft: meta.draft === true,
       labels: (meta.labels ?? []).map((l) => l.name ?? '').filter(Boolean),
       headSha,
-      mergeableState: meta.mergeable_state ? meta.mergeable_state.toUpperCase() : null,
+      mergeableState: meta.mergeable == null ? meta.mergeable_state?.toUpperCase() ?? null : meta.mergeable ? 'CLEAN' : 'DIRTY',
       ciStatus,
       ciBlockers,
       ciFingerprint,
@@ -668,67 +668,57 @@ export class GitHubApiClient {
     };
   }
 
-  /**
-   * Bounded repo listing for community board sync:
-   * Fetches recently updated PRs and Issues (default 2 pages x 50 = up to 100 each) with ETag support.
-   */
+  // The Issues endpoint lists both kinds and includes the conversation comment count for PRs.
   async fetchRepoBoardItems(
     repo: string,
     opts: { maxPages?: number; signal?: AbortSignal } = {},
   ): Promise<{ items: RepoItemSummary[]; notModified: boolean }> {
-    const maxPages = Math.max(1, Math.min(4, opts.maxPages ?? 2));
+    const maxPages = Math.max(1, Math.min(4, opts.maxPages ?? 4));
     const items: RepoItemSummary[] = [];
     let anyModified = false;
 
-    for (const kind of ['pr', 'issue'] as const) {
-      for (let page = 1; page <= maxPages; page++) {
-        const endpoint = kind === 'pr'
-          ? `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=50&page=${page}`
-          : `/repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=50&page=${page}`;
-        const etagKey = page === 1 ? `board:${repo.toLowerCase()}:${kind}:p1` : undefined;
-        const res = await this.getJson<Array<{
-          number: number;
-          title?: string;
-          body?: string;
-          html_url?: string;
-          state?: string;
-          draft?: boolean;
-          merged_at?: string | null;
-          pull_request?: unknown;
-          comments?: number;
-          user?: { login?: string };
-          labels?: Array<{ name?: string }>;
-          head?: { sha?: string };
-          created_at?: string;
-          updated_at?: string;
-        }>>(endpoint, { etagKey, signal: opts.signal });
+    for (let page = 1; page <= maxPages; page++) {
+      const endpoint = `/repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=50&page=${page}`;
+      const etagKey = page === 1 ? `board:${repo.toLowerCase()}:items:p1` : undefined;
+      const res = await this.getJson<Array<{
+        number: number;
+        title?: string;
+        body?: string;
+        html_url?: string;
+        state?: string;
+        draft?: boolean;
+        pull_request?: { merged_at?: string | null };
+        comments?: number;
+        user?: { login?: string };
+        labels?: Array<{ name?: string }>;
+        created_at?: string;
+        updated_at?: string;
+      }>>(endpoint, { etagKey, signal: opts.signal });
 
-        if (res.notModified) break;
-        anyModified = true;
-        const rows = res.data ?? [];
-        for (const row of rows) {
-          if (kind === 'issue' && row.pull_request) continue;
-          const state: ProviderState = row.merged_at ? 'merged' : row.state === 'closed' ? 'closed' : 'open';
-          items.push({
-            repo,
-            kind,
-            number: row.number,
-            subjectKey: subjectKeyOf(kind, repo, row.number),
-            title: sanitizeExternalText(row.title) || `#${row.number}`,
-            body: sanitizeExternalText(row.body),
-            url: safeExternalUrl(row.html_url) ?? `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${row.number}`,
-            author: row.user?.login ?? 'unknown',
-            state,
-            draft: row.draft === true,
-            labels: (row.labels ?? []).map((l) => l.name ?? '').filter(Boolean),
-            headSha: kind === 'pr' ? (row.head?.sha ?? null) : null,
-            commentCount: row.comments ?? 0,
-            createdAt: parseTime(row.created_at),
-            updatedAt: parseTime(row.updated_at),
-          });
-        }
-        if (rows.length < 50) break;
+      if (res.notModified) break;
+      anyModified = true;
+      const rows = res.data ?? [];
+      for (const row of rows) {
+        const kind = row.pull_request ? 'pr' : 'issue';
+        const state: ProviderState = row.pull_request?.merged_at ? 'merged' : row.state === 'closed' ? 'closed' : 'open';
+        items.push({
+          repo,
+          kind,
+          number: row.number,
+          subjectKey: subjectKeyOf(kind, repo, row.number),
+          title: sanitizeExternalText(row.title) || `#${row.number}`,
+          body: sanitizeExternalText(row.body),
+          url: safeExternalUrl(row.html_url) ?? `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${row.number}`,
+          author: row.user?.login ?? 'unknown',
+          state,
+          draft: kind === 'pr' && row.draft === true,
+          labels: (row.labels ?? []).map((l) => l.name ?? '').filter(Boolean),
+          commentCount: row.comments ?? 0,
+          createdAt: parseTime(row.created_at),
+          updatedAt: parseTime(row.updated_at),
+        });
       }
+      if (rows.length < 50) break;
     }
 
     return { items, notModified: !anyModified };

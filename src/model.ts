@@ -1,10 +1,8 @@
 export type ItemKind = 'pr' | 'issue';
 export type ProviderState = 'open' | 'closed' | 'merged';
+export const ITEM_STATES = ['open', 'draft', 'merged', 'closed'] as const;
+export type ItemState = (typeof ITEM_STATES)[number];
 export type CiStatus = 'pass' | 'fail' | 'pending' | 'unknown';
-
-export type PrBoardState = 'has_conflict' | 'needs_review' | 'in_review' | 'awaiting_external' | 'merged' | 'closed';
-export type IssueBoardState = 'unreplied' | 'discussing' | 'awaiting_external' | 'accepted' | 'closed';
-export type BoardState = PrBoardState | IssueBoardState;
 
 export type EventKind =
   | 'conversation_comment'
@@ -27,23 +25,6 @@ export const ALL_EVENT_KINDS: readonly EventKind[] = [
   'conflict',
   'issue_comment',
   'state_changed',
-];
-
-export const PR_BOARD_STATES: readonly PrBoardState[] = [
-  'has_conflict',
-  'needs_review',
-  'in_review',
-  'awaiting_external',
-  'merged',
-  'closed',
-];
-
-export const ISSUE_BOARD_STATES: readonly IssueBoardState[] = [
-  'unreplied',
-  'discussing',
-  'awaiting_external',
-  'accepted',
-  'closed',
 ];
 
 export interface IgnoreRulePatch {
@@ -130,15 +111,9 @@ export function normalizeAutoTrackRule(
   if (!patch) return { ...base, mentionAccounts: [...base.mentionAccounts] };
   const minutes = patch.digestMinutes !== undefined ? Number(patch.digestMinutes) : base.digestMinutes;
   const maxItems = patch.digestMaxItems !== undefined ? Number(patch.digestMaxItems) : base.digestMaxItems;
-  const rawMode = patch.topicMode as string | undefined;
-  const topicMode: TopicRouteMode = rawMode === 'new_topic'
-    ? 'new_topic'
-    : (rawMode === 'linked_topic' || rawMode === 'repo_topic')
-      ? 'linked_topic'
-      : base.topicMode;
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
-    topicMode,
+    topicMode: patch.topicMode === undefined ? base.topicMode : patch.topicMode === 'new_topic' ? 'new_topic' : 'linked_topic',
     topicId: patch.topicId !== undefined ? (patch.topicId ? patch.topicId.trim() : null) : base.topicId,
     defaultMember: patch.defaultMember !== undefined ? (patch.defaultMember ? patch.defaultMember.trim() : null) : base.defaultMember,
     mentionMode: patch.mentionMode === 'mention_only' ? 'mention_only' : patch.mentionMode === 'all' ? 'all' : base.mentionMode,
@@ -183,11 +158,14 @@ export interface TrackedItem {
   reviewDecision: string | null;
   unresolvedThreads: number;
   commentCount: number;
-  boardState: BoardState;
-  manualBoardState: BoardState | null;
+  detailSyncedAt: number | null;
   createdAt: number;
   updatedAt: number;
   syncedAt: number;
+}
+
+export function itemState(item: Pick<TrackedItem, 'kind' | 'state' | 'draft'>): ItemState {
+  return item.kind === 'pr' && item.state === 'open' && item.draft ? 'draft' : item.state;
 }
 
 export type TrackingStatus = 'active' | 'backing_off' | 'paused' | 'completed';

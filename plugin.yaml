@@ -1,15 +1,15 @@
 pluginId: github
-version: 0.2.3
+version: 0.3.0
 name: GitHub 协作
 description:
-  default: 跟踪 GitHub 仓库的 PR 与 Issue（含行内审查评论、唯一归属路由、延迟聚合通知与分页评论阅读）。
+  default: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
   translations:
-    zh: 跟踪 GitHub 仓库的 PR 与 Issue（含行内审查评论、唯一归属路由、延迟聚合通知与分页评论阅读）。
-    en: Track GitHub repository PRs and issues with single-owner routing, maintainer digest notifications, and paginated comments.
+    zh: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
+    en: Browse GitHub pull requests and issues and route updates to a tracking topic.
 steps:
   - text: 本机已完成 `gh auth login` 时无需填写令牌，插件自动复用 `gh` 凭据；也可在下方填入个人访问令牌（PAT）覆盖。
   - text: 在置顶的「GitHub」主题（或任意关联仓库的项目主题）的「仓库」页添加 `owner/repo`，并配置定时拉取周期与 Issue / PR 跟踪规则。
-  - text: 看板中每条 PR / Issue 最多归属一个 Tracking 主题与负责成员，既支持 Agent 注册也支持手动编辑。
+  - text: 在看板点击「登记 PR / Issue」，粘贴完整 GitHub 链接即可设置跟踪主题与负责成员。
 configuration:
   - key: token
     label: GitHub 访问令牌（可选）

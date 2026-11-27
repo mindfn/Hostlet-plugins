@@ -34,28 +34,33 @@
       "openTopic": "打开主题",
       "edit": "编辑",
       "openGithub": "打开 GitHub",
-      "body": "正文（只读）",
-      "comments": "评论与行内审查（只读）",
-      "surfaceAll": "全部",
-      "surfaceInline": "行内审查",
-      "surfaceConv": "普通评论",
-      "surfaceReview": "审查决定",
-      "loadMore": "加载更早评论",
-      "emptyComments": "暂无评论",
-      "trackingSection": "Tracking 归属与状态（可编辑）",
-      "editTracking": "编辑跟踪与状态",
+      "body": "正文",
+      "commentCount": "{0} 条评论",
+      "pageInfo": "第 {0}/{1} 页 · 共 {2} 条",
+      "previousPage": "上一页",
+      "nextPage": "下一页",
+      "refreshDetail": "刷新详情",
+      "trackingSection": "跟踪配置",
+      "editTracking": "编辑跟踪",
       "retryTrack": "重试恢复",
       "events": "观察与过滤记录",
       "emptyEvents": "暂无事件记录",
-      "state_has_conflict": "有冲突",
-      "state_needs_review": "待审阅",
-      "state_unreplied": "未回复",
-      "state_in_review": "进行中",
-      "state_discussing": "讨论中",
-      "state_awaiting_external": "等待对方回复",
-      "state_accepted": "已确认推进",
+      "state_open": "开放",
+      "state_draft": "草稿",
       "state_merged": "已合并",
       "state_closed": "已关闭",
+      "ciCheck": "CI 检查",
+      "ci_unknown": "未知",
+      "ci_pending": "进行中",
+      "ci_pass": "通过",
+      "ci_fail": "失败（{0}）",
+      "mergeConflict": "冲突状态",
+      "conflicting": "有冲突",
+      "mergeable": "可合并",
+      "reviewDecision": "审查结论",
+      "reviewApproved": "已批准",
+      "reviewChanges": "请求修改",
+      "reviewPending": "待审阅",
       "globalTopic": "GitHub（全局）",
       "noMember": "不指定"
     },
@@ -89,28 +94,33 @@
       "openTopic": "Open topic",
       "edit": "Edit",
       "openGithub": "Open on GitHub",
-      "body": "Description (read-only)",
-      "comments": "Comments & Inline Reviews (read-only)",
-      "surfaceAll": "All",
-      "surfaceInline": "Inline",
-      "surfaceConv": "Conversation",
-      "surfaceReview": "Reviews",
-      "loadMore": "Load older comments",
-      "emptyComments": "No comments",
-      "trackingSection": "Tracking Owner & State (editable)",
-      "editTracking": "Edit tracking & state",
+      "body": "Description",
+      "commentCount": "Comments: {0}",
+      "pageInfo": "Page {0}/{1} · {2} items",
+      "previousPage": "Previous",
+      "nextPage": "Next",
+      "refreshDetail": "Refresh details",
+      "trackingSection": "Tracking settings",
+      "editTracking": "Edit tracking",
       "retryTrack": "Retry",
       "events": "Observation & Filter Log",
       "emptyEvents": "No events yet",
-      "state_has_conflict": "Conflict",
-      "state_needs_review": "Needs review",
-      "state_unreplied": "Unreplied",
-      "state_in_review": "In review",
-      "state_discussing": "Discussing",
-      "state_awaiting_external": "Awaiting external",
-      "state_accepted": "Accepted",
+      "state_open": "Open",
+      "state_draft": "Draft",
       "state_merged": "Merged",
       "state_closed": "Closed",
+      "ciCheck": "CI checks",
+      "ci_unknown": "Unknown",
+      "ci_pending": "In progress",
+      "ci_pass": "Passed",
+      "ci_fail": "Failed ({0})",
+      "mergeConflict": "Merge conflicts",
+      "conflicting": "Conflicts",
+      "mergeable": "Mergeable",
+      "reviewDecision": "Review decision",
+      "reviewApproved": "Approved",
+      "reviewChanges": "Changes requested",
+      "reviewPending": "Review pending",
       "globalTopic": "GitHub (Global)",
       "noMember": "None"
     }
@@ -132,8 +142,7 @@
         "tracked": "state.tracked",
         "q": "state.q",
         "selected": "state.selected",
-        "surface": "state.surface",
-        "commentLimit": "state.commentLimit"
+        "page": "state.page"
       }
     }
   },
@@ -145,10 +154,10 @@
       "sub": {
         "sep": " · ",
         "parts": [
+          "@authorLabel",
           "@repo",
           "@stateBadge",
-          { "text": "@ciLabel", "tone": "@ciTone", "when": "@ciLabel" },
-          { "text": "@reviewLabel", "tone": "@reviewTone", "when": "@reviewLabel" },
+          "@commentLabel",
           { "text": "@trackingSummary", "when": "@trackingSummary" }
         ]
       },
@@ -178,22 +187,6 @@
         { "icon": "delete", "label": "t:github.deleteRepo", "act": "plugin:github/deleteRepo", "args": { "repo": "@repo" } }
       ]
     },
-    "github.comment": {
-      "layout": "record",
-      "key": "@commentKey",
-      "title": "@header",
-      "sub": {
-        "sep": " · ",
-        "parts": [
-          "@surfaceLabel",
-          { "text": "@loc", "when": "@loc" },
-          { "of": "@createdAt", "fmt": "at" }
-        ]
-      },
-      "more": [
-        { "type": "markdown", "text": "@body" }
-      ]
-    },
     "github.event": {
       "layout": "two",
       "key": "@id",
@@ -218,7 +211,6 @@
           "items": [
             {
               "type": "seg",
-              "variant": "tabs",
               "value": "$.tab",
               "act": "plugSet",
               "args": { "k": "tab" },
@@ -264,6 +256,17 @@
           "when": ["!$.detailOpen", "!$.showRepos"]
         },
         {
+          "type": "toolbar",
+          "when": ["!$.detailOpen", "!$.showRepos", "$.pageInfo"],
+          "items": [
+            { "type": "grow" },
+            { "type": "button", "label": "t:github.previousPage", "act": "plugin:github/pageTo", "args": { "page": "$.previousPage" }, "when": "$.previousPage" },
+            { "type": "text", "variant": "meta", "text": "$.pageInfo" },
+            { "type": "button", "label": "t:github.nextPage", "act": "plugin:github/pageTo", "args": { "page": "$.nextPage" }, "when": "$.nextPage" },
+            { "type": "grow" }
+          ]
+        },
+        {
           "type": "view",
           "id": "schedule.taskSettings",
           "data": "$.management.schedule",
@@ -294,53 +297,13 @@
             {
               "type": "toolbar",
               "items": [
-                { "type": "button", "label": "t:github.openGithub", "act": "openUrl", "args": { "url": "$.detail.url" } }
+                { "type": "button", "label": "t:github.openGithub", "act": "openUrl", "args": { "url": "$.detail.url" } },
+                { "type": "button", "label": "t:github.refreshDetail", "act": "plugin:github/selectItem", "args": { "subjectKey": "$.detail.subjectKey", "refresh": true }, "disabled": "$.busy" }
               ]
             },
+            { "type": "kv", "from": "$.detail.prFacts", "when": "$.detail.prFacts" },
             { "type": "head", "variant": "detail", "title": "t:github.body", "when": "$.detail.body" },
-            { "type": "markdown", "text": "$.detail.body", "when": "$.detail.body" },
-            {
-              "type": "head",
-              "variant": "detail",
-              "title": "$.detail.commentsTitle",
-              "actions": [
-                {
-                  "type": "seg",
-                  "value": "$.surface",
-                  "act": "plugin:github/setSurface",
-                  "options": [
-                    { "v": "all", "label": "t:github.surfaceAll" },
-                    { "v": "inline", "label": "t:github.surfaceInline" },
-                    { "v": "conversation", "label": "t:github.surfaceConv" },
-                    { "v": "review", "label": "t:github.surfaceReview" }
-                  ]
-                }
-              ]
-            },
-            {
-              "type": "list",
-              "id": "gh-detail-comments",
-              "from": "$.detail.comments",
-              "row": "github.comment",
-              "empty": "t:github.emptyComments"
-            },
-            {
-              "type": "toolbar",
-              "when": "$.detail.hasMoreComments",
-              "items": [
-                { "type": "grow" },
-                {
-                  "type": "button",
-                  "label": "t:github.loadMore",
-                  "icon": "down",
-                  "link": true,
-                  "act": "plugin:github/loadMoreComments",
-                  "args": { "subjectKey": "$.detail.subjectKey" },
-                  "disabled": "$.busy"
-                },
-                { "type": "grow" }
-              ]
-            }
+            { "type": "markdown", "text": "$.detail.body", "when": "$.detail.body" }
           ],
           "right": [
             { "type": "head", "variant": "detail", "title": "t:github.trackingSection" },

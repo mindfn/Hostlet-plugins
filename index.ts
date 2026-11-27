@@ -4,9 +4,9 @@ import { fileURLToPath } from 'node:url';
 import type { Caller, ConsoleFragment, Disposer, ExternalPluginContext, Home, Op, Plugin, Schema, Services, Topic } from 'hostlet/sdk';
 import {
   ALL_EVENT_KINDS,
-  ISSUE_BOARD_STATES,
-  PR_BOARD_STATES,
+  ITEM_STATES,
   fitByteBudget,
+  itemState,
   normalizeRepo,
   parseSubjectKey,
   parseSubjectUrl,
@@ -15,10 +15,10 @@ import {
   splitTokens,
   subjectKeyOf,
   type AutoTrackRulePatch,
-  type BoardState,
   type CommentSurface,
   type IgnoreRulePatch,
   type ItemKind,
+  type ItemState,
 } from './src/model.ts';
 import { defaultGlobalIgnoreRules, parseEventKinds } from './src/ignore.ts';
 import { GitHubApiClient } from './src/github-api.ts';
@@ -28,6 +28,7 @@ import { GitHubBoardService } from './src/board.ts';
 
 const API = '/api/plugins/github';
 const BOARD_VIEW = 'github.board';
+const BOARD_PAGE_SIZE = 20;
 const SYNC_SCHEDULE_KEY = 'plugin:github:sync';
 
 const string = { type: 'string' } as const;
@@ -38,6 +39,7 @@ const boolean = { type: 'boolean' } as const;
 const strings = { type: 'array', items: string } as const;
 const nullableStrings = { type: ['array', 'null'], items: string } as const;
 const enumeration = (values: readonly string[]): Schema => ({ type: 'string', enum: [...values] });
+const describe = (schema: Schema, description: string): Schema => ({ ...schema, description });
 const object = (properties: Record<string, Schema>, required: string[] = []): Schema => ({
   type: 'object',
   properties,
@@ -45,29 +47,37 @@ const object = (properties: Record<string, Schema>, required: string[] = []): Sc
   additionalProperties: false,
 });
 
+const repoInput = describe(string, '仓库地址，如 owner/repo 或 https://github.com/owner/repo.git。');
+const keyInput = describe(string, '条目标识，如 pr:owner/repo#123 或 issue:owner/repo#456。');
+const urlInput = describe(string, '完整 GitHub PR 或 Issue 链接，可用来替代 subjectKey。');
+const kindInput = describe(enumeration(['pr', 'issue']), '条目类型。');
+const stateInput = describe(enumeration(ITEM_STATES), 'GitHub 主状态。draft 和 merged 适用于 PR。');
+const trackedInput = describe(enumeration(['all', 'tracked', 'untracked']), '按跟踪状态筛选，默认为 all。');
+const cursorInput = describe(string, '下一页游标，传上一页返回的 nextCursor。');
+
 const ignorePatchSchema: Schema = object({
-  ignoreAuthors: strings,
-  allowAuthors: strings,
-  ignoreBots: boolean,
-  botAllowlist: strings,
-  ignoreSelf: boolean,
-  ignorePatterns: strings,
-  ignoreEventKinds: { type: 'array', items: enumeration(ALL_EVENT_KINDS) },
-  onlyMentioned: boolean,
-  mentionAccounts: strings,
+  ignoreAuthors: describe(strings, '不通知这些 GitHub 作者，优先于 allowAuthors。'),
+  allowAuthors: describe(strings, '只通知这些 GitHub 作者，空数组表示不限作者。'),
+  ignoreBots: describe(boolean, '是否忽略 Bot 的评论与审查。'),
+  botAllowlist: describe(strings, '即使忽略 Bot 也保留通知的 GitHub 账号。'),
+  ignoreSelf: describe(boolean, '是否忽略当前认证账号自己的评论与审查。'),
+  ignorePatterns: describe(strings, '匹配评论正文时忽略的正则表达式。'),
+  ignoreEventKinds: describe({ type: 'array', items: enumeration(ALL_EVENT_KINDS) }, '不发送通知的事件种类。'),
+  onlyMentioned: describe(boolean, '单条跟踪的默认评论过滤是否仅接收指定账号被 @ 的评论。'),
+  mentionAccounts: describe(strings, '默认关注的 GitHub 账号。留空使用当前认证账号。'),
 });
 
 const autoTrackRuleSchema: Schema = object({
-  enabled: boolean,
-  topicMode: enumeration(['linked_topic', 'repo_topic', 'new_topic']),
-  topicId: nullableString,
-  defaultMember: nullableString,
-  mentionMode: enumeration(['all', 'mention_only']),
-  mentionAccounts: strings,
-  notifyMode: enumeration(['immediate', 'digest']),
-  digestMinutes: integer,
-  digestMaxItems: integer,
-  autoReply: boolean,
+  enabled: describe(boolean, '是否跟踪新出现的开放条目并发送通知。'),
+  topicMode: describe(enumeration(['linked_topic', 'new_topic']), '使用关联主题，或为每个条目新建主题。'),
+  topicId: describe(nullableString, '关联主题 ID，或新主题的父主题 ID。传 null 清除关联。'),
+  defaultMember: describe(nullableString, '默认负责成员的 ID。传 null 清除。'),
+  mentionMode: describe(enumeration(['all', 'mention_only']), '接收所有新条目，或仅接收正文或标题 @ 了指定账号的条目。'),
+  mentionAccounts: describe(strings, '指定 GitHub 账号。留空使用当前认证账号。'),
+  notifyMode: describe(enumeration(['immediate', 'digest']), '立即通知，或将新条目合并为定期摘要。'),
+  digestMinutes: describe(integer, '摘要等待分钟数，默认为 30。'),
+  digestMaxItems: describe(integer, '达到该条数立即发送摘要，默认为 10。'),
+  autoReply: describe(boolean, '在通知中提示负责成员评估是否在 GitHub 回复。'),
 });
 
 function parseIgnorePatch(raw: Record<string, unknown> | undefined): IgnoreRulePatch | undefined {
@@ -344,6 +354,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         const tracking = bindingMap.get(item.subjectKey) ?? null;
         return {
           ...item,
+          state: itemState(item),
           tracking: tracking ? {
             topicId: tracking.topicId,
             topicTitle: topics.get(tracking.topicId)?.title ?? tracking.topicId,
@@ -397,16 +408,26 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       op('board_view', ['GET', `${API}/board`], '读取控制台两层 GitHub 视图（看板 / 仓库）与选中详情。', object({
         topicId: string,
         scope: enumeration(['topic', 'lineage', 'all']),
-        tab: string,
+        tab: enumeration(['board', 'repos']),
         repo: string,
-        kind: string,
-        state: string,
-        tracked: string,
+        kind: kindInput,
+        state: stateInput,
+        tracked: trackedInput,
         q: string,
         selected: string,
-        surface: string,
-        commentLimit: string,
-      }), async (args: Record<string, string | undefined> & { scope?: 'topic' | 'lineage' | 'all' }) => {
+        page: integer,
+      }), async (args: {
+        topicId?: string;
+        scope?: 'topic' | 'lineage' | 'all';
+        tab?: 'board' | 'repos';
+        repo?: string;
+        kind?: ItemKind;
+        state?: ItemState;
+        tracked?: 'all' | 'tracked' | 'untracked';
+        q?: string;
+        selected?: string;
+        page?: number;
+      }) => {
         const topicId = args.topicId || hubId;
         const scope = args.scope || (topicId === hubId ? 'all' : 'topic');
         const tab = args.tab === 'repos' ? 'repos' : 'board';
@@ -415,29 +436,27 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         const scopedConfigs = topicIds ? store.listRepos({ topicIds }) : allRepos;
         const repoOptions = new Map(store.listTrackedRepoNames(topicIds).map((repo) => [repo.toLowerCase(), repo]));
         for (const { repo } of scopedConfigs) repoOptions.set(repo.toLowerCase(), repo);
-        const selectedRepo = args.repo && args.repo !== 'all' ? args.repo : undefined;
-        const kindFilter = args.kind === 'pr' || args.kind === 'issue' ? (args.kind as ItemKind) : undefined;
-        const trackedFilter = args.tracked === 'tracked' || args.tracked === 'untracked' ? args.tracked : 'all';
-
         if (tab === 'board' && !args.selected) {
-          maybeAutoRefreshBoard(selectedRepo);
+          maybeAutoRefreshBoard(args.repo);
         }
 
         const page = store.listItems({
-          repo: selectedRepo,
+          repo: args.repo,
           boardScope: { repos: scopedConfigs.map((r) => r.repo), topicIds },
-          kind: kindFilter,
-          boardState: args.state && args.state !== 'all' ? (args.state as BoardState) : undefined,
-          tracked: trackedFilter,
+          kind: args.kind,
+          state: args.state,
+          tracked: args.tracked,
           q: args.q,
-          limit: 100,
+          limit: BOARD_PAGE_SIZE,
+          page: args.page,
         });
 
         const bindings = store.listTrackingByKeys(page.items.map((i) => i.subjectKey));
-        const groups = board.groupItemsByBoardState(page.items).map((g) => ({
-          state: g.state,
-          items: g.items.map((item) => decorateItem(item, bindings)),
-        }));
+        const byState = Object.groupBy(
+          page.items.map((item) => decorateItem({ ...item, body: '' }, bindings)),
+          (item) => item.state,
+        );
+        const groups = ITEM_STATES.flatMap((state) => byState[state] ? [{ state, items: byState[state] }] : []);
 
         let detail = null;
         if (args.selected) {
@@ -445,17 +464,10 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           if (item) {
             const binding = store.getTracking(item.subjectKey);
             const map = new Map(binding ? [[item.subjectKey, binding]] : []);
-            const commentLimit = Math.max(10, Math.min(50, Number(args.commentLimit ?? 20) || 20));
-            const surface = (args.surface as CommentSurface | 'all' | undefined) ?? 'all';
-            const commentsPage = store.listComments(item.subjectKey, { surface, limit: commentLimit, order: 'newest' });
-            const eventsPage = store.listEvents(item.subjectKey, { limit: 20 });
             detail = {
               ...decorateItem(item, map),
               repoDefaults: repoDefaultsFor(item.repo),
-              comments: commentsPage.items,
-              commentsTotal: commentsPage.total,
-              commentsNextCursor: commentsPage.nextCursor,
-              events: eventsPage.items,
+              events: store.listEvents(item.subjectKey, { limit: 20 }).items,
             };
           }
         }
@@ -479,6 +491,8 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           })),
           repoOptions: [...repoOptions.values()].sort((a, b) => a.localeCompare(b)),
           totalItems: page.total,
+          page: page.page,
+          totalPages: Math.ceil(page.total / BOARD_PAGE_SIZE),
           groups,
           detail,
           management,
@@ -492,20 +506,18 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         ['GET', `${API}/items`],
         '统一分页查询看板中的 PR / Issue 列表（支持按仓库、类型、状态、是否 Tracking 与关键字筛选，附唯一 Tracking 归属，严格 64KB 预算）。',
         object({
-          repo: string,
-          kind: enumeration(['pr', 'issue']),
-          boardState: enumeration([...PR_BOARD_STATES, ...ISSUE_BOARD_STATES]),
-          state: enumeration(['open', 'closed', 'merged']),
-          tracked: enumeration(['all', 'tracked', 'untracked']),
-          q: string,
-          limit: integer,
-          cursor: string,
+          repo: describe(string, '按仓库筛选，使用 owner/repo。'),
+          kind: kindInput,
+          state: stateInput,
+          tracked: trackedInput,
+          q: describe(string, '搜索标题、编号、作者或仓库。'),
+          limit: describe(integer, '每页最多返回的条目数，默认为 50，上限 100。'),
+          cursor: cursorInput,
         }),
         (args: {
           repo?: string;
           kind?: ItemKind;
-          boardState?: BoardState;
-          state?: 'open' | 'closed' | 'merged';
+          state?: ItemState;
           tracked?: 'all' | 'tracked' | 'untracked';
           q?: string;
           limit?: number;
@@ -529,14 +541,19 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         'item_get',
         ['GET', `${API}/item`],
         '以 subjectKey 或完整 GitHub URL 读取 PR / Issue 的详情、唯一 Tracking 归属与近期事件，可选实时刷新。',
-        object({ subjectKey: string, url: string, refresh: boolean }),
+        object({
+          subjectKey: keyInput,
+          url: urlInput,
+          refresh: describe(boolean, '传 true 强制向 GitHub 获取最新快照。缺少详情缓存时自动获取。'),
+        }),
         async (args: { subjectKey?: string; url?: string; refresh?: boolean }) => {
           if (args.subjectKey === undefined && args.url === undefined) throw new Error('请提供 subjectKey 或完整的 GitHub PR / Issue 链接');
           const parsed = args.subjectKey !== undefined ? parseSubjectKey(args.subjectKey) : parseSubjectUrl(args.url!);
           const key = subjectKeyOf(parsed.kind, parsed.repo, parsed.number);
-          const item = args.refresh || !store.getItem(key)
+          const cached = store.getItem(key);
+          const item = args.refresh || cached?.detailSyncedAt == null
             ? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number)
-            : store.getItem(key)!;
+            : cached;
           const binding = store.getTracking(key);
           const map = new Map(binding ? [[key, binding]] : []);
           const events = store.listEvents(key, { limit: 20 }).items;
@@ -550,12 +567,12 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         ['GET', `${API}/comments`],
         '分页读取指定 PR / Issue 的评论与行内代码审查评论（支持 surface 筛选、游标翻页与 64KB 预算）。',
         object({
-          subjectKey: string,
-          surface: enumeration(['all', 'conversation', 'inline', 'review']),
-          limit: integer,
-          cursor: string,
-          order: enumeration(['newest', 'oldest']),
-          refresh: boolean,
+          subjectKey: keyInput,
+          surface: describe(enumeration(['all', 'conversation', 'inline', 'review']), '评论来源。可选全部、普通讨论、行内评论或审查正文。'),
+          limit: describe(integer, '每页最多返回的评论数，默认为 20，上限 50。'),
+          cursor: cursorInput,
+          order: describe(enumeration(['newest', 'oldest']), '按时间分页，默认为 newest。翻页时沿用同一顺序。'),
+          refresh: describe(boolean, '传 true 先按需刷新 GitHub 评论缓存。'),
         }, ['subjectKey']),
         async (args: {
           subjectKey: string;
@@ -592,23 +609,22 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       op(
         'item_update',
         ['POST', `${API}/item`],
-        '用 subjectKey、完整 GitHub URL 或 repo/kind/number 修改、登记、重试或取消 PR / Issue 的唯一 Tracking 归属，也可修改看板状态。',
+        '用 subjectKey、完整 GitHub URL 或 repo/kind/number 登记、修改、重试或取消 PR / Issue 的唯一跟踪归属。',
         object({
-          subjectKey: string,
-          url: string,
-          repo: string,
-          kind: enumeration(['pr', 'issue']),
-          number: integer,
-          boardState: { type: ['string', 'null'], enum: [...PR_BOARD_STATES, ...ISSUE_BOARD_STATES, null] },
-          tracking: boolean,
-          topicId: nullableString,
-          createTopic: boolean,
-          memberId: nullableString,
-          note: nullableString,
-          onlyMentioned: nullableBoolean,
-          mentionAccounts: nullableStrings,
-          autoReply: boolean,
-          retry: boolean,
+          subjectKey: keyInput,
+          url: urlInput,
+          repo: repoInput,
+          kind: kindInput,
+          number: describe(integer, 'GitHub PR 或 Issue 编号，与 repo、kind 一起使用。'),
+          tracking: describe(boolean, 'true 开启跟踪，false 取消跟踪。'),
+          topicId: describe(nullableString, '跟踪归属的主题 ID。省略或传 null 时沿用已有归属或默认路由。'),
+          createTopic: describe(boolean, '传 true 为此条目新建跟踪主题。'),
+          memberId: describe(nullableString, '负责成员的 ID。传 null 清除，省略沿用已有设置或调用成员。'),
+          note: describe(nullableString, '跟踪备注。传 null 清除。'),
+          onlyMentioned: describe(nullableBoolean, '是否只通知 @ 指定账号的评论，null 表示沿用仓库默认值。'),
+          mentionAccounts: describe(nullableStrings, '此条目关注的 GitHub 账号。传 null 使用默认账号。'),
+          autoReply: describe(boolean, '是否在通知中提示负责成员评估是否在 GitHub 回复。'),
+          retry: describe(boolean, '重试暂停或退避中的跟踪，并立即检查一次。'),
         }),
         async (args: {
           subjectKey?: string;
@@ -616,7 +632,6 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           repo?: string;
           kind?: ItemKind;
           number?: number;
-          boardState?: BoardState | null;
           tracking?: boolean;
           topicId?: string | null;
           createTopic?: boolean;
@@ -635,14 +650,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
                 ? { kind: args.kind, repo: normalizeRepo(args.repo), number: args.number }
                 : (() => { throw new Error('请提供 subjectKey、完整的 GitHub PR / Issue 链接，或同时提供 repo、kind 和 number'); })();
           const key = subjectKeyOf(parsed.kind, parsed.repo, parsed.number);
-          let item = store.getItem(key);
-          if (!item) {
-            item = await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
-          }
-
-          if (args.boardState !== undefined) {
-            item = board.setBoardState(key, args.boardState);
-          }
+          const item = store.getItem(key) ?? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
 
           if (args.tracking === false) {
             tracker.unbind(key);
@@ -712,7 +720,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         'repos_list',
         ['GET', `${API}/repos`],
         '查询所有已配置的 GitHub 仓库、Issue/PR 通知与自动跟踪策略、过滤规则及全局定时拉取任务状态。',
-        object({ topicId: string }),
+        object({ topicId: describe(string, '只查与指定 Hostlet 主题关联的仓库。省略时列出所有配置。') }),
         async (args: { topicId?: string }) => ({
           hubId,
           repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
@@ -727,12 +735,12 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         ['POST', `${API}/repos`],
         '新增或修改一个 GitHub 仓库配置（支持暂停/启用、独立的 Issue 通知 / PR 通知规则与关联主题、延迟聚合策略、自动回复以及仓库级过滤规则）。',
         object({
-          repo: string,
-          enabled: boolean,
-          issueRule: autoTrackRuleSchema,
-          prRule: autoTrackRuleSchema,
-          ignore: ignorePatchSchema,
-          syncNow: boolean,
+          repo: repoInput,
+          enabled: describe(boolean, '是否启用这个仓库的定时同步。'),
+          issueRule: describe(autoTrackRuleSchema, '新 Issue 的通知与跟踪规则。'),
+          prRule: describe(autoTrackRuleSchema, '新 PR 的通知与跟踪规则。'),
+          ignore: describe(ignorePatchSchema, '仓库的通知过滤配置。提供时保存为该仓库的整份过滤设置。'),
+          syncNow: describe(boolean, '是否立即同步。新启用仓库默认同步一次。'),
         }, ['repo']),
         async (args: {
           repo: string;
@@ -774,7 +782,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         'repo_delete',
         ['POST', `${API}/repos/delete`],
         '删除一个已配置的 GitHub 仓库（保留历史缓存记录）。',
-        object({ repo: string }, ['repo']),
+        object({ repo: repoInput }, ['repo']),
         (args: { repo: string }) => {
           const deleted = store.removeRepo(args.repo);
           publish();
@@ -787,7 +795,10 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         'sync',
         ['POST', `${API}/sync`],
         '执行一次 GitHub 同步：拉取启用仓库的 PR/Issue 看板、检测新增 Issue/PR 通知、轮询活跃 Tracking 动态，并刷出达到时间或条数阈值的延迟聚合通知。同时由全局定时任务自动周期触发。',
-        object({ repo: string, forceFlushDigests: boolean }),
+        object({
+          repo: repoInput,
+          forceFlushDigests: describe(boolean, '传 true 立即发送已积累的摘要。'),
+        }),
         async (args: { repo?: string; forceFlushDigests?: boolean }) => {
           const repoSummary = args.repo?.trim()
             ? { syncedRepos: 1, ...(await board.syncRepo(args.repo)) }

@@ -19,7 +19,6 @@ import {
 import { evaluateIgnore, mergeIgnoreRules } from './ignore.ts';
 import { GitHubApiClient, GitHubApiError, type SubjectSnapshot } from './github-api.ts';
 import type { GitHubStore } from './store.ts';
-import { deriveBoardState } from './board.ts';
 
 export interface DetectedDelta {
   eventType: EventKind;
@@ -322,8 +321,7 @@ export class GitHubTracker {
     this.delivery = opts.delivery;
   }
 
-  persistSnapshotToBoard(snapshot: SubjectSnapshot, hasExternalActivity = false): void {
-    const existing = this.store.getItem(snapshot.subjectKey);
+  persistSnapshotToBoard(snapshot: SubjectSnapshot): void {
     const reviewComments: CachedComment[] = snapshot.reviews
       .filter((r) => r.body.trim().length > 0)
       .map((r) => ({
@@ -352,35 +350,11 @@ export class GitHubTracker {
       ...reviewComments,
     ]);
 
-    const manualReset =
-      hasExternalActivity && existing?.manualBoardState === 'awaiting_external' ? null : existing?.manualBoardState ?? null;
-    const draftItem = {
-      subjectKey: snapshot.subjectKey,
-      repo: snapshot.repo,
-      kind: snapshot.kind,
-      number: snapshot.number,
-      title: snapshot.title,
-      body: snapshot.body,
-      url: snapshot.url,
-      author: snapshot.author,
-      state: snapshot.state,
-      draft: snapshot.draft,
-      labels: snapshot.labels,
-      headSha: snapshot.headSha,
-      mergeableState: snapshot.mergeableState,
-      ciStatus: snapshot.ciStatus,
-      ciBlockers: snapshot.ciBlockers,
-      reviewDecision: snapshot.reviewDecision,
-      unresolvedThreads: snapshot.unresolvedThreads,
-      commentCount: snapshot.commentCount,
-      boardState: existing?.boardState ?? (snapshot.kind === 'pr' ? 'in_review' : 'unreplied'),
-      manualBoardState: manualReset,
-      createdAt: snapshot.createdAt,
-      updatedAt: snapshot.updatedAt,
+    this.store.upsertItem({
+      ...snapshot,
+      detailSyncedAt: snapshot.observedAt,
       syncedAt: snapshot.observedAt,
-    };
-    draftItem.boardState = deriveBoardState(draftItem);
-    this.store.upsertItem(draftItem);
+    });
   }
 
   async bind(input: {
@@ -529,7 +503,7 @@ export class GitHubTracker {
         deliverable.length === 1 &&
         deliverable[0]!.eventType === 'head_changed';
 
-      this.persistSnapshotToBoard(snapshot, deliverable.length > 0);
+      this.persistSnapshotToBoard(snapshot);
       const nextBaseline = baselineFromSnapshot(snapshot, binding.baseline);
       if (shouldDeferHeadOnly) nextBaseline.headSha = binding.baseline.headSha;
 
