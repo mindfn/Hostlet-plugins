@@ -467,9 +467,10 @@ export default function (ui) {
         const st = stateFor(topicId);
         const tab = st.tab === 'repos' ? 'repos' : 'board';
         const showRepos = tab === 'repos';
-        const allTopics = hlTopicViewSpec(topicId)?.args?.defaultScope === 'all';
         const key = `github:${topicId}:board`;
-        const { q, conds } = labelSearchValue(key, { defaultScope: allTopics ? false : 'topic' });
+        const firstVisit = !S.labelSearch[key];
+        const { q, conds } = labelSearchValue(key);
+        if (firstVisit) conds.push({ type: 'state', id: 'open' });
         const condMap = Object.fromEntries(conds.map(({ type, id }) => [type, id]));
 
         const filters = {

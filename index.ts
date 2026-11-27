@@ -14,6 +14,7 @@ import {
   splitPatterns,
   splitTokens,
   subjectKeyOf,
+  type AutoTrackRule,
   type AutoTrackRulePatch,
   type CommentSurface,
   type IgnoreRulePatch,
@@ -158,7 +159,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         }, by);
         topics.update(hubTopic.id, {
           pinned: true,
-          view: { main: BOARD_VIEW, panel: 'chat', args: { defaultScope: 'all' } },
+          view: { main: BOARD_VIEW, panel: 'chat' },
         }, by);
       }
       mkdirSync(dirname(hubFile), { recursive: true });
@@ -429,20 +430,26 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         page?: number;
       }) => {
         const topicId = args.topicId || hubId;
-        const scope = args.scope || (topicId === hubId ? 'all' : 'topic');
+        const scope = args.scope ?? 'topic';
         const tab = args.tab === 'repos' ? 'repos' : 'board';
         const allRepos = store.listRepos();
         const topicIds = scope === 'all' ? undefined : topics.scopeIds(topicId, scope);
-        const scopedConfigs = topicIds ? store.listRepos({ topicIds }) : allRepos;
+        const linkedHere = (rule: AutoTrackRule) => !topicIds || (
+          rule.enabled && rule.topicMode === 'linked_topic' && rule.topicId !== null && topicIds.includes(rule.topicId)
+        );
+        const reposByKind = {
+          issue: allRepos.filter((r) => linkedHere(r.issueRule)).map((r) => r.repo),
+          pr: allRepos.filter((r) => linkedHere(r.prRule)).map((r) => r.repo),
+        };
         const repoOptions = new Map(store.listTrackedRepoNames(topicIds).map((repo) => [repo.toLowerCase(), repo]));
-        for (const { repo } of scopedConfigs) repoOptions.set(repo.toLowerCase(), repo);
+        for (const repo of [...reposByKind.issue, ...reposByKind.pr]) repoOptions.set(repo.toLowerCase(), repo);
         if (tab === 'board' && !args.selected) {
           maybeAutoRefreshBoard(args.repo);
         }
 
         const page = store.listItems({
           repo: args.repo,
-          boardScope: { repos: scopedConfigs.map((r) => r.repo), topicIds },
+          boardScope: { reposByKind, topicIds },
           kind: args.kind,
           state: args.state,
           tracked: args.tracked,
@@ -731,7 +738,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       );
 
       op(
-        'repo_save',
+        'repo_update',
         ['POST', `${API}/repos`],
         '新增或修改一个 GitHub 仓库配置（支持暂停/启用、独立的 Issue 通知 / PR 通知规则与关联主题、延迟聚合策略、自动回复以及仓库级过滤规则）。',
         object({
@@ -775,7 +782,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           publish();
           return { repo: store.getRepo(saved.repo) ?? saved, syncResult, syncError };
         },
-        { agent: true, toolName: 'github_repo_save' },
+        { agent: true, toolName: 'github_repo_update' },
       );
 
       op(

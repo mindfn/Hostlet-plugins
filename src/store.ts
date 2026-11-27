@@ -38,7 +38,7 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 
 export interface ListItemsFilter {
   repo?: string;
-  boardScope?: { repos: readonly string[]; topicIds?: readonly string[] };
+  boardScope?: { reposByKind: Record<ItemKind, readonly string[]>; topicIds?: readonly string[] };
   kind?: ItemKind;
   state?: ItemState;
   tracked?: 'tracked' | 'untracked' | 'all';
@@ -482,11 +482,14 @@ export class GitHubStore {
       params.push(filter.repo.toLowerCase());
     }
     if (filter.boardScope) {
-      const { repos, topicIds } = filter.boardScope;
+      const { reposByKind, topicIds } = filter.boardScope;
       const visible = [];
-      if (repos.length) {
-        visible.push(`lower(i.repo) IN (${repos.map(() => '?').join(',')})`);
-        params.push(...repos.map((repo) => repo.toLowerCase()));
+      for (const kind of ['issue', 'pr'] as const) {
+        const repos = reposByKind[kind];
+        if (repos.length) {
+          visible.push(`(i.kind = ? AND lower(i.repo) IN (${repos.map(() => '?').join(',')}))`);
+          params.push(kind, ...repos.map((repo) => repo.toLowerCase()));
+        }
       }
       if (!topicIds) {
         visible.push('t.subject_key IS NOT NULL');

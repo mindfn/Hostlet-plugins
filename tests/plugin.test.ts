@@ -176,7 +176,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.deepEqual(updateInput.onlyMentioned?.type, ['boolean', 'null']);
     assert.deepEqual(updateInput.mentionAccounts?.type, ['array', 'null']);
     assert.equal(updateInput.boardState, undefined);
-    const issueRuleInput = ops.get('github.repo_save')!.input!.properties!.issueRule!.properties!;
+    const repoUpdate = ops.get('github.repo_update')!;
+    assert.equal(repoUpdate.tool?.name, 'github_repo_update');
+    const issueRuleInput = repoUpdate.input!.properties!.issueRule!.properties!;
     assert.deepEqual(issueRuleInput.topicMode?.enum, ['linked_topic', 'new_topic']);
 
     // Verify native schedule registration
@@ -189,9 +191,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     };
 
     // 1. Save repo with independent Issue (all + new_topic + autoReply) & PR (mention_only + linked_topic top_1) rules
-    await ops.get('github.repo_save')!.run({
+    await repoUpdate.run({
       repo: 'acme/demo',
-      issueRule: { enabled: true, topicMode: 'new_topic', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
+      issueRule: { enabled: true, topicMode: 'new_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
       prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'mention_only', notifyMode: 'immediate', autoReply: false },
       ignore: { onlyMentioned: false },
       syncNow: true,
@@ -215,6 +217,16 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(sentMessages.length, 2);
     assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
     assert.ok(sentMessages.some((m) => m.content.includes('自动回复')));
+
+    const boardView = ops.get('github.board_view')!;
+    const scopedKeys = async (args: { repo: string; topicId?: string }) => {
+      const result = await boardView.run({ ...args, state: 'open' }, caller) as {
+        groups: Array<{ items: Array<{ subjectKey: string }> }>;
+      };
+      return result.groups.flatMap(({ items }) => items.map(({ subjectKey }) => subjectKey)).sort();
+    };
+    assert.deepEqual(await scopedKeys({ repo: 'acme/demo' }), ['pr:acme/demo#12', 'pr:acme/demo#21', 'pr:acme/demo#22']);
+    assert.deepEqual(await scopedKeys({ repo: 'acme/demo', topicId: issue20.tracking!.topicId }), ['issue:acme/demo#20']);
 
     // Verify repo cursors advanced to #20 (issue) and #22 (pr)
     const reposList = await ops.get('github.repos_list')!.run({}, caller) as {
@@ -255,7 +267,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(p3.nextCursor, null);
 
     // 5. Pause and delete the repository, then register an individual Issue without adding a repository.
-    const paused = await ops.get('github.repo_save')!.run({ repo: 'acme/demo', enabled: false, syncNow: false }, caller) as { repo: { enabled: boolean } };
+    const paused = await repoUpdate.run({ repo: 'acme/demo', enabled: false, syncNow: false }, caller) as { repo: { enabled: boolean } };
     assert.equal(paused.repo.enabled, false);
     const del = await ops.get('github.repo_delete')!.run({ repo: 'acme/demo' }, caller) as { deleted: boolean };
     assert.equal(del.deleted, true);
@@ -280,11 +292,13 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     }
 
     // 6. The board pages globally within the result set and the public state filter agrees.
-    await ops.get('github.repo_save')!.run({ repo: 'acme/paged' }, caller);
-    const view = ops.get('github.board_view')!;
+    await repoUpdate.run({
+      repo: 'acme/paged',
+      prRule: { enabled: false, topicMode: 'linked_topic', topicId: 'top_1' },
+    }, caller);
     const itemsOnPages = [];
     for (const page of [1, 2, 3]) {
-      const viewPage = await view.run({ scope: 'all', repo: 'acme/paged', page }, caller) as {
+      const viewPage = await boardView.run({ scope: 'all', repo: 'acme/paged', page }, caller) as {
         page: number; totalPages: number; totalItems: number; groups: Array<{ state: string; items: Array<{ subjectKey: string }> }>;
       };
       assert.deepEqual([viewPage.page, viewPage.totalPages, viewPage.totalItems], [page, 3, 42]);
@@ -297,12 +311,14 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       items: Array<{ subjectKey: string; state: string; author: string; commentCount: number }>;
     };
     assert.deepEqual(draft.items.map((item) => [item.subjectKey, item.state, item.author, item.commentCount]), [['pr:acme/paged#3', 'draft', 'alice', 2]]);
-    const merged = await view.run({ scope: 'all', repo: 'acme/paged', state: 'merged', page: 3 }, caller) as {
+    const merged = await boardView.run({ scope: 'all', repo: 'acme/paged', state: 'merged', page: 3 }, caller) as {
       page: number; totalItems: number; groups: Array<{ state: string }>;
     };
     assert.equal(merged.page, 1);
     assert.equal(merged.totalItems, 1);
     assert.equal(merged.groups[0]?.state, 'merged');
+    await update.run({ subjectKey: 'pr:acme/paged#42', tracking: true, topicId: 'top_1' }, caller);
+    assert.deepEqual(await scopedKeys({ repo: 'acme/paged' }), ['pr:acme/paged#42']);
 
     for (const d of disposers) d();
   } finally {
