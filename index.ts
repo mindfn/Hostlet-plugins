@@ -119,7 +119,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
     title: 'GitHub 协作',
     about: '跟踪 GitHub 仓库的 PR 与 Issue（单归属路由、行内审查评论、延迟聚合通知与分页评论）。',
     group: '主题页',
-    needs: ['entry', 'topics', 'members', 'a2a', 'push', 'notices', 'tools', 'works', 'schedule' as never],
+    needs: ['entry', 'topics', 'members', 'a2a', 'push', 'notices', 'works', 'schedule' as never],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
@@ -328,7 +328,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         about: string,
         input: Schema,
         run: (args: any, caller: Caller) => unknown,
-        opts: { agent?: boolean; toolName?: string } = {},
+        opts: { agent?: boolean } = {},
       ) => ctx.effect(entry.op({
         name: `github.${name}`,
         http: route,
@@ -336,7 +336,6 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         input,
         run,
         ...(opts.agent ? { agent: true } : {}),
-        ...(opts.toolName ? { tool: { name: opts.toolName, server: ctx.name, plugin: ctx.name } } : {}),
       }));
 
       const scheduleTask = async () => {
@@ -541,7 +540,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
             budgetTruncated: budgeted.budgetHit,
           };
         },
-        { agent: true, toolName: 'github_items_query' },
+        { agent: true },
       );
 
       op(
@@ -566,7 +565,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           const events = store.listEvents(key, { limit: 20 }).items;
           return { item: { ...decorateItem(item, map), repoDefaults: repoDefaultsFor(item.repo) }, events };
         },
-        { agent: true, toolName: 'github_item_get' },
+        { agent: true },
       );
 
       op(
@@ -610,7 +609,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
             budgetTruncated: budgeted.budgetHit,
           };
         },
-        { agent: true, toolName: 'github_item_comments' },
+        { agent: true },
       );
 
       op(
@@ -720,7 +719,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           publish();
           return { item: decorateItem(latestItem, map) };
         },
-        { agent: true, toolName: 'github_item_update' },
+        { agent: true },
       );
 
       op(
@@ -734,7 +733,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           schedule: await scheduleTask(),
           pendingDigests: store.listPendingDigests().length,
         }),
-        { agent: true, toolName: 'github_repos_list' },
+        { agent: true },
       );
 
       op(
@@ -782,7 +781,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           publish();
           return { repo: store.getRepo(saved.repo) ?? saved, syncResult, syncError };
         },
-        { agent: true, toolName: 'github_repo_update' },
+        { agent: true },
       );
 
       op(
@@ -795,7 +794,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           publish();
           return { deleted, repo: normalizeRepo(args.repo) };
         },
-        { agent: true, toolName: 'github_repo_delete' },
+        { agent: true },
       );
 
       op(
@@ -818,7 +817,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
             flushedDigests: pollSummary.flushedDigests + extraFlush.flushedEntries,
           };
         },
-        { agent: true, toolName: 'github_sync' },
+        { agent: true },
       );
 
       if (schedule) {

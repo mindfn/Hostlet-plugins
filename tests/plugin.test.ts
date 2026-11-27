@@ -162,22 +162,25 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const plugin = githubPlugin(home, undefined, { apiClient: fakeApi, disableAutoBoardRefresh: true });
     await plugin.start(ctx);
 
-    const mcpOps = [...ops.values()].filter((op) => op.tool?.server === 'github');
+    const agentOps = [...ops.values()].filter((op) => op.agent === true);
     const checkDescriptions = (schema: Schema) => {
       for (const [name, field] of Object.entries(schema.properties ?? {})) {
         assert.ok(field.description && field.type, name);
         checkDescriptions(field);
       }
     };
-    assert.equal(mcpOps.length, 8);
-    for (const op of mcpOps) checkDescriptions(op.input!);
+    assert.equal(agentOps.length, 8);
+    for (const op of agentOps) {
+      assert.equal(op.tool, undefined, `${op.name} should be exposed via host_invoke only`);
+      checkDescriptions(op.input!);
+    }
     const updateInput = ops.get('github.item_update')!.input!.properties!;
     assert.deepEqual(updateInput.note?.type, ['string', 'null']);
     assert.deepEqual(updateInput.onlyMentioned?.type, ['boolean', 'null']);
     assert.deepEqual(updateInput.mentionAccounts?.type, ['array', 'null']);
     assert.equal(updateInput.boardState, undefined);
     const repoUpdate = ops.get('github.repo_update')!;
-    assert.equal(repoUpdate.tool?.name, 'github_repo_update');
+    assert.equal(repoUpdate.agent, true);
     const issueRuleInput = repoUpdate.input!.properties!.issueRule!.properties!;
     assert.deepEqual(issueRuleInput.topicMode?.enum, ['linked_topic', 'new_topic']);
 
