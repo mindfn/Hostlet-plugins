@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Caller, Ctx } from 'hostlet/sdk';
+import type { Catalog } from './catalog.ts';
 import { AtlasIndex } from './indexer.ts';
 import { Ledger, revise } from './ledger.ts';
 import type { Revision } from './ledger.ts';
@@ -12,7 +13,7 @@ export type Paging = { limit?: number; offset?: number; state?: Revision['state'
 export type EntityArgs = Paging & { name?: string; type?: EntityType; aliases?: string[]; summary?: string; query?: string; targetId?: string; baseVersion?: number };
 export type ProfileArgs = Paging & { subject?: string; dimension?: Dimension; text?: string; source?: Source; baseVersion?: number; reason?: string };
 export type EventArgs = Paging & { kind?: EventKind; title?: string; summary?: string; who?: string; entities?: string[]; entity?: string; topicId?: string;
-  source?: Source; at?: number; since?: string; until?: string; baseVersion?: number; reason?: string };
+  source?: Source; at?: number; since?: string; until?: string; baseVersion?: number; reason?: string; includeFilters?: boolean };
 
 const text = (value: string | undefined, name: string): string => {
   const out = value?.trim();
@@ -176,18 +177,33 @@ export class Knowledge {
     return { conflict: false, record };
   }
 
+  private eventFilters(events: TimelineEvent[], catalog: Catalog) {
+    const entities = new Map<string, { id: string; label: string; sub?: string }>();
+    const topicIds = new Set<string>();
+    for (const event of events) {
+      topicIds.add(event.source.topicId);
+      for (const value of [event.who, ...event.entities]) {
+        const entity = catalog.resolve(value) ?? catalog.get(value);
+        const id = entity?.id ?? value;
+        entities.set(id, { id, label: entity?.name ?? value, sub: entity?.aliases.join('、') });
+      }
+    }
+    return { entities: [...entities.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')), topicIds: [...topicIds] };
+  }
+
   listEvents(args: EventArgs) {
     const since = date(args.since), until = date(args.until, true), catalog = this.index.catalog();
     if (since !== undefined && until !== undefined && since > until) throw new Error('起始时间要早于结束时间');
-    const rows = [...this.events.latest.values()].filter((event) => fits(event, args) && (!args.kind || args.kind === event.kind) &&
+    const events = [...this.events.latest.values()];
+    const rows = events.filter((event) => fits(event, args) && (!args.kind || args.kind === event.kind) &&
       (!args.who || this.sameEntity(event.who, args.who, true)) &&
       (!args.entity || [event.who, ...event.entities].some((entity) => this.sameEntity(entity, args.entity!))) &&
       (!args.topicId || args.topicId === event.source.topicId) && (since === undefined || event.at >= since) && (until === undefined || event.at <= until)).sort(newest);
     return { total: rows.length, items: slice(rows, args).map((event) => ({ ...event,
       whoName: catalog.resolve(event.who, 'person')?.name ?? event.who,
-      entityNames: event.entities.map((name) => catalog.resolve(name)?.name ?? name),
+      entityNames: event.entities.map((id) => (catalog.resolve(id) ?? catalog.get(id))?.name ?? id),
       ...(args.id && args.history ? { history: this.events.history(event.id) } : {}),
-    })) };
+    })), ...(args.includeFilters ? { filters: this.eventFilters(events, catalog) } : {}) };
   }
 
   saveEvent(args: EventArgs, caller: Caller) {

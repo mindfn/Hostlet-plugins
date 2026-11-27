@@ -73,7 +73,7 @@ export default function memoryAtlas(home: Home): Plugin {
       op('profile_update', ['PATCH', api + '/profiles/:id'], '修订或退役画像，支持按版本修改。', object({ id: string, ...profileFields }, ['id']),
         (args: ProfileArgs, caller) => atlas.saveProfile(args, caller));
 
-      op('events', ['GET', api + '/events'], '按类型、人物、实体、主题或时间回放事件。', object({ ...paging, ...eventFilters }),
+      op('events', ['GET', api + '/events'], '按类型、人物、实体、主题或时间回放事件。', object({ ...paging, ...eventFilters, includeFilters: boolean }),
         (args: EventArgs) => atlas.listEvents(args));
       op('event_add', ['POST', api + '/events'], '从有效出处登记一条认知事件。', object(eventFields, ['kind', 'title', 'summary', 'source']),
         (args: EventArgs, caller) => atlas.saveEvent(args, caller));

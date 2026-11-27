@@ -57,10 +57,11 @@ function recordRow(tab, item) {
   const profile = tab === 'profiles', entity = tab === 'entities';
   const descriptor = profile ? dimensions[item.dimension] : entity ? entityTypes[item.type] : eventKinds[item.kind];
   const body = profile ? item.text : item.summary;
+  const details = entity ? item.aliases : profile ? [] : [hlMsgTime(item.at), item.whoName, ...item.entityNames];
   return {
     id: item.id, body, entity, editable: item.state === 'active', mergeable: entity && item.state === 'active',
     title: profile ? item.text.slice(0, 100) : entity ? item.name : item.title,
-    sub: [descriptor, entity ? item.aliases.join(' · ') : item.whoName, item.state === 'retired' ? '已退役' : '',
+    sub: [descriptor, ...details, item.state === 'retired' ? '已退役' : '',
       item.version ? 'v' + item.version : '自动引导'].filter(Boolean).join(' · '),
     address: addressOf(item.source),
   };
@@ -102,12 +103,20 @@ export default function (ui) {
   };
   const listQuery = (kind) => {
     const { q, conds } = conditions(kind), params = { limit: pageSize, offset: offsets.get(kind) ?? 0 };
+    if (kind === 'events') params.includeFilters = true;
     if (q.trim()) params[{ profiles: 'subject', entities: 'query', events: 'who' }[kind]] = q.trim();
     for (const cond of conds) {
       params[cond.type] = cond.since ? localDay(cond.since, cond.type === 'until') : cond.id;
     }
     return params;
   };
+  const eventFilterTypes = ({ entities = [], topicIds = [] } = {}) => [
+    ...listTypes.events,
+    { id: 'entity', label: '关联实体', icon: 'link', values: entities },
+    { id: 'topicId', label: '出处主题', icon: 'layers', values: topicIds.map((id) => ({
+      id, label: hlTopicPath(id).map(({ title }) => title).join(' › ') || id,
+    })) },
+  ];
   const graphSearch = searchProps('graph', '聚焦实体、别名或主题编号', [
     { id: 'node', label: '节点类型', icon: 'tag', multiple: true, values: values(nodeKinds) },
     { id: 'edge', label: '关系类型', icon: 'tag', multiple: true, values: values(edgeKinds) },
@@ -202,9 +211,10 @@ export default function (ui) {
       tab === 'profiles' ? data.items[i].subjectName : shortDate(data.items[i].at))].map(([title, items]) => ({ title, items }))
       : [{ items: rows }];
     const g = showGraph && ready() && graph ? graphModel() : null;
+    const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
     return {
       tab, tabs: Object.entries(tabs).map(([v, label]) => ({ v, label })), showRecords, showGraph, showHealth, error,
-      search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], listTypes[tab]),
+      search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], types),
       groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
       pages: data && data.total > pageSize ? (offset + 1) + '–' + Math.min(offset + pageSize, data.total) + ' / ' + data.total : '',
       firstPage: !offset, lastPage: data && offset + pageSize >= data.total,
@@ -385,11 +395,9 @@ export default function (ui) {
   };
   actions.rebuild = () => {
     ui.dialog({ title: '重建 Atlas 索引？', ok: '重建', on: async () => {
-      const status = await get('overview');
-      if (!indexReady(status)) throw new Error('请选用 Atlas 并等索引同步完成。');
       rebuilding = true;
       render(true);
-      try { await ui.request('POST', '/api/memory/rebuild'); }
+      try { await ui.request('POST', '/api/memory/rebuild', { engineId: 'atlas' }); }
       finally { rebuilding = false; await refresh(); }
     } });
   };

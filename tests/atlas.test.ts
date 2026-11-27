@@ -139,6 +139,11 @@ test('external Atlas hot-loads, reconciles an inactive index, and anchors struct
     const targetEntity = await read(host, api + '/entities' + query({ id: target.id }));
     assert.ok(targetEntity.aliases.includes('VegaRelay'));
     assert.ok(targetEntity.mentions.some((p: { docId: string }) => p.docId === evidence.id));
+    const filteredTimeline = await read(host, api + '/events?kind=milestone&includeFilters=true');
+    assert.equal(filteredTimeline.total, 0);
+    assert.deepEqual(filteredTimeline.filters.topicIds, [topic.id]);
+    assert.ok(filteredTimeline.filters.entities.some((choice: { id: string; label: string; sub: string }) =>
+      choice.id === target.id && choice.label === target.name && choice.sub.includes('VegaRelay')));
 
     const aliases = await search(host, 'VegaRelay', { mode: 'entity' });
     assert.equal(aliases.hits[0]?.id, eventSource.id);
