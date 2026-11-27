@@ -147,7 +147,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     } as unknown as Ctx;
 
     const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
-    const plugin = githubPlugin(home, undefined, { apiClient: fakeApi });
+    const plugin = githubPlugin(home, undefined, { apiClient: fakeApi, disableAutoBoardRefresh: true });
     await plugin.start(ctx);
 
     // Verify native schedule registration
@@ -159,33 +159,45 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       member: { id: '@agy', kind: 'agent' as const, name: 'Pollux', handle: 'agy', adapter: 'agy', options: {}, enabled: true },
     };
 
-    // 1. Save repo with independent Issue (all + new_topic) & PR (mention_only + repo_topic) auto-track rules
+    // 1. Save repo with independent Issue (all + new_topic + autoReply) & PR (mention_only + linked_topic top_1) rules
     await ops.get('github.repo_save')!.run({
       repo: 'acme/demo',
-      issueRule: { enabled: true, topicMode: 'new_topic', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate' },
-      prRule: { enabled: true, topicMode: 'repo_topic', defaultMember: '@agy', mentionMode: 'mention_only', notifyMode: 'immediate' },
+      issueRule: { enabled: true, topicMode: 'new_topic', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
+      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'mention_only', notifyMode: 'immediate', autoReply: false },
+      ignore: { onlyMentioned: false },
       syncNow: true,
     }, caller);
-    // Initial sync establishes baseline -> no flood notifications
+    // Initial sync establishes lastIssueNumber / lastPrNumber cursors -> no flood notifications
     assert.equal(sentMessages.length, 0);
 
-    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in repo topic)
+    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in linked topic top_1)
     await ops.get('github.sync')!.run({}, caller);
     const q = await ops.get('github.items_query')!.run({ tracked: 'tracked' }, caller) as {
-      items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null } | null }>;
+      items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null; autoReply: boolean } | null }>;
     };
     const trackedKeys = q.items.map((i) => i.subjectKey).sort();
     assert.deepEqual(trackedKeys, ['issue:acme/demo#20', 'pr:acme/demo#22']);
     const issue20 = q.items.find((i) => i.subjectKey === 'issue:acme/demo#20')!;
     const pr22 = q.items.find((i) => i.subjectKey === 'pr:acme/demo#22')!;
     assert.notEqual(issue20.tracking!.topicId, 'top_1'); // Created dedicated new topic!
-    assert.equal(pr22.tracking!.topicId, 'top_1');       // Bound to repo topic!
+    assert.equal(issue20.tracking!.autoReply, true);
+    assert.equal(pr22.tracking!.topicId, 'top_1');       // Bound to PR rule linked topic!
+    assert.equal(pr22.tracking!.autoReply, false);
     assert.equal(sentMessages.length, 2);
     assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
+    assert.ok(sentMessages.some((m) => m.content.includes('自动回复')));
 
-    // 3. Manual item_update binds PR #12 and paginates 25 comments (10 + 10 + 5)
+    // Verify repo cursors advanced to #20 (issue) and #22 (pr)
+    const reposList = await ops.get('github.repos_list')!.run({}, caller) as {
+      repos: Array<{ repo: string; lastIssueNumber: number; lastPrNumber: number }>;
+    };
+    assert.equal(reposList.repos[0]!.lastIssueNumber, 20);
+    assert.equal(reposList.repos[0]!.lastPrNumber, 22);
+
+    // 3. Manual item_update binds PR #12 with per-item onlyMentioned & autoReply and paginates 25 comments (10 + 10 + 5)
     await ops.get('github.item_update')!.run({
       subjectKey: 'pr:acme/demo#12', tracking: true, topicId: 'top_1', memberId: '@agy', note: 'manual track',
+      onlyMentioned: true, mentionAccounts: ['mindfn'], autoReply: true,
     }, caller);
     const p1 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10 }, caller) as { items: unknown[]; nextCursor: string | null; total: number };
     assert.equal(p1.total, 25);

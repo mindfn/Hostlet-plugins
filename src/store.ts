@@ -67,11 +67,12 @@ export class GitHubStore {
 
       CREATE TABLE IF NOT EXISTS repos (
         repo TEXT PRIMARY KEY,
-        topic_id TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,
         issue_rule_json TEXT NOT NULL DEFAULT '{}',
         pr_rule_json TEXT NOT NULL DEFAULT '{}',
         ignore_json TEXT NOT NULL DEFAULT '{}',
+        last_issue_number INTEGER NOT NULL DEFAULT 0,
+        last_pr_number INTEGER NOT NULL DEFAULT 0,
         last_synced_at INTEGER,
         last_error TEXT,
         created_at INTEGER NOT NULL,
@@ -106,7 +107,7 @@ export class GitHubStore {
       CREATE INDEX IF NOT EXISTS idx_items_repo_kind_updated ON items(repo, kind, updated_at DESC, number DESC);
       CREATE INDEX IF NOT EXISTS idx_items_board_state ON items(kind, board_state, updated_at DESC);
 
-      -- Canonical single tracking binding per PR/Issue (subject_key is PRIMARY KEY).
+      -- Canonical single tracking binding per PR/Issue.
       CREATE TABLE IF NOT EXISTS tracking (
         subject_key TEXT PRIMARY KEY,
         repo TEXT NOT NULL,
@@ -115,6 +116,9 @@ export class GitHubStore {
         topic_id TEXT NOT NULL,
         member_id TEXT,
         note TEXT,
+        only_mentioned INTEGER,
+        mention_accounts_json TEXT,
+        auto_reply INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         coalesce_head_with_ci INTEGER NOT NULL DEFAULT 1,
         baseline_json TEXT NOT NULL,
@@ -129,7 +133,6 @@ export class GitHubStore {
       CREATE INDEX IF NOT EXISTS idx_tracking_repo ON tracking(repo);
       CREATE INDEX IF NOT EXISTS idx_tracking_topic ON tracking(topic_id);
 
-      -- Pending delayed/batched notifications for maintainer digest mode.
       CREATE TABLE IF NOT EXISTS pending_digests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         repo TEXT NOT NULL,
@@ -142,6 +145,7 @@ export class GitHubStore {
         summary TEXT NOT NULL,
         excerpt TEXT,
         actor TEXT NOT NULL,
+        auto_reply INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_digests_group ON pending_digests(repo, kind, topic_id, created_at ASC);
@@ -197,9 +201,15 @@ export class GitHubStore {
       );
     `);
 
-    // Smooth column upgrade if opening a v0.1.0 database file.
+    // Smooth column upgrades for existing DB files.
     this.ensureColumn('repos', 'issue_rule_json', "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn('repos', 'pr_rule_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('repos', 'last_issue_number', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('repos', 'last_pr_number', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tracking', 'only_mentioned', 'INTEGER');
+    this.ensureColumn('tracking', 'mention_accounts_json', 'TEXT');
+    this.ensureColumn('tracking', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('pending_digests', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   private ensureColumn(table: string, column: string, def: string): void {
@@ -230,15 +240,17 @@ export class GitHubStore {
   // ---- Repos ----
 
   private mapRepo(row: Record<string, unknown>): RepoConfig {
+    const legacyTopic = row.topic_id ? String(row.topic_id) : null;
     const rawIssue = parseJson<AutoTrackRulePatch>(row.issue_rule_json, {});
     const rawPr = parseJson<AutoTrackRulePatch>(row.pr_rule_json, {});
     return {
       repo: String(row.repo),
-      topicId: String(row.topic_id),
       enabled: Number(row.enabled ?? 1) === 1,
-      issueRule: normalizeAutoTrackRule(defaultIssueRule(), rawIssue),
-      prRule: normalizeAutoTrackRule(defaultPrRule(), rawPr),
+      issueRule: normalizeAutoTrackRule(defaultIssueRule(null, legacyTopic), rawIssue),
+      prRule: normalizeAutoTrackRule(defaultPrRule(null, legacyTopic), rawPr),
       ignore: parseJson<IgnoreRulePatch>(row.ignore_json, {}),
+      lastIssueNumber: Number(row.last_issue_number ?? 0),
+      lastPrNumber: Number(row.last_pr_number ?? 0),
       lastSyncedAt: row.last_synced_at != null ? Number(row.last_synced_at) : null,
       lastError: row.last_error ? String(row.last_error) : null,
       createdAt: Number(row.created_at),
@@ -247,16 +259,19 @@ export class GitHubStore {
   }
 
   listRepos(opts: { topicId?: string; enabledOnly?: boolean } = {}): RepoConfig[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts.topicId) {
-      clauses.push('topic_id = ?');
-      params.push(opts.topicId);
-    }
-    if (opts.enabledOnly) clauses.push('enabled = 1');
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const rows = this.db.prepare(`SELECT * FROM repos ${where} ORDER BY repo ASC`).all(...params) as Record<string, unknown>[];
-    return rows.map((r) => this.mapRepo(r));
+    const where = opts.enabledOnly ? 'WHERE enabled = 1' : '';
+    const rows = this.db.prepare(`SELECT * FROM repos ${where} ORDER BY repo ASC`).all() as Record<string, unknown>[];
+    const all = rows.map((r) => this.mapRepo(r));
+    if (!opts.topicId) return all;
+    const trackedReposForTopic = new Set(
+      (this.db.prepare('SELECT DISTINCT lower(repo) AS repo FROM tracking WHERE topic_id = ?').all(opts.topicId) as Array<{ repo: string }>)
+        .map((r) => r.repo),
+    );
+    return all.filter((r) =>
+      r.issueRule.topicId === opts.topicId ||
+      r.prRule.topicId === opts.topicId ||
+      trackedReposForTopic.has(r.repo.toLowerCase()),
+    );
   }
 
   getRepo(repo: string): RepoConfig | null {
@@ -267,36 +282,36 @@ export class GitHubStore {
 
   upsertRepo(input: {
     repo: string;
-    topicId?: string;
     enabled?: boolean;
     issueRule?: AutoTrackRulePatch;
     prRule?: AutoTrackRulePatch;
     ignore?: IgnoreRulePatch;
     defaultIgnore?: IgnoreRulePatch;
     selfLogin?: string | null;
+    defaultTopicId?: string | null;
   }): RepoConfig {
     const repo = normalizeRepo(input.repo);
     const existing = this.getRepo(repo);
     const now = Date.now();
-    const issueBase: AutoTrackRule = existing?.issueRule ?? defaultIssueRule(input.selfLogin);
-    const prBase: AutoTrackRule = existing?.prRule ?? defaultPrRule(input.selfLogin);
+    const issueBase: AutoTrackRule = existing?.issueRule ?? defaultIssueRule(input.selfLogin, input.defaultTopicId);
+    const prBase: AutoTrackRule = existing?.prRule ?? defaultPrRule(input.selfLogin, input.defaultTopicId);
     const record: RepoConfig = {
       repo: existing?.repo ?? repo,
-      topicId: input.topicId ?? existing?.topicId ?? '',
       enabled: input.enabled ?? existing?.enabled ?? true,
       issueRule: normalizeAutoTrackRule(issueBase, input.issueRule),
       prRule: normalizeAutoTrackRule(prBase, input.prRule),
       ignore: input.ignore ?? existing?.ignore ?? input.defaultIgnore ?? {},
+      lastIssueNumber: existing?.lastIssueNumber ?? 0,
+      lastPrNumber: existing?.lastPrNumber ?? 0,
       lastSyncedAt: existing?.lastSyncedAt ?? null,
       lastError: existing?.lastError ?? null,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
     this.db.prepare(`
-      INSERT INTO repos(repo, topic_id, enabled, issue_rule_json, pr_rule_json, ignore_json, last_synced_at, last_error, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO repos(repo, enabled, issue_rule_json, pr_rule_json, ignore_json, last_issue_number, last_pr_number, last_synced_at, last_error, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(repo) DO UPDATE SET
-        topic_id = excluded.topic_id,
         enabled = excluded.enabled,
         issue_rule_json = excluded.issue_rule_json,
         pr_rule_json = excluded.pr_rule_json,
@@ -304,11 +319,12 @@ export class GitHubStore {
         updated_at = excluded.updated_at
     `).run(
       record.repo,
-      record.topicId,
       record.enabled ? 1 : 0,
       JSON.stringify(record.issueRule),
       JSON.stringify(record.prRule),
       JSON.stringify(record.ignore),
+      record.lastIssueNumber,
+      record.lastPrNumber,
       record.lastSyncedAt,
       record.lastError,
       record.createdAt,
@@ -317,14 +333,21 @@ export class GitHubStore {
     return record;
   }
 
-  updateRepoSync(repo: string, result: { syncedAt?: number; error?: string | null }): void {
+  updateRepoSync(
+    repo: string,
+    result: { syncedAt?: number; error?: string | null; lastIssueNumber?: number; lastPrNumber?: number },
+  ): void {
     const existing = this.getRepo(repo);
     if (!existing) return;
     this.db.prepare(`
-      UPDATE repos SET last_synced_at = ?, last_error = ?, updated_at = ? WHERE repo = ?
+      UPDATE repos
+      SET last_synced_at = ?, last_error = ?, last_issue_number = ?, last_pr_number = ?, updated_at = ?
+      WHERE repo = ?
     `).run(
       result.syncedAt ?? existing.lastSyncedAt,
       result.error !== undefined ? result.error : existing.lastError,
+      Math.max(existing.lastIssueNumber, result.lastIssueNumber ?? 0),
+      Math.max(existing.lastPrNumber, result.lastPrNumber ?? 0),
       Date.now(),
       existing.repo,
     );
@@ -521,6 +544,9 @@ export class GitHubStore {
       topicId: String(row.topic_id),
       memberId: row.member_id ? String(row.member_id) : null,
       note: row.note ? String(row.note) : null,
+      onlyMentioned: row.only_mentioned == null ? null : Number(row.only_mentioned) === 1,
+      mentionAccounts: row.mention_accounts_json ? parseJson<string[] | null>(row.mention_accounts_json, null) : null,
+      autoReply: Number(row.auto_reply ?? 0) === 1,
       status: String(row.status) as TrackingStatus,
       coalesceHeadWithCi: Number(row.coalesce_head_with_ci ?? 1) === 1,
       baseline: parseJson<TrackingBaseline>(row.baseline_json, emptyBaseline()),
@@ -542,13 +568,16 @@ export class GitHubStore {
     const key = binding.subjectKey.toLowerCase();
     this.db.prepare(`
       INSERT INTO tracking(
-        subject_key, repo, kind, number, topic_id, member_id, note, status, coalesce_head_with_ci,
-        baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply,
+        status, coalesce_head_with_ci, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(subject_key) DO UPDATE SET
         topic_id = excluded.topic_id,
         member_id = excluded.member_id,
         note = excluded.note,
+        only_mentioned = excluded.only_mentioned,
+        mention_accounts_json = excluded.mention_accounts_json,
+        auto_reply = excluded.auto_reply,
         status = excluded.status,
         coalesce_head_with_ci = excluded.coalesce_head_with_ci,
         baseline_json = excluded.baseline_json,
@@ -565,6 +594,9 @@ export class GitHubStore {
       binding.topicId,
       binding.memberId,
       binding.note,
+      binding.onlyMentioned === null ? null : (binding.onlyMentioned ? 1 : 0),
+      binding.mentionAccounts === null ? null : JSON.stringify(binding.mentionAccounts),
+      binding.autoReply ? 1 : 0,
       binding.status,
       binding.coalesceHeadWithCi ? 1 : 0,
       JSON.stringify(binding.baseline),
@@ -607,7 +639,7 @@ export class GitHubStore {
     return rows.map((r) => this.mapTracking(r));
   }
 
-  // ---- Pending Digests (delayed & batched notifications) ----
+  // ---- Pending Digests ----
 
   private mapDigest(row: Record<string, unknown>): PendingDigestEntry {
     return {
@@ -622,14 +654,15 @@ export class GitHubStore {
       summary: String(row.summary),
       excerpt: row.excerpt ? String(row.excerpt) : null,
       actor: String(row.actor),
+      autoReply: Number(row.auto_reply ?? 0) === 1,
       createdAt: Number(row.created_at),
     };
   }
 
   enqueueDigest(entry: Omit<PendingDigestEntry, 'id'>): PendingDigestEntry {
     const res = this.db.prepare(`
-      INSERT INTO pending_digests(repo, kind, topic_id, member_id, subject_key, title, url, summary, excerpt, actor, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO pending_digests(repo, kind, topic_id, member_id, subject_key, title, url, summary, excerpt, actor, auto_reply, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       entry.repo,
       entry.kind,
@@ -641,6 +674,7 @@ export class GitHubStore {
       entry.summary,
       entry.excerpt,
       entry.actor,
+      entry.autoReply ? 1 : 0,
       entry.createdAt,
     );
     return { ...entry, id: Number(res.lastInsertRowid) };
@@ -750,11 +784,8 @@ export class GitHubStore {
       const ts = Number(tsRaw);
       const id = Number(idRaw);
       if (Number.isFinite(ts) && Number.isFinite(id)) {
-        if (oldest) {
-          pageClauses.push('(created_at > ? OR (created_at = ? AND id > ?))');
-        } else {
-          pageClauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
-        }
+        if (oldest) pageClauses.push('(created_at > ? OR (created_at = ? AND id > ?))');
+        else pageClauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
         pageParams.push(ts, ts, id);
       }
     }

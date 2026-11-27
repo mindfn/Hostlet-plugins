@@ -56,3 +56,37 @@ test('ignore engine: bot filtering, botAllowlist, self-echo, and non-author CI/c
   const ciMuted = mergeIgnoreRules(rules, { ignoreEventKinds: ['ci_terminal'] });
   assert.equal(evaluateIgnore({ eventType: 'ci_terminal', actor: 'github-actions', actorType: 'Bot' }, ciMuted, 'mindfn').ignored, true);
 });
+
+test('ignore engine: onlyMentioned filters comments without @mention (defaulting to selfLogin) while preserving CI/conflict', () => {
+  const base = defaultGlobalIgnoreRules({ ignoreSelf: true });
+  const mentionSelf = mergeIgnoreRules(base, { onlyMentioned: true, mentionAccounts: [] });
+
+  assert.equal(
+    evaluateIgnore({ eventType: 'issue_comment', actor: 'alice', body: 'general discussion without ping' }, mentionSelf, 'mindfn').reason,
+    'only_mentioned_not_matched',
+  );
+  assert.equal(
+    evaluateIgnore({ eventType: 'issue_comment', actor: 'alice', body: 'cc @mindfn can you check?' }, mentionSelf, 'mindfn').ignored,
+    false,
+  );
+  // Non-comment structural events bypass onlyMentioned
+  assert.equal(
+    evaluateIgnore({ eventType: 'ci_terminal', actor: 'github-actions', actorType: 'Bot' }, mentionSelf, 'mindfn').ignored,
+    false,
+  );
+  assert.equal(
+    evaluateIgnore({ eventType: 'conflict', actor: 'alice' }, mentionSelf, 'mindfn').ignored,
+    false,
+  );
+
+  // Explicit mentionAccounts override
+  const mentionTeam = mergeIgnoreRules(base, { onlyMentioned: true, mentionAccounts: ['reviewer-a', 'reviewer-b'] });
+  assert.equal(
+    evaluateIgnore({ eventType: 'inline_comment', actor: 'alice', body: 'hey @reviewer-b look here' }, mentionTeam, 'mindfn').ignored,
+    false,
+  );
+  assert.equal(
+    evaluateIgnore({ eventType: 'inline_comment', actor: 'alice', body: 'hey @mindfn look here' }, mentionTeam, 'mindfn').reason,
+    'only_mentioned_not_matched',
+  );
+});

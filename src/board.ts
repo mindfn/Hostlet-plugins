@@ -48,15 +48,18 @@ export function isValidBoardState(kind: ItemKind, state: string): state is Board
 }
 
 export interface BoardCallbacks {
+  fallbackTopicId(): string;
   createTopicForItem(input: {
     repo: RepoConfig;
     item: RepoItemSummary;
+    parentTopicId: string | null;
     memberId: string | null;
   }): string;
   sendNewItemNotification(input: {
     topicId: string;
     memberId: string | null;
     item: RepoItemSummary;
+    autoReply: boolean;
   }): void;
   onChanged?(): void;
 }
@@ -98,8 +101,13 @@ export class GitHubBoardService {
     }
 
     const topicId = rule.topicMode === 'new_topic'
-      ? this.callbacks.createTopicForItem({ repo: config, item: summary, memberId: rule.defaultMember })
-      : config.topicId;
+      ? this.callbacks.createTopicForItem({
+          repo: config,
+          item: summary,
+          parentTopicId: rule.topicId,
+          memberId: rule.defaultMember,
+        })
+      : (rule.topicId || this.callbacks.fallbackTopicId());
 
     await this.tracker.bind({
       repo: config.repo,
@@ -107,6 +115,7 @@ export class GitHubBoardService {
       number: summary.number,
       topicId,
       memberId: rule.defaultMember,
+      autoReply: rule.autoReply,
       signal,
     });
 
@@ -122,6 +131,7 @@ export class GitHubBoardService {
         summary: `新增 ${summary.kind.toUpperCase()}（由 @${summary.author} 创建）`,
         excerpt: summary.body || null,
         actor: summary.author,
+        autoReply: rule.autoReply,
         createdAt: Date.now(),
       });
     } else {
@@ -129,6 +139,7 @@ export class GitHubBoardService {
         topicId,
         memberId: rule.defaultMember,
         item: summary,
+        autoReply: rule.autoReply,
       });
     }
     return true;
@@ -156,9 +167,18 @@ export class GitHubBoardService {
         : null;
       const now = Date.now();
       let autoTracked = 0;
+      let maxIssueNumber = config.lastIssueNumber;
+      let maxPrNumber = config.lastPrNumber;
 
       for (const summary of items) {
+        if (summary.kind === 'issue' && summary.number > maxIssueNumber) maxIssueNumber = summary.number;
+        if (summary.kind === 'pr' && summary.number > maxPrNumber) maxPrNumber = summary.number;
+
         const existing = this.store.getItem(summary.subjectKey);
+        const isBrandNewByCursor = summary.kind === 'issue'
+          ? summary.number > config.lastIssueNumber
+          : summary.number > config.lastPrNumber;
+
         const draft: TrackedItem = {
           subjectKey: summary.subjectKey,
           repo: config.repo,
@@ -187,8 +207,8 @@ export class GitHubBoardService {
         draft.boardState = deriveBoardState(draft);
         this.store.upsertItem(draft);
 
-        // Auto-track only newly discovered items after the initial baseline sync.
-        if (!firstSync && !existing && autoTracked < 10) {
+        // Detect newly created Issue/PR cleanly via per-repo Issue/PR number cursors after baseline sync.
+        if (!firstSync && isBrandNewByCursor && !existing && autoTracked < 10) {
           const rule = summary.kind === 'issue' ? config.issueRule : config.prRule;
           try {
             if (await this.handleAutoTrackNewItem(config, summary, rule, selfLogin, signal)) {
@@ -200,7 +220,12 @@ export class GitHubBoardService {
         }
       }
 
-      this.store.updateRepoSync(config.repo, { syncedAt: now, error: null });
+      this.store.updateRepoSync(config.repo, {
+        syncedAt: now,
+        error: null,
+        lastIssueNumber: maxIssueNumber,
+        lastPrNumber: maxPrNumber,
+      });
       this.callbacks.onChanged?.();
       return { repo: config.repo, synced: items.length, notModified, autoTracked };
     } catch (error) {
@@ -225,7 +250,7 @@ export class GitHubBoardService {
         items += res.synced;
         autoTracked += res.autoTracked;
       } catch {
-        // Repo error already recorded; continue other repos.
+        // Error recorded on repo; continue syncing remaining repos.
       }
     }
     return { syncedRepos, items, autoTracked };

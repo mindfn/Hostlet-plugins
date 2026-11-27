@@ -8,7 +8,6 @@
       "title": "GitHub",
       "tabBoard": "看板",
       "tabRepos": "仓库",
-      "syncAll": "立即同步",
       "addRepo": "添加仓库",
       "editRepo": "编辑仓库",
       "pauseRepo": "暂停",
@@ -25,14 +24,13 @@
       "kindIssue": "Issue",
       "trackedYes": "已跟踪",
       "trackedNo": "未跟踪",
-      "emptyBoard": "还没有同步到 PR 或 Issue，请先切到「仓库」添加仓库，或点上方「＋」关联仓库。",
-      "emptyRepos": "还没有配置 GitHub 仓库，点击右上角「＋」添加。",
+      "emptyBoard": "还没有同步到 PR 或 Issue，请先点击「添加仓库」配置 GitHub 仓库。",
+      "emptyRepos": "还没有配置 GitHub 仓库，点击右上角「添加仓库」开始。",
       "schedule": "定时拉取",
       "scheduleMissing": "未登记",
       "openTopic": "打开主题",
       "edit": "编辑",
       "openGithub": "打开 GitHub",
-      "refreshDetail": "刷新",
       "body": "正文（只读）",
       "comments": "评论与行内审查（只读）",
       "surfaceAll": "全部",
@@ -62,7 +60,6 @@
       "title": "GitHub",
       "tabBoard": "Board",
       "tabRepos": "Repositories",
-      "syncAll": "Sync now",
       "addRepo": "Add repository",
       "editRepo": "Edit repository",
       "pauseRepo": "Pause",
@@ -79,14 +76,13 @@
       "kindIssue": "Issue",
       "trackedYes": "Tracked",
       "trackedNo": "Untracked",
-      "emptyBoard": "No PRs or issues yet. Add a repository under Repositories or click + above.",
+      "emptyBoard": "No PRs or issues yet. Click Add repository to get started.",
       "emptyRepos": "No repositories configured yet.",
       "schedule": "Scheduled pull",
       "scheduleMissing": "Not registered",
       "openTopic": "Open topic",
       "edit": "Edit",
       "openGithub": "Open on GitHub",
-      "refreshDetail": "Refresh",
       "body": "Description (read-only)",
       "comments": "Comments & Inline Reviews (read-only)",
       "surfaceAll": "All",
@@ -165,7 +161,6 @@
       "sub": {
         "sep": " · ",
         "parts": [
-          "@topicTitle",
           "@rulesSummary",
           { "of": "@lastSyncedAt", "fmt": "at", "when": "@lastSyncedAt" },
           { "text": "@lastError", "tone": "warn", "when": "@lastError" }
@@ -230,24 +225,13 @@
             {
               "type": "button",
               "label": "t:github.addTrackItem",
-              "icon": "plus",
               "act": "plugin:github/openRegisterDialog",
               "when": "!$.showRepos"
             },
             {
               "type": "button",
-              "label": "t:github.syncAll",
-              "icon": "refresh",
-              "iconOnly": true,
-              "act": "plugin:github/syncAll",
-              "disabled": "$.busy",
-              "busy": "$.busy"
-            },
-            {
-              "type": "button",
               "label": "t:github.addRepo",
-              "icon": "plus",
-              "iconOnly": true,
+              "primary": true,
               "act": "plugin:github/addRepo",
               "when": "$.showRepos"
             }
@@ -272,8 +256,6 @@
             {
               "type": "button",
               "label": "t:github.addRepo",
-              "icon": "plus",
-              "iconOnly": true,
               "act": "plugin:github/addRepo"
             }
           ]
@@ -323,8 +305,7 @@
             {
               "type": "toolbar",
               "items": [
-                { "type": "button", "label": "t:github.openGithub", "act": "openUrl", "args": { "url": "$.detail.url" } },
-                { "type": "button", "label": "t:github.refreshDetail", "icon": "refresh", "act": "plugin:github/refreshDetail", "args": { "subjectKey": "$.detail.subjectKey" }, "disabled": "$.busy" }
+                { "type": "button", "label": "t:github.openGithub", "act": "openUrl", "args": { "url": "$.detail.url" } }
               ]
             },
             { "type": "head", "variant": "detail", "title": "t:github.body", "when": "$.detail.body" },
@@ -397,7 +378,6 @@
                 {
                   "type": "button",
                   "label": "t:github.retryTrack",
-                  "icon": "refresh",
                   "act": "plugin:github/retryItem",
                   "args": { "subjectKey": "$.detail.subjectKey" },
                   "when": "$.detail.canRetry"

@@ -43,7 +43,6 @@ test('tracker: single canonical binding per subject, dual cursors, inline excerp
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
-    topicId: 'top_repo',
     ignore: { ignoreAuthors: ['noisy-bot'], ignoreBots: true },
   });
   const sent: Array<{ topicId: string; memberId: string | null; message: string }> = [];
@@ -145,8 +144,7 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
-    topicId: 'top_repo',
-    issueRule: { enabled: true, notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 2, mentionMode: 'all' },
+    issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_repo', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 2, mentionMode: 'all', autoReply: true },
   });
   const sent: Array<{ topicId: string; message: string }> = [];
   let comments: SubjectSnapshot['conversationComments'] = [];
@@ -170,7 +168,7 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
     },
   });
 
-  let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 7, topicId: 'top_repo' });
+  let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 7, topicId: 'top_repo', autoReply: true });
 
   // 1st comment -> queued in digest, NOT sent yet
   comments = [{
@@ -197,8 +195,63 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
   assert.equal(flushed.flushedEntries, 2);
   assert.equal(sent.length, 1);
   assert.ok(sent[0]!.message.includes('聚合动态'));
+  assert.ok(sent[0]!.message.includes('自动回复'));
   assert.equal(store.listPendingDigests().length, 0);
 
+  store.close();
+});
+
+test('tracker: per-item onlyMentioned override supersedes repo default and autoReply adds reply prompt', async () => {
+  const store = new GitHubStore(':memory:');
+  store.upsertRepo({
+    repo: 'acme/demo',
+    ignore: { onlyMentioned: false },
+  });
+  const sent: Array<{ topicId: string; message: string }> = [];
+  let comments: SubjectSnapshot['conversationComments'] = [];
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => baseSnapshot({
+      kind: 'issue', number: 9, subjectKey: 'issue:acme/demo#9',
+      url: 'https://github.com/acme/demo/issues/9', headSha: null, ciStatus: 'unknown', ciFingerprint: null,
+      conversationComments: comments,
+    }),
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
+  });
+
+  let { binding } = await tracker.bind({
+    repo: 'acme/demo', kind: 'issue', number: 9, topicId: 'top_issue',
+    onlyMentioned: true, mentionAccounts: ['mindfn'], autoReply: true,
+  });
+
+  // Comment without @mindfn -> ignored by per-item override, cursor still advances
+  comments = [{
+    id: 101, subjectKey: 'issue:acme/demo#9', repo: 'acme/demo', kind: 'issue', number: 9,
+    surface: 'conversation', author: 'alice', actorType: 'User', body: 'chatter without mention', url: '',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
+  }];
+  const r1 = await tracker.pollOne(binding);
+  binding = r1.binding;
+  assert.equal(r1.delivered, 0);
+  assert.equal(r1.ignored, 1);
+  assert.equal(binding.baseline.conversationCommentCursor, 101);
+
+  // Comment with @mindfn -> delivered with autoReply guidance
+  comments = [{
+    id: 102, subjectKey: 'issue:acme/demo#9', repo: 'acme/demo', kind: 'issue', number: 9,
+    surface: 'conversation', author: 'bob', actorType: 'User', body: 'hey @mindfn thoughts?', url: '',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
+  }];
+  const r2 = await tracker.pollOne(binding);
+  assert.equal(r2.delivered, 1);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.message.includes('自动回复'));
   store.close();
 });
 

@@ -13,6 +13,10 @@ export default function (ui) {
   const ALL_STATES = ['has_conflict', 'needs_review', 'unreplied', 'in_review', 'discussing', 'awaiting_external', 'accepted', 'merged', 'closed'];
   const stateLabel = (s) => t('state_' + s) || s;
 
+  // Holds live form draft for dynamic oneOf / Toggle dialogs.
+  let repoForm = null;
+  let itemForm = null;
+
   function ruleSummary(label, rule) {
     if (!rule?.enabled) return `${label}:关`;
     const who = rule.mentionMode === 'mention_only'
@@ -22,7 +26,8 @@ export default function (ui) {
       ? `聚合(${rule.digestMinutes}分/${rule.digestMaxItems}条)`
       : '立即';
     const route = rule.topicMode === 'new_topic' ? '新主题' : '关联主题';
-    return `${label}:${route}·${who}·${mode}`;
+    const reply = rule.autoReply ? '·自动回复' : '';
+    return `${label}:${route}·${who}·${mode}${reply}`;
   }
 
   function decorateRow(item, selectedKey) {
@@ -47,6 +52,7 @@ export default function (ui) {
       reviewLabel,
       reviewTone,
       trackingSummary,
+      // Only show jump-to-topic button when the item has a bound topic.
       trackingTopicId: tr?.topicId || '',
       selected: item.subjectKey === selectedKey,
     };
@@ -75,29 +81,209 @@ export default function (ui) {
     };
   }
 
-  function dialogFieldVal(id, fallback = '') {
-    const el = document.getElementById(id);
-    if (el) return el.type === 'checkbox' ? el.checked : el.value;
-    const f = (S.dialog?.fields || []).find((x) => x.id === id);
-    if (!f) return fallback;
-    return f.check ? !!f.checked : (f.value ?? fallback);
+  function toggleField({ pane, id, label, help, value, scope }) {
+    return {
+      ...(pane ? { pane } : {}),
+      id,
+      label,
+      ...(help ? { help } : {}),
+      control: {
+        type: 'switch',
+        value: !!value,
+        act: scope === 'item' ? 'plugin:github/itemToggle' : 'plugin:github/repoToggle',
+        args: { k: id },
+        label,
+      },
+    };
+  }
+
+  function syncFormFromDialog(keys, target) {
+    if (S.dialog?.fields) {
+      const keySet = new Set(keys);
+      for (const f of S.dialog.fields) {
+        if (f.id && keySet.has(f.id) && f.value !== undefined) {
+          target[f.id] = f.value;
+        }
+      }
+    }
+    for (const k of keys) {
+      const el = document.getElementById(k);
+      if (el && el.type !== 'checkbox') target[k] = el.value;
+    }
+  }
+
+  function syncRepoFormFromDom() {
+    if (!repoForm) return;
+    syncFormFromDialog([
+      'repo', 'igBlock', 'igAllow', 'igBotAllow', 'igPat', 'igMentionAccts',
+      'iTmode', 'iTopic', 'iMem', 'iMmode', 'iMacct', 'iNmode', 'iDmin', 'iDmax',
+      'pTmode', 'pTopic', 'pMem', 'pMmode', 'pMacct', 'pNmode', 'pDmin', 'pDmax',
+    ], repoForm);
+  }
+
+  function buildRepoFields(f) {
+    const members = agentMembers();
+    const topics = [['', t('globalTopic')], ...topicOptions(f.hubId)];
+    const selfHint = f.selfLogin ? `${f.selfLogin}, teammate` : 'github-login';
+
+    const fields = [
+      // Pane 1: 基础与过滤 (merged repo address + repo-level default filter rules)
+      {
+        pane: 'basic', id: 'repo', label: '仓库地址', value: f.repo, req: true,
+        disabled: f.isEdit, mono: true,
+        placeholder: 'https://github.com/xx/xxx.git',
+        foot: f.connFoot || '支持完整仓库地址或 owner/repo；自动复用本机 gh 登录或插件令牌。',
+        ...(f.connTone ? { footTone: f.connTone } : {}),
+        links: [{ label: '测试连接', act: 'plugin:github/testRepoConn' }],
+      },
+      toggleField({
+        pane: 'basic', id: 'igOnlyMention', label: '只看 @ 指定账号',
+        help: '作为本仓库下单个 Issue / PR 评论过滤的默认值，单个条目可在编辑页独立调整。',
+        value: f.igOnlyMention, scope: 'repo',
+      }),
+      ...(f.igOnlyMention ? [{
+        pane: 'basic', id: 'igMentionAccts', label: '@ 账号列表（逗号分隔）',
+        value: f.igMentionAccts, placeholder: selfHint,
+      }] : []),
+      toggleField({ pane: 'basic', id: 'igBots', label: '忽略 Bot 账号', value: f.igBots, scope: 'repo' }),
+      ...(f.igBots ? [{
+        pane: 'basic', id: 'igBotAllow', label: '放行的 Bot 白名单（逗号分隔）',
+        value: f.igBotAllow, placeholder: 'chatgpt-codex-connector[bot]',
+      }] : []),
+      toggleField({ pane: 'basic', id: 'igSelf', label: '忽略当前账号自身回声', value: f.igSelf, scope: 'repo' }),
+      { pane: 'basic', id: 'igBlock', label: '忽略作者黑名单（逗号分隔，优先）', value: f.igBlock, placeholder: 'spam-user' },
+      { pane: 'basic', id: 'igAllow', label: '仅接收作者白名单（留空不限）', value: f.igAllow },
+      { pane: 'basic', id: 'igPat', label: '忽略正文正则（逗号或换行分隔）', value: f.igPat, placeholder: '^@(codex|copilot)\\s+review$' },
+
+      // Pane 2: Issue 通知 (newly opened Issues)
+      toggleField({
+        pane: 'issue', id: 'iEn', label: 'Tracking Issue',
+        help: '开启后，仓库出现新增 Issue 时自动按以下规则通知并建立跟踪。',
+        value: f.iEn, scope: 'repo',
+      }),
+      ...(f.iEn ? [
+        {
+          pane: 'issue', id: 'iTmode', label: '路由方式', value: f.iTmode,
+          options: [['linked_topic', '关联主题'], ['new_topic', '始终新建主题']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.iTmode === 'linked_topic' ? [{
+          pane: 'issue', id: 'iTopic', label: '关联主题', value: f.iTopic, options: topics,
+        }] : []),
+        { pane: 'issue', id: 'iMem', label: '默认路由成员', value: f.iMem, members, none: t('noMember') },
+        {
+          pane: 'issue', id: 'iMmode', label: '触发范围', value: f.iMmode,
+          options: [['all', '全部通知（Issue 推荐）'], ['mention_only', '仅 @ 指定账号']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.iMmode === 'mention_only' ? [{
+          pane: 'issue', id: 'iMacct', label: '@ 账号列表（逗号分隔）', value: f.iMacct, placeholder: selfHint,
+        }] : []),
+        {
+          pane: 'issue', id: 'iNmode', label: '通知策略', value: f.iNmode,
+          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.iNmode === 'digest' ? [
+          { pane: 'issue', id: 'iDmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: f.iDmin },
+          { pane: 'issue', id: 'iDmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: f.iDmax },
+        ] : []),
+        toggleField({
+          pane: 'issue', id: 'iAutoReply', label: '自动回复',
+          help: '通知负责成员时，要求评估并在 GitHub 做出合适回复。',
+          value: f.iAutoReply, scope: 'repo',
+        }),
+      ] : []),
+
+      // Pane 3: PR 通知 (newly opened PRs)
+      toggleField({
+        pane: 'pr', id: 'pEn', label: 'Tracking PR',
+        help: '开启后，仓库出现新增 PR 时自动按以下规则通知并建立跟踪。',
+        value: f.pEn, scope: 'repo',
+      }),
+      ...(f.pEn ? [
+        {
+          pane: 'pr', id: 'pTmode', label: '路由方式', value: f.pTmode,
+          options: [['linked_topic', '关联主题'], ['new_topic', '始终新建主题']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.pTmode === 'linked_topic' ? [{
+          pane: 'pr', id: 'pTopic', label: '关联主题', value: f.pTopic, options: topics,
+        }] : []),
+        { pane: 'pr', id: 'pMem', label: '默认路由成员', value: f.pMem, members, none: t('noMember') },
+        {
+          pane: 'pr', id: 'pMmode', label: '触发范围', value: f.pMmode,
+          options: [['mention_only', '仅 @ 指定账号（PR 推荐）'], ['all', '全部通知']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.pMmode === 'mention_only' ? [{
+          pane: 'pr', id: 'pMacct', label: '@ 账号列表（逗号分隔）', value: f.pMacct, placeholder: selfHint,
+        }] : []),
+        {
+          pane: 'pr', id: 'pNmode', label: '通知策略', value: f.pNmode,
+          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
+          change: 'plugin:github/repoRefresh',
+        },
+        ...(f.pNmode === 'digest' ? [
+          { pane: 'pr', id: 'pDmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: f.pDmin },
+          { pane: 'pr', id: 'pDmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: f.pDmax },
+        ] : []),
+        toggleField({
+          pane: 'pr', id: 'pAutoReply', label: '自动回复',
+          help: '通知负责成员时，要求评估并在 GitHub 做出合适回复。',
+          value: f.pAutoReply, scope: 'repo',
+        }),
+      ] : []),
+    ];
+    return fields;
   }
 
   function openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore) {
     const isEdit = !!existing;
-    const ir = existing?.issueRule ?? {
-      enabled: false, topicMode: 'repo_topic', defaultMember: '', mentionMode: 'all',
-      mentionAccounts: selfLogin ? [selfLogin] : [], notifyMode: 'immediate', digestMinutes: 30, digestMaxItems: 10,
-    };
-    const pr = existing?.prRule ?? {
-      enabled: false, topicMode: 'repo_topic', defaultMember: '', mentionMode: 'mention_only',
-      mentionAccounts: selfLogin ? [selfLogin] : [], notifyMode: 'immediate', digestMinutes: 30, digestMaxItems: 10,
-    };
+    const ir = existing?.issueRule ?? {};
+    const pr = existing?.prRule ?? {};
     const ig = existing?.ignore ?? defaultIgnore ?? {};
-    const members = agentMembers();
-    const topics = [['', t('globalTopic')], ...topicOptions(hubId)];
-    const initTopic = existing ? (existing.topicId === hubId ? '' : existing.topicId) : (defaultTopicId === hubId ? '' : defaultTopicId);
-    const fallbackAccounts = selfLogin || '';
+    const initTopic = defaultTopicId === hubId ? '' : defaultTopicId;
+    const fallbackAcct = selfLogin || '';
+
+    repoForm = {
+      isEdit,
+      hubId,
+      selfLogin: fallbackAcct,
+      repo: existing?.repo || '',
+      connFoot: '',
+      connTone: '',
+      igOnlyMention: !!ig.onlyMentioned,
+      igMentionAccts: (ig.mentionAccounts?.length ? ig.mentionAccounts.join(', ') : fallbackAcct),
+      igBots: ig.ignoreBots !== false,
+      igBotAllow: (ig.botAllowlist || []).join(', '),
+      igSelf: ig.ignoreSelf !== false,
+      igBlock: (ig.ignoreAuthors || []).join(', '),
+      igAllow: (ig.allowAuthors || []).join(', '),
+      igPat: (ig.ignorePatterns || []).join(', '),
+
+      iEn: !!ir.enabled,
+      iTmode: ir.topicMode === 'new_topic' ? 'new_topic' : 'linked_topic',
+      iTopic: ir.topicId ? (ir.topicId === hubId ? '' : ir.topicId) : initTopic,
+      iMem: ir.defaultMember || '',
+      iMmode: ir.mentionMode || 'all',
+      iMacct: (ir.mentionAccounts?.length ? ir.mentionAccounts.join(', ') : fallbackAcct),
+      iNmode: ir.notifyMode || 'immediate',
+      iDmin: String(ir.digestMinutes ?? 30),
+      iDmax: String(ir.digestMaxItems ?? 10),
+      iAutoReply: !!ir.autoReply,
+
+      pEn: !!pr.enabled,
+      pTmode: pr.topicMode === 'new_topic' ? 'new_topic' : 'linked_topic',
+      pTopic: pr.topicId ? (pr.topicId === hubId ? '' : pr.topicId) : initTopic,
+      pMem: pr.defaultMember || '',
+      pMmode: pr.mentionMode || 'mention_only',
+      pMacct: (pr.mentionAccounts?.length ? pr.mentionAccounts.join(', ') : fallbackAcct),
+      pNmode: pr.notifyMode || 'immediate',
+      pDmin: String(pr.digestMinutes ?? 30),
+      pDmax: String(pr.digestMaxItems ?? 10),
+      pAutoReply: !!pr.autoReply,
+    };
 
     ui.dialog({
       title: t(isEdit ? 'editRepo' : 'addRepo'),
@@ -106,117 +292,99 @@ export default function (ui) {
       panes: {
         cur: 'basic',
         items: [
-          { v: 'basic', label: '基础' },
-          { v: 'issue', label: '新增 Issue' },
-          { v: 'pr', label: '新增 PR' },
-          { v: 'ignore', label: '过滤与忽略' },
+          { v: 'basic', label: '基础与过滤' },
+          { v: 'issue', label: 'Issue 通知' },
+          { v: 'pr', label: 'PR 通知' },
         ],
       },
-      fields: [
-        // Basic pane
-        {
-          pane: 'basic', id: 'gh-r-repo', label: '仓库地址', value: existing?.repo || '', req: true,
-          disabled: isEdit, mono: true,
-          placeholder: 'owner/repo 或 https://github.com/owner/repo（例如 mindfn/hostlet）',
-          foot: '支持 owner/repo 或完整 GitHub 仓库链接；自动复用本机 gh 登录或插件令牌。',
-          links: [{ label: '测试连接', act: 'plugin:github/testRepoConn' }],
-        },
-        { pane: 'basic', id: 'gh-r-topic', label: '关联主题', value: initTopic, options: topics },
-        { pane: 'basic', id: 'gh-r-enabled', check: '启用该仓库同步与跟踪', checked: existing ? existing.enabled : true },
-
-        // Issue auto-track pane
-        { pane: 'issue', id: 'gh-i-en', check: '启用 Tracking 新增 Issue', checked: !!ir.enabled },
-        {
-          pane: 'issue', id: 'gh-i-tmode', label: '承接主题策略', value: ir.topicMode || 'repo_topic',
-          options: [['repo_topic', '使用仓库关联主题'], ['new_topic', '始终新建子主题']],
-        },
-        { pane: 'issue', id: 'gh-i-mem', label: '默认路由成员', value: ir.defaultMember || '', members, none: t('noMember') },
-        {
-          pane: 'issue', id: 'gh-i-mmode', label: '触发范围', value: ir.mentionMode || 'all',
-          options: [['all', '全部通知（Issue 推荐）'], ['mention_only', '仅 @ 指定账号']],
-        },
-        {
-          pane: 'issue', id: 'gh-i-macct', label: '@ 账号列表（仅@模式生效，逗号分隔）',
-          value: (ir.mentionAccounts?.length ? ir.mentionAccounts.join(', ') : fallbackAccounts),
-          placeholder: selfLogin ? `${selfLogin}, teammate` : 'github-login',
-        },
-        {
-          pane: 'issue', id: 'gh-i-nmode', label: '通知策略', value: ir.notifyMode || 'immediate',
-          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
-        },
-        { pane: 'issue', id: 'gh-i-dmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: String(ir.digestMinutes ?? 30) },
-        { pane: 'issue', id: 'gh-i-dmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: String(ir.digestMaxItems ?? 10) },
-
-        // PR auto-track pane
-        { pane: 'pr', id: 'gh-p-en', check: '启用 Tracking 新增 PR', checked: !!pr.enabled },
-        {
-          pane: 'pr', id: 'gh-p-tmode', label: '承接主题策略', value: pr.topicMode || 'repo_topic',
-          options: [['repo_topic', '使用仓库关联主题'], ['new_topic', '始终新建子主题']],
-        },
-        { pane: 'pr', id: 'gh-p-mem', label: '默认路由成员', value: pr.defaultMember || '', members, none: t('noMember') },
-        {
-          pane: 'pr', id: 'gh-p-mmode', label: '触发范围', value: pr.mentionMode || 'mention_only',
-          options: [['mention_only', '仅 @ 指定账号（PR 推荐）'], ['all', '全部通知']],
-        },
-        {
-          pane: 'pr', id: 'gh-p-macct', label: '@ 账号列表（仅@模式生效，逗号分隔）',
-          value: (pr.mentionAccounts?.length ? pr.mentionAccounts.join(', ') : fallbackAccounts),
-          placeholder: selfLogin ? `${selfLogin}, teammate` : 'github-login',
-        },
-        {
-          pane: 'pr', id: 'gh-p-nmode', label: '通知策略', value: pr.notifyMode || 'immediate',
-          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
-        },
-        { pane: 'pr', id: 'gh-p-dmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: String(pr.digestMinutes ?? 30) },
-        { pane: 'pr', id: 'gh-p-dmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: String(pr.digestMaxItems ?? 10) },
-
-        // Repo-level ignore pane
-        { pane: 'ignore', id: 'gh-ig-block', label: '忽略作者黑名单（逗号分隔，优先）', value: (ig.ignoreAuthors || []).join(', '), placeholder: 'spam-user, bot-name' },
-        { pane: 'ignore', id: 'gh-ig-allow', label: '仅接收作者白名单（留空不限）', value: (ig.allowAuthors || []).join(', ') },
-        { pane: 'ignore', id: 'gh-ig-bots', check: '忽略 Bot 账号', checked: ig.ignoreBots !== false },
-        { pane: 'ignore', id: 'gh-ig-ballow', label: '放行的 Bot 白名单（逗号分隔）', value: (ig.botAllowlist || []).join(', '), placeholder: 'chatgpt-codex-connector[bot]' },
-        { pane: 'ignore', id: 'gh-ig-self', check: '忽略当前账号自身回声', checked: ig.ignoreSelf !== false },
-        { pane: 'ignore', id: 'gh-ig-pat', label: '忽略正文正则（逗号或换行分隔）', value: (ig.ignorePatterns || []).join(', '), placeholder: '^@(codex|copilot)\\s+review$' },
-      ],
+      fields: buildRepoFields(repoForm),
       on: () => {
+        syncRepoFormFromDom();
+        const f = repoForm;
         const splitCsv = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
         const splitPat = (v) => String(v || '').split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
-        const repo = String(dialogFieldVal('gh-r-repo')).trim();
-        const topicId = String(dialogFieldVal('gh-r-topic') || '') || hubId;
-        const enabled = Boolean(dialogFieldVal('gh-r-enabled', true));
-        const issueRule = {
-          enabled: Boolean(dialogFieldVal('gh-i-en', false)),
-          topicMode: String(dialogFieldVal('gh-i-tmode', 'repo_topic')),
-          defaultMember: String(dialogFieldVal('gh-i-mem', '')) || null,
-          mentionMode: String(dialogFieldVal('gh-i-mmode', 'all')),
-          mentionAccounts: splitCsv(dialogFieldVal('gh-i-macct', '')),
-          notifyMode: String(dialogFieldVal('gh-i-nmode', 'immediate')),
-          digestMinutes: Number(dialogFieldVal('gh-i-dmin', 30)) || 30,
-          digestMaxItems: Number(dialogFieldVal('gh-i-dmax', 10)) || 10,
-        };
-        const prRule = {
-          enabled: Boolean(dialogFieldVal('gh-p-en', false)),
-          topicMode: String(dialogFieldVal('gh-p-tmode', 'repo_topic')),
-          defaultMember: String(dialogFieldVal('gh-p-mem', '')) || null,
-          mentionMode: String(dialogFieldVal('gh-p-mmode', 'mention_only')),
-          mentionAccounts: splitCsv(dialogFieldVal('gh-p-macct', '')),
-          notifyMode: String(dialogFieldVal('gh-p-nmode', 'immediate')),
-          digestMinutes: Number(dialogFieldVal('gh-p-dmin', 30)) || 30,
-          digestMaxItems: Number(dialogFieldVal('gh-p-dmax', 10)) || 10,
-        };
-        const ignore = {
-          ignoreAuthors: splitCsv(dialogFieldVal('gh-ig-block', '')),
-          allowAuthors: splitCsv(dialogFieldVal('gh-ig-allow', '')),
-          ignoreBots: Boolean(dialogFieldVal('gh-ig-bots', true)),
-          botAllowlist: splitCsv(dialogFieldVal('gh-ig-ballow', '')),
-          ignoreSelf: Boolean(dialogFieldVal('gh-ig-self', true)),
-          ignorePatterns: splitPat(dialogFieldVal('gh-ig-pat', '')),
-        };
         return hlSave(ui.request('POST', endpoint('repos'), {
-          repo, topicId, enabled, issueRule, prRule, ignore, syncNow: !isEdit,
+          repo: f.repo.trim(),
+          issueRule: {
+            enabled: f.iEn,
+            topicMode: f.iTmode,
+            topicId: f.iTmode === 'linked_topic' ? (f.iTopic || f.hubId) : null,
+            defaultMember: f.iMem || null,
+            mentionMode: f.iMmode,
+            mentionAccounts: splitCsv(f.iMacct),
+            notifyMode: f.iNmode,
+            digestMinutes: Number(f.iDmin) || 30,
+            digestMaxItems: Number(f.iDmax) || 10,
+            autoReply: f.iAutoReply,
+          },
+          prRule: {
+            enabled: f.pEn,
+            topicMode: f.pTmode,
+            topicId: f.pTmode === 'linked_topic' ? (f.pTopic || f.hubId) : null,
+            defaultMember: f.pMem || null,
+            mentionMode: f.pMmode,
+            mentionAccounts: splitCsv(f.pMacct),
+            notifyMode: f.pNmode,
+            digestMinutes: Number(f.pDmin) || 30,
+            digestMaxItems: Number(f.pDmax) || 10,
+            autoReply: f.pAutoReply,
+          },
+          ignore: {
+            onlyMentioned: f.igOnlyMention,
+            mentionAccounts: splitCsv(f.igMentionAccts),
+            ignoreBots: f.igBots,
+            botAllowlist: splitCsv(f.igBotAllow),
+            ignoreSelf: f.igSelf,
+            ignoreAuthors: splitCsv(f.igBlock),
+            allowAuthors: splitCsv(f.igAllow),
+            ignorePatterns: splitPat(f.igPat),
+          },
+          syncNow: !f.isEdit,
         }));
       },
     });
+  }
+
+  function syncItemFormFromDom() {
+    if (!itemForm) return;
+    syncFormFromDialog(['edTopic', 'edMem', 'edNote', 'edMentionAccts', 'edState'], itemForm);
+  }
+
+  function buildItemFields(f) {
+    const stateList = f.kind === 'pr' ? PR_STATES : ISSUE_STATES;
+    return [
+      toggleField({
+        id: 'edTrack', label: '开启 Tracking',
+        help: '每个 PR / Issue 最多归属一个主题，保证最多只通知一处且全员可见。',
+        value: f.edTrack, scope: 'item',
+      }),
+      ...(f.edTrack ? [
+        {
+          id: 'edTopic', label: '关联主题', value: f.edTopic,
+          options: [['', t('globalTopic')], ['__new__', '新建专属子主题'], ...topicOptions(f.hubId)],
+        },
+        { id: 'edMem', label: '负责成员', value: f.edMem, members: agentMembers(), none: t('noMember') },
+        toggleField({
+          id: 'edOnlyMention', label: '只看 @ 指定账号的评论',
+          help: '可覆盖仓库默认设置，避免无关讨论刷屏。',
+          value: f.edOnlyMention, scope: 'item',
+        }),
+        ...(f.edOnlyMention ? [{
+          id: 'edMentionAccts', label: '@ 账号列表（逗号分隔）', value: f.edMentionAccts,
+          placeholder: f.selfLogin || 'github-login',
+        }] : []),
+        toggleField({
+          id: 'edAutoReply', label: '自动回复',
+          help: '收到动态时要求负责成员评估并回复。',
+          value: f.edAutoReply, scope: 'item',
+        }),
+        { id: 'edNote', label: '备注信息', value: f.edNote, area: true, rows: 3, placeholder: '记录跟进重点、阻塞原因或交接说明' },
+      ] : []),
+      {
+        id: 'edState', label: '看板状态', value: f.edState,
+        options: [['', '自动派生'], ...stateList.map((s) => [s, stateLabel(s)])],
+      },
+    ];
   }
 
   async function runBusy(fn) {
@@ -337,10 +505,15 @@ export default function (ui) {
             : rawDetail.commentsNextCursor;
 
           const tr = rawDetail.tracking;
+          const effectiveOnlyMention = tr?.onlyMentioned !== null && tr?.onlyMentioned !== undefined
+            ? tr.onlyMentioned
+            : rawDetail.repoDefaults?.onlyMentioned;
           const trackingKv = [
             { k: '看板状态', v: `${stateLabel(rawDetail.boardState)}（GitHub: ${rawDetail.state}）` },
-            { k: 'Tracking 归属主题', v: tr ? tr.topicTitle : '未跟踪（点击编辑可手动绑定）' },
+            { k: '关联主题', v: tr ? tr.topicTitle : '未跟踪（点击编辑可手动绑定）' },
             { k: '负责成员', v: tr?.memberId ? memberName(tr.memberId) : '—' },
+            { k: '只看 @ 评论', v: effectiveOnlyMention ? `是（${(tr?.mentionAccounts?.length ? tr.mentionAccounts : rawDetail.repoDefaults?.mentionAccounts || [st._selfLogin]).filter(Boolean).join(', ') || '当前账号'}）` : '否（全部评论）' },
+            { k: '自动回复', v: tr?.autoReply ? '已开启' : '关闭' },
             { k: '备注', v: tr?.note || '—' },
             ...(tr ? [{
               k: '跟踪状态',
@@ -442,44 +615,42 @@ export default function (ui) {
           st.extraCursor[subjectKey][surface] = page.nextCursor;
         });
       },
-      async refreshDetail({ subjectKey }) {
-        await runBusy(async (st) => {
-          const qs = new URLSearchParams({ subjectKey, refresh: 'true' }).toString();
-          await ui.request('GET', endpoint('item?' + qs));
-          if (st.extraComments?.[subjectKey]) delete st.extraComments[subjectKey];
-          if (st.extraCursor?.[subjectKey]) delete st.extraCursor[subjectKey];
-        });
+      repoToggle({ k }) {
+        if (!repoForm || !S.dialog) return;
+        syncRepoFormFromDom();
+        repoForm[k] = !repoForm[k];
+        S.dialog.fields = buildRepoFields(repoForm);
+        render(true);
       },
-      async syncAll() {
-        await runBusy(async (st) => {
-          const res = await ui.request('POST', endpoint('sync'), {});
-          const synced = res?.repos?.items ?? res?.repos?.synced ?? 0;
-          const delivered = (res?.tracking?.delivered ?? 0) + (res?.flushedDigests ?? 0);
-          st.banner = `同步完成：更新 ${synced} 条 PR/Issue，推送 ${delivered} 条动态。`;
-          st.bannerTone = 'info';
-        });
+      repoRefresh() {
+        if (!repoForm || !S.dialog) return;
+        syncRepoFormFromDom();
+        S.dialog.fields = buildRepoFields(repoForm);
+        render(true);
+      },
+      itemToggle({ k }) {
+        if (!itemForm || !S.dialog) return;
+        syncItemFormFromDom();
+        itemForm[k] = !itemForm[k];
+        S.dialog.fields = buildItemFields(itemForm);
+        render(true);
       },
       async testRepoConn() {
-        const repo = String(dialogFieldVal('gh-r-repo', '')).trim();
+        if (!repoForm || !S.dialog) return;
+        syncRepoFormFromDom();
+        const repo = String(repoForm.repo || '').trim();
         try {
           const res = await ui.request('POST', endpoint('connection-test'), repo ? { repo } : {});
-          const msg = res.repo
+          repoForm.connFoot = res.repo
             ? `连接成功：@${res.login} 可访问 ${res.repo.fullName}${res.repo.private ? '（私有）' : '（公开）'}`
             : `连接成功：当前账号 @${res.login}（${res.source === 'config' ? '配置 PAT' : '本机 gh'}）`;
-          const field = (S.dialog?.fields || []).find((f) => f.id === 'gh-r-repo');
-          if (field) {
-            field.foot = msg;
-            field.footTone = 'ok';
-            render(true);
-          }
+          repoForm.connTone = 'ok';
         } catch (error) {
-          const field = (S.dialog?.fields || []).find((f) => f.id === 'gh-r-repo');
-          if (field) {
-            field.foot = '连接失败：' + (error?.message || String(error));
-            field.footTone = 'danger';
-            render(true);
-          }
+          repoForm.connFoot = '连接失败：' + (error?.message || String(error));
+          repoForm.connTone = 'danger';
         }
+        S.dialog.fields = buildRepoFields(repoForm);
+        render(true);
       },
       addRepo() {
         const st = stateFor(HL.topic.id);
@@ -508,13 +679,13 @@ export default function (ui) {
           title: t('addTrackItem'),
           ok: tc('common.save'),
           fields: [
-            { id: 'gh-reg-repo', label: '仓库', value: firstRepo, req: true, mono: true, placeholder: 'owner/repo（例如 mindfn/hostlet）' },
+            { id: 'gh-reg-repo', label: '仓库地址', value: firstRepo, req: true, mono: true, placeholder: 'https://github.com/xx/xxx.git' },
             { id: 'gh-reg-kind', label: '类型', value: 'pr', options: [['pr', 'PR'], ['issue', 'Issue']] },
             { id: 'gh-reg-num', label: '编号', type: 'number', min: 1, value: '', req: true },
             {
-              id: 'gh-reg-topic', label: 'Tracking 归属主题',
+              id: 'gh-reg-topic', label: '关联主题',
               value: HL.topic.id === hubId ? '' : HL.topic.id,
-              options: [['', t('globalTopic')], ['__new__', '＋ 新建专属子主题'], ...topicOptions(hubId)],
+              options: [['', t('globalTopic')], ['__new__', '新建专属子主题'], ...topicOptions(hubId)],
             },
             { id: 'gh-reg-mem', label: '负责成员', value: '', members: agentMembers(), none: t('noMember') },
             { id: 'gh-reg-note', label: '备注', value: '', placeholder: '可选，跟踪目标或下一步说明' },
@@ -542,34 +713,45 @@ export default function (ui) {
         if (!item || item.subjectKey !== subjectKey) return;
         const hubId = st._hubId || HL.topic.id;
         const tr = item.tracking;
-        const stateList = item.kind === 'pr' ? PR_STATES : ISSUE_STATES;
+        const defaultMention = tr?.onlyMentioned !== null && tr?.onlyMentioned !== undefined
+          ? tr.onlyMentioned
+          : !!item.repoDefaults?.onlyMentioned;
+        const defaultAccts = tr?.mentionAccounts?.length
+          ? tr.mentionAccounts.join(', ')
+          : (item.repoDefaults?.mentionAccounts?.length ? item.repoDefaults.mentionAccounts.join(', ') : (st._selfLogin || ''));
+
+        itemForm = {
+          subjectKey,
+          kind: item.kind,
+          hubId,
+          selfLogin: st._selfLogin || '',
+          edTrack: !!tr,
+          edTopic: tr ? (tr.topicId === hubId ? '' : tr.topicId) : (HL.topic.id === hubId ? '' : HL.topic.id),
+          edMem: tr?.memberId || '',
+          edOnlyMention: defaultMention,
+          edMentionAccts: defaultAccts,
+          edAutoReply: !!tr?.autoReply,
+          edNote: tr?.note || '',
+          edState: item.manualBoardState || '',
+        };
+
         ui.dialog({
           title: t('editTracking'),
           ok: tc('common.save'),
-          fields: [
-            { id: 'gh-ed-track', check: '开启 Tracking（最多归属一个主题）', checked: !!tr },
-            {
-              id: 'gh-ed-topic', label: '归属主题',
-              value: tr ? (tr.topicId === hubId ? '' : tr.topicId) : (HL.topic.id === hubId ? '' : HL.topic.id),
-              options: [['', t('globalTopic')], ['__new__', '＋ 新建专属子主题'], ...topicOptions(hubId)],
-            },
-            { id: 'gh-ed-mem', label: '负责成员', value: tr?.memberId || '', members: agentMembers(), none: t('noMember') },
-            { id: 'gh-ed-note', label: '备注信息', value: tr?.note || '', area: true, rows: 3, placeholder: '记录跟进重点、阻塞原因或交接说明' },
-            {
-              id: 'gh-ed-state', label: '看板状态', value: item.manualBoardState || '',
-              options: [['', '自动派生'], ...stateList.map((s) => [s, stateLabel(s)])],
-            },
-          ],
+          fields: buildItemFields(itemForm),
           on: () => {
-            const on = Boolean(dialogFieldVal('gh-ed-track', false));
-            const topicChoice = String(dialogFieldVal('gh-ed-topic', ''));
-            const boardState = String(dialogFieldVal('gh-ed-state', '')) || null;
-            const body = { subjectKey, boardState, tracking: on };
-            if (on) {
-              if (topicChoice === '__new__') body.createTopic = true;
-              else body.topicId = topicChoice || hubId;
-              body.memberId = String(dialogFieldVal('gh-ed-mem', '')) || null;
-              body.note = String(dialogFieldVal('gh-ed-note', '')).trim() || null;
+            syncItemFormFromDom();
+            const f = itemForm;
+            const splitCsv = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
+            const body = { subjectKey, boardState: f.edState || null, tracking: f.edTrack };
+            if (f.edTrack) {
+              if (f.edTopic === '__new__') body.createTopic = true;
+              else body.topicId = f.edTopic || f.hubId;
+              body.memberId = f.edMem || null;
+              body.note = f.edNote.trim() || null;
+              body.onlyMentioned = f.edOnlyMention;
+              body.mentionAccounts = f.edOnlyMention ? splitCsv(f.edMentionAccts) : null;
+              body.autoReply = f.edAutoReply;
             }
             return hlSave(ui.request('POST', endpoint('item'), body));
           },

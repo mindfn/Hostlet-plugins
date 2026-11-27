@@ -1,6 +1,5 @@
 import {
   emptyBaseline,
-  mentionsAnyAccount,
   normalizeRepo,
   redactErrorMessage,
   sanitizeExternalText,
@@ -270,6 +269,9 @@ export function formatTrackingNotification(input: {
   if (binding.note) {
     lines.push('', `备注：${binding.note}`);
   }
+  if (binding.autoReply && !terminal) {
+    lines.push('', '已开启自动回复：请评估以上动态并结合上下文在 GitHub 做出合适的回复，完成后同步结果。');
+  }
   return lines.join('\n');
 }
 
@@ -279,6 +281,7 @@ export function formatDigestNotification(
   entries: readonly PendingDigestEntry[],
 ): string {
   const label = kind === 'pr' ? 'PR' : 'Issue';
+  const anyAutoReply = entries.some((e) => e.autoReply);
   const lines: string[] = [
     `GitHub 聚合动态（${repo} · ${label} · 共 ${entries.length} 条）：`,
     '',
@@ -292,7 +295,11 @@ export function formatDigestNotification(
       lines.push(`  > [${e.actor}] ${cut.text.replace(/\n+/g, ' ')}`);
     }
   }
-  lines.push('', '> 可在看板查看详情，或调用 `github_item_comments` 分页查阅完整评论。');
+  if (anyAutoReply) {
+    lines.push('', '已开启自动回复：请统一梳理本批动态并按需回复，完成后汇报结果。');
+  } else {
+    lines.push('', '> 可在看板查看详情，或调用 `github_item_comments` 分页查阅完整评论。');
+  }
   return lines.join('\n');
 }
 
@@ -376,10 +383,6 @@ export class GitHubTracker {
     this.store.upsertItem(draftItem);
   }
 
-  /**
-   * Bind or update the single canonical tracking record for a PR/Issue.
-   * When binding a brand-new subject, reads a fresh tail baseline without flooding historical events.
-   */
   async bind(input: {
     repo: string;
     kind: ItemKind;
@@ -387,6 +390,9 @@ export class GitHubTracker {
     topicId: string;
     memberId?: string | null;
     note?: string | null;
+    onlyMentioned?: boolean | null;
+    mentionAccounts?: string[] | null;
+    autoReply?: boolean;
     coalesceHeadWithCi?: boolean;
     signal?: AbortSignal;
   }): Promise<{ binding: TrackingBinding; snapshot: SubjectSnapshot | null; created: boolean }> {
@@ -401,6 +407,9 @@ export class GitHubTracker {
         topicId: input.topicId,
         memberId: input.memberId !== undefined ? (input.memberId || null) : existing.memberId,
         note: input.note !== undefined ? (input.note || null) : existing.note,
+        onlyMentioned: input.onlyMentioned !== undefined ? input.onlyMentioned : existing.onlyMentioned,
+        mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : existing.mentionAccounts,
+        autoReply: input.autoReply !== undefined ? input.autoReply : existing.autoReply,
         coalesceHeadWithCi: input.coalesceHeadWithCi ?? existing.coalesceHeadWithCi,
         status: existing.status === 'completed' ? 'active' : existing.status,
         updatedAt: now,
@@ -424,6 +433,9 @@ export class GitHubTracker {
       topicId: input.topicId,
       memberId: input.memberId || null,
       note: input.note || null,
+      onlyMentioned: input.onlyMentioned !== undefined ? input.onlyMentioned : null,
+      mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : null,
+      autoReply: input.autoReply ?? false,
       status: terminal ? 'completed' : 'active',
       coalesceHeadWithCi: input.coalesceHeadWithCi ?? true,
       baseline: baselineFromSnapshot(snapshot),
@@ -483,7 +495,13 @@ export class GitHubTracker {
       });
       const selfLogin = await this.api.getSelfLogin(signal).then((r) => r.login).catch(() => null);
       const repoCfg = this.store.getRepo(binding.repo);
-      const effectiveRules = mergeIgnoreRules(this.getDefaultIgnore(), repoCfg?.ignore);
+      const itemOverride = binding.onlyMentioned !== null || binding.mentionAccounts !== null
+        ? {
+            ...(binding.onlyMentioned !== null ? { onlyMentioned: binding.onlyMentioned } : {}),
+            ...(binding.mentionAccounts !== null ? { mentionAccounts: binding.mentionAccounts } : {}),
+          }
+        : undefined;
+      const effectiveRules = mergeIgnoreRules(this.getDefaultIgnore(), repoCfg?.ignore, itemOverride);
       const kindRule = this.repoRuleFor(binding);
 
       const deltas = diffSnapshot(binding.baseline, snapshot);
@@ -499,20 +517,6 @@ export class GitHubTracker {
         if (verdict.ignored) {
           ignoredDeltas.push({ delta, reason: verdict.reason ?? 'ignored' });
           continue;
-        }
-        // If repo's kind rule enforces mention_only on comment events, check @mentions against configured/self accounts.
-        if (
-          kindRule?.enabled &&
-          kindRule.mentionMode === 'mention_only' &&
-          (delta.eventType === 'conversation_comment' || delta.eventType === 'inline_comment' || delta.eventType === 'issue_comment')
-        ) {
-          const accounts = kindRule.mentionAccounts.length
-            ? kindRule.mentionAccounts
-            : (selfLogin ? [selfLogin] : []);
-          if (accounts.length && !mentionsAnyAccount(delta.body, accounts)) {
-            ignoredDeltas.push({ delta, reason: 'mention_only_not_matched' });
-            continue;
-          }
         }
         deliverable.push(delta);
       }
@@ -601,6 +605,7 @@ export class GitHubTracker {
               summary: ev.summary,
               excerpt: ev.excerpt,
               actor: ev.actor,
+              autoReply: updated.autoReply,
               createdAt: now,
             });
             queuedDigestCount++;
@@ -667,7 +672,6 @@ export class GitHubTracker {
     }
   }
 
-  /** Flush any delayed/batched digest queues that reached either their time window OR item-count threshold. */
   flushDigests(opts: { force?: boolean; now?: number } = {}): { flushedGroups: number; flushedEntries: number } {
     const now = opts.now ?? Date.now();
     const pending = this.store.listPendingDigests();
@@ -731,7 +735,6 @@ export class GitHubTracker {
       for (const binding of due) {
         if (opts.signal?.aborted) break;
         if (Date.now() - started >= budgetMs) break;
-        // Skip tracking belonging to a paused repository.
         const repoCfg = this.store.getRepo(binding.repo);
         if (repoCfg && !repoCfg.enabled) continue;
         const res = await this.pollOne(binding, opts.signal);

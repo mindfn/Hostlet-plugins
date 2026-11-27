@@ -1,5 +1,6 @@
 import {
   ALL_EVENT_KINDS,
+  mentionsAnyAccount,
   splitPatterns,
   splitTokens,
   type EffectiveIgnoreRules,
@@ -36,6 +37,8 @@ export function defaultGlobalIgnoreRules(config: Record<string, unknown> = {}): 
     ignoreSelf,
     ignorePatterns: splitPatterns(patternsRaw as string | string[]),
     ignoreEventKinds: parseEventKinds(config.ignoreEventKinds as string | string[] | undefined),
+    onlyMentioned: Boolean(config.onlyMentioned ?? false),
+    mentionAccounts: splitTokens(config.mentionAccounts as string | string[] | undefined),
   };
 }
 
@@ -65,6 +68,8 @@ export function mergeIgnoreRules(
     ignoreSelf: defaults.ignoreSelf,
     ignorePatterns: [...defaults.ignorePatterns],
     ignoreEventKinds: [...defaults.ignoreEventKinds],
+    onlyMentioned: defaults.onlyMentioned,
+    mentionAccounts: [...defaults.mentionAccounts],
   };
   for (const patch of patches) {
     if (!patch) continue;
@@ -78,6 +83,8 @@ export function mergeIgnoreRules(
       ignoreEventKinds: patch.ignoreEventKinds !== undefined
         ? (dedupeLower(patch.ignoreEventKinds) as EventKind[])
         : result.ignoreEventKinds,
+      onlyMentioned: patch.onlyMentioned !== undefined ? patch.onlyMentioned : result.onlyMentioned,
+      mentionAccounts: patch.mentionAccounts !== undefined ? dedupeLower(patch.mentionAccounts) : result.mentionAccounts,
     };
   }
   return result;
@@ -127,6 +134,12 @@ const AUTHOR_FILTERED_EVENTS = new Set<EventKind>([
   'issue_comment',
 ]);
 
+const COMMENT_EVENTS = new Set<EventKind>([
+  'conversation_comment',
+  'inline_comment',
+  'issue_comment',
+]);
+
 /**
  * Evaluate whether an observed event should be suppressed from notification/wake.
  * IMPORTANT: Never use this to block collection or cursor advancement.
@@ -170,6 +183,14 @@ export function evaluateIgnore(
     const matched = matchesAnyPattern(candidate.body, rules.ignorePatterns);
     if (matched) {
       return { ignored: true, reason: `pattern_ignored:${matched}` };
+    }
+  }
+
+  // "Only watch @account" filter for comments (defaults to selfLogin when accounts list is empty).
+  if (rules.onlyMentioned && COMMENT_EVENTS.has(candidate.eventType)) {
+    const targets = rules.mentionAccounts.length ? rules.mentionAccounts : (selfLogin ? [selfLogin] : []);
+    if (targets.length && !mentionsAnyAccount(candidate.body, targets)) {
+      return { ignored: true, reason: 'only_mentioned_not_matched' };
     }
   }
 

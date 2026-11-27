@@ -54,6 +54,8 @@ export interface IgnoreRulePatch {
   ignoreSelf?: boolean;
   ignorePatterns?: string[];
   ignoreEventKinds?: EventKind[];
+  onlyMentioned?: boolean;
+  mentionAccounts?: string[];
 }
 
 export interface EffectiveIgnoreRules {
@@ -64,48 +66,60 @@ export interface EffectiveIgnoreRules {
   ignoreSelf: boolean;
   ignorePatterns: string[];
   ignoreEventKinds: EventKind[];
+  onlyMentioned: boolean;
+  mentionAccounts: string[];
 }
 
-export type TopicRouteMode = 'repo_topic' | 'new_topic';
+export type TopicRouteMode = 'linked_topic' | 'new_topic';
 export type MentionMode = 'all' | 'mention_only';
 export type NotifyMode = 'immediate' | 'digest';
 
+/**
+ * Independent notification & auto-tracking rule for newly opened Issues or PRs.
+ * Issue and PR each have their own target linked topic, member, mention filter, notify strategy, and auto-reply flag.
+ */
 export interface AutoTrackRule {
   enabled: boolean;
   topicMode: TopicRouteMode;
+  topicId: string | null;
   defaultMember: string | null;
   mentionMode: MentionMode;
   mentionAccounts: string[];
   notifyMode: NotifyMode;
   digestMinutes: number;
   digestMaxItems: number;
+  autoReply: boolean;
 }
 
 export type AutoTrackRulePatch = Partial<AutoTrackRule>;
 
-export function defaultIssueRule(selfLogin?: string | null): AutoTrackRule {
+export function defaultIssueRule(selfLogin?: string | null, topicId?: string | null): AutoTrackRule {
   return {
     enabled: false,
-    topicMode: 'repo_topic',
+    topicMode: 'linked_topic',
+    topicId: topicId ?? null,
     defaultMember: null,
     mentionMode: 'all',
     mentionAccounts: selfLogin ? [selfLogin] : [],
     notifyMode: 'immediate',
     digestMinutes: 30,
     digestMaxItems: 10,
+    autoReply: false,
   };
 }
 
-export function defaultPrRule(selfLogin?: string | null): AutoTrackRule {
+export function defaultPrRule(selfLogin?: string | null, topicId?: string | null): AutoTrackRule {
   return {
     enabled: false,
-    topicMode: 'repo_topic',
+    topicMode: 'linked_topic',
+    topicId: topicId ?? null,
     defaultMember: null,
     mentionMode: 'mention_only',
     mentionAccounts: selfLogin ? [selfLogin] : [],
     notifyMode: 'immediate',
     digestMinutes: 30,
     digestMaxItems: 10,
+    autoReply: false,
   };
 }
 
@@ -116,25 +130,34 @@ export function normalizeAutoTrackRule(
   if (!patch) return { ...base, mentionAccounts: [...base.mentionAccounts] };
   const minutes = patch.digestMinutes !== undefined ? Number(patch.digestMinutes) : base.digestMinutes;
   const maxItems = patch.digestMaxItems !== undefined ? Number(patch.digestMaxItems) : base.digestMaxItems;
+  const rawMode = patch.topicMode as string | undefined;
+  const topicMode: TopicRouteMode = rawMode === 'new_topic'
+    ? 'new_topic'
+    : (rawMode === 'linked_topic' || rawMode === 'repo_topic')
+      ? 'linked_topic'
+      : base.topicMode;
   return {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : base.enabled,
-    topicMode: patch.topicMode === 'new_topic' ? 'new_topic' : patch.topicMode === 'repo_topic' ? 'repo_topic' : base.topicMode,
+    topicMode,
+    topicId: patch.topicId !== undefined ? (patch.topicId ? patch.topicId.trim() : null) : base.topicId,
     defaultMember: patch.defaultMember !== undefined ? (patch.defaultMember ? patch.defaultMember.trim() : null) : base.defaultMember,
     mentionMode: patch.mentionMode === 'mention_only' ? 'mention_only' : patch.mentionMode === 'all' ? 'all' : base.mentionMode,
     mentionAccounts: patch.mentionAccounts !== undefined ? splitTokens(patch.mentionAccounts) : [...base.mentionAccounts],
     notifyMode: patch.notifyMode === 'digest' ? 'digest' : patch.notifyMode === 'immediate' ? 'immediate' : base.notifyMode,
     digestMinutes: Number.isFinite(minutes) ? Math.max(5, Math.min(1440, Math.round(minutes))) : base.digestMinutes,
     digestMaxItems: Number.isFinite(maxItems) ? Math.max(1, Math.min(100, Math.round(maxItems))) : base.digestMaxItems,
+    autoReply: patch.autoReply !== undefined ? Boolean(patch.autoReply) : base.autoReply,
   };
 }
 
 export interface RepoConfig {
   repo: string;
-  topicId: string;
   enabled: boolean;
   issueRule: AutoTrackRule;
   prRule: AutoTrackRule;
   ignore: IgnoreRulePatch;
+  lastIssueNumber: number;
+  lastPrNumber: number;
   lastSyncedAt: number | null;
   lastError: string | null;
   createdAt: number;
@@ -197,8 +220,8 @@ export interface TrackingError {
 }
 
 /**
- * Single canonical tracking binding per PR/Issue (`subjectKey` is unique).
- * Guarantees a PR/Issue notifies at most one topic and stays visible to every member.
+ * Single canonical tracking binding per PR/Issue (`subjectKey` is PRIMARY KEY).
+ * Supports per-item overrides for `onlyMentioned`, `mentionAccounts`, and `autoReply`.
  */
 export interface TrackingBinding {
   subjectKey: string;
@@ -208,6 +231,9 @@ export interface TrackingBinding {
   topicId: string;
   memberId: string | null;
   note: string | null;
+  onlyMentioned: boolean | null;
+  mentionAccounts: string[] | null;
+  autoReply: boolean;
   status: TrackingStatus;
   coalesceHeadWithCi: boolean;
   baseline: TrackingBaseline;
@@ -231,6 +257,7 @@ export interface PendingDigestEntry {
   summary: string;
   excerpt: string | null;
   actor: string;
+  autoReply: boolean;
   createdAt: number;
 }
 
@@ -283,12 +310,13 @@ export function normalizeRepo(repo: string): string {
   const trimmed = repo
     .trim()
     .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
     .replace(/\.git$/i, '')
     .replace(/^\/+|\/+$/g, '')
     .split('/')
     .slice(0, 2)
     .join('/');
-  if (!REPO_RE.test(trimmed)) throw new Error(`无效仓库名（应为 owner/repo，例如 mindfn/hostlet）：${repo}`);
+  if (!REPO_RE.test(trimmed)) throw new Error(`无效仓库地址（示例：https://github.com/xx/xxx.git 或 owner/repo）：${repo}`);
   return trimmed;
 }
 
@@ -325,7 +353,6 @@ export function splitPatterns(raw: string | string[] | undefined | null): string
   return list.map((s) => s.trim()).filter(Boolean);
 }
 
-/** Check whether text explicitly `@mentions` any of the configured GitHub logins. */
 export function mentionsAnyAccount(text: string | null | undefined, accounts: readonly string[]): boolean {
   if (!text || !accounts.length) return false;
   const targets = new Set(accounts.map((a) => a.trim().replace(/^@/, '').toLowerCase()).filter(Boolean));
