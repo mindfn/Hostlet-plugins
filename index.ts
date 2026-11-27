@@ -113,17 +113,25 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       const by = 'plugin:' + ctx.name;
       const sender = { kind: 'plugin', id: 'GitHub' } as const;
 
-      const dataDir = home.path('plugins', 'github');
+      // Store persistent DB & hub binding under `~/.hostlet/data/github/` (outside the package directory
+      // `~/.hostlet/plugins/github/` which is atomically replaced on every external plugin upgrade).
+      const dataDir = home.path('data', 'github');
       mkdirSync(dataDir, { recursive: true });
-      const store = new GitHubStore(testOpts.dbPath ?? home.path('plugins', 'github', 'github.db'));
+      const store = new GitHubStore(testOpts.dbPath ?? home.path('data', 'github', 'github.db'));
       ctx.effect(() => store.close());
 
-      // Pinned top-level hub topic (matching signals plugin pattern).
-      const hubFile = home.path('plugins', 'github', 'topic.json');
+      // Reuse saved hub topic or any existing top-level topic already bound to `github.board`.
+      const hubFile = home.path('data', 'github', 'topic.json');
       const savedHubId = existsSync(hubFile)
         ? ((JSON.parse(readFileSync(hubFile, 'utf8')) as { id?: string }).id ?? '')
         : '';
       let hubTopic = savedHubId ? topics.get(savedHubId) : undefined;
+      if (!hubTopic || hubTopic.deletedAt !== null) {
+        const listFn = (topics as unknown as { list?: () => Topic[] }).list;
+        hubTopic = listFn?.().find((t) =>
+          t.deletedAt === null && t.archivedAt === null && t.parentId === null && t.view?.main === BOARD_VIEW,
+        );
+      }
       if (!hubTopic || hubTopic.deletedAt !== null) {
         hubTopic = topics.create({
           title: 'GitHub',
@@ -133,9 +141,9 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
           pinned: true,
           view: { main: BOARD_VIEW, panel: 'chat', args: { defaultScope: 'all' } },
         }, by);
-        mkdirSync(dirname(hubFile), { recursive: true });
-        writeFileSync(hubFile, `${JSON.stringify({ id: hubTopic.id }, null, 2)}\n`);
       }
+      mkdirSync(dirname(hubFile), { recursive: true });
+      writeFileSync(hubFile, `${JSON.stringify({ id: hubTopic.id }, null, 2)}\n`);
       const hubId = hubTopic.id;
 
       const publish = () => push.send('github.changed', {});
