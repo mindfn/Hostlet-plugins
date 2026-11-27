@@ -1,0 +1,67 @@
+pluginId: feishu
+version: 0.1.0
+name: 飞书 / Lark
+icon: icon.svg
+description:
+  default: 把指定的飞书会话连接到主题，以会话成员身份收发消息和引用回复。
+steps:
+  - text: 在企业自建应用中开启机器人，订阅 im.message.receive_v1，并授予接收单聊或群内点名消息及发送消息权限。
+  - text: 填写应用凭据。每条绑定代表一个飞书会话，绑定会将主题公开正文发送给该会话的参与者。群内发给 Hostlet 时请点名机器人。
+  - text: 在飞书选择长连接接收事件。
+    mode: websocket
+  - text: 将专用 HTTPS 路径 /feishu/events 转到下方本机回调端口的同一路径，然后在飞书验证 URL。
+    mode: webhook
+configuration:
+  - key: region
+    label: 应用平台
+    kind: select
+    default: feishu
+    options:
+      - { value: feishu, label: 飞书 }
+      - { value: lark, label: Lark }
+  - key: appId
+    label: App ID
+    kind: string
+  - key: appSecret
+    label: App Secret
+    kind: secret
+  - key: mode
+    label: 事件接入方式
+    kind: select
+    default: websocket
+    options:
+      - { value: websocket, label: 长连接 }
+      - { value: webhook, label: Webhook }
+  - key: verificationToken
+    label: Verification Token
+    kind: secret
+    requiredWhen: { key: mode, value: webhook }
+  - key: encryptKey
+    label: Encrypt Key（飞书启用加密时填写）
+    kind: secret
+  - key: port
+    label: 回调监听端口（127.0.0.1）
+    kind: number
+    default: 4637
+    minimum: 1024
+    maximum: 65535
+  - key: bindings
+    label: 飞书会话与主题
+    kind: records
+    default: []
+    recordFields:
+      - { key: chatId, label: 飞书 chat_id, kind: string, required: true }
+      - { key: topicId, label: Hostlet 主题编号, kind: string, required: true }
+      - { key: name, label: 会话成员姓名, kind: string, required: true }
+      - { key: target, label: 接收入站消息的成员编号（可选）, kind: string }
+configurationVariants:
+  discriminator: mode
+  branches:
+    - id: websocket
+      when: { properties: { mode: { const: websocket } } }
+      fields: []
+    - id: webhook
+      when: { properties: { mode: { const: webhook } } }
+      fields: [verificationToken, encryptKey, port]
+runtime:
+  entrypoint: dist/index.mjs
