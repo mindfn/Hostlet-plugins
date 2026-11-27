@@ -97,6 +97,22 @@ export default function (ui) {
     };
   }
 
+  function segField({ pane, id, label, help, value, options }) {
+    return {
+      ...(pane ? { pane } : {}),
+      id,
+      label,
+      ...(help ? { help } : {}),
+      control: {
+        type: 'seg',
+        value,
+        act: 'plugin:github/repoSet',
+        args: { k: id },
+        options: options.map(([v, lbl]) => ({ v, label: lbl })),
+      },
+    };
+  }
+
   function syncFormFromDialog(keys, target) {
     if (S.dialog?.fields) {
       const keySet = new Set(keys);
@@ -116,8 +132,8 @@ export default function (ui) {
     if (!repoForm) return;
     syncFormFromDialog([
       'repo', 'igBlock', 'igAllow', 'igBotAllow', 'igPat', 'igMentionAccts',
-      'iTmode', 'iTopic', 'iMem', 'iMmode', 'iMacct', 'iNmode', 'iDmin', 'iDmax',
-      'pTmode', 'pTopic', 'pMem', 'pMmode', 'pMacct', 'pNmode', 'pDmin', 'pDmax',
+      'iTopic', 'iMem', 'iMacct', 'iDmin', 'iDmax',
+      'pTopic', 'pMem', 'pMacct', 'pDmin', 'pDmax',
     ], repoForm);
   }
 
@@ -162,28 +178,25 @@ export default function (ui) {
         value: f.iEn, scope: 'repo',
       }),
       ...(f.iEn ? [
-        {
+        segField({
           pane: 'issue', id: 'iTmode', label: '路由方式', value: f.iTmode,
           options: [['linked_topic', '关联主题'], ['new_topic', '始终新建主题']],
-          change: 'plugin:github/repoRefresh',
-        },
+        }),
         ...(f.iTmode === 'linked_topic' ? [{
           pane: 'issue', id: 'iTopic', label: '关联主题', value: f.iTopic, options: topics,
         }] : []),
         { pane: 'issue', id: 'iMem', label: '默认路由成员', value: f.iMem, members, none: t('noMember') },
-        {
+        segField({
           pane: 'issue', id: 'iMmode', label: '触发范围', value: f.iMmode,
-          options: [['all', '全部通知（Issue 推荐）'], ['mention_only', '仅 @ 指定账号']],
-          change: 'plugin:github/repoRefresh',
-        },
+          options: [['all', '全部通知'], ['mention_only', '仅 @ 指定账号']],
+        }),
         ...(f.iMmode === 'mention_only' ? [{
           pane: 'issue', id: 'iMacct', label: '@ 账号列表（逗号分隔）', value: f.iMacct, placeholder: selfHint,
         }] : []),
-        {
+        segField({
           pane: 'issue', id: 'iNmode', label: '通知策略', value: f.iNmode,
-          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
-          change: 'plugin:github/repoRefresh',
-        },
+          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知']],
+        }),
         ...(f.iNmode === 'digest' ? [
           { pane: 'issue', id: 'iDmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: f.iDmin },
           { pane: 'issue', id: 'iDmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: f.iDmax },
@@ -202,28 +215,25 @@ export default function (ui) {
         value: f.pEn, scope: 'repo',
       }),
       ...(f.pEn ? [
-        {
+        segField({
           pane: 'pr', id: 'pTmode', label: '路由方式', value: f.pTmode,
           options: [['linked_topic', '关联主题'], ['new_topic', '始终新建主题']],
-          change: 'plugin:github/repoRefresh',
-        },
+        }),
         ...(f.pTmode === 'linked_topic' ? [{
           pane: 'pr', id: 'pTopic', label: '关联主题', value: f.pTopic, options: topics,
         }] : []),
         { pane: 'pr', id: 'pMem', label: '默认路由成员', value: f.pMem, members, none: t('noMember') },
-        {
+        segField({
           pane: 'pr', id: 'pMmode', label: '触发范围', value: f.pMmode,
-          options: [['mention_only', '仅 @ 指定账号（PR 推荐）'], ['all', '全部通知']],
-          change: 'plugin:github/repoRefresh',
-        },
+          options: [['mention_only', '仅 @ 指定账号'], ['all', '全部通知']],
+        }),
         ...(f.pMmode === 'mention_only' ? [{
           pane: 'pr', id: 'pMacct', label: '@ 账号列表（逗号分隔）', value: f.pMacct, placeholder: selfHint,
         }] : []),
-        {
+        segField({
           pane: 'pr', id: 'pNmode', label: '通知策略', value: f.pNmode,
-          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知（节约 Token）']],
-          change: 'plugin:github/repoRefresh',
-        },
+          options: [['immediate', '立即通知'], ['digest', '延迟与累积通知']],
+        }),
         ...(f.pNmode === 'digest' ? [
           { pane: 'pr', id: 'pDmin', label: '累积间隔（分钟，5–1440）', type: 'number', min: 5, maxv: 1440, value: f.pDmin },
           { pane: 'pr', id: 'pDmax', label: '累积条数阈值（1–100，达到即推送）', type: 'number', min: 1, maxv: 100, value: f.pDmax },
@@ -622,9 +632,10 @@ export default function (ui) {
         S.dialog.fields = buildRepoFields(repoForm);
         render(true);
       },
-      repoRefresh() {
+      repoSet({ k, v }) {
         if (!repoForm || !S.dialog) return;
         syncRepoFormFromDom();
+        repoForm[k] = v;
         S.dialog.fields = buildRepoFields(repoForm);
         render(true);
       },
