@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import type { Caller, ConsoleFragment, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { Caller, ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import QRCode from 'qrcode';
 import { bridge } from './src/bridge.ts';
 import type { Binding } from './src/bridge.ts';
@@ -8,10 +7,7 @@ import { checkCode, getCode, ILinkError, providerOrigin } from './src/ilink.ts';
 import { Store } from './src/store.ts';
 
 const QR_TTL = 5 * 60_000;
-const path = '/api/weixin';
-const theme = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
-const fragment = { ...theme, components: { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') } };
-const str = { type: 'string', minLength: 1 } as const;
+const loginPath = '/api/plugins/weixin/qr';
 
 type Attempt = {
   id: string;
@@ -23,6 +19,7 @@ type Attempt = {
   state: 'generating' | 'waiting' | 'scanned' | 'pin' | 'saving';
   polling?: boolean;
 };
+type SavedAttempt = Pick<Attempt, 'id' | 'topicId' | 'expiresAt' | 'code' | 'image' | 'state'>;
 
 function loadBinding(raw: string): Binding {
   const value = JSON.parse(raw) as Binding;
@@ -31,8 +28,14 @@ function loadBinding(raw: string): Binding {
   return { ...value, origin: providerOrigin(value.origin) };
 }
 
-function sessionView(attempt: Attempt) {
-  return { state: attempt.state, id: attempt.id, expiresAt: attempt.expiresAt };
+function challenge(attempt: Attempt, showImage = false): ConfigurationOperationResult {
+  const label = attempt.state === 'pin' ? '请输入微信显示的验证码' :
+    attempt.state === 'scanned' ? '已扫码，请在微信上确认' : '请使用微信扫码并确认';
+  return {
+    state: 'pending', label, expiresAt: attempt.expiresAt,
+    ...(attempt.state === 'pin' ? { step: 'verify-code' } : {}),
+    ...(showImage && attempt.image ? { render: 'img', data: { url: attempt.image } } : {}),
+  };
 }
 
 export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
@@ -73,25 +76,34 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.on('message.appended', ({ message }) => live?.queue(message));
       ctx.on('message.changed', ({ message }) => live?.queue(message));
 
-      let attempt: Attempt | undefined;
-      function cancel() {
-        attempt?.controller.abort();
-        attempt = undefined;
-      }
       const active = (id: string) => {
         const topic = topics.get(id);
         return topic?.deletedAt === null && topic.archivedAt === null;
       };
+      const cache = home.storage.cacheFile<SavedAttempt>('plugin-qr', [ext.id]);
+      const previous = cache.read();
+      let attempt: Attempt | undefined;
+      if (!saved && previous && previous.expiresAt > Date.now() && active(previous.topicId)) {
+        attempt = { ...previous, controller: new AbortController() };
+      } else if (previous) cache.discard();
+      function cancel() {
+        attempt?.controller.abort();
+        attempt = undefined;
+        cache.discard();
+      }
+      function remember({ id, topicId, expiresAt, code, image, state }: Attempt) {
+        return cache.refresh(async () => ({ id, topicId, expiresAt, code, image, state }));
+      }
       async function save(account: Binding | null, caller: Caller) {
         await entry.invoke('host.plugin_config_set', {
-          name: ext.id, updates: { account: account ? JSON.stringify(account) : null },
+          name: ext.id, operation: 'weixin_qr_login', updates: { account: account ? JSON.stringify(account) : null },
         }, caller);
       }
 
       ctx.effect(entry.group('weixin', '把微信个人号私聊绑定到 Hostlet 主题。'));
       ctx.effect(entry.op({
         name: 'weixin.status', about: '查看微信插件的连接、绑定主题与发信状态。',
-        http: ['GET', path + '/status'],
+        http: ['GET', '/api/weixin/status'],
         run: () => ({
           ...(live ? live.status() : { state: saved ? 'invalid' : 'idle' }),
           ...(binding ? { topicId: binding.topicId, topicTitle: topics.get(binding.topicId)?.title } : {}),
@@ -100,15 +112,30 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         }),
       }));
       ctx.effect(entry.op({
-        name: 'weixin.login_start', about: '为指定主题生成微信扫码挑战。',
-        input: { type: 'object', properties: { topicId: str }, required: ['topicId'], additionalProperties: false },
-        http: ['POST', path + '/login'], localPage: true,
-        async run({ topicId }) {
-          if (!active(topicId)) return { state: 'error', error: '请选择一个活跃主题' };
-          if (saved) return { state: 'error', error: '请先断开当前微信连接' };
+        name: 'weixin.login_state', about: '读取微信设置中当前的扫码步骤。',
+        http: ['POST', loginPath + '/state'], localPage: true,
+        run(): ConfigurationOperationResult {
+          if (saved) return {
+            state: 'done', step: 'disconnect', label: binding ? '已连接到「' + (topics.get(binding.topicId)?.title ?? binding.topicId) + '」' : '凭据无效，请断开后重新扫码',
+          };
+          if (attempt?.image && attempt.expiresAt > Date.now()) {
+            return { step: 'qr-status', ...challenge(attempt, true) };
+          }
+          if (attempt?.image) cancel();
+          return { state: 'done', step: 'qr-generate' };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'weixin.qr_generate', about: '为指定主题生成微信扫码挑战。', topic: 'topicId',
+        input: { type: 'object', properties: { topicId: { type: 'string', description: '绑定到主题' } }, required: ['topicId'], additionalProperties: false },
+        http: ['POST', loginPath + '/generate'], localPage: true,
+        async run({ topicId }): Promise<ConfigurationOperationResult> {
+          if (!active(topicId)) return { state: 'error', label: '请选择一个活跃主题' };
+          if (saved) return { state: 'error', label: '请先断开当前微信连接', step: 'disconnect' };
           if (attempt && (attempt.expiresAt > Date.now() || attempt.state === 'saving')) {
-            if (attempt.topicId !== topicId) return { state: 'error', error: '已有另一个主题正在等待扫码' };
-            return { ...sessionView(attempt), image: attempt.image };
+            if (attempt.topicId !== topicId) return { state: 'error', label: '已有另一个主题正在等待扫码' };
+            if (!attempt.image) return { state: 'error', label: '二维码正在生成' };
+            return { ...challenge(attempt, true), state: 'done' };
           }
 
           cancel();
@@ -123,89 +150,98 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
             current.image = await QRCode.toDataURL(current.code.content, { width: 248, margin: 3 });
             signal.throwIfAborted();
             current.state = 'waiting';
-            return { ...sessionView(current), image: current.image };
+            await remember(current);
+            return { ...challenge(current, true), state: 'done' };
           } catch (error) {
             if (!signal.aborted && !(error instanceof ILinkError)) console.warn('[weixin] QR rendering failed');
             if (attempt === current) cancel();
-            return { state: 'error', error: error instanceof ILinkError ? error.message : '未能生成微信登录二维码' };
+            return { state: 'error', label: error instanceof ILinkError ? error.message : '未能生成微信登录二维码' };
           }
         },
       }));
-      ctx.effect(entry.op({
-        name: 'weixin.login_poll', about: '检查二维码状态并在确认后保存扫码凭据。',
-        input: { type: 'object', properties: { id: str, pin: { type: 'string', pattern: '^[0-9]{4,8}$' } }, required: ['id'], additionalProperties: false },
-        http: ['POST', path + '/login/poll'], localPage: true,
-        async run({ id, pin }, caller) {
-          const current = attempt;
-          if (!current || current.id !== id) return { state: 'expired' };
-          if (current.state === 'saving') return sessionView(current);
-          if (current.expiresAt < Date.now()) {
-            cancel();
-            return { state: 'expired' };
-          }
-          if (!current.code || current.polling || (current.state === 'pin' && !pin)) return sessionView(current);
+      async function poll(caller: Caller, pin?: string): Promise<ConfigurationOperationResult> {
+        const expired: ConfigurationOperationResult = { state: 'error', label: '二维码已过期，请重新生成', step: 'qr-generate' };
+        const current = attempt;
+        if (!current) return expired;
+        if (current.state === 'saving') return { state: 'pending', label: '正在保存' };
+        if (current.expiresAt < Date.now()) {
+          cancel();
+          return expired;
+        }
+        if (pin && current.state !== 'pin') return { state: 'error', label: '当前扫码步骤无需验证码' };
+        if (!current.code || current.polling || (current.state === 'pin' && !pin)) return challenge(current);
 
-          current.polling = true;
-          const { signal } = current.controller;
-          try {
-            const result = await checkCode(current.code, pin, signal);
-            if (signal.aborted) return { state: 'expired' };
-            switch (result.state) {
-              case 'redirect':
-                current.code.origin = result.origin;
-                current.state = 'scanned';
-                return sessionView(current);
-              case 'confirmed':
-                if (!active(current.topicId)) {
-                  cancel();
-                  return { state: 'error', error: '接入主题已归档或删除' };
-                }
-                current.state = 'saving';
-                await save({ ...result.account, sessionId: current.id, topicId: current.topicId }, caller);
-                return { state: 'confirmed' };
-              case 'expired': case 'already_bound':
+        current.polling = true;
+        const { signal } = current.controller;
+        try {
+          const result = await checkCode(current.code, pin, signal);
+          if (signal.aborted || current.expiresAt <= Date.now()) return expired;
+          switch (result.state) {
+            case 'redirect':
+              current.code.origin = result.origin;
+              current.state = 'scanned';
+              await remember(current);
+              return { state: 'pending', step: 'qr-status', label: '已扫码，请在微信上确认', expiresAt: current.expiresAt };
+            case 'confirmed':
+              if (!active(current.topicId)) {
                 cancel();
-                return { state: result.state };
-              default:
-                current.state = result.state;
-                return sessionView(current);
-            }
-          } catch (error) {
-            if (signal.aborted) return { state: 'expired' };
-            if (current.state === 'saving') {
+                return { state: 'error', label: '接入主题已归档或删除', step: 'qr-generate' };
+              }
+              current.state = 'saving';
+              cache.discard();
+              await save({ ...result.account, sessionId: current.id, topicId: current.topicId }, caller);
+              return { state: 'done', render: 'status', label: '已连接到「' + topics.get(current.topicId)?.title + '」', saved: true };
+            case 'expired':
               cancel();
-              console.error('[weixin] account could not be saved:', error);
-              return { state: 'error', error: '微信扫码凭据未能保存' };
-            }
-            return { ...sessionView(current), error: error instanceof ILinkError ? error.message : '未能获取微信扫码状态' };
-          } finally {
-            current.polling = false;
+              return expired;
+            case 'already_bound':
+              cancel();
+              return { state: 'error', label: '该微信已在别处绑定', step: 'qr-generate' };
+            default:
+              const changed = current.state !== result.state;
+              current.state = result.state;
+              if (changed) await remember(current);
+              return { step: 'qr-status', ...challenge(current) };
           }
+        } catch (error) {
+          if (current.state === 'saving') {
+            cancel();
+            return { state: 'error', label: '微信扫码凭据未能保存', step: 'qr-generate' };
+          }
+          if (signal.aborted) return expired;
+          return { ...challenge(current), label: error instanceof ILinkError ? error.message : '未能获取微信扫码状态' };
+        } finally {
+          current.polling = false;
+        }
+      }
+      ctx.effect(entry.op({
+        name: 'weixin.qr_status', about: '查询二维码状态并在确认后保存扫码凭据。',
+        http: ['POST', loginPath + '/status'], localPage: true,
+        run: (_input, caller) => poll(caller),
+      }));
+      ctx.effect(entry.op({
+        name: 'weixin.verify_code', about: '提交当前扫码的微信验证码。',
+        input: { type: 'object', properties: { pin: { type: 'string', description: '微信验证码' } }, required: ['pin'], additionalProperties: false },
+        http: ['POST', loginPath + '/verify'], localPage: true,
+        run({ pin }, caller) {
+          if (!/^[0-9]{4,8}$/.test(pin)) throw new Error('请输入 4 至 8 位数字验证码');
+          return poll(caller, pin);
         },
       }));
       ctx.effect(entry.op({
         name: 'weixin.disconnect', about: '取消正在进行的扫码，或清除微信登录凭据和绑定。',
-        http: ['POST', path + '/disconnect'], localPage: true,
-        async run(_input, caller) {
-          if (attempt?.state === 'saving') return { state: 'saving' };
+        http: ['POST', loginPath + '/disconnect'], localPage: true,
+        async run(_input, caller): Promise<ConfigurationOperationResult> {
+          if (attempt?.state === 'saving') return { state: 'error', label: '正在保存，请稍候' };
           cancel();
           if (saved) await save(null, caller);
-          return { state: 'idle' };
+          return { state: 'done', render: 'status', label: '已断开', saved: true };
         },
       }));
 
-      let unregister: (() => void) | undefined;
-      function registerConsole() {
-        unregister?.();
-        unregister = ctx.runtime.has('console') ? ctx.get('console').register(ctx.name, fragment) : undefined;
-      }
-      ctx.on('plugin.changed', ({ name }) => { if (name === 'console') registerConsole(); });
-      ctx.effect(() => unregister?.());
-      registerConsole();
-
       if (binding && member) live = bridge(binding, member, host, store);
       stop = async () => {
-        cancel();
+        attempt?.controller.abort();
         await live?.stop();
       };
     },

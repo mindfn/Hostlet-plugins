@@ -1,14 +1,45 @@
 pluginId: weixin
-version: 0.1.2
+version: 0.1.3
 name: 微信个人号
 description: 扫码将微信机器人私聊绑定到 Hostlet 主题，双向收发文本。
 steps:
-  - text: 在目标主题打开工作台「+ → 微信」，生成登录二维码并用微信扫码。
+  - text: 生成二维码时选择要绑定的主题，再使用微信扫码。微信显示验证码时在此页填写。
   - text: 先从微信发送一条消息，再在 Hostlet 的对应楼内回复，或通过点名菜单选择微信成员。
 configuration:
   - key: account
     kind: secret
     label: 微信扫码凭据
-    description: 由微信工作台的扫码和断开操作维护。
+    hidden: true
+  - key: weixin_qr_login
+    label: 微信扫码登录
+    kind: operation
+    target: [account]
+    status: { method: weixin.login_state }
+    actions:
+      - id: qr-generate
+        label: 生成二维码
+        render: button
+        resultRender: img
+        action: { method: weixin.qr_generate }
+        next: qr-status
+      - id: qr-status
+        label: 等待微信扫码
+        render: polling
+        action: { method: weixin.qr_status }
+        timeout: 300
+        rollback: qr-generate
+        cancel: disconnect
+        next: disconnect
+      - id: verify-code
+        label: 输入验证码
+        render: button
+        action: { method: weixin.verify_code }
+        cancel: disconnect
+        next: disconnect
+      - id: disconnect
+        label: 断开连接
+        render: button
+        action: { method: weixin.disconnect }
+        next: qr-generate
 runtime:
   entrypoint: index.ts

@@ -3,7 +3,7 @@ import { randomInt } from 'node:crypto';
 
 const ORIGIN = 'https://ilinkai.weixin.qq.com';
 const VERSION = '2.4.8';
-const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.2' };
+const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.3' };
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x020408) };
 const ID_FIELDS = new Set(['message_id', 'svr_id']);
 

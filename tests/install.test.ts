@@ -70,15 +70,27 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const echo = members().save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
     const target = topics().create({ title: 'WeChat acceptance', defaultMember: echo.id });
     const other = topics().create({ title: 'Other topic' });
-    const login = await call<{ id: string; image: string; state: string }>('/api/weixin/login', { topicId: target.id });
-    assert.equal(login.state, 'waiting');
-    assert.match(login.image, /^data:image\/png;base64,/);
-    const poll = (data = {}) => call('/api/weixin/login/poll', { id: login.id, ...data });
-    assert.equal((await poll()).state, 'waiting');
-    assert.equal((await poll()).state, 'scanned');
-    assert.equal((await poll()).state, 'pin');
-    assert.equal((await poll()).state, 'pin');
-    assert.equal((await poll({ pin })).state, 'confirmed');
+    const qr = (action: string, args = {}) => call('/api/plugins/weixin/qr/' + action, args);
+    if (previous) {
+      const login = await call<{ id: string; state: string }>('/api/weixin/login', { topicId: target.id });
+      assert.equal(login.state, 'waiting');
+      const poll = (args = {}) => call('/api/weixin/login/poll', { id: login.id, ...args });
+      for (const state of ['waiting', 'scanned', 'pin']) assert.equal((await poll()).state, state);
+      assert.equal((await poll({ pin })).state, 'confirmed');
+    } else {
+      const login = await call<{ data: { url: string }; state: string }>('/api/plugins/weixin/qr/generate', { topicId: target.id });
+      assert.equal(login.state, 'done');
+      assert.match(login.data.url, /^data:image\/png;base64,/);
+      assert.equal((await qr('state')).step, 'qr-status');
+      assert.equal((await qr('status')).state, 'pending');
+      assert.equal((await qr('status')).state, 'pending');
+      assert.equal((await qr('status')).step, 'verify-code');
+      assert.equal((await qr('state')).step, 'verify-code');
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await qr('state')).step, 'verify-code');
+      assert.equal((await qr('verify', { pin })).saved, true);
+      assert.equal((await qr('state')).step, 'disconnect');
+    }
     const linked = await status();
     assert.equal(linked.topicId, target.id);
     assert.equal(linked.contextReady, false);
@@ -261,7 +273,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),
       { kind: 'expired', message: 'iLink getupdates 返回错误 -14' },
     );
-    assert.equal((await call('/api/weixin/disconnect', {})).state, 'idle');
+    assert.equal((await qr('disconnect')).saved, true);
+    assert.equal((await qr('state')).step, 'qr-generate');
     assert.equal((await status()).state, 'idle');
     assert.equal(members().canReceive(weixin.id), false);
     assert.ok(!readFileSync(secret, 'utf8').includes(token));
