@@ -40,7 +40,12 @@ export class Bridge {
       const route: Route = { binding, member, router, tail: Promise.resolve() };
       if (binding.recipient.type === 'chat_id' && binding.topicId) {
         const topicId = binding.topicId;
-        store.syncTableTopic(member.id, topicId, () => {
+        store.syncTableTopic(member.id, topicId, state.activeTopicId, (previousWasConfigured) => {
+          if (!previousWasConfigured) {
+            // Restore the owner's binding without disclosing a different route saved by an older version.
+            state.select(topicId, (old) => { if (old) discard(old); });
+            return;
+          }
           const result = router.select(topicId, (notice) => this.notify(route, notice));
           // The owner can configure a group before its member is admitted to the destination.
           if (!result.ok && state.activeTopicId !== topicId) state.select(topicId, (old) => {
@@ -77,8 +82,12 @@ export class Bridge {
     return result;
   }
 
+  private controlTopic(route: Route) { return route === this.direct ? '' : route.binding.topicId; }
+
   private notify(route: Route, text: string, key = 'settings:' + randomUUID()) {
-    this.store.enqueue(route.member.id, '', key, text);
+    const scope = this.controlTopic(route);
+    if (scope === undefined) return;
+    this.store.enqueue(route.member.id, scope, key, text);
     this.wake();
   }
 
@@ -126,10 +135,11 @@ export class Bridge {
     }
     if (this.store.hasControl(member.id, input.id)) return;
     const topic = router.current();
-    const command = router.command({ id: input.id, text, canSwitch: !input.group,
+    const canSwitch = route === this.direct;
+    const command = router.command({ id: input.id, text, canSwitch,
       defaultMember: binding.target ?? topic?.defaultMember ?? undefined });
     if (command !== undefined || !topic) {
-      this.notify(route, command ?? router.unavailable(!input.group), 'im:' + input.id);
+      this.notify(route, command ?? router.unavailable(canSwitch), 'im:' + input.id);
       return;
     }
     const content = input.group ? text + '\n\n（飞书群成员 ' + input.sender + '）' : text;
@@ -191,9 +201,11 @@ export class Bridge {
 
   private async sendQueued(route: Route, row: OutgoingRow) {
     if (this.stopped || !this.store.queued(row)) return;
-    // An empty topic denotes an IM-only command response or settings notification.
-    const source = row.topic ? this.source(route, row) : undefined;
-    if (row.topic && !source) {
+    const fromIm = row.host.startsWith('im:');
+    const control = fromIm || row.host.startsWith('settings:');
+    const source = control ? undefined : this.source(route, row);
+    // Settings-managed replies must still belong to the configured context, including after an upgrade.
+    if (control ? row.topic !== this.controlTopic(route) : !source) {
       this.store.finish(row, 'skipped');
       return;
     }
@@ -205,7 +217,8 @@ export class Bridge {
     }
     this.store.started(row, now);
     try {
-      await this.deliver(route, source, row);
+      const unavailable = fromIm && route !== this.direct && !route.router.current();
+      await this.deliver(route, source, unavailable ? { ...row, text: route.router.unavailable(false) } : row);
     } catch (error) {
       if (this.stopped) return;
       const detail = error instanceof ApiError ? error.message : '飞书网络或回执错误';

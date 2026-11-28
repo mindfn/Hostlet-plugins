@@ -12,6 +12,8 @@ export type OutgoingRow = {
 };
 export type Anchor = { topic: string; host: string; credential: string | null; used: string | null };
 
+const imControl = "(host GLOB 'im:*' OR host GLOB 'settings:*')";
+
 export class BridgeStore {
   private readonly db: DatabaseSync;
   readonly routes: RouteStore;
@@ -36,13 +38,13 @@ export class BridgeStore {
   }
   close() { this.db.close(); }
 
-  // An unchanged settings row is only the initial topic. An explicit table edit changes the live route.
-  syncTableTopic(member: string, topicId: string, change: () => void) {
+  // Only the binding table authorizes a manual conversation to receive from a topic.
+  syncTableTopic(member: string, topicId: string, active: string | null, change: (previousWasConfigured: boolean) => void) {
     const row = this.db.prepare('SELECT topic FROM binding_settings WHERE member=?').get(member);
-    if (row?.topic === topicId) return;
+    if (row?.topic === topicId && active === topicId) return;
     this.db.exec('SAVEPOINT feishu_table');
     try {
-      if (row) change();
+      if (active !== topicId) change(row?.topic === active);
       this.db.prepare('INSERT OR REPLACE INTO binding_settings(member,topic) VALUES(?,?)').run(member, topicId);
       this.db.exec('RELEASE feishu_table');
     } catch (error) {
@@ -52,12 +54,13 @@ export class BridgeStore {
   }
 
   discard(member: string, topicId: string) {
-    return Number(this.db.prepare("UPDATE outbound SET state='skipped', text='', error=NULL WHERE member=? AND topic=? AND state='queued'")
-      .run(member, topicId).changes);
+    const skip = "UPDATE outbound SET state='skipped', text='', error=NULL WHERE member=? AND topic=? AND state='queued'";
+    this.db.prepare(skip + ' AND ' + imControl).run(member, topicId);
+    return Number(this.db.prepare(skip).run(member, topicId).changes);
   }
 
   hasControl(member: string, eventId: string) {
-    return Boolean(this.db.prepare("SELECT 1 FROM outbound WHERE member=? AND host=? AND topic=''").get(member, 'im:' + eventId));
+    return Boolean(this.db.prepare('SELECT 1 FROM outbound WHERE member=? AND host=?').get(member, 'im:' + eventId));
   }
 
   queued(row: OutgoingRow) {
@@ -80,12 +83,12 @@ export class BridgeStore {
     this.db.prepare('UPDATE inbound SET host=? WHERE member=? AND external=?').run(host, member, external);
   }
   anchor(member: string, external: string): Anchor | undefined {
-    return (this.db.prepare('SELECT o.topic,o.host,o.credential,o.used FROM sent s JOIN outbound o USING(member,host) WHERE s.member=? AND s.external=? AND o.topic<>\'\'')
+    return (this.db.prepare('SELECT o.topic,o.host,o.credential,o.used FROM sent s JOIN outbound o USING(member,host) WHERE s.member=? AND s.external=? AND NOT ' + imControl)
       .get(member, external) ?? this.db.prepare('SELECT topic,host,NULL AS credential,NULL AS used FROM inbound WHERE member=? AND external=? AND host IS NOT NULL')
       .get(member, external)) as Anchor | undefined;
   }
   knowsExternal(external: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM inbound WHERE external=? UNION ALL SELECT 1 FROM sent JOIN outbound USING(member,host) WHERE external=? AND topic<>\'\' LIMIT 1')
+    return !!this.db.prepare('SELECT 1 FROM inbound WHERE external=? UNION ALL SELECT 1 FROM sent JOIN outbound USING(member,host) WHERE external=? AND NOT ' + imControl + ' LIMIT 1')
       .get(external, external);
   }
   useGrant(member: string, host: string, external: string) {
@@ -124,11 +127,12 @@ export class BridgeStore {
   }
   stats(member: string, topic: string | null) {
     const where = ' WHERE member=? AND topic=?';
+    const sentMessages = where + ' AND NOT ' + imControl;
     return {
       inbound: this.db.prepare('SELECT count(*) AS n FROM inbound' + where + ' AND host IS NOT NULL').get(member, topic)!.n,
       uncertain: this.db.prepare('SELECT count(*) AS n FROM inbound' + where + ' AND host IS NULL').get(member, topic)!.n,
-      outbound: this.db.prepare('SELECT state,count(*) AS count FROM outbound' + where + ' GROUP BY state').all(member, topic),
-      lastError: this.db.prepare('SELECT error FROM outbound' + where + ' AND error IS NOT NULL ORDER BY rowid DESC LIMIT 1').get(member, topic)?.error ?? null,
+      outbound: this.db.prepare('SELECT state,count(*) AS count FROM outbound' + sentMessages + ' GROUP BY state').all(member, topic),
+      lastError: this.db.prepare('SELECT error FROM outbound' + sentMessages + ' AND error IS NOT NULL ORDER BY rowid DESC LIMIT 1').get(member, topic)?.error ?? null,
     };
   }
 }
