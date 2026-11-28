@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Ctx, Message, PluginMember } from 'hostlet/sdk';
-import { ApiError, inboundContent, namespace, parseMessage, type Account, type Binding, type FeishuApi } from './feishu.ts';
-import { type BridgeStore, type IncomingRow, type OutgoingRow } from './store.ts';
+import { ApiError, inboundText, namespace, parseMessage, type Account, type Binding, type FeishuApi, type Inbound } from './feishu.ts';
+import { TopicRouter } from '../../shared/im-routing.mts';
+import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
-type Route = { binding: Binding; member: PluginMember };
+type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const isPublic = (m: Message) => m.visibility === undefined || m.visibility === 'all';
 const published = (m: Message) => m.seq !== null && !m.deletedAt && (m.status === null || m.status === 'completed') && !!m.content.trim();
@@ -26,13 +27,29 @@ export class Bridge {
 
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[]) {
     this.ctx = ctx; this.store = store; this.api = api;
+    const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a') };
     for (const binding of bindings) {
       const ns = namespace(account, binding.recipient.id);
       const member = ctx.member({
         namespace: ns, name: binding.name, handle: 'feishu-' + ns.slice(0, 10), color: { primary: '#176b85' },
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
-      const route: Route = { binding, member };
+      const state = store.routes.open(member.id, binding.topicId);
+      const discard = (oldTopic: string) => store.discard(member.id, oldTopic);
+      const router = new TopicRouter(host, member.id, state, discard);
+      const route: Route = { binding, member, router, tail: Promise.resolve() };
+      if (binding.recipient.type === 'chat_id' && binding.topicId) {
+        const topicId = binding.topicId;
+        store.syncTableTopic(member.id, topicId, () => {
+          const result = router.select(topicId, (notice) => this.notify(route, notice));
+          // The owner can configure a group before its member is admitted to the destination.
+          if (!result.ok && state.activeTopicId !== topicId) state.select(topicId, (old) => {
+            const oldTitle = old && host.topics.get(old)?.title;
+            const dropped = old ? '「' + (oldTitle || old) + '」中未送达的 ' + discard(old) + ' 条回信已丢弃。' : '';
+            this.notify(route, '设置的当前主题不可用。' + dropped);
+          });
+        });
+      }
       if (binding.recipient.type === 'open_id') this.direct = route;
       else this.byChat.set(binding.recipient.id, route);
       this.byMember.set(member.id, route);
@@ -41,7 +58,7 @@ export class Bridge {
     const observe = ({ message }: { message: Message }) => {
       if (!isPublic(message) || !published(message)) return;
       for (const route of this.byMember.values()) {
-        if (route.binding.topicId === message.topicId && !message.to.includes(route.member.id)) this.queue(route, message);
+        if (!message.to.includes(route.member.id)) this.queue(route, message);
       }
     };
     ctx.on('message.appended', observe);
@@ -50,11 +67,29 @@ export class Bridge {
   }
 
   private active(route: Route, topicId: string) {
-    if (this.stopped || route.binding.topicId !== topicId) return false;
-    const topic = this.ctx.get('topics').get(topicId);
-    return !!topic && !topic.deletedAt && !topic.archivedAt && this.ctx.get('a2a').worksIn(topicId, route.member.id);
+    return !this.stopped && route.router.current()?.id === topicId;
   }
+
+  // Serialize route switches with provider sends, including any in-flight chunk.
+  private serial<T>(route: Route, work: () => T | Promise<T>): Promise<T> {
+    const result = route.tail.then(work);
+    route.tail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private notify(route: Route, text: string, key = 'settings:' + randomUUID()) {
+    this.store.enqueue(route.member.id, '', key, text);
+    this.wake();
+  }
+
   private reader(route: Route) { return this.ctx.get('messages').forMember(route.member.id); }
+
+  private source(route: Route, row: OutgoingRow) {
+    if (!this.active(route, row.topic)) return;
+    const message = this.reader(route).get(row.host);
+    if (!message || !published(message)) return;
+    if (isPublic(message) || (row.credential && Array.isArray(message.visibility) && message.visibility.includes(row.member))) return message;
+  }
 
   // A send is synchronous. Reserve its next channel position before calling it. Only this
   // plugin can publish under its identity; reconcile on load, before accepting any new input.
@@ -73,32 +108,47 @@ export class Bridge {
     if (!input) return;
     const route = !input.group && this.direct?.binding.recipient.id === input.sender
       ? this.direct : this.byChat.get(input.chat);
-    if (!route || !this.active(route, route.binding.topicId)) return;
-    const bot = input.group ? await this.api.botId() : undefined;
-    const content = inboundContent(input, bot);
-    if (!content || !this.active(route, route.binding.topicId)) return;
-    const { member, binding } = route;
+    if (!route) return;
+    await this.serial(route, async () => {
+      const bot = input.group ? await this.api.botId() : undefined;
+      if (this.stopped) throw new Error('飞书正在重载');
+      const text = inboundText(input, bot);
+      if (text) this.accept(route, input, text);
+    });
+  }
+
+  private accept(route: Route, input: Inbound, text: string) {
+    const { member, binding, router } = route;
     const existing = this.store.inbound(member.id, input.id);
     if (existing) {
       if (!existing.host) throw new Error('飞书入站回执待核对');
       return;
     }
+    if (this.store.hasControl(member.id, input.id)) return;
+    const topic = router.current();
+    const command = router.command({ id: input.id, text, canSwitch: !input.group,
+      defaultMember: binding.target ?? topic?.defaultMember ?? undefined });
+    if (command !== undefined || !topic) {
+      this.notify(route, command ?? router.unavailable(!input.group), 'im:' + input.id);
+      return;
+    }
+    const content = input.group ? text + '\n\n（飞书群成员 ' + input.sender + '）' : text;
     const anchor = input.parent ? this.store.anchor(member.id, input.parent) : undefined;
     // An unbridged Feishu parent has no Hostlet floor. A known foreign or unsettled parent must stay scoped.
     if (input.parent && !anchor && this.store.knowsExternal(input.parent)) return;
-    if (anchor && anchor.topic !== binding.topicId) return;
+    if (anchor && anchor.topic !== topic.id) return;
     const source = anchor && this.reader(route).get(anchor.host);
-    if (anchor && (!source || source.topicId !== binding.topicId)) return;
+    if (anchor && (!source || source.topicId !== topic.id)) return;
     const credential = anchor?.credential && (!anchor.used || anchor.used === input.id) ? anchor.credential : undefined;
-    this.store.reserve(member.id, input.id, binding.topicId, this.ctx.get('messages').lastSeq(binding.topicId) + 1, hash(content));
+    this.store.reserve(member.id, input.id, topic.id, this.ctx.get('messages').lastSeq(topic.id) + 1, hash(content));
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
         message = member.reply({ credential, content });
       } else {
-        const target = binding.target || this.ctx.get('topics').get(binding.topicId)?.defaultMember;
-        message = member.send({ topicId: binding.topicId, content, threadable: true,
+        const target = binding.target || topic.defaultMember;
+        message = member.send({ topicId: topic.id, content, threadable: true,
           ...(target && { targets: [target] }), ...(source && { replyTo: source.id, visibility: source.visibility }) }).message;
       }
     } catch (error) {
@@ -133,33 +183,43 @@ export class Bridge {
   private async drain() {
     for (let row; !this.stopped && (row = this.store.next(Date.now()));) {
       const route = this.byMember.get(row.member);
-      if (!route || !this.active(route, row.topic)) { this.store.finish(row, 'skipped'); continue; }
-      const source = this.reader(route).get(row.host);
-      if (!source || !published(source) || (!isPublic(source) && !row.credential)) { this.store.finish(row, 'skipped'); continue; }
-      const now = Date.now();
-      // Provider UUIDs deduplicate for one hour. An ambiguous send outside that window needs inspection.
-      if (row.firstTry !== null && now - row.firstTry > 55 * 60_000) {
-        this.store.finish(row, 'failed', '飞书发送去重时限已过，请核对对端回执');
-        continue;
-      }
-      this.store.started(row, now);
-      try {
-        await this.deliver(route, source, row);
-      } catch (error) {
-        if (this.stopped) return;
-        const detail = error instanceof ApiError ? error.message : '飞书网络或回执错误';
-        if (error instanceof ApiError && !error.retryable) this.store.finish(row, 'failed', detail);
-        else this.store.retry(row, now + Math.min(60_000, 1000 * 2 ** Math.min(row.attempts, 6)), detail);
-      }
+      if (!route) { this.store.finish(row, 'skipped'); continue; }
+      const next = row;
+      await this.serial(route, () => this.sendQueued(route, next));
     }
   }
 
-  private async deliver(route: Route, source: Message, row: OutgoingRow) {
+  private async sendQueued(route: Route, row: OutgoingRow) {
+    if (this.stopped || !this.store.queued(row)) return;
+    // An empty topic denotes an IM-only command response or settings notification.
+    const source = row.topic ? this.source(route, row) : undefined;
+    if (row.topic && !source) {
+      this.store.finish(row, 'skipped');
+      return;
+    }
+    const now = Date.now();
+    // Provider UUIDs deduplicate for one hour. An ambiguous send outside that window needs inspection.
+    if (row.firstTry !== null && now - row.firstTry > 55 * 60_000) {
+      this.store.finish(row, 'failed', '飞书发送去重时限已过，请核对对端回执');
+      return;
+    }
+    this.store.started(row, now);
+    try {
+      await this.deliver(route, source, row);
+    } catch (error) {
+      if (this.stopped) return;
+      const detail = error instanceof ApiError ? error.message : '飞书网络或回执错误';
+      if (error instanceof ApiError && !error.retryable) this.store.finish(row, 'failed', detail);
+      else this.store.retry(row, now + Math.min(60_000, 1000 * 2 ** Math.min(row.attempts, 6)), detail);
+    }
+  }
+
+  private async deliver(route: Route, source: Message | undefined, row: OutgoingRow) {
     const texts = chunks(row.text);
-    const answerTo = source.replyTo ?? source.thread;
+    const answerTo = source?.replyTo ?? source?.thread;
     const parent = answerTo ? this.store.external(row.member, answerTo) : undefined;
     for (let i = this.store.partCount(row); i < texts.length; i++) {
-      if (!this.active(route, row.topic) || !this.reader(route).get(row.host)) {
+      if (this.stopped || (source && i > 0 && !this.source(route, row))) {
         if (!this.stopped) this.store.finish(row, 'skipped');
         return;
       }
@@ -170,11 +230,26 @@ export class Bridge {
     this.store.finish(row, 'sent');
   }
 
-  status(topicId?: string) {
-    return [...this.byMember.values()].filter(({ binding }) => !topicId || binding.topicId === topicId)
-      .map(({ binding, member }) => ({ name: this.ctx.get('members').get(member.id)?.name, memberId: member.id, topicId: binding.topicId,
-        ...this.store.stats(member.id, binding.topicId) }));
+  conversations() {
+    return [...this.byMember.values()].map(({ binding, member, router }) => ({
+      memberId: member.id, name: this.ctx.get('members').get(member.id)?.name ?? binding.name,
+      binding, current: router.current(), activeTopicId: router.activeTopicId,
+    }));
   }
 
-  async stop() { this.stopped = true; clearTimeout(this.timer); await this.running; }
+  select(memberId: string, topicId: string) {
+    const route = this.byMember.get(memberId)!;
+    return this.serial(route, () => route.router.select(topicId, (notice) => this.notify(route, notice)));
+  }
+
+  status(topicId?: string) {
+    return this.conversations().filter((item) => !topicId || item.current?.id === topicId)
+      .map(({ name, memberId, activeTopicId }) => ({ name, memberId, topicId: activeTopicId, ...this.store.stats(memberId, activeTopicId) }));
+  }
+
+  async stop() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    await Promise.all([this.running, ...[...this.byMember.values()].map((route) => route.tail)]);
+  }
 }

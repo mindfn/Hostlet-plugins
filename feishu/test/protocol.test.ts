@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, createCipheriv, createHash } from 'node:crypto';
-import { bindingsFrom, domain, inboundContent, namespace, parseMessage } from '../src/feishu.ts';
+import { bindingsFrom, domain, inboundText, namespace, parseMessage } from '../src/feishu.ts';
 import { readScannedApp } from '../src/login.ts';
 import { decodeWebhook } from '../src/webhook.ts';
 
@@ -12,6 +12,8 @@ test('only complete Feishu and Lark registrations restore the scanner binding', 
     const valid = { ...saved, region };
     assert.deepEqual(readScannedApp(JSON.stringify(valid)), valid);
   }
+  const noTopic = { appId: config.appId, region: 'lark', openId: 'ou_test' };
+  assert.deepEqual(readScannedApp(JSON.stringify(noTopic)), { ...noTopic, topicId: undefined });
   for (const raw of [undefined, '', '{', 'null', '[]', '"text"', '{}']) {
     assert.equal(readScannedApp(raw), undefined);
   }
@@ -50,15 +52,16 @@ test('plain and encrypted URL verification challenges both require the configure
   assert.throws(() => decodeWebhook(encrypted({ ...challenge, token: '' }), {}, config), { status: 403 });
   assert.throws(() => decodeWebhook(Buffer.from('invalid'), {}, config), { status: 400 });
 });
-test('group routing matches this bot by open_id, preserves other names and records the human sender', () => {
+test('group routing matches this bot by open_id, preserves other names and separates the human sender', () => {
   const input = { sender: { sender_type: 'user', sender_id: { open_id: 'ou_person' } },
     message: { chat_id: 'oc_group', chat_type: 'group', message_id: 'om_1', message_type: 'text', parent_id: 'om_parent',
       content: JSON.stringify({ text: '@_user_1 你好 @_user_10' }), mentions: [
         { key: '@_user_1', id: { open_id: 'ou_bot' } }, { key: '@_user_10', name: '林', id: { open_id: 'ou_lin' } },
       ] } };
   const event = parseMessage(input)!;
-  assert.equal(inboundContent(event, 'ou_bot'), '你好 @林\n\n（飞书群成员 ou_person）');
-  assert.equal(inboundContent(event, 'ou_else'), undefined);
+  assert.equal(inboundText(event, 'ou_bot'), '你好 @林');
+  assert.equal(inboundText(event, 'ou_else'), undefined);
+  assert.equal(event.sender, 'ou_person');
   assert.equal(event.parent, 'om_parent');
   assert.equal(parseMessage({ ...input, sender: { ...input.sender, sender_type: 'app' } }), undefined);
   assert.equal(parseMessage({ ...input, message: { ...input.message, content: '{' } }), undefined);

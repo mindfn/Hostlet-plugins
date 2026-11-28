@@ -5,6 +5,7 @@ import { Bridge } from './src/bridge.ts';
 import { BridgeStore } from './src/store.ts';
 import { bindingsFrom, FeishuApi, type Account } from './src/feishu.ts';
 import { readScannedApp, registerLogin } from './src/login.ts';
+import { registerRouteSettings } from './src/route-settings.ts';
 import { listenWebhook } from './src/webhook.ts';
 
 export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
@@ -32,7 +33,10 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       const appId = scanned?.appId ?? (typeof config.appId === 'string' ? config.appId.trim() : '');
       const appSecret = ext.secrets.get('appSecret');
       registerLogin(ctx, ext, Boolean(appId && appSecret), scanned);
-      if (!appId || !appSecret) return;
+      if (!appId || !appSecret) {
+        registerRouteSettings(ctx, ext);
+        return;
+      }
       const account: Account = { appId, appSecret, region: scanned?.region ?? (config.region === 'lark' ? 'lark' : 'feishu') };
       const token = ext.secrets.get('verificationToken');
       if (mode === 'webhook' && !token) throw new Error('Webhook 接入需要 Verification Token');
@@ -41,6 +45,7 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(() => store.close());
       const active = new Bridge(ctx, store, new FeishuApi(account, controller.signal), account, bindings);
       bridge = active;
+      registerRouteSettings(ctx, ext, active);
       ctx.effect(async () => { controller.abort(); await active.stop(); });
       if (mode === 'webhook') {
         const port = Number(config.port);

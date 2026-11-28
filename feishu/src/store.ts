@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { RouteStore } from '../../shared/im-routing.mts';
 
 export type IncomingRow = {
   member: string; external: string; topic: string; host: string | null; seq: number; hash: string;
@@ -13,11 +14,14 @@ export type Anchor = { topic: string; host: string; credential: string | null; u
 
 export class BridgeStore {
   private readonly db: DatabaseSync;
+  readonly routes: RouteStore;
+
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const path = join(dir, 'messages.sqlite');
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
+    this.routes = new RouteStore(this.db);
     this.db.exec(
       'CREATE TABLE IF NOT EXISTS inbound(member TEXT, external TEXT, topic TEXT NOT NULL, host TEXT, seq INTEGER, hash TEXT, PRIMARY KEY(member,external));' +
       'CREATE INDEX IF NOT EXISTS inbound_host ON inbound(member,host);' +
@@ -26,10 +30,39 @@ export class BridgeStore {
       "state TEXT DEFAULT 'queued', attempts INTEGER DEFAULT 0, firstTry INTEGER, due INTEGER DEFAULT 0, error TEXT, PRIMARY KEY(member,host));" +
       'CREATE INDEX IF NOT EXISTS outbound_due ON outbound(state,due);' +
       'CREATE TABLE IF NOT EXISTS sent(member TEXT, host TEXT, part INTEGER, external TEXT NOT NULL, PRIMARY KEY(member,host,part), UNIQUE(member,external));' +
-      'CREATE INDEX IF NOT EXISTS sent_external ON sent(external);'
+      'CREATE INDEX IF NOT EXISTS sent_external ON sent(external);' +
+      'CREATE TABLE IF NOT EXISTS binding_settings(member TEXT PRIMARY KEY, topic TEXT NOT NULL);'
     );
   }
   close() { this.db.close(); }
+
+  // An unchanged settings row is only the initial topic. An explicit table edit changes the live route.
+  syncTableTopic(member: string, topicId: string, change: () => void) {
+    const row = this.db.prepare('SELECT topic FROM binding_settings WHERE member=?').get(member);
+    if (row?.topic === topicId) return;
+    this.db.exec('SAVEPOINT feishu_table');
+    try {
+      if (row) change();
+      this.db.prepare('INSERT OR REPLACE INTO binding_settings(member,topic) VALUES(?,?)').run(member, topicId);
+      this.db.exec('RELEASE feishu_table');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO feishu_table; RELEASE feishu_table');
+      throw error;
+    }
+  }
+
+  discard(member: string, topicId: string) {
+    return Number(this.db.prepare("UPDATE outbound SET state='skipped', text='', error=NULL WHERE member=? AND topic=? AND state='queued'")
+      .run(member, topicId).changes);
+  }
+
+  hasControl(member: string, eventId: string) {
+    return Boolean(this.db.prepare("SELECT 1 FROM outbound WHERE member=? AND host=? AND topic=''").get(member, 'im:' + eventId));
+  }
+
+  queued(row: OutgoingRow) {
+    return Boolean(this.db.prepare("SELECT 1 FROM outbound WHERE member=? AND host=? AND state='queued'").get(row.member, row.host));
+  }
 
   inbound(member: string, external: string) {
     return this.db.prepare('SELECT * FROM inbound WHERE member=? AND external=?').get(member, external) as IncomingRow | undefined;
@@ -47,12 +80,12 @@ export class BridgeStore {
     this.db.prepare('UPDATE inbound SET host=? WHERE member=? AND external=?').run(host, member, external);
   }
   anchor(member: string, external: string): Anchor | undefined {
-    return (this.db.prepare('SELECT o.topic,o.host,o.credential,o.used FROM sent s JOIN outbound o USING(member,host) WHERE s.member=? AND s.external=?')
+    return (this.db.prepare('SELECT o.topic,o.host,o.credential,o.used FROM sent s JOIN outbound o USING(member,host) WHERE s.member=? AND s.external=? AND o.topic<>\'\'')
       .get(member, external) ?? this.db.prepare('SELECT topic,host,NULL AS credential,NULL AS used FROM inbound WHERE member=? AND external=? AND host IS NOT NULL')
       .get(member, external)) as Anchor | undefined;
   }
   knowsExternal(external: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM inbound WHERE external=? UNION ALL SELECT 1 FROM sent WHERE external=? LIMIT 1')
+    return !!this.db.prepare('SELECT 1 FROM inbound WHERE external=? UNION ALL SELECT 1 FROM sent JOIN outbound USING(member,host) WHERE external=? AND topic<>\'\' LIMIT 1')
       .get(external, external);
   }
   useGrant(member: string, host: string, external: string) {
@@ -89,7 +122,7 @@ export class BridgeStore {
   retry(row: OutgoingRow, due: number, error: string) {
     this.db.prepare('UPDATE outbound SET due=?, error=? WHERE member=? AND host=?').run(due, error, row.member, row.host);
   }
-  stats(member: string, topic: string) {
+  stats(member: string, topic: string | null) {
     const where = ' WHERE member=? AND topic=?';
     return {
       inbound: this.db.prepare('SELECT count(*) AS n FROM inbound' + where + ' AND host IS NOT NULL').get(member, topic)!.n,
