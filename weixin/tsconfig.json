@@ -9,8 +9,8 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "paths": {
-      "hostlet": ["../hostlet/dist/main.d.ts"],
-      "hostlet/sdk": ["../hostlet/dist/sdk/index.d.ts"]
+      "hostlet": ["../../hostlet/dist/main.d.ts"],
+      "hostlet/sdk": ["../../hostlet/dist/sdk/index.d.ts"]
     }
   },
   "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"]

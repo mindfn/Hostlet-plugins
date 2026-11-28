@@ -11,7 +11,7 @@ import { getUpdates, providerOrigin } from '../src/ilink.ts';
 import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
-const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../hostlet', import.meta.url));
+const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../../hostlet', import.meta.url));
 const { startHost } = await import(pathToFileURL(join(hostRepo, 'src/main.ts')).href) as typeof import('hostlet');
 const sentText = (message: { item_list: { text_item: { text: string } }[] }) => message.item_list[0]!.text_item.text;
 

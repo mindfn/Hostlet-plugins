@@ -19,7 +19,7 @@
     "@types/node": "24.19.2",
     "@types/qrcode": "1.5.6",
     "esbuild": "0.28.1",
-    "hostlet": "file:../hostlet",
+    "hostlet": "file:../../hostlet",
     "qrcode": "1.5.4",
     "typescript": "5.9.3"
   }
