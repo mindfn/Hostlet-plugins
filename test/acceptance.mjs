@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash, createCipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+
+import { RegistrationFixture, qrAppId, qrSecret, scanner } from './registration-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const sdkDeps = createRequire(require.resolve('@larksuiteoapi/node-sdk'));
@@ -23,52 +25,46 @@ const firstArchive = previousPath ? await readFile(previousPath) : archive;
 const home = await mkdtemp(join(tmpdir(), 'hostlet-feishu-verification-'));
 process.env.HOSTLET_HOST = '127.0.0.1';
 process.env.HOSTLET_PORT = hostPort;
+process.env.HOSTLET_TOPICS_DIR = join(home, 'topics');
 process.env.HOSTLET_LOG = 'silent';
 process.env.NO_PROXY = process.env.no_proxy = '127.0.0.1,localhost';
 const { startHost } = await import('hostlet');
 const appId = 'cli_fixture', token = 'fixture-verification', encryptKey = 'fixture-encryption';
 const sent = [], attempts = [], byUuid = new Map();
-let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0, qrPolls = 0;
+let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0;
+const registration = new RegistrationFixture();
 const remote = createServer(async (req, res) => {
   const raw = []; for await (const part of req) raw.push(part);
   function json(status, value) { res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value)); }
   const pathname = new URL(req.url, 'http://localhost').pathname;
   const content = Buffer.concat(raw).toString();
   if (pathname === '/oauth/v1/app/registration') {
-    const form = new URLSearchParams(content);
-    if (form.get('action') === 'init') return json(200, { supported_auth_methods: ['client_secret'] });
-    if (form.get('action') === 'begin') return json(200, {
-      device_code: 'fixture-device', verification_uri_complete: 'https://accounts.feishu.cn/device?user_code=fixture',
-      interval: 1, expire_in: 30,
-    });
-    assert.equal(form.get('action'), 'poll');
-    assert.equal(form.get('device_code'), 'fixture-device');
-    return ++qrPolls === 1 ? json(400, { error: 'authorization_pending' }) : json(200, {
-      client_id: appId, client_secret: 'fixture-secret',
-    });
+    return json(...registration.reply(req.headers['x-fixture-host'], content));
   }
   const body = content ? JSON.parse(content) : {};
   if (pathname === '/callback/ws/endpoint') {
     connectionCalls++;
-    assert.equal(body.AppID, appId);
+    assert.ok([appId, qrAppId].includes(body.AppID));
     return json(200, { code: 0, msg: 'ok', data: { URL: 'ws://127.0.0.1:' + remote.address().port + '/socket?device_id=x&service_id=1',
       ClientConfig: { PingInterval: 60, ReconnectCount: -1, ReconnectInterval: 1, ReconnectNonce: 0 } } });
   }
   if (pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
-    assert.equal(body.app_id, appId); assert.equal(body.app_secret, 'fixture-secret'); tokenCalls++;
+    assert.ok([appId, qrAppId].includes(body.app_id));
+    assert.equal(body.app_secret, body.app_id === qrAppId ? qrSecret : 'fixture-secret'); tokenCalls++;
     return json(200, { code: 0, tenant_access_token: 'fixture-tenant', expire: 7200 });
   }
   assert.equal(req.headers.authorization, 'Bearer fixture-tenant');
   if (pathname === '/open-apis/bot/v3/info/') { botCalls++; return json(200, { code: 0, bot: { open_id: 'ou_robot' } }); }
   const parent = pathname.match(/^\/open-apis\/im\/v1\/messages\/([^/]+)\/reply$/)?.[1];
-  assert.ok(parent || req.url === '/open-apis/im/v1/messages?receive_id_type=chat_id', req.url);
+  const idType = new URL(req.url, 'http://localhost').searchParams.get('receive_id_type');
+  assert.ok(parent || (pathname === '/open-apis/im/v1/messages' && ['chat_id', 'open_id'].includes(idType)), req.url);
   assert.equal(body.msg_type, 'text');
   const text = JSON.parse(body.content).text;
   attempts.push({ uuid: body.uuid, text, chat: body.receive_id, parent });
   if (rejectWord && text.includes(rejectWord)) return json(503, {});
   if (!byUuid.has(body.uuid)) {
     const id = 'om_sent_' + (sent.length + 1);
-    sent.push({ text, chat: body.receive_id, parent, id, uuid: body.uuid }); byUuid.set(body.uuid, id);
+    sent.push({ text, chat: body.receive_id, idType, domain: req.headers['x-fixture-host'], parent, id, uuid: body.uuid }); byUuid.set(body.uuid, id);
   }
   return json(200, { code: 0, data: { message_id: byUuid.get(body.uuid) } });
 });
@@ -128,27 +124,8 @@ try {
   await start(); console.log('Hostlet ' + host.url + ', webhook 127.0.0.1:' + hookPort + ', mock Feishu ' + process.env.FEISHU_FIXTURE_ORIGIN);
   await install(); assert.equal((await status()).state, 'unconfigured');
   assert.equal(tokenCalls + connectionCalls, 0);
-  if (!previousPath) {
-    const qr = (step) => http('/api/plugins/feishu/qr/' + step, {});
-    const generated = await qr('generate');
-    assert.equal(generated.state, 'done');
-    assert.match(generated.data.url, /^data:image\/png;base64,/);
-    assert.equal((await qr('state')).step, 'qr-status');
-    await http('/api/plugins/feishu/reload', {});
-    const resumed = await qr('state');
-    assert.equal(resumed.step, 'qr-status');
-    assert.equal(resumed.data.url, generated.data.url);
-    await until(async () => (await qr('status')).saved === true, 'Feishu QR authorization and reload');
-    assert.equal(qrPolls, 2);
-    assert.equal((await qr('state')).step, 'disconnect');
-    const detail = await http('/api/plugins/feishu');
-    assert.equal(detail.configFields.find((item) => item.key === 'appId').currentValue, appId);
-    assert.equal(detail.configFields.find((item) => item.key === 'appSecret').currentValue, '••••••');
-    assert.ok(!JSON.stringify(detail).includes('fixture-secret'));
-    assert.equal((await qr('disconnect')).saved, true);
-    assert.equal((await qr('state')).step, 'qr-generate');
-    passed('扫码授权、掩码密钥、重载后读回和断开');
-  }
+  const initialVersion = (await http('/api/plugins/feishu')).version;
+  assert.deepEqual(registration.visits, []);
   const members = host.runtime.get('members'), topics = host.runtime.get('topics');
   const echo = members.save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
   const one = topics.create({ title: '飞书私聊' }).id, two = topics.create({ title: '飞书群' }).id;
@@ -185,8 +162,8 @@ try {
   assert.equal(question.parent, 'om_in');
   await install(true);
   if (previousPath) {
-    assert.equal((await http('/api/plugins/feishu')).version, '0.1.1');
-    passed('从 0.1.0 实际覆盖升级至 0.1.1');
+    assert.equal((await http('/api/plugins/feishu')).version, '0.2.0');
+    passed('从 ' + initialVersion + ' 实际覆盖升级至 0.2.0');
   }
   assert.equal((await status()).bindings.find((b) => b.topicId === one).memberId, dm);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
@@ -291,6 +268,7 @@ try {
   assert.equal(timeline(one).filter((m) => m.content === '仅写入预留').length, 1);
   assert.equal((await status()).bindings.find((b) => b.memberId === dm).uncertain, 0);
   passed('注入入站写入中断后的两种持久状态，恢复后两条消息各出现一次');
+  await verifyRegistration(routes);
   console.log('Outbound messages ' + sent.length + '; token exchanges ' + tokenCalls + '; SDK connections ' + connectionCalls + '.');
 } finally {
   if (host) await host.stop();
@@ -298,4 +276,125 @@ try {
   wss.close();
   await new Promise((resolve) => remote.close(resolve));
   await rm(home, { recursive: true, force: true });
+}
+
+async function verifyRegistration(manualRoutes) {
+  const topics = host.runtime.get('topics');
+  const topicId = topics.create({ title: '扫码接入主题' }).id;
+  const elsewhere = topics.create({ title: '另一个扫码入口' }).id;
+  const qr = (step, input = {}) => http('/api/plugins/feishu/qr/' + step, input);
+  const generate = (id = topicId) => qr('generate', { topicId: id });
+  const outcome = () => until(async () => {
+    const next = await qr('status');
+    return next.state !== 'pending' && next;
+  }, 'registration response');
+  const credentials = async () => JSON.parse(await readFile(join(home, 'secrets/feishu.json'), 'utf8'));
+  const settings = async () => JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8'));
+
+  assert.equal((await qr('state')).step, 'disconnect');
+  assert.equal((await generate()).state, 'error');
+  assert.equal((await qr('disconnect')).saved, true);
+  assert.equal((await qr('state')).step, 'qr-generate');
+  assert.deepEqual(registration.visits, []);
+  await install(true);
+  const first = await generate();
+  assert.match(first.data.url, /^data:image\/png;base64,/);
+  assert.equal((await generate()).data.url, first.data.url);
+  assert.equal((await generate(elsewhere)).state, 'error');
+  assert.equal((await qr('state')).data.url, first.data.url);
+  assert.deepEqual(registration.visits.map((visit) => visit[1]), ['init', 'begin']);
+  const device = 'private-fixture-device-' + registration.challenge;
+  assert.ok(!JSON.stringify(first).includes(device));
+  for (const file of await readdir(home, { recursive: true, withFileTypes: true })) {
+    if (file.isFile()) assert.ok(!(await readFile(join(file.parentPath, file.name))).includes(device), file.name);
+  }
+  await http('/api/plugins/feishu/reload', {});
+  assert.equal((await qr('state')).step, 'qr-generate');
+  assert.equal((await qr('status')).state, 'error');
+  passed('同进程覆盖同版后生成 PNG、同主题复用与跨主题互斥、设备码仅存内存、未完成授权在插件重载时失效');
+
+  for (const [provider, expected] of [['access_denied', '拒绝'], ['expired_token', '过期'], ['deadline', '过期'], ['no-user', 'open_id']]) {
+    registration.outcome = provider;
+    await generate();
+    const result = await outcome();
+    assert.equal(result.state, 'error');
+    assert.ok(result.label.includes(expected), result.label);
+    assert.equal((await status()).state, 'unconfigured');
+    assert.equal((await credentials()).appSecret, undefined);
+  }
+  registration.outcome = 'confirmed';
+  await generate(elsewhere);
+  topics.archive(elsewhere);
+  assert.match((await outcome()).label, /归档/);
+  assert.equal((await credentials()).registeredApp, undefined);
+  passed('拒绝、服务端过期、本地到期、缺少扫码人及授权期间归档均未写入凭据或绑定');
+
+  for (const region of ['feishu', 'lark']) {
+    registration.outcome = region === 'lark' ? 'lark' : 'confirmed';
+    const startAt = registration.visits.length;
+    await generate();
+    socket = undefined;
+    const result = await outcome();
+    assert.equal(result.saved, true);
+    assert.equal((await qr('state')).step, 'disconnect');
+    assert.match((await qr('state')).label, /扫码接入主题/);
+    if (region === 'lark') {
+      assert.deepEqual(registration.visits.slice(startAt), [
+        ['accounts.feishu.cn', 'init'], ['accounts.feishu.cn', 'begin'], ['accounts.feishu.cn', 'poll'],
+        ['accounts.larksuite.com', 'poll'], ['accounts.larksuite.com', 'poll'],
+      ]);
+    }
+    const secrets = await credentials(), values = await settings();
+    assert.deepEqual(JSON.parse(secrets.registeredApp), { appId: qrAppId, region, openId: scanner, topicId });
+    assert.equal(secrets.appSecret, qrSecret);
+    assert.equal(values.region, region);
+    assert.equal(values.mode, 'websocket');
+    assert.deepEqual(values.bindings, manualRoutes);
+    const detail = await http('/api/plugins/feishu');
+    for (const view of [values, detail, await qr('state'), result, await status()]) {
+      assert.ok(![qrAppId, qrSecret, scanner, 'private-fixture-device-'].some((key) => JSON.stringify(view).includes(key)));
+    }
+    const connectionIsReady = () => until(async () => socket && (await status()).state === 'connected', 'scanned application WebSocket');
+    await connectionIsReady();
+    const memberId = (await status()).bindings.find((item) => item.topicId === topicId).memberId;
+    if (region === 'lark') {
+      await host.stop(); host = undefined; socket = undefined;
+      await start(); await connectionIsReady();
+      assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
+    }
+    const chat = 'oc_scanned';
+    const firstWord = region + ' 主动首发';
+    const head = (await say(topicId, firstWord, [memberId])).message;
+    const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
+    assert.equal(posted.idType, 'open_id'); assert.equal(posted.chat, scanner);
+    assert.equal(posted.domain, region === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn');
+    const sendFrame = async (input, from = scanner) => {
+      input.sender.sender_id.open_id = from;
+      const packet = wrap(input); packet.header.app_id = qrAppId;
+      const headers = { message_id: input.message.message_id, sum: '1', seq: '0', type: 'event' };
+      ack = undefined;
+      socket.send(Frame.encode({ SeqID: 9, LogID: 1, service: 1, method: 1,
+        headers: Object.entries(headers).map(([key, value]) => ({ key, value })),
+        payload: Buffer.from(JSON.stringify(packet)) }).finish());
+      await until(() => ack, 'scanned account WS receipt'); assert.equal(ack.code, 200);
+    };
+    await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
+    await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
+    assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
+    const text = region + ' 我在手机确认了';
+    await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
+    const message = timeline(topicId).find((m) => m.content === text);
+    assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
+    const followup = region + ' 引用回信';
+    await say(topicId, followup, [], message.id);
+    assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
+
+    assert.equal((await qr('disconnect')).saved, true);
+    assert.equal((await status()).state, 'unconfigured');
+    assert.equal(host.runtime.get('members').canReceive(memberId), false);
+    assert.deepEqual((await settings()).bindings, manualRoutes);
+    assert.equal((await credentials()).registeredApp, undefined);
+    assert.equal((await credentials()).appSecret, undefined);
+    passed(region + ' 扫码成功、原生密钥掩码、默认单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
+  }
 }

@@ -19,6 +19,7 @@ export class Bridge {
   private readonly api: FeishuApi;
   private readonly byChat = new Map<string, Route>();
   private readonly byMember = new Map<string, Route>();
+  private readonly direct?: Route;
   private stopped = false;
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
@@ -26,19 +27,20 @@ export class Bridge {
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[]) {
     this.ctx = ctx; this.store = store; this.api = api;
     for (const binding of bindings) {
-      const ns = namespace(account, binding.chatId);
+      const ns = namespace(account, binding.recipient.id);
       const member = ctx.member({
         namespace: ns, name: binding.name, handle: 'feishu-' + ns.slice(0, 10), color: { primary: '#176b85' },
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const route: Route = { binding, member };
-      this.byChat.set(binding.chatId, route);
+      if (binding.recipient.type === 'open_id') this.direct = route;
+      else this.byChat.set(binding.recipient.id, route);
       this.byMember.set(member.id, route);
       for (const row of store.unsettled(member.id)) this.reconcile(route, row);
     }
     const observe = ({ message }: { message: Message }) => {
       if (!isPublic(message) || !published(message)) return;
-      for (const route of this.byChat.values()) {
+      for (const route of this.byMember.values()) {
         if (route.binding.topicId === message.topicId && !message.to.includes(route.member.id)) this.queue(route, message);
       }
     };
@@ -69,7 +71,8 @@ export class Bridge {
   async receive(event: unknown) {
     const input = parseMessage(event);
     if (!input) return;
-    const route = this.byChat.get(input.chat);
+    const route = !input.group && this.direct?.binding.recipient.id === input.sender
+      ? this.direct : this.byChat.get(input.chat);
     if (!route || !this.active(route, route.binding.topicId)) return;
     const bot = input.group ? await this.api.botId() : undefined;
     const content = inboundContent(input, bot);
@@ -161,14 +164,14 @@ export class Bridge {
         return;
       }
       const uuid = hash([row.member, row.host, i].join('\0')).slice(0, 40);
-      const id = await this.api.send(route.binding.chatId, texts[i]!, uuid, parent);
+      const id = await this.api.send(route.binding.recipient, texts[i]!, uuid, parent);
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');
   }
 
   status(topicId?: string) {
-    return [...this.byChat.values()].filter(({ binding }) => !topicId || binding.topicId === topicId)
+    return [...this.byMember.values()].filter(({ binding }) => !topicId || binding.topicId === topicId)
       .map(({ binding, member }) => ({ name: this.ctx.get('members').get(member.id)?.name, memberId: member.id, topicId: binding.topicId,
         ...this.store.stats(member.id, binding.topicId) }));
   }

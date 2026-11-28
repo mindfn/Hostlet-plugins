@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 
 export type Region = 'feishu' | 'lark';
 export type Account = { region: Region; appId: string; appSecret: string };
-export type Binding = { chatId: string; topicId: string; name: string; target?: string };
+export type Recipient = { type: 'chat_id' | 'open_id'; id: string };
+export type Binding = { recipient: Recipient; topicId: string; name: string; target?: string };
 export const domain = (region: Region) => region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 
-export function namespace(account: Account, chatId: string): string {
-  return createHash('sha256').update([account.region, account.appId, chatId].join('\0')).digest('hex').slice(0, 24);
+export function namespace(account: Account, recipientId: string): string {
+  return createHash('sha256').update([account.region, account.appId, recipientId].join('\0')).digest('hex').slice(0, 24);
 }
 
 export function record(input: unknown): Record<string, unknown> {
@@ -23,7 +24,7 @@ export function bindingsFrom(value: unknown): Binding[] {
     if (!/^oc_[a-zA-Z0-9_-]+$/.test(chatId) || !topicId || !name) throw new Error('每个绑定需要 chat_id（oc_ 开头）、主题编号和会话成员姓名');
     if (used.has(chatId)) throw new Error('同一飞书会话只能绑定一次');
     used.add(chatId);
-    return { chatId, topicId, name, target: text('target') || undefined };
+    return { recipient: { type: 'chat_id', id: chatId }, topicId, name, target: text('target') || undefined };
   });
 }
 
@@ -152,10 +153,11 @@ export class FeishuApi {
     return this.bot;
   }
 
-  async send(chat: string, text: string, uuid: string, parent?: string): Promise<string> {
-    const path = parent ? 'im/v1/messages/' + encodeURIComponent(parent) + '/reply' : 'im/v1/messages?receive_id_type=chat_id';
+  async send(recipient: Recipient, text: string, uuid: string, parent?: string): Promise<string> {
+    const path = parent ? 'im/v1/messages/' + encodeURIComponent(parent) + '/reply'
+      : 'im/v1/messages?receive_id_type=' + recipient.type;
     const response = await this.authenticated(path, {
-      ...(!parent && { receive_id: chat }), msg_type: 'text', content: JSON.stringify({ text }), uuid,
+      ...(!parent && { receive_id: recipient.id }), msg_type: 'text', content: JSON.stringify({ text }), uuid,
     });
     const id = record(response.data).message_id;
     if (typeof id !== 'string' || !id) throw new Error('飞书未返回消息编号');

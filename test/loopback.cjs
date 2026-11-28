@@ -6,7 +6,9 @@ const nativeFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   if (official.has(url.hostname)) {
-    return nativeFetch(new URL(url.pathname + url.search, process.env.FEISHU_FIXTURE_ORIGIN), init);
+    const headers = new Headers(init?.headers);
+    headers.set('x-fixture-host', url.hostname);
+    return nativeFetch(new URL(url.pathname + url.search, process.env.FEISHU_FIXTURE_ORIGIN), { ...init, headers });
   }
   if (!loopback.has(url.hostname)) throw new Error('Unexpected test destination');
   return nativeFetch(input, init);
