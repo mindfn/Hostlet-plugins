@@ -132,7 +132,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
         ? (ctx.get('schedule' as never) as unknown as ScheduleService)
         : undefined);
       const by = 'plugin:' + ctx.name;
-      const sender = { kind: 'plugin', id: 'GitHub' } as const;
+      const sender = { kind: 'system', id: 'GitHub' } as const;
 
       // Persistent data lives under `~/.hostlet/data/github/` (preserved across plugin upgrades).
       const dataDir = home.path('data', 'github');
