@@ -51,13 +51,41 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
   assert.equal(router.current(), undefined);
   assert.match(command('unavailable', '/where'), /当前主题不可用。\n最近活跃的主题/);
   assert.match(command('denied', '/use denied'), /所选主题不可用/);
-  assert.match(command('group', '/new 群聊', { canSwitch: false }), /绑定表/);
   assert.equal(command('normal', '/useful'), undefined);
   assert.match(command('new', '/new 新的主题', { defaultMember: 'agent' }), /已切到「新的主题」/);
   assert.deepEqual(router.current().members, ['im-member', 'agent']);
   assert.equal(router.current().defaultMember, 'agent');
   assert.equal(router.current().by, 'im-member');
-  assert.equal(db.prepare('SELECT count(*) AS n FROM im_commands').get().n, 7);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM im_commands').get().n, 6);
+});
+
+test('settings-managed conversations only see their current topic and settings guidance', () => {
+  using db = new DatabaseSync(':memory:');
+  const topic = { id: 'bound', title: '已绑定主题', deletedAt: null, archivedAt: null };
+  const host = {
+    topics: {
+      get: () => topic,
+      path: () => [topic],
+      list: () => assert.fail('settings-managed conversations cannot enumerate topics'),
+      create: () => assert.fail('settings-managed conversations cannot create topics'),
+    },
+    a2a: { worksIn: () => true },
+  };
+  const route = new RouteStore(db).open('manual-conversation', topic.id);
+  route.command('list', 'topics', () => 'previous topic choices');
+  const router = new TopicRouter(host, 'im-member', route, () => assert.fail('topic must not change'));
+  const command = (id, text) => router.command({ id, text, canSwitch: false });
+  const guidance = '请机主在插件设置的绑定表中切换当前主题。';
+
+  assert.equal(command('where', '/where'), '当前主题是「已绑定主题」（bound）');
+  assert.equal(command('list', '/topics'), guidance);
+  assert.equal(command('use', '/use other'), guidance);
+  assert.equal(command('new', '/new 一个主题'), guidance);
+  assert.equal(route.activeTopicId, topic.id);
+
+  topic.archivedAt = Date.now();
+  assert.equal(command('where', '/where'), '当前主题不可用。\n' + guidance);
+  assert.equal(router.unavailable(false), '当前主题不可用。\n' + guidance);
 });
 
 test('switches and discards pending deliveries in the same transaction', () => {
