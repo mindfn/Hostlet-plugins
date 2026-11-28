@@ -2,9 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, createCipheriv, createHash } from 'node:crypto';
 import { bindingsFrom, domain, inboundContent, namespace, parseMessage } from '../src/feishu.ts';
+import { readScannedApp } from '../src/login.ts';
 import { decodeWebhook } from '../src/webhook.ts';
 
 const config = { appId: 'cli_test', token: 'test-verification', encryptKey: 'test-encrypt' };
+test('only complete Feishu and Lark registrations restore the scanner binding', () => {
+  const saved = { appId: config.appId, region: 'feishu', openId: 'ou_test', topicId: 'top_test' };
+  for (const region of ['feishu', 'lark']) {
+    const valid = { ...saved, region };
+    assert.deepEqual(readScannedApp(JSON.stringify(valid)), valid);
+  }
+  for (const raw of [undefined, '', '{', 'null', '[]', '"text"', '{}']) {
+    assert.equal(readScannedApp(raw), undefined);
+  }
+  for (const change of [{ appId: ' ' }, { region: 'other' }, { openId: 'oc_chat' }, { topicId: null }, { topicId: ' top_test' }]) {
+    assert.equal(readScannedApp(JSON.stringify({ ...saved, ...change })), undefined);
+  }
+});
+
 function encrypted(data: object) {
   const iv = randomBytes(16), key = createHash('sha256').update(config.encryptKey).digest();
   const cipher = createCipheriv('aes-256-cbc', key, iv);

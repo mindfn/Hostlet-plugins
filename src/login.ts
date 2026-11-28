@@ -23,11 +23,25 @@ interface RegistrationReply {
   user_info?: unknown;
 }
 
-export interface ScannedApp {
+interface ScannedApp {
   appId: string;
   region: Region;
   openId: string;
   topicId: string;
+}
+
+function isOpenId(value: unknown): value is string {
+  return typeof value === 'string' && /^ou_[a-zA-Z0-9_-]+$/.test(value);
+}
+
+export function readScannedApp(raw: string | undefined): ScannedApp | undefined {
+  if (!raw) return;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return; }
+  const { appId, region, openId, topicId } = record(value);
+  if (typeof appId !== 'string' || !/^\S+$/.test(appId) || typeof topicId !== 'string' || !/^\S+$/.test(topicId) ||
+      (region !== 'feishu' && region !== 'lark') || !isOpenId(openId)) return;
+  return { appId, region, openId, topicId };
 }
 
 interface Challenge {
@@ -78,10 +92,9 @@ async function createChallenge(signal: AbortSignal): Promise<Challenge> {
   return { region: 'feishu', code: start.device_code, image, interval, expiresAt, nextPoll: Date.now() + interval, checking: false };
 }
 
-export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, scanned: ScannedApp | undefined): void {
+export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: boolean, scanned?: ScannedApp): void {
   const entry = ctx.get('entry');
   const topics = ctx.get('topics');
-  const configured = !!scanned || !!ext.config.get('appId') || !!ext.secrets.get('appSecret');
   const available = (id: string) => {
     const topic = topics.get(id);
     return topic && !topic.archivedAt && !topic.deletedAt;
@@ -165,7 +178,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, scanned: Sca
         if (signal.aborted || challenge.expiresAt <= Date.now()) return expired;
         if (typeof reply.client_id === 'string' && reply.client_id && typeof reply.client_secret === 'string' && reply.client_secret) {
           const user = record(reply.user_info);
-          if (typeof user.open_id !== 'string' || !/^ou_[a-zA-Z0-9_-]+$/.test(user.open_id)) {
+          if (!isOpenId(user.open_id)) {
             cancel();
             return { state: 'error', label: '飞书未返回扫码人的 open_id，无法绑定单聊，请重新授权' };
           }

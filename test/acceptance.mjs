@@ -162,8 +162,9 @@ try {
   assert.equal(question.parent, 'om_in');
   await install(true);
   if (previousPath) {
-    assert.equal((await http('/api/plugins/feishu')).version, '0.2.0');
-    passed('从 ' + initialVersion + ' 实际覆盖升级至 0.2.0');
+    const version = require('../package.json').version;
+    assert.equal((await http('/api/plugins/feishu')).version, version);
+    passed('从 ' + initialVersion + ' 实际覆盖升级至 ' + version);
   }
   assert.equal((await status()).bindings.find((b) => b.topicId === one).memberId, dm);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
@@ -291,6 +292,14 @@ async function verifyRegistration(manualRoutes) {
   const credentials = async () => JSON.parse(await readFile(join(home, 'secrets/feishu.json'), 'utf8'));
   const settings = async () => JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8'));
 
+  const setRegistration = (updates) => http('/api/plugins/feishu/config', { operation: 'feishu_qr_login', updates });
+  const withManualApp = await setRegistration({ registeredApp: '{' });
+  assert.equal(withManualApp.state, 'started');
+  const manual = await status();
+  assert.equal(manual.state, 'listening');
+  assert.deepEqual(manual.bindings.map((binding) => binding.topicId), manualRoutes.map((binding) => binding.topicId));
+  passed('扫码记录 JSON 损坏后仍可启动，手填的应用与会话继续接收');
+
   assert.equal((await qr('state')).step, 'disconnect');
   assert.equal((await generate()).state, 'error');
   assert.equal((await qr('disconnect')).saved, true);
@@ -328,6 +337,12 @@ async function verifyRegistration(manualRoutes) {
   assert.match((await outcome()).label, /归档/);
   assert.equal((await credentials()).registeredApp, undefined);
   passed('拒绝、服务端过期、本地到期、缺少扫码人及授权期间归档均未写入凭据或绑定');
+
+  const withOrphanSecret = await setRegistration({ registeredApp: JSON.stringify({ region: 'feishu' }), appSecret: qrSecret });
+  assert.equal(withOrphanSecret.state, 'started');
+  assert.deepEqual(await status(), { mode: 'webhook', state: 'unconfigured', bindings: [] });
+  assert.equal((await qr('state')).step, 'qr-generate');
+  passed('扫码记录字段残缺且留有旧 Secret 时，无绑定并可直接重新扫码');
 
   for (const region of ['feishu', 'lark']) {
     registration.outcome = region === 'lark' ? 'lark' : 'confirmed';
