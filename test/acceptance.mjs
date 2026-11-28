@@ -28,12 +28,26 @@ process.env.NO_PROXY = process.env.no_proxy = '127.0.0.1,localhost';
 const { startHost } = await import('hostlet');
 const appId = 'cli_fixture', token = 'fixture-verification', encryptKey = 'fixture-encryption';
 const sent = [], attempts = [], byUuid = new Map();
-let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0;
+let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0, qrPolls = 0;
 const remote = createServer(async (req, res) => {
   const raw = []; for await (const part of req) raw.push(part);
-  const body = raw.length ? JSON.parse(Buffer.concat(raw).toString()) : {};
   function json(status, value) { res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value)); }
   const pathname = new URL(req.url, 'http://localhost').pathname;
+  const content = Buffer.concat(raw).toString();
+  if (pathname === '/oauth/v1/app/registration') {
+    const form = new URLSearchParams(content);
+    if (form.get('action') === 'init') return json(200, { supported_auth_methods: ['client_secret'] });
+    if (form.get('action') === 'begin') return json(200, {
+      device_code: 'fixture-device', verification_uri_complete: 'https://accounts.feishu.cn/device?user_code=fixture',
+      interval: 1, expire_in: 30,
+    });
+    assert.equal(form.get('action'), 'poll');
+    assert.equal(form.get('device_code'), 'fixture-device');
+    return ++qrPolls === 1 ? json(400, { error: 'authorization_pending' }) : json(200, {
+      client_id: appId, client_secret: 'fixture-secret',
+    });
+  }
+  const body = content ? JSON.parse(content) : {};
   if (pathname === '/callback/ws/endpoint') {
     connectionCalls++;
     assert.equal(body.AppID, appId);
@@ -114,6 +128,27 @@ try {
   await start(); console.log('Hostlet ' + host.url + ', webhook 127.0.0.1:' + hookPort + ', mock Feishu ' + process.env.FEISHU_FIXTURE_ORIGIN);
   await install(); assert.equal((await status()).state, 'unconfigured');
   assert.equal(tokenCalls + connectionCalls, 0);
+  if (!previousPath) {
+    const qr = (step) => http('/api/plugins/feishu/qr/' + step, {});
+    const generated = await qr('generate');
+    assert.equal(generated.state, 'done');
+    assert.match(generated.data.url, /^data:image\/png;base64,/);
+    assert.equal((await qr('state')).step, 'qr-status');
+    await http('/api/plugins/feishu/reload', {});
+    const resumed = await qr('state');
+    assert.equal(resumed.step, 'qr-status');
+    assert.equal(resumed.data.url, generated.data.url);
+    await until(async () => (await qr('status')).saved === true, 'Feishu QR authorization and reload');
+    assert.equal(qrPolls, 2);
+    assert.equal((await qr('state')).step, 'disconnect');
+    const detail = await http('/api/plugins/feishu');
+    assert.equal(detail.configFields.find((item) => item.key === 'appId').currentValue, appId);
+    assert.equal(detail.configFields.find((item) => item.key === 'appSecret').currentValue, '••••••');
+    assert.ok(!JSON.stringify(detail).includes('fixture-secret'));
+    assert.equal((await qr('disconnect')).saved, true);
+    assert.equal((await qr('state')).step, 'qr-generate');
+    passed('扫码授权、掩码密钥、重载后读回和断开');
+  }
   const members = host.runtime.get('members'), topics = host.runtime.get('topics');
   const echo = members.save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
   const one = topics.create({ title: '飞书私聊' }).id, two = topics.create({ title: '飞书群' }).id;
@@ -221,6 +256,8 @@ try {
     'x-lark-signature': createHash('sha256').update(time + nonce + encryptKey).update(raw).digest('hex') };
   assert.equal((await webhook(raw, { ...headers, 'x-lark-request-nonce': 'invalid' })).status, 403);
   assert.equal((await webhook(raw, headers)).status, 200); assert.ok(timeline(one).some((m) => m.content === '加密原文'));
+  const beforeSocket = connectionCalls;
+  socket = undefined;
   await configure({ mode: 'websocket', region: 'lark' });
   try {
     await until(async () => socket && (await status()).state === 'connected', 'real SDK socket');
@@ -237,7 +274,7 @@ try {
   const closed = once(socket, 'close');
   await http('/api/plugins/feishu/switch', { action: 'disable' }); await closed;
   assert.equal(host.runtime.get('members').canReceive(wsMessage.from.id), false);
-  assert.equal(connectionCalls, 1);
+  assert.equal(connectionCalls - beforeSocket, 1);
   passed('加密 Webhook 的原始字节签名、Lark 官方 SDK 的真实 WebSocket 帧和收件 ACK、停用释放连接');
 
   // Recreate the two durable states observable after an interruption between member.send and its local receipt.

@@ -4,6 +4,7 @@ import type { ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { Bridge } from './src/bridge.ts';
 import { BridgeStore } from './src/store.ts';
 import { bindingsFrom, FeishuApi, type Account } from './src/feishu.ts';
+import { registerLogin } from './src/login.ts';
 import { listenWebhook } from './src/webhook.ts';
 
 export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
@@ -19,6 +20,7 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       let bridge: Bridge | undefined;
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
       ctx.effect(entry.group('feishu', '已绑定的飞书 / Lark 会话'));
+      registerLogin(ctx, home, ext);
       ctx.effect(entry.op({
         name: 'feishu.status', about: '查看连接状态和当前主题内的绑定、收发及失败计数',
         http: ['GET', '/api/plugins/feishu/status'], agent: true, topic: 'topicId',

@@ -3,10 +3,11 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const options = { bundle: true, platform: 'node', target: 'node24', legalComments: 'eof' };
-await build({ ...options, entryPoints: ['index.ts'], outfile: 'dist/index.mjs', format: 'esm' });
+const main = await build({ ...options, entryPoints: ['index.ts'], outfile: 'dist/index.mjs', format: 'esm', metafile: true,
+  banner: { js: "import { createRequire as hostletRequire } from 'node:module'; const require = hostletRequire(import.meta.url);" } });
 const worker = await build({ ...options, entryPoints: ['src/socket-worker.ts'], outfile: 'dist/socket.cjs', format: 'cjs', metafile: true });
 const packages = new Set();
-for (const file of Object.keys(worker.metafile.inputs)) {
+for (const file of [...Object.keys(main.metafile.inputs), ...Object.keys(worker.metafile.inputs)]) {
   if (!file.startsWith('node_modules/')) continue;
   let directory = dirname(file);
   while (!existsSync(join(directory, 'package.json'))) directory = dirname(directory);

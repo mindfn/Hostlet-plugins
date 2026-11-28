@@ -1,10 +1,11 @@
 pluginId: feishu
-version: 0.1.1
+version: 0.1.2
 name: 飞书 / Lark
 icon: icon.svg
 description:
   default: 把指定的飞书会话连接到主题，以会话成员身份收发消息和引用回复。
 steps:
+  - text: 可直接扫码授权。使用 Lark 时先保存应用平台，再生成二维码。
   - text: 在企业自建应用中开启机器人，订阅 im.message.receive_v1，并授予接收单聊或群内点名消息及发送消息权限。
   - text: 填写应用凭据。每条绑定代表一个飞书会话，绑定会将主题公开正文发送给该会话的参与者。群内发给 Hostlet 时请点名机器人。
   - text: 在飞书选择长连接接收事件。
@@ -12,6 +13,31 @@ steps:
   - text: 将专用 HTTPS 路径 /feishu/events 转到下方本机回调端口的同一路径，然后在飞书验证 URL。
     mode: webhook
 configuration:
+  - key: feishu_qr_login
+    label: 飞书扫码授权
+    kind: operation
+    target: [appId, appSecret, mode]
+    status: { method: feishu.login_state }
+    actions:
+      - id: qr-generate
+        label: 生成二维码
+        render: button
+        resultRender: img
+        action: { method: feishu.qr_generate }
+        next: qr-status
+      - id: qr-status
+        label: 等待授权
+        render: polling
+        action: { method: feishu.qr_status }
+        timeout: 600
+        rollback: qr-generate
+        cancel: disconnect
+        next: disconnect
+      - id: disconnect
+        label: 断开连接
+        render: button
+        action: { method: feishu.disconnect }
+        next: qr-generate
   - key: region
     label: 应用平台
     kind: select

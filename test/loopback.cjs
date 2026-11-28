@@ -1,6 +1,6 @@
 // Preload only for the isolated acceptance run (also inherited by SDK workers).
 const https = require('node:https');
-const official = new Set(['open.feishu.cn', 'open.larksuite.com']);
+const official = new Set(['open.feishu.cn', 'open.larksuite.com', 'accounts.feishu.cn', 'accounts.larksuite.com']);
 const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const nativeFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {

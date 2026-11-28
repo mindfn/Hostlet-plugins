@@ -4,7 +4,7 @@
 
 ## 安装和接入
 
-使用支持 `ctx.member` 的 Hostlet（本版验收基线为 `10b9f7c`）和 Node 24。安装打好的 `.tgz`，在「插件 → 飞书 / Lark」设置中选择平台，填写企业自建应用的 App ID、App Secret。无凭据安装时状态为 `unconfigured`。
+使用支持插件成员与 `kind: operation` 配置字段的 Hostlet 和 Node 24。安装打好的 `.tgz` 后，打开「插件 → 飞书 / Lark」。可点「生成二维码」扫码授权，或填写企业自建应用的 App ID、App Secret。使用 Lark 时先保存应用平台，再生成二维码。扫码授权后使用长连接，已有会话绑定继续有效。
 
 1. 在飞书开放平台启用机器人，订阅 `im.message.receive_v1`，启用收取单聊 / 群内点名消息以及以应用身份发送消息的权限，发布应用版本。
 2. 本机默认使用官方 SDK 长连接。选择 Webhook 时，填写 Verification Token，将 HTTPS 的 `/feishu/events` 代理到插件自己的回环监听地址（默认 `127.0.0.1:4637/feishu/events`）。如配置了 Encrypt Key，同时填写相同密钥。反向代理需保留原始请求体和 `X-Lark-*` 头。 [官方事件验证](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case)
@@ -17,6 +17,6 @@
 
 把 `hostlet` 源码和本仓库并列放置，先在 Hostlet 执行 `npm ci && npm run build` 生成 SDK 类型，再在本仓库执行 `npm ci`、`npm run typecheck`、`npm test`、`npm pack`。安装包自带长连接依赖。安装和覆盖升级均使用该归档。
 
-用 `npm run test:acceptance -- <新包.tgz> 4517 4518 [旧包.tgz]` 复验两个回环端口上的完整收发。传入 0.1.0 旧包可同时验证覆盖到 0.1.1 后仍可引用在途消息。
+用 `npm run test:acceptance -- <新包.tgz> 4517 4518 [旧包.tgz]` 复验扫码授权和两个回环端口上的完整收发。传入旧包时同时验证覆盖升级后仍可引用在途消息。
 
 事件类型映射及群内点名语义参照 MIT 许可的 clowder-ai-plugins `packages/connector-feishu`。 [上游实现](https://github.com/zts212653/clowder-ai-plugins/tree/52e8f631/packages/connector-feishu) · [官方长连接 SDK](https://github.com/larksuite/node-sdk)
