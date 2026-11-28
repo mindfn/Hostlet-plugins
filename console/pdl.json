@@ -250,6 +250,7 @@
         {
           "type": "list",
           "id": "gh-board-items",
+          "scroll": true,
           "groups": "$.groups",
           "row": "github.item",
           "empty": "t:github.emptyBoard",
@@ -275,6 +276,7 @@
         {
           "type": "list",
           "id": "gh-repos",
+          "scroll": true,
           "from": "$.repos",
           "row": "github.repo",
           "empty": "t:github.emptyRepos",
