@@ -1,16 +1,19 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { RouteStore } from '../../shared/im-routing.mts';
+import type { ConversationRoute } from '../../shared/im-routing.mts';
 
-interface Pending { id: string; floor: string | null; retryScheduled: number }
+interface Pending { id: string; floor: string | null; control: string | null; retryScheduled: number }
 type SendResult = { state: 'sent'; providerId?: string } | { state: 'failed'; reason: string };
 const OUTBOX_CLOSED = 1;
 const OUTBOX_SENT = 2;
 
 export class Store {
   private readonly db: DatabaseSync;
+  readonly route: ConversationRoute;
 
-  constructor(directory: string, sessionId: string) {
+  constructor(directory: string, sessionId: string, initialTopicId?: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(directory, 'relay.db'));
     try {
@@ -35,6 +38,10 @@ export class Store {
           id TEXT PRIMARY KEY REFERENCES outbox (id) ON DELETE CASCADE,
           reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS outbox_control (
+          id TEXT PRIMARY KEY REFERENCES outbox (id) ON DELETE CASCADE,
+          text TEXT NOT NULL
+        );
       `);
       if (this.db.prepare('SELECT session FROM state WHERE slot = 1').get()?.session !== sessionId) {
         this.transaction(() => {
@@ -42,6 +49,9 @@ export class Store {
           this.db.prepare('INSERT INTO state (slot, session) VALUES (1, ?)').run(sessionId);
         });
       }
+      const routes = new RouteStore(this.db);
+      const preselection = routes.open('');
+      this.route = sessionId ? routes.open(sessionId, initialTopicId ?? preselection.activeTopicId ?? undefined) : preselection;
     } catch (error) {
       this.db.close();
       throw error;
@@ -74,9 +84,20 @@ export class Store {
 
   remember(id: string, floor: string, context: string, answered?: string) {
     this.transaction(() => {
-      this.db.prepare('INSERT INTO inbound (provider_id, floor) VALUES (?, ?)').run(id, floor);
-      this.db.prepare('UPDATE state SET context_token = ? WHERE slot = 1').run(context);
+      this.recordInbound(id, floor, context);
       if (answered) this.db.prepare('UPDATE outbox SET credential = NULL WHERE id = ?').run(answered);
+    });
+  }
+
+  private recordInbound(id: string, floor: string, context: string) {
+    this.db.prepare('INSERT INTO inbound (provider_id, floor) VALUES (?, ?)').run(id, floor);
+    this.db.prepare('UPDATE state SET context_token = ? WHERE slot = 1').run(context);
+  }
+
+  respond(id: string, context: string, text: string) {
+    this.transaction(() => {
+      this.recordInbound(id, '', context);
+      this.queueControl('im-' + id, text);
     });
   }
 
@@ -89,11 +110,29 @@ export class Store {
       .run(id, floor, credential ?? null);
   }
 
-  pending(): Pending | undefined {
+  /** Enqueue a direct WeChat response inside the caller's route or inbound transaction. */
+  queueControl(id: string, text: string) {
+    this.queue(id, null);
+    this.db.prepare('INSERT INTO outbox_control (id, text) VALUES (?, ?)').run(id, text);
+  }
+
+  discardPending(): number {
+    const { changes } = this.db.prepare(`
+      UPDATE outbox SET done = ?, floor = NULL, credential = NULL
+      WHERE done = 0 AND id NOT IN (SELECT id FROM outbox_control)
+    `).run(OUTBOX_CLOSED);
+    this.db.exec('DELETE FROM outbox_failures WHERE reason IS NULL AND id IN (SELECT id FROM outbox WHERE done <> 0)');
+    return Number(changes);
+  }
+
+  pending(hasActiveTopic: boolean): Pending | undefined {
     return this.db.prepare(`
-      SELECT id, floor, EXISTS (SELECT 1 FROM outbox_failures WHERE id = outbox.id) AS retryScheduled
-      FROM outbox WHERE done = 0 ORDER BY rowid LIMIT 1
-    `).get() as Pending | undefined;
+      SELECT outbox.id, floor, control.text AS control,
+        EXISTS (SELECT 1 FROM outbox_failures WHERE id = outbox.id) AS retryScheduled
+      FROM outbox LEFT JOIN outbox_control AS control ON control.id = outbox.id
+      WHERE done = 0 AND (? OR control.id IS NOT NULL)
+      ORDER BY control.id IS NULL, outbox.rowid LIMIT 1
+    `).get(Number(hasActiveTopic)) as Pending | undefined;
   }
 
   scheduleRetry(id: string) {
@@ -108,6 +147,7 @@ export class Store {
         UPDATE outbox SET done = ?, floor = NULL, provider_id = ?,
           credential = CASE WHEN ? IS NULL THEN NULL ELSE credential END WHERE id = ?
       `).run(done, providerId, providerId, id);
+      this.db.prepare('DELETE FROM outbox_control WHERE id = ?').run(id);
       this.db.prepare('DELETE FROM outbox_failures WHERE id = ?').run(id);
       if (result?.state === 'failed') {
         this.db.prepare('INSERT INTO outbox_failures (id, reason) VALUES (?, ?)').run(id, result.reason);

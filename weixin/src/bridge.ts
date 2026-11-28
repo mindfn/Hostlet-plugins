@@ -1,15 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Message, PluginMember, Services, Topic } from 'hostlet/sdk';
+import type { Message, PluginMember, Services } from 'hostlet/sdk';
+import { TopicRouter } from '../../shared/im-routing.mts';
 import { getUpdates, ILinkError, sendText } from './ilink.ts';
 import type { Account } from './ilink.ts';
 import type { Store } from './store.ts';
 
 const SEND_RETRY_DELAY_MS = 1_000;
-
-export interface Binding extends Account {
-  sessionId: string;
-  topicId: string;
-}
 
 interface Host {
   a2a: Services['a2a'];
@@ -25,17 +22,21 @@ function canForward(message: Message, memberId: string): boolean {
     !!message.content.trim() && !message.parts.some((part) => part.type === 'card');
 }
 
-export function bridge(binding: Binding, member: PluginMember, host: Host, store: Store) {
+export function bridge(account: Account, member: PluginMember, host: Host, store: Store) {
   const controller = new AbortController();
   const { signal } = controller;
   let expired: string | undefined;
   let pollingError: string | undefined;
   let sendingError: string | undefined;
-
-  function activeTopic(): Topic | undefined {
-    const topic = host.topics.get(binding.topicId);
-    if (topic?.archivedAt === null && topic.deletedAt === null && host.a2a.worksIn(topic.id, member.id)) return topic;
-  }
+  let transmitting: AbortController | undefined;
+  let transportBackoff = SEND_RETRY_DELAY_MS;
+  const router = new TopicRouter(host, member.id, store.route, () => {
+    const discarded = store.discardPending();
+    transmitting?.abort();
+    sendingError = undefined;
+    transportBackoff = SEND_RETRY_DELAY_MS;
+    return discarded;
+  });
 
   const sleep = (ms: number) => delay(ms, undefined, { signal });
   const describe = (error: unknown, fallback: string) => error instanceof ILinkError ? error.message : fallback;
@@ -50,28 +51,29 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
   async function receive() {
     let backoff = 1_000;
     while (!signal.aborted) {
-      if (!activeTopic()) {
-        await sleep(1_000);
-        continue;
-      }
       try {
-        const update = await getUpdates(binding, store.session().cursor, signal);
+        const update = await getUpdates(account, store.session().cursor, signal);
         signal.throwIfAborted();
-        const topic = activeTopic();
-        if (!topic) continue;
         pollingError = undefined;
         for (const inbound of update.messages) {
           if (store.seen(inbound.id)) continue;
+          const topic = router.current();
+          const target = topic?.defaultMember ? host.members.get(topic.defaultMember) : undefined;
+          const defaultMember = target?.kind === 'agent' && target.enabled ? target.id : undefined;
+          const response = router.command({ id: inbound.id, text: inbound.text, defaultMember });
+          if (response !== undefined || !topic) {
+            store.respond(inbound.id, inbound.context, response ?? router.unavailable());
+            continue;
+          }
           const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
           const source = quoted && host.messages.get(quoted.id);
-          // Let Hostlet resolve admission and availability of the topic's default agent.
-          const target = topic.defaultMember && host.members.get(topic.defaultMember);
-          const credential = source?.to.includes(member.id) ? quoted?.credential : undefined;
+          const anchor = source?.topicId === topic.id ? source : undefined;
+          const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           const message = credential
             ? member.reply({ credential, content: inbound.text })
             : member.send({
-              topicId: topic.id, threadable: true, content: inbound.text, replyTo: source?.id,
-              targets: target && target.kind === 'agent' ? [target.id] : [],
+              topicId: topic.id, threadable: true, content: inbound.text, replyTo: anchor?.id,
+              targets: defaultMember ? [defaultMember] : [],
             }).message;
           store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
         }
@@ -88,50 +90,65 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
   }
 
   async function deliver() {
-    let transportBackoff = SEND_RETRY_DELAY_MS;
     while (!signal.aborted) {
-      const item = activeTopic() && store.pending();
+      const topic = router.current();
+      const item = store.pending(!!topic);
       if (!item) {
         await sleep(500);
         continue;
       }
-      const message = host.messages.get(item.id);
-      if (!message || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
-        store.settle(item.id);
-        sendingError = undefined;
-        transportBackoff = SEND_RETRY_DELAY_MS;
-        continue;
+      let text = item.control;
+      if (text === null) {
+        const message = host.messages.get(item.id);
+        if (!message || message.topicId !== topic?.id || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
+          store.settle(item.id);
+          sendingError = undefined;
+          transportBackoff = SEND_RETRY_DELAY_MS;
+          continue;
+        }
+        const name = host.members.get(message.from.id)?.name ?? message.from.id;
+        text = `【${name}】\n${message.content.trim()}`;
       }
       const { context } = store.session();
       if (!context) {
         await sleep(500);
         continue;
       }
-      const name = host.members.get(message.from.id)?.name ?? message.from.id;
+      const work = item.control === null ? new AbortController() : undefined;
+      const sendSignal = work ? AbortSignal.any([signal, work.signal]) : signal;
+      const retryDelay = (ms: number) => delay(ms, undefined, { signal: sendSignal }).catch((error: unknown) => {
+        if (!work?.signal.aborted) throw error;
+      });
+      transmitting = work;
       let providerId: string | undefined;
       try {
-        providerId = await sendText(binding, 'hostlet-' + item.id, `【${name}】\n${message.content.trim()}`, context, signal);
+        providerId = await sendText(account, 'hostlet-' + item.id, text, context, sendSignal);
       } catch (error) {
         if (signal.aborted || expire(error)) return;
+        if (work?.signal.aborted) continue;
         if (!(error instanceof ILinkError)) throw error;
         if (error.kind === 'transport') {
           sendingError = error.message;
-          await sleep(transportBackoff);
+          const wait = transportBackoff;
           transportBackoff = Math.min(transportBackoff * 2, 30_000);
+          await retryDelay(wait);
           continue;
         }
         transportBackoff = SEND_RETRY_DELAY_MS;
         if (error.kind === 'retryable' && !item.retryScheduled) {
           store.scheduleRetry(item.id);
           sendingError = error.message;
-          await sleep(SEND_RETRY_DELAY_MS);
+          await retryDelay(SEND_RETRY_DELAY_MS);
         } else {
           store.settle(item.id, { state: 'failed', reason: `微信消息 ${item.id} 发送失败（${error.message}）` });
           sendingError = undefined;
         }
         continue;
+      } finally {
+        transmitting = undefined;
       }
-      store.settle(item.id, { state: 'sent', providerId });
+      if (work?.signal.aborted) continue;
+      store.settle(item.id, { state: 'sent', providerId: item.control === null ? providerId : undefined });
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
     }
@@ -151,8 +168,12 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
 
   const done = Promise.all([run(receive), run(deliver)]);
   return {
+    currentTopic: () => router.current(),
+    selectTopic(topicId: string) {
+      return router.select(topicId, (notice) => store.queueControl('im-' + randomUUID(), notice));
+    },
     queue(message: Message, credential?: string) {
-      if (signal.aborted || message.topicId !== binding.topicId || !activeTopic() || !canForward(message, member.id)) return;
+      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, member.id)) return;
       if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
       const floor = message.thread ?? message.replyTo;
       if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
@@ -160,7 +181,7 @@ export function bridge(binding: Binding, member: PluginMember, host: Host, store
     },
     status() {
       return {
-        state: expired ? 'expired' : !activeTopic() ? 'topic_unavailable' : pollingError || sendingError ? 'recovering' : 'bound',
+        state: expired ? 'expired' : !router.current() ? 'topic_unavailable' : pollingError || sendingError ? 'recovering' : 'bound',
         contextReady: !!store.session().context,
         error: expired ?? pollingError ?? sendingError ?? store.lastFailure(),
       };
