@@ -94,7 +94,7 @@ export class ConversationRoute {
 }
 
 const CHOICE_LIMIT = 10;
-const chooseInSettings = '群聊的当前主题请在插件设置的绑定表中切换。';
+const chooseInSettings = '请机主在插件设置的绑定表中切换当前主题。';
 
 export class TopicRouter {
   private readonly host: RouteHost;
@@ -125,17 +125,22 @@ export class TopicRouter {
     return this.host.topics.path(topicId).map(({ title }) => title).join(' › ');
   }
 
-  private choices(canSwitch: boolean) {
+  private choices() {
     const recent = this.host.topics.list().filter((topic) => this.admitted(topic))
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt).slice(0, CHOICE_LIMIT);
     this.route.setChoices(recent.map(({ id }) => id));
-    if (!recent.length) return canSwitch ? '暂无可选主题，可发送 /new <标题> 新建。' : '暂无可选主题。' + chooseInSettings;
+    if (!recent.length) return '暂无可选主题，可发送 /new <标题> 新建。';
     const rows = recent.map(({ id }, index) => `${index + 1}. ${this.path(id)}（${id}）`);
-    return ['最近活跃的主题', ...rows, canSwitch ? '发送 /use <序号或主题编号> 切换。' : chooseInSettings].join('\n');
+    return ['最近活跃的主题', ...rows, '发送 /use <序号或主题编号> 切换。'].join('\n');
   }
 
   unavailable(canSwitch = true) {
-    return '当前主题不可用。\n' + this.choices(canSwitch);
+    return '当前主题不可用。\n' + (canSwitch ? this.choices() : chooseInSettings);
+  }
+
+  private where(canSwitch: boolean) {
+    const topic = this.current();
+    return topic ? `当前主题是「${this.path(topic.id)}」（${topic.id}）` : this.unavailable(canSwitch);
   }
 
   select(topicId: string, notify?: (notice: string) => void): { ok: boolean; text: string } {
@@ -152,30 +157,28 @@ export class TopicRouter {
     });
   }
 
-  /** A recognized command returns its persisted reply. The caller sends it directly to the external conversation. */
+  /** A recognized command returns a reply for the caller to send directly to the conversation. */
   command(input: { id: string; text: string; canSwitch?: boolean; defaultMember?: string }) {
     const parsed = /^\/(where|topics|use|new)(?:\s+([\s\S]*))?$/.exec(input.text.trim());
     if (!parsed) return undefined;
     const command = parsed[1] as Command;
+    // Check current access before replaying a stored command reply.
+    if (input.canSwitch === false) return command === 'where' ? this.where(false) : chooseInSettings;
+
     const argument = parsed[2]?.trim();
-    const canSwitch = input.canSwitch ?? true;
     return this.route.command(input.id, command, () => {
       switch (command) {
-        case 'where': {
-          const topic = this.current();
-          return topic ? `当前主题是「${this.path(topic.id)}」（${topic.id}）` : this.unavailable(canSwitch);
-        }
+        case 'where':
+          return this.where(true);
         case 'topics':
-          return this.choices(canSwitch);
+          return this.choices();
         case 'use': {
-          if (!canSwitch) return chooseInSettings;
           if (!argument) return '请发送 /use <序号或主题编号>。';
           const id = /^\d+$/.test(argument) ? this.route.choice(Number(argument)) : argument;
           const selected = id && this.select(id);
-          return selected && selected.ok ? selected.text : '所选主题不可用。\n' + this.choices(canSwitch);
+          return selected && selected.ok ? selected.text : '所选主题不可用。\n' + this.choices();
         }
         case 'new': {
-          if (!canSwitch) return chooseInSettings;
           if (!argument) return '请发送 /new <标题>。';
           const { defaultMember } = input;
           const topic = this.host.topics.create({ title: argument, defaultMember }, this.memberId);
