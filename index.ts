@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import type { Caller, ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
-import QRCode from 'qrcode';
 import { bridge } from './src/bridge.ts';
 import type { Binding } from './src/bridge.ts';
 import { checkCode, getCode, ILinkError, providerOrigin } from './src/ilink.ts';
 import { Store } from './src/store.ts';
 
+// Resolve this CommonJS dependency anew after the external package is replaced.
+const QRCode: typeof import('qrcode') = createRequire(import.meta.url)('qrcode');
 const QR_TTL = 5 * 60_000;
 const loginPath = '/api/plugins/weixin/qr';
 
