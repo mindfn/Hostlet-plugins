@@ -9,7 +9,10 @@
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "hostlet/sdk": ["../../hostlet/dist/sdk/index.d.ts"]
+    }
   },
   "include": ["index.ts", "src", "test"]
 }
