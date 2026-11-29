@@ -110,6 +110,8 @@ test('memory falls back to the built-in tree while the configured engine plugin 
   assert.equal(readPluginSettings(home, 'memory').engine, 'fts-tree');
   await json(t, '/api/plugins/memory-embed/switch', 'POST', { action: 'enable' });
   assert.equal((await request(t, embedApi)).status, 200);
+  const identity = t.host.runtime.get('members').get('memory-embed');
+  assert.deepEqual([identity?.id, identity?.kind, identity?.suggest], ['memory-embed', 'plugin', false]);
   await selectMemory(t, 'embed');
   assert.equal((await request(t, '/api/memory/engines/fts-tree/inspect')).status, 409);
   assert.equal((await search(t, 'baseretrieval')).by, 'lexical');
@@ -153,7 +155,7 @@ test('embed and fts-tree reconcile edits made while each saved index was inactiv
     name: 'fixture',
     needs: ['cards', 'members'],
     start(ctx) {
-      const { sender } = ctx.member({ name: 'fixture', handle: 'fixture' });
+      const { sender } = ctx.get('members').register(ctx, { name: 'fixture', handle: 'fixture' });
       card = ctx.get('cards').send({ topicId: topic.id, from: sender, card: { kind: 'choice', title: 'Decision', options: [{ label: 'One' }, { label: 'Two' }] } });
     },
   });

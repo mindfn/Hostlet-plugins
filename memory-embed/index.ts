@@ -94,7 +94,9 @@ export default function memoryEmbedPlugin(home: Home, ext: ExternalPluginContext
 }
 
 async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): Promise<void> {
-  const { sender } = ctx.member({ name: '本地语义检索', handle: 'memory-embed', color: { primary: '#54834a' } });
+  const { sender } = ctx.get('members').register(ctx, {
+    name: '本地语义检索', handle: 'memory-embed', color: { primary: '#54834a' }, suggest: false,
+  });
   const notices = ctx.get('notices');
   const entry = ctx.get('entry');
   const push = ctx.get('push');
