@@ -1,10 +1,19 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Services, Topic } from 'hostlet/sdk';
 
-type Command = 'where' | 'topics' | 'use' | 'new';
+const commandUsage = {
+  help: '/help 查看支持的命令',
+  where: '/where 查看当前主题',
+  topics: '/topics 列出可选主题',
+  use: '/use <序号或主题编号> 切换主题',
+  new: '/new <标题> 新建并切换主题',
+  members: '/members 查看当前主题可点名的成员',
+} as const;
+type Command = keyof typeof commandUsage;
 type RouteHost = {
   topics: Pick<Services['topics'], 'get' | 'list' | 'path' | 'create' | 'update'>;
   a2a: Pick<Services['a2a'], 'worksIn'>;
+  members: Pick<Services['members'], 'list' | 'people' | 'canReceive'>;
 };
 
 export class RouteStore {
@@ -143,6 +152,17 @@ export class TopicRouter {
     return topic ? `当前主题是「${this.path(topic.id)}」（${topic.id}）` : this.unavailable(canSwitch);
   }
 
+  private memberList() {
+    const topic = this.current();
+    if (!topic) return this.unavailable();
+    const { members, a2a } = this.host;
+    const available = [...members.list(), ...members.people()].filter(({ id }) =>
+      id !== this.memberId && members.canReceive(id) && a2a.worksIn(topic.id, id),
+    );
+    if (!available.length) return '当前主题暂无可点名的成员。';
+    return ['当前主题可点名的成员', ...available.map(({ name, handle }) => `${name} @${handle}`)].join('\n');
+  }
+
   select(topicId: string, notify?: (notice: string) => void): { ok: boolean; text: string } {
     const topic = this.host.topics.get(topicId);
     if (!topic || !this.admitted(topic)) return { ok: false, text: '所选主题不可用' };
@@ -159,15 +179,23 @@ export class TopicRouter {
 
   /** A recognized command returns a reply for the caller to send directly to the conversation. */
   command(input: { id: string; text: string; canSwitch?: boolean; defaultMember?: string }) {
-    const parsed = /^\/(where|topics|use|new)(?:\s+([\s\S]*))?$/.exec(input.text.trim());
-    if (!parsed) return undefined;
+    const parsed = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(input.text.trim());
+    if (!parsed || !Object.hasOwn(commandUsage, parsed[1]!)) return undefined;
     const command = parsed[1] as Command;
     // Check current access before replaying a stored command reply.
-    if (input.canSwitch === false) return command === 'where' ? this.where(false) : chooseInSettings;
+    if (input.canSwitch === false) {
+      if (command === 'where') return this.where(false);
+      if (command === 'help') return [commandUsage.where, chooseInSettings].join('\n');
+      return chooseInSettings;
+    }
 
     const argument = parsed[2]?.trim();
     return this.route.command(input.id, command, () => {
       switch (command) {
+        case 'help':
+          return ['支持的命令', ...Object.values(commandUsage)].join('\n');
+        case 'members':
+          return this.memberList();
         case 'where':
           return this.where(true);
         case 'topics':

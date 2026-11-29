@@ -70,6 +70,7 @@ test('settings-managed conversations only see their current topic and settings g
       create: () => assert.fail('settings-managed conversations cannot create topics'),
     },
     a2a: { worksIn: () => true },
+    members: { list: () => assert.fail('settings-managed conversations cannot enumerate members') },
   };
   const route = new RouteStore(db).open('manual-conversation', topic.id);
   route.command('list', 'topics', () => 'previous topic choices');
@@ -81,11 +82,41 @@ test('settings-managed conversations only see their current topic and settings g
   assert.equal(command('list', '/topics'), guidance);
   assert.equal(command('use', '/use other'), guidance);
   assert.equal(command('new', '/new 一个主题'), guidance);
+  assert.equal(command('members', '/members'), guidance);
+  assert.equal(command('help', '/help'), '/where 查看当前主题\n' + guidance);
   assert.equal(route.activeTopicId, topic.id);
 
   topic.archivedAt = Date.now();
   assert.equal(command('where', '/where'), '当前主题不可用。\n' + guidance);
   assert.equal(router.unavailable(false), '当前主题不可用。\n' + guidance);
+});
+
+test('help works before routing and members lists only available addressees of the current topic', () => {
+  using db = new DatabaseSync(':memory:');
+  const topic = { id: 'bound', title: '已绑定主题', deletedAt: null, archivedAt: null };
+  const roster = [
+    { id: 'agent', name: '助理', handle: 'assistant' },
+    { id: 'away', name: '其他主题成员', handle: 'away' },
+    { id: 'disabled', name: '已停用', handle: 'disabled' },
+    { id: 'im-member', name: '当前会话', handle: 'im' },
+  ];
+  const host = {
+    topics: { get: () => topic, list: () => [], path: () => [topic] },
+    a2a: { worksIn: (_topic, id) => id !== 'away' },
+    members: {
+      list: () => roster,
+      people: () => [{ id: 'owner', name: '机主', handle: 'owner' }],
+      canReceive: (id) => id !== 'disabled',
+    },
+  };
+  const route = new RouteStore(db).open('scanner');
+  const router = new TopicRouter(host, 'im-member', route, () => 0);
+  const command = (id, text) => router.command({ id, text });
+  assert.match(command('help', '/help'), /\/help[\s\S]*\/where[\s\S]*\/topics[\s\S]*\/use[\s\S]*\/new[\s\S]*\/members/);
+  assert.match(command('members-before', '/members'), /^当前主题不可用/);
+  assert.equal(router.select(topic.id).ok, true);
+  assert.equal(command('members', '/members'), '当前主题可点名的成员\n助理 @assistant\n机主 @owner');
+  assert.equal(command('ordinary', '/membership'), undefined);
 });
 
 test('switches and discards pending deliveries in the same transaction', () => {
