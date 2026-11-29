@@ -1,0 +1,194 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Message, PluginMember, Services } from 'hostlet/sdk';
+import { TopicRouter } from '../../shared/im-routing.mts';
+import { getUpdates, ILinkError, sendText } from './ilink.ts';
+import type { Account } from './ilink.ts';
+import type { Store } from './store.ts';
+
+const SEND_RETRY_DELAY_MS = 1_000;
+
+interface Host {
+  a2a: Services['a2a'];
+  topics: Services['topics'];
+  members: Services['members'];
+  messages: Services['messages'];
+}
+
+function canForward(message: Message, memberId: string): boolean {
+  return message.from.kind === 'member' && message.from.id !== memberId &&
+    (message.visibility === undefined || message.visibility === 'all') &&
+    message.seq !== null && (message.status === null || message.status === 'completed') &&
+    !!message.content.trim() && !message.parts.some((part) => part.type === 'card');
+}
+
+export function bridge(account: Account, member: PluginMember, host: Host, store: Store) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let expired: string | undefined;
+  let pollingError: string | undefined;
+  let sendingError: string | undefined;
+  let transmitting: AbortController | undefined;
+  let transportBackoff = SEND_RETRY_DELAY_MS;
+  const router = new TopicRouter(host, member.id, store.route, () => {
+    const discarded = store.discardPending();
+    transmitting?.abort();
+    sendingError = undefined;
+    transportBackoff = SEND_RETRY_DELAY_MS;
+    return discarded;
+  });
+
+  const sleep = (ms: number) => delay(ms, undefined, { signal });
+  const describe = (error: unknown, fallback: string) => error instanceof ILinkError ? error.message : fallback;
+
+  function expire(error: unknown): boolean {
+    if (!(error instanceof ILinkError) || error.kind !== 'expired') return false;
+    expired = error.message;
+    controller.abort();
+    return true;
+  }
+
+  async function receive() {
+    let backoff = 1_000;
+    while (!signal.aborted) {
+      try {
+        const update = await getUpdates(account, store.session().cursor, signal);
+        signal.throwIfAborted();
+        pollingError = undefined;
+        for (const inbound of update.messages) {
+          if (store.seen(inbound.id)) continue;
+          const topic = router.current();
+          const target = topic?.defaultMember ? host.members.get(topic.defaultMember) : undefined;
+          const defaultMember = target?.kind === 'agent' && target.enabled ? target.id : undefined;
+          const response = router.command({ id: inbound.id, text: inbound.text, defaultMember });
+          if (response !== undefined || !topic) {
+            store.respond(inbound.id, inbound.context, response ?? router.unavailable());
+            continue;
+          }
+          const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
+          const source = quoted && host.messages.get(quoted.id);
+          const anchor = source?.topicId === topic.id ? source : undefined;
+          const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
+          const message = credential
+            ? member.reply({ credential, content: inbound.text })
+            : member.send({
+              topicId: topic.id, threadable: true, content: inbound.text, replyTo: anchor?.id,
+              targets: defaultMember ? [defaultMember] : [],
+            }).message;
+          store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
+        }
+        store.advance(update.cursor);
+        backoff = 1_000;
+      } catch (error) {
+        if (signal.aborted || expire(error)) return;
+        pollingError = describe(error, '微信消息未能投递到主题');
+        if (!(error instanceof ILinkError)) console.error('[weixin] inbound delivery:', error);
+        await sleep(backoff);
+        backoff = Math.min(backoff * 2, 30_000);
+      }
+    }
+  }
+
+  async function deliver() {
+    while (!signal.aborted) {
+      const topic = router.current();
+      const item = store.pending(!!topic);
+      if (!item) {
+        await sleep(500);
+        continue;
+      }
+      let text = item.control;
+      if (text === null) {
+        const message = host.messages.get(item.id);
+        if (!message || message.topicId !== topic?.id || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
+          store.settle(item.id);
+          sendingError = undefined;
+          transportBackoff = SEND_RETRY_DELAY_MS;
+          continue;
+        }
+        const name = host.members.get(message.from.id)?.name ?? message.from.id;
+        text = `【${name}】\n${message.content.trim()}`;
+      }
+      const { context } = store.session();
+      if (!context) {
+        await sleep(500);
+        continue;
+      }
+      const work = item.control === null ? new AbortController() : undefined;
+      const sendSignal = work ? AbortSignal.any([signal, work.signal]) : signal;
+      const retryDelay = (ms: number) => delay(ms, undefined, { signal: sendSignal }).catch((error: unknown) => {
+        if (!work?.signal.aborted) throw error;
+      });
+      transmitting = work;
+      let providerId: string | undefined;
+      try {
+        providerId = await sendText(account, 'hostlet-' + item.id, text, context, sendSignal);
+      } catch (error) {
+        if (signal.aborted || expire(error)) return;
+        if (work?.signal.aborted) continue;
+        if (!(error instanceof ILinkError)) throw error;
+        if (error.kind === 'transport') {
+          sendingError = error.message;
+          const wait = transportBackoff;
+          transportBackoff = Math.min(transportBackoff * 2, 30_000);
+          await retryDelay(wait);
+          continue;
+        }
+        transportBackoff = SEND_RETRY_DELAY_MS;
+        if (error.kind === 'retryable' && !item.retryScheduled) {
+          store.scheduleRetry(item.id);
+          sendingError = error.message;
+          await retryDelay(SEND_RETRY_DELAY_MS);
+        } else {
+          store.settle(item.id, { state: 'failed', reason: `微信消息 ${item.id} 发送失败（${error.message}）` });
+          sendingError = undefined;
+        }
+        continue;
+      } finally {
+        transmitting = undefined;
+      }
+      if (work?.signal.aborted) continue;
+      store.settle(item.id, { state: 'sent', providerId: item.control === null ? providerId : undefined });
+      sendingError = undefined;
+      transportBackoff = SEND_RETRY_DELAY_MS;
+    }
+  }
+
+  async function run(loop: () => Promise<void>) {
+    try {
+      await loop();
+    } catch (error) {
+      if (!signal.aborted) {
+        console.error('[weixin] connector stopped:', error);
+        pollingError = '连接器已停止，请重新加载插件';
+        controller.abort();
+      }
+    }
+  }
+
+  const done = Promise.all([run(receive), run(deliver)]);
+  return {
+    currentTopic: () => router.current(),
+    selectTopic(topicId: string) {
+      return router.select(topicId, (notice) => store.queueControl('im-' + randomUUID(), notice));
+    },
+    queue(message: Message, credential?: string) {
+      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, member.id)) return;
+      if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
+      const floor = message.thread ?? message.replyTo;
+      if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
+      else if (credential) store.queue(message.id, null, credential);
+    },
+    status() {
+      return {
+        state: expired ? 'expired' : !router.current() ? 'topic_unavailable' : pollingError || sendingError ? 'recovering' : 'bound',
+        contextReady: !!store.session().context,
+        error: expired ?? pollingError ?? sendingError ?? store.lastFailure(),
+      };
+    },
+    async stop() {
+      controller.abort();
+      await done;
+    },
+  };
+}

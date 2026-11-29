@@ -1,0 +1,56 @@
+pluginId: weixin
+version: 0.1.4
+name: 微信个人号
+description: 扫码连接微信私聊，在当前 Hostlet 主题双向收发文本。
+steps:
+  - text: 生成二维码后用微信扫码。可以在本页预选初始主题。微信显示验证码时也在本页填写。
+  - text: 在本页的「当前主题」或微信私聊中切换。在微信发送 /topics 查看选择，用 /use 切换。
+  - text: 先从微信发送一条消息，再在 Hostlet 对应楼内回复，或通过点名菜单选择微信成员。
+configuration:
+  - key: account
+    kind: secret
+    label: 微信扫码凭据
+    hidden: true
+  - key: weixin_qr_login
+    label: 微信扫码登录
+    kind: operation
+    target: [account]
+    status: { method: weixin.login_state }
+    actions:
+      - id: qr-generate
+        label: 生成二维码
+        render: button
+        resultRender: img
+        action: { method: weixin.qr_generate }
+        next: qr-status
+      - id: qr-status
+        label: 等待微信扫码
+        render: polling
+        action: { method: weixin.qr_status }
+        timeout: 300
+        rollback: qr-generate
+        cancel: disconnect
+        next: disconnect
+      - id: verify-code
+        label: 输入验证码
+        render: button
+        action: { method: weixin.verify_code }
+        cancel: disconnect
+        next: disconnect
+      - id: disconnect
+        label: 断开连接
+        render: button
+        action: { method: weixin.disconnect }
+        next: qr-generate
+  - key: current_topic
+    label: 当前主题
+    kind: operation
+    target: []
+    status: { method: weixin.topic_state }
+    actions:
+      - id: choose-topic
+        label: 选择主题
+        render: button
+        action: { method: weixin.select_topic }
+runtime:
+  entrypoint: dist/weixin/index.ts

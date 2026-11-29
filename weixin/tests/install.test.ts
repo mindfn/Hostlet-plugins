@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { ConfigurationOperationResult } from 'hostlet/sdk';
+import { getUpdates, providerOrigin } from '../src/ilink.ts';
+import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
+
+const repo = fileURLToPath(new URL('..', import.meta.url));
+const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../../hostlet', import.meta.url));
+const { startHost } = await import(pathToFileURL(join(hostRepo, 'src/main.ts')).href) as typeof import('hostlet');
+const sentText = (message: { item_list: { text_item: { text: string } }[] }) => message.item_list[0]!.text_item.text;
+
+async function until(check: () => unknown | Promise<unknown>, label: string) {
+  for (let i = 0; i < 140; i++) {
+    const value = await check();
+    if (value) return;
+    await delay(50);
+  }
+  assert.fail('Timed out: ' + label);
+}
+
+test('an installed archive scans, bridges both Hostlet paths, scopes delivery and recovers the send queue', async (t) => {
+  assert.equal(providerOrigin('https://api.weixin.qq.com'), 'https://api.weixin.qq.com');
+  assert.throws(() => providerOrigin('http://127.0.0.1:4492'), /无法使用的服务地址/);
+  assert.throws(() => providerOrigin('https://fixture.invalid'), /无法使用的服务地址/);
+  const root = mkdtempSync(join(tmpdir(), 'hostlet-weixin-'));
+  process.env.HOSTLET_HOST = '127.0.0.1';
+  process.env.HOSTLET_PORT = process.env.HOSTLET_TEST_PORT ?? '0';
+  process.env.HOSTLET_TOPICS_DIR = join(root, 'topics');
+  process.env.HOSTLET_LOG = 'silent';
+  const provider = await ilinkFixture();
+  const home = join(root, 'home');
+  let host: Awaited<ReturnType<typeof startHost>> | undefined;
+  try {
+    const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' })) as
+      { filename: string; version: string; bundled: string[] }[];
+    assert.ok(packed[0]!.bundled.includes('qrcode'));
+    const { filename, version } = packed[0]!;
+    const archive = new Uint8Array(readFileSync(join(root, filename)));
+    host = await startHost(['--home', home]);
+    assert.deepEqual(host.problems, []);
+
+    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>): Promise<T> => {
+      const response = await fetch(host!.url + path, body === undefined ? { headers: { connection: 'close' } } : {
+        method: 'POST',
+        headers: { connection: 'close', origin: host!.url, 'content-type': body instanceof Uint8Array ? 'application/octet-stream' : 'application/json' },
+        body: body instanceof Uint8Array ? body : JSON.stringify(body),
+      }).catch((error: unknown) => { throw new Error('Host request failed: ' + path, { cause: error }); });
+      const data = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(data));
+      return data as T;
+    };
+    const install = (replace = false, name = filename, file = archive) =>
+      call('/api/plugins/install/archive?filename=' + name + (replace ? '&replace=1' : ''), file);
+    const status = () => call('/api/weixin/status');
+    const get = () => host!.runtime;
+    const members = () => get().get('members');
+    const topics = () => get().get('topics');
+    const messages = () => get().get('messages');
+    const previous = process.env.WEIXIN_PREVIOUS_ARCHIVE;
+    const installed = previous ? await install(false, basename(previous), new Uint8Array(readFileSync(previous))) : await install();
+    assert.equal(installed.state, 'started');
+    if (previous) assert.notEqual(installed.version, version);
+    else assert.equal(installed.version, version);
+    assert.equal((await status()).state, 'idle');
+    const echo = members().save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
+    const target = topics().create({ title: 'WeChat acceptance', defaultMember: echo.id });
+    const other = topics().create({ title: 'Other topic' });
+    const qr = (action: string, args = {}) => call<ConfigurationOperationResult>('/api/plugins/weixin/qr/' + action, args);
+    if (previous && installed.version !== '0.1.3') {
+      const login = await call<{ id: string; state: string }>('/api/weixin/login', { topicId: target.id });
+      assert.equal(login.state, 'waiting');
+      const poll = (args = {}) => call('/api/weixin/login/poll', { id: login.id, ...args });
+      for (const state of ['waiting', 'scanned', 'pin']) assert.equal((await poll()).state, state);
+      assert.equal((await poll({ pin })).state, 'confirmed');
+    } else {
+      if (!previous) {
+        assert.equal((await install(true)).state, 'started');
+        const selected = await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select', { topicId: target.id });
+        assert.equal(selected.label, '初始主题（可选） · WeChat acceptance');
+      }
+      const login = await qr('generate', previous ? { topicId: target.id } : {});
+      assert.equal(login.state, 'done', login.label);
+      assert.equal(login.render, 'img');
+      assert.match(typeof login.data === 'object' ? login.data.url : '', /^data:image\/png;base64,/);
+      assert.equal((await qr('state')).step, 'qr-status');
+      assert.equal((await qr('status')).state, 'pending');
+      assert.equal((await qr('status')).state, 'pending');
+      assert.equal((await qr('status')).step, 'verify-code');
+      assert.equal((await qr('state')).step, 'verify-code');
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await qr('state')).step, 'verify-code');
+      assert.equal((await qr('verify', { pin })).saved, true);
+      assert.equal((await qr('state')).step, 'disconnect');
+    }
+    const linked = await status();
+    assert.equal(linked.topicId, target.id);
+    assert.equal(linked.contextReady, false);
+    const weixin = members().list().find((one) => one.handle === linked.handle)!;
+    assert.equal(weixin.kind, 'plugin');
+    assert.equal(members().canReceive(weixin.id), true);
+    const secret = join(home, 'secrets/weixin.json');
+    assert.equal(statSync(secret).mode & 0o777, 0o600);
+    const savedAccount = readFileSync(secret, 'utf8');
+    assert.ok(savedAccount.includes(token));
+    if (!previous) assert.ok(!savedAccount.includes(target.id));
+    assert.ok(!JSON.stringify(await call('/api/plugins/weixin')).includes(token));
+    assert.ok(!JSON.stringify(linked).includes(token));
+
+    provider.batches.set('', { cursor: 'cursor-one', messages: [
+      inbound('18446744073709551614', 'Test message\n!say Echo via message event', 'context-one'),
+      inbound('3', 'outside peer', 'foreign', { from_user_id: 'another@im.wechat' }),
+      inbound('4', 'outside group', 'foreign', { group_id: 'room' }),
+      inbound('5', 'bot echo', 'foreign', { message_type: 2 }),
+    ] });
+    await until(() => provider.sent.length === 1, 'Echo reply subscribed from Hostlet');
+    const initial = messages().page(target.id);
+    const floor = initial.find((message) => message.from.id === weixin.id)!;
+    const echoReply = initial.find((message) => message.from.id === echo.id)!;
+    assert.deepEqual(floor.to, [echo.id]);
+    assert.deepEqual([echoReply.thread, echoReply.replyTo], [floor.id, floor.id]);
+    assert.equal(echoReply.to.includes(weixin.id), false);
+    assert.equal(sentText(provider.sent[0]!), '【Echo】\nEcho via message event');
+    assert.equal(provider.sent[0]!.context_token, 'context-one');
+
+    provider.batches.set('cursor-one', { cursor: 'cursor-two', messages: [
+      inbound('18446744073709551614', 'duplicate', 'old'),
+      inbound('18446744073709551615', 'Test message\n!say Another inbound', 'context-two'),
+    ] });
+    await until(() => provider.sent.length === 2, 'two distinct uint64 IDs and replay deduplication');
+    assert.equal(messages().page(target.id).filter((message) => message.from.id === weixin.id).length, 2);
+    await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Human reply in first floor' });
+    const direct = await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
+      content: '@' + weixin.handle + '\u2063 Explicit dispatch',
+    });
+    await until(() => provider.sent.length === 4, 'thread and explicit member paths');
+    assert.deepEqual(provider.sent.slice(2).map((message) => message.context_token), ['context-two', 'context-two']);
+    assert.match(sentText(provider.sent[3]!), /Explicit dispatch/);
+
+    await call('/api/topics/' + target.id + '/messages', { targets: [], content: 'Unlinked message' });
+    await call('/api/topics/' + other.id + '/messages', { targets: [weixin.id], content: 'Another topic' });
+    await until(() => messages().page(other.id).some((message) =>
+      message.from.id === weixin.id && message.content === '请在微信已绑定的主题发送。'), 'unbound topic explains delivery scope');
+    for (const visibility of ['shadow', [weixin.id]] as const) {
+      get().get('a2a').send({
+        from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Restricted content',
+        visibility: visibility === 'shadow' ? visibility : [...visibility], targets: [weixin.id],
+      });
+    }
+    get().get('a2a').send({
+      from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Approval details',
+      targets: [], parts: [{ type: 'card', kind: 'fixture', title: 'Review', rev: 0, state: 'pending' }],
+    });
+    await delay(650);
+    assert.equal(provider.attempts.length, 4);
+
+    const send = async (content: string) => (await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
+      targets: [weixin.id], content,
+    })).message.id;
+    const attempts = (id: string) => provider.attempts.filter((message) => message.client_id === 'hostlet-' + id);
+    const reachedWeChat = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
+
+    let blocked: string | undefined;
+    if (installed.version === '0.1.0') {
+      provider.sendResponses.set('Blocked on the previous version', { ret: -3 });
+      blocked = await send('Blocked on the previous version');
+    } else {
+      provider.pause(true);
+    }
+    const resumed = await send('Survives reload');
+    await until(async () => attempts(blocked ?? resumed).length === 1 && (await status()).state === 'recovering', 'a queued send failed before replacing the archive');
+    await call('/api/plugins/weixin/switch', { action: 'disable' });
+    assert.equal(members().canReceive(weixin.id), false);
+    await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Wrote while disabled' });
+    await host.stop();
+    host = await startHost(['--home', home]);
+    assert.deepEqual(host.problems, []);
+    assert.equal(members().canReceive(weixin.id), false);
+    provider.pause(false);
+    const upgraded = await install(true);
+    assert.equal(upgraded.state, 'stopped');
+    assert.equal(upgraded.version, version);
+    await call('/api/plugins/weixin/switch', { action: 'enable' });
+    assert.equal((await status()).topicId, target.id);
+    assert.equal((await status()).handle, weixin.handle);
+    await until(() => provider.sent.length === 5, 'outbox resumed after stop, restart and overwrite');
+    assert.equal(provider.sent[4]!.client_id, 'hostlet-' + resumed);
+    assert.match(sentText(provider.sent[4]!), /Survives reload/);
+    if (blocked) {
+      assert.equal(attempts(blocked).length, 2);
+      assert.equal(reachedWeChat(blocked), false);
+      await until(async () => (await status()).error === undefined, 'successful send clears the old queue-head failure');
+    } else {
+      assert.equal(attempts(resumed).length, 2);
+    }
+    assert.equal(provider.cursors.at(-1), 'cursor-two');
+
+    const quoteAnchor = provider.receipts.get(provider.sent[3]!.client_id)!;
+    provider.batches.set('cursor-two', { cursor: 'cursor-three', messages: [
+      inbound('11', 'Quoted from WeChat', 'context-three', {
+        item_list: [{ type: 1, text_item: { text: 'Quoted from WeChat' }, ref_msg: { svr_id: quoteAnchor } }],
+      }),
+    ] });
+    await until(() => messages().page(target.id).some((message) => message.content === 'Quoted from WeChat'), 'quoted reply after restart');
+    const quoted = messages().page(target.id).find((message) => message.content === 'Quoted from WeChat')!;
+    assert.deepEqual([quoted.from.id, quoted.thread, quoted.replyTo, quoted.read], [
+      weixin.id, direct.message.id, direct.message.id, [direct.message.id],
+    ]);
+
+    await t.test('a permanent rejection survives reload until the next successful send', async () => {
+      provider.sendResponses.set('Rejected text', { ret: -3, errmsg: 'private provider detail' });
+      const rejected = await send('Rejected text');
+      const failure = `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -3）`;
+      await until(async () => (await status()).error === failure, 'permanent error recorded');
+      assert.equal(attempts(rejected).length, 1);
+      assert.equal(reachedWeChat(rejected), false);
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await status()).error, failure);
+
+      provider.sendResponses.set('After the rejection', 'without-receipt');
+      const following = await send('After the rejection');
+      await until(async () => reachedWeChat(following) && (await status()).error === undefined, 'later success clears the error');
+      await call('/api/plugins/weixin/reload', {});
+      assert.equal((await status()).error, undefined);
+    });
+
+    await t.test('a temporary error keeps its retry limit across a restart and an HTTP outage', async () => {
+      const temporary = { ret: 0, errcode: -2, errmsg: 'please retry' };
+      provider.sendResponses.set('Temporary failure', [temporary, 503, temporary]);
+      const rejected = await send('Temporary failure');
+      await until(async () => attempts(rejected).length === 1 && (await status()).state === 'recovering', 'first retryable failure recorded');
+      await host!.stop();
+      assert.equal(attempts(rejected).length, 1);
+      host = await startHost(['--home', home]);
+      assert.deepEqual(host.problems, []);
+      const failure = `微信消息 ${rejected} 发送失败（iLink sendmessage 返回错误 -2）`;
+      await until(async () => (await status()).error === failure, 'second business rejection uses up the retry');
+      assert.equal(attempts(rejected).length, 3);
+      assert.equal(reachedWeChat(rejected), false);
+      const following = await send('After the retry limit');
+      await until(async () => reachedWeChat(following) && (await status()).error === undefined, 'later message after retry limit');
+    });
+
+    await t.test('a disconnected socket and HTTP 5xx retain the queue and its business retry', async () => {
+      provider.sendResponses.set('Outage before retry', ['disconnect', 503, { ret: -2 }]);
+      const interrupted = await send('Outage before retry');
+      const following = await send('After the network recovered');
+      await until(async () => (await status()).error === 'iLink sendmessage HTTP 503', 'HTTP outage put the queue in recovery');
+      assert.equal(reachedWeChat(interrupted), false);
+      assert.equal(attempts(following).length, 0);
+      await until(async () => reachedWeChat(interrupted) && reachedWeChat(following) && (await status()).error === undefined,
+        'both messages delivered after the outage');
+      assert.equal(attempts(interrupted).length, 4);
+    });
+
+    await t.test('a fetch timeout and a broken response body are retried with the same client ID', async (subtest) => {
+      const nativeTimeout = AbortSignal.timeout;
+      subtest.mock.method(AbortSignal, 'timeout', (ms: number) => nativeTimeout(ms === 15_000 ? 250 : ms));
+      provider.sendResponses.set('Interrupted response', ['timeout', 'truncated']);
+      const interrupted = await send('Interrupted response');
+      await until(async () => (await status()).state === 'recovering', 'timeout retained the pending send');
+      await until(async () => reachedWeChat(interrupted) && (await status()).error === undefined, 'send survived both connection failures');
+      assert.equal(attempts(interrupted).length, 3);
+    });
+
+    await t.test('iLink unknown error -2 expires the session and pauses delivery', async () => {
+      provider.sendResponses.set('Stale session', { ret: -2, errmsg: 'Unknown Error' });
+      const rejected = await send('Stale session');
+      const following = await send('After the session expired');
+      await until(async () => (await status()).state === 'expired', 'expired provider credential');
+      assert.equal((await status()).error, 'iLink sendmessage 返回错误 -2');
+      await delay(1_050);
+      assert.equal(attempts(rejected).length, 1);
+      assert.equal(attempts(following).length, 0);
+    });
+
+    provider.expire();
+    await assert.rejects(
+      getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),
+      { kind: 'expired', message: 'iLink getupdates 返回错误 -14' },
+    );
+    assert.equal((await qr('disconnect')).saved, true);
+    assert.equal((await qr('state')).step, 'qr-generate');
+    assert.equal((await status()).state, 'idle');
+    assert.equal(members().canReceive(weixin.id), false);
+    assert.ok(!readFileSync(secret, 'utf8').includes(token));
+    const nextLogin = await qr('generate', { topicId: target.id });
+    assert.equal(nextLogin.state, 'done', nextLogin.label);
+    assert.match(typeof nextLogin.data === 'object' ? nextLogin.data.url : '', /^data:image\/png;base64,/);
+    assert.equal((await qr('disconnect')).state, 'done');
+    assert.deepEqual(provider.faults, []);
+  } finally {
+    await host?.stop();
+    await provider.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an account without an initial topic can choose and switch routes in WeChat and settings', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hostlet-weixin-routing-'));
+  process.env.HOSTLET_HOST = '127.0.0.1';
+  process.env.HOSTLET_PORT = process.env.HOSTLET_TEST_PORT ?? '0';
+  process.env.HOSTLET_TOPICS_DIR = join(root, 'topics');
+  process.env.HOSTLET_LOG = 'silent';
+  const provider = await ilinkFixture();
+  const home = join(root, 'home');
+  let host = await startHost(['--home', home]);
+  try {
+    assert.deepEqual(host.problems, []);
+    const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' }));
+    const archive = new Uint8Array(readFileSync(join(root, packed[0].filename)));
+    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>): Promise<T> => {
+      const response = await fetch(host.url + path, body === undefined ? {} : {
+        method: 'POST',
+        headers: { origin: host.url, 'content-type': body instanceof Uint8Array ? 'application/octet-stream' : 'application/json' },
+        body: body instanceof Uint8Array ? body : JSON.stringify(body),
+      });
+      const data = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(data));
+      return data as T;
+    };
+    const status = () => call('/api/weixin/status');
+    const qr = (step: string, args = {}) => call<ConfigurationOperationResult>('/api/plugins/weixin/qr/' + step, args);
+    const rt = () => host.runtime;
+    const topics = () => rt().get('topics');
+    const messages = (id: string) => rt().get('messages').page(id);
+    const sent = (text: RegExp) => provider.sent.map(sentText).find((reply) => text.test(reply));
+    const batch = (from: string, cursor: string, ...incoming: ReturnType<typeof inbound>[]) =>
+      provider.batches.set(from, { cursor, messages: incoming });
+    const before = topics().create({ title: '接入前的主题' });
+    const after = topics().create({ title: '接入后的主题' });
+    const restricted = topics().create({ title: '不可接入的主题' });
+    topics().update(restricted.id, { members: ['other-member'] });
+
+    assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
+    type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string }[] } };
+    const detail = await call<{ configFields: { key: string; available: boolean; actions?: Action[] }[] }>('/api/plugins/weixin');
+    const scanner = detail.configFields.find((field) => field.key === 'weixin_qr_login')!;
+    const picker = detail.configFields.find((field) => field.key === 'current_topic')!;
+    assert.equal(scanner.available && picker.available, true);
+    assert.deepEqual(scanner.actions![0]!.call.ask, []);
+    assert.deepEqual(picker.actions![0]!.call.ask, [{ key: 'topicId', topic: true, label: '主题' }]);
+    assert.equal((await qr('generate')).state, 'done');
+    for (const step of ['qr-status', 'qr-status', 'verify-code']) assert.equal((await qr('status')).step, step);
+    assert.equal((await qr('verify', { pin })).saved, true);
+    assert.equal((await status()).state, 'topic_unavailable');
+    assert.equal((await status()).topicId, undefined);
+    const member = rt().get('members').list().find((m) => m.kind === 'plugin' && m.handle.startsWith('weixin-'))!;
+
+    batch('', 'route1', inbound('51', '未选主题时的普通来信', 'start'), inbound('52', '/topics', 'start'));
+    const missingRoute = /^当前主题不可用。\n最近活跃的主题/;
+    await until(() => sent(missingRoute) && sent(/^最近活跃的主题/), 'unbound conversation answers in WeChat');
+    assert.doesNotMatch(sent(missingRoute)!, /不可接入的主题/);
+    assert.deepEqual(messages(before.id), []);
+    assert.deepEqual(messages(after.id), []);
+    const ordinal = sent(/^最近活跃的主题/)!.match(/(\d+)\. 接入前的主题/)?.[1];
+    assert.ok(ordinal);
+    batch('route1', 'route2', inbound('53', '/use ' + ordinal, 'old-context'),
+      inbound('54', '/useful 是普通消息', 'old-context'));
+    await until(() => sent(/^已切到「接入前的主题」$/) &&
+      messages(before.id).some((message) => message.content === '/useful 是普通消息'), '/use takes effect in the same iLink batch');
+
+    const sendTo = async (topicId: string, content: string) => (await call<{ message: { id: string } }>(
+      '/api/topics/' + topicId + '/messages', { targets: [member.id], content },
+    )).message.id;
+    const delivered = await sendTo(before.id, '可引用的旧回信');
+    const sentWork = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
+    await until(() => sentWork(delivered), 'a delivered message from the old topic has a provider receipt');
+    const oldReceipt = provider.receipts.get('hostlet-' + delivered)!;
+    provider.sendResponses.set('旧主题的在途回信', 'timeout');
+    const inFlight = await sendTo(before.id, '旧主题的在途回信');
+    const waiting = await sendTo(before.id, '旧主题的待发回信');
+    await until(() => provider.attempts.some((message) => message.client_id === 'hostlet-' + inFlight), 'old in-flight send is stalled');
+    batch('route2', 'route3', inbound('55', '/use ' + after.id, 'new-context'),
+      inbound('56', '带旧引用的新话', 'new-context', {
+        item_list: [{ type: 1, text_item: { text: '带旧引用的新话' }, ref_msg: { svr_id: oldReceipt } }],
+      }));
+    await until(() => sent(/^已切到「接入后的主题」，「接入前的主题」中未送达的 2 条回信已丢弃$/), 'switch cancels the in-flight and queued reply');
+    assert.equal(sentWork(inFlight), false);
+    assert.equal(sentWork(waiting), false);
+    assert.equal(messages(before.id).some((message) => message.content === '带旧引用的新话'), false);
+    const unanchored = messages(after.id).find((message) => message.content === '带旧引用的新话');
+    assert.deepEqual([unanchored?.from.id, unanchored?.replyTo], [member.id, null]);
+
+    await host.stop();
+    host = await startHost(['--home', home]);
+    assert.deepEqual(host.problems, []);
+    assert.equal((await status()).topicId, after.id);
+    batch('route3', 'route4', inbound('55', '/use ' + after.id, 'duplicate-context'), inbound('57', '/where', 'new-context'));
+    await until(() => sent(/^当前主题是「接入后的主题」/), 'the selected route survives a host restart');
+    assert.equal(provider.sent.map(sentText).filter((text) => text.startsWith('已切到「接入后的主题」')).length, 1);
+    topics().archive(after.id);
+    batch('route4', 'route5', inbound('58', '归档后的普通来信', 'new-context'), inbound('59', '/new 独立的新主题', 'new-context'));
+    await until(() => sent(/^已切到「独立的新主题」/), '/new creates a topic and switches after archival');
+    const created = topics().get(String((await status()).topicId))!;
+    assert.deepEqual(created.members, [member.id]);
+    assert.equal(messages(after.id).some((message) => message.content === '归档后的普通来信'), false);
+    assert.equal(provider.sent.map(sentText).filter((text) => missingRoute.test(text)).length, 2);
+    assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: restricted.id })).state, 'error');
+    assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: before.id })).state, 'done');
+    await until(() => sent(/^已切到「接入前的主题」，「独立的新主题」中未送达的 0 条回信已丢弃$/), 'console selection announces its switch in WeChat');
+    assert.equal((await status()).topicId, before.id);
+    assert.equal(sentWork(waiting), false);
+    assert.equal([...messages(before.id), ...messages(after.id), ...messages(created.id)]
+      .some((message) => /^\/(use |where$|topics$|new )/.test(message.content)), false);
+    assert.deepEqual(provider.faults, []);
+  } finally {
+    await host.stop();
+    await provider.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
