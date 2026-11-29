@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "target": "ES2024",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "typeRoots": ["../multi-me/node_modules/@types"],
+    "types": ["node"],
+    "paths": { "hostlet/sdk": ["../multi-me/dist/sdk/index.d.ts"] }
+  },
+  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"]
+}

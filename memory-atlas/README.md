@@ -1,0 +1,11 @@
+# memory-atlas
+
+Hostlet 外部记忆引擎。按实体、别名、人物画像、事件时间线和文档关系检索。画像和事件必须引用已有消息或主题文件。底座搜索显示结构化摘录，并将结果编号指向出处。用 `memory_get` 读原文，用 `atlas_profile` 或 `atlas_event` 按记录编号查看完整声明和版本。
+
+## 开发
+
+需要 Node 24 和已构建的 Hostlet SDK。在本仓库旁准备名为 `multi-me` 的 Hostlet 工作区或链接，执行宿主的 `npm run build`，再在本仓库运行 `npm run typecheck` 和 `npm test`。集成测试从源码宿主和构建宿主加载外部插件。
+
+通过 Hostlet 的本地目录插件安装入口选本仓库，插件清单为 `plugin.yaml`。在全局「记忆」或主题工作台的「记忆」里点「打开 Atlas」。任意引擎活跃时可管理登记的事实。选用 Atlas 并等索引同步完成后可浏览关系图和重建索引。旧管理地址 `/memory-ui/atlas/` 跳回站内记忆页的对应子标签。
+
+登记的实体、画像及事件保存在 `plugins/memory/atlas-store/`。宿主分配的 `plugins/memory/engines/atlas/index.db` 存放可重建的检索与图谱索引。
