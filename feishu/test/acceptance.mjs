@@ -596,6 +596,21 @@ async function verifyDynamicRouting() {
   assert.equal(ownerChoice.saved, true);
   assert.equal(JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8')).bindings[1].topicId, old);
   await command('om_route_group_where', '/where', /路由验收 › 原私聊/, rows[1].chatId);
+  await incoming('om_same_dm', scanChat, '同主题的单聊提问');
+  await incoming('om_same_group', rows[1].chatId, '@_user_1 同主题的群聊提问');
+  const dmHead = timeline(old).find(m => m.from.id === dm && m.content === '同主题的单聊提问');
+  const groupHead = timeline(old).find(m => m.from.id === group && m.content.includes('同主题的群聊提问'));
+  const marker = '同题转发核对';
+  const deliveries = () => sent.filter(m => m.text.includes(marker));
+  await say(old, marker + '主线');
+  await say(old, marker + '单聊', [], dmHead.id);
+  await say(old, marker + '群聊', [], groupHead.id);
+  await until(async () => deliveries().length >= 2 && (await status()).bindings.every(binding =>
+    binding.outbound.every(row => row.state !== 'queued')), 'two same-topic Feishu threads');
+  assert.deepEqual(deliveries().map(m => [m.text.slice(m.text.indexOf(marker)), m.parent]).sort(), [
+    [marker + '单聊', 'om_same_dm'], [marker + '群聊', 'om_same_group'],
+  ]);
+  passed('扫码单聊和手填群接入同一主题，两楼回复各只发送到原 IM 消息一次，无关主线零外发');
   await configure({ bindings: JSON.stringify(rows) });
   await command('om_route_group_table', '/where', /路由验收 › 原群聊/, rows[1].chatId);
   await incoming('om_route_group_plain', rows[1].chatId, '@_user_1 群聊仍按表接入');
