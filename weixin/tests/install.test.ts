@@ -195,6 +195,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.equal((await status()).topicId, target.id);
     assert.equal((await status()).handle, 'weixin');
     assert.equal(members().get(weixin.id)?.handle, 'weixin');
+    assert.equal(readFileSync(secret, 'utf8'), savedAccount);
     await until(() => work().length === 5, 'outbox resumed after stop, restart and overwrite');
     assert.equal(work()[4]!.client_id, 'hostlet-' + resumed);
     assert.match(sentText(work()[4]!), /Survives reload/);
@@ -208,16 +209,24 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.equal(provider.cursors.at(-1), 'cursor-two');
 
     const quoteAnchor = provider.receipts.get(work()[3]!.client_id)!;
+    const quoteTarget = members().save({ name: 'Quote target', handle: 'quoted', adapter: 'echo' });
+    const quoteText = '@quoted Quoted from WeChat';
     provider.batches.set('cursor-two', { cursor: 'cursor-three', messages: [
-      inbound('11', 'Quoted from WeChat', 'context-three', {
-        item_list: [{ type: 1, text_item: { text: 'Quoted from WeChat' }, ref_msg: { svr_id: quoteAnchor } }],
+      inbound('11', quoteText, 'context-three', {
+        item_list: [{ type: 1, text_item: { text: quoteText }, ref_msg: { svr_id: quoteAnchor } }],
       }),
     ] });
-    await until(() => messages().page(target.id).some((message) => message.content === 'Quoted from WeChat'), 'quoted reply after restart');
-    const quoted = messages().page(target.id).find((message) => message.content === 'Quoted from WeChat')!;
+    await until(() => messages().page(target.id).some((message) => message.content === quoteText), 'quoted reply after restart');
+    const quoted = messages().page(target.id).find((message) => message.content === quoteText)!;
     assert.deepEqual([quoted.from.id, quoted.thread, quoted.replyTo, quoted.read], [
       weixin.id, direct.message.id, direct.message.id, [direct.message.id],
     ]);
+    assert.deepEqual(quoted.to, [quoteTarget.id]);
+    await until(() => {
+      const answer = messages().page(target.id).find((message) =>
+        message.from.id === quoteTarget.id && message.replyTo === quoted.id && message.thread === quoted.thread);
+      return answer && reachedWeChat(answer.id);
+    }, 'the named member answers the quote in the original floor and WeChat receives the answer');
 
     await t.test('a permanent rejection survives reload until the next successful send', async () => {
       provider.sendResponses.set('Rejected text', { ret: -3, errmsg: 'private provider detail' });
@@ -344,6 +353,8 @@ test('an account without an initial topic can choose and switch routes in WeChat
     const restricted = topics().create({ title: '不可接入的主题' });
     topics().update(restricted.id, { members: ['other-member'] });
     const assistant = rt().get('members').save({ name: '示例成员', handle: 'assistant', adapter: 'echo' });
+    const explicit = rt().get('members').save({ name: '指定成员', handle: 'design', adapter: 'echo' });
+    rt().get('config').set('settings', 'a2a.defaultMember', assistant.id);
 
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
     type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string; required?: boolean }[] } };
@@ -378,16 +389,20 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.deepEqual(messages(after.id), []);
     const ordinal = sent(/^最近活跃的主题/)!.match(/(\d+)\. 接入前的主题/)?.[1];
     assert.ok(ordinal);
+    const ordinary = '/useful 是普通消息';
+    const named = '@design 行首点名\n!say 显式点名回信';
     batch('route1', 'route2', inbound('53', '/use ' + ordinal, 'old-context'),
-      inbound('54', '/useful 是普通消息', 'old-context'), inbound('61', '/members', 'old-context'));
-    await until(() => sent(/^已切到「接入前的主题」$/) &&
-      messages(before.id).some((message) => message.content === '/useful 是普通消息'), '/use takes effect in the same iLink batch');
-    await until(() => sent(/^当前主题可点名的成员[\s\S]*示例成员 @assistant/), 'member list uses names and handles from the active topic');
+      inbound('54', ordinary, 'old-context'), inbound('61', '/members', 'old-context'), inbound('62', named, 'old-context'));
+    await until(() => sent(/^已切到「接入前的主题」$/) && sent(/^【示例成员】[\s\S]*\/useful 是普通消息/) &&
+      sent(/^【指定成员】\n显式点名回信$/), '/use takes effect in the same batch, with default and explicit replies');
+    assert.deepEqual(messages(before.id).find((message) => message.content === ordinary)?.to, [assistant.id]);
+    assert.deepEqual(messages(before.id).find((message) => message.content === named)?.to, [explicit.id]);
+    assert.match(sent(/^当前主题可点名的成员[\s\S]*示例成员 @assistant/)!, /指定成员 @design/);
 
     const sendTo = async (topicId: string, content: string, replyTo?: string) => (await call<{ message: { id: string } }>(
       '/api/topics/' + topicId + '/messages', { targets: [member.id], content, replyTo },
     )).message.id;
-    const floor = messages(before.id).find((message) => message.content === '/useful 是普通消息')!;
+    const floor = messages(before.id).find((message) => message.content === ordinary)!;
     const ignored = await sendTo(before.id, '默认不主动推送');
     const delivered = await sendTo(before.id, '可引用的旧回信', floor.id);
     const sentWork = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
@@ -408,6 +423,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.equal(messages(before.id).some((message) => message.content === '带旧引用的新话'), false);
     const unanchored = messages(after.id).find((message) => message.content === '带旧引用的新话');
     assert.deepEqual([unanchored?.from.id, unanchored?.replyTo], [member.id, null]);
+    await until(() => sent(/^【示例成员】[\s\S]*带旧引用的新话/), 'the new topic also replies through its active route');
 
     await host.stop();
     host = await startHost(['--home', home]);
@@ -417,10 +433,15 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await until(() => sent(/^当前主题是「接入后的主题」/), 'the selected route survives a host restart');
     assert.equal(provider.sent.map(sentText).filter((text) => text.startsWith('已切到「接入后的主题」')).length, 1);
     topics().archive(after.id);
-    batch('route4', 'route5', inbound('58', '归档后的普通来信', 'new-context'), inbound('59', '/new 独立的新主题', 'new-context'));
-    await until(() => sent(/^已切到「独立的新主题」/), '/new creates a topic and switches after archival');
+    const firstInNew = '新主题的首条来信\n!say 新主题默认成员回信';
+    batch('route4', 'route5', inbound('58', '归档后的普通来信', 'new-context'), inbound('59', '/new 独立的新主题', 'new-context'),
+      inbound('63', firstInNew, 'new-context'));
+    await until(() => sent(/^已切到「独立的新主题」/) && sent(/^【示例成员】\n新主题默认成员回信$/),
+      '/new switches after archival and a plain first message gets a reply');
     const created = topics().get(String((await status()).topicId))!;
-    assert.deepEqual(created.members, [member.id]);
+    assert.equal(created.defaultMember, assistant.id);
+    assert.deepEqual(created.members, [member.id, assistant.id]);
+    assert.deepEqual(messages(created.id).find((message) => message.content === firstInNew)?.to, [assistant.id]);
     assert.equal(messages(after.id).some((message) => message.content === '归档后的普通来信'), false);
     assert.equal(provider.sent.map(sentText).filter((text) => missingRoute.test(text)).length, 2);
     assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: restricted.id })).state, 'error');
@@ -429,7 +450,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.equal((await status()).topicId, before.id);
     assert.equal(sentWork(waiting), false);
     await call('/api/plugins/weixin/config', { updates: { allowProactivePush: 'true' } });
-    assert.equal(rt().get('members').get(member.id)?.suggest, undefined);
+    assert.equal(rt().get('members').get(member.id)?.suggest, false);
     const pushed = await sendTo(before.id, '开启后的主动推送');
     await until(() => sentWork(pushed), 'direct dispatch works after the owner enables push');
     await call('/api/plugins/weixin/config', { updates: { allowProactivePush: 'false' } });

@@ -47,12 +47,12 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id,
     group: '连接器',
-    needs: ['entry', 'topics', 'members', 'messages', 'a2a'],
+    needs: ['entry', 'topics', 'members', 'messages', 'a2a', 'config'],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
-      const host = { topics, members, messages: ctx.get('messages'), a2a: ctx.get('a2a') };
+      const host = { topics, members, messages: ctx.get('messages'), a2a: ctx.get('a2a'), config: ctx.get('config') };
       const allowProactivePush = ext.config.get('allowProactivePush') === true;
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
 
@@ -72,10 +72,10 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       const collision = namespace && members.list().some(({ id, handle }) =>
         id.startsWith(ext.id + ':') && id !== ext.id + ':' + namespace && handle === 'weixin',
       );
-      const member = namespace && ctx.member({
+      const member = namespace && members.register(ctx, {
         namespace, name: collision ? '微信 ' + namespace.slice(0, 6) : '微信',
         handle: collision ? 'weixin-' + namespace.slice(0, 6) : 'weixin',
-        color: { primary: '#07c160' }, suggest: allowProactivePush ? undefined : false,
+        color: { primary: '#07c160' }, suggest: false, needsHandling: true,
         receive: ({ message, credential }) => {
           if (member && live && message.topicId !== store.route.activeTopicId) {
             if (allowProactivePush) member.reply({ credential, content: '请在微信的当前主题发送。' });

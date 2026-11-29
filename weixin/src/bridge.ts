@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mentions } from 'hostlet/sdk';
 import type { Message, PluginMember, Services } from 'hostlet/sdk';
 import { TopicRouter } from '../../shared/im-routing.mts';
 import { getUpdates, ILinkError, sendText } from './ilink.ts';
@@ -10,6 +11,7 @@ const SEND_RETRY_DELAY_MS = 1_000;
 
 interface Host {
   a2a: Services['a2a'];
+  config: Services['config'];
   topics: Services['topics'];
   members: Services['members'];
   messages: Services['messages'];
@@ -57,23 +59,23 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         pollingError = undefined;
         for (const inbound of update.messages) {
           if (store.seen(inbound.id)) continue;
+          const response = router.command({ id: inbound.id, text: inbound.text });
           const topic = router.current();
-          const target = topic?.defaultMember ? host.members.get(topic.defaultMember) : undefined;
-          const defaultMember = target?.kind === 'agent' && target.enabled ? target.id : undefined;
-          const response = router.command({ id: inbound.id, text: inbound.text, defaultMember });
           if (response !== undefined || !topic) {
             store.respond(inbound.id, inbound.context, response ?? router.unavailable());
             continue;
           }
+          const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
+          const { targets } = mentions.parse(inbound.text, candidates);
           const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
           const source = quoted && host.messages.get(quoted.id);
           const anchor = source?.topicId === topic.id ? source : undefined;
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           const message = credential
-            ? member.reply({ credential, content: inbound.text })
+            ? member.reply({ credential, content: inbound.text, targets })
             : member.send({
               topicId: topic.id, threadable: true, content: inbound.text, replyTo: anchor?.id,
-              targets: defaultMember ? [defaultMember] : [],
+              targets,
             }).message;
           store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
         }
