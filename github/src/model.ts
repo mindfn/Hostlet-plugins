@@ -368,6 +368,10 @@ export function sanitizeExternalText(input: string | null | undefined): string {
     .trim();
 }
 
+export function singleLine(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
 export function truncateText(input: string, maxChars: number): { text: string; truncated: boolean } {
   if (input.length <= maxChars) return { text: input, truncated: false };
   return { text: input.slice(0, Math.max(0, maxChars - 1)).trimEnd() + '…', truncated: true };
