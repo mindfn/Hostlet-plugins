@@ -1,10 +1,10 @@
 {
   "name": "hostlet-plugin-weixin",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
-  "files": ["dist", "plugin.yaml", "LICENSE"],
+  "files": ["dist", "plugin.yaml", "icon.svg", "skills", "LICENSE"],
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",

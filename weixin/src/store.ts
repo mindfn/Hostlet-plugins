@@ -49,9 +49,7 @@ export class Store {
           this.db.prepare('INSERT INTO state (slot, session) VALUES (1, ?)').run(sessionId);
         });
       }
-      const routes = new RouteStore(this.db);
-      const preselection = routes.open('');
-      this.route = sessionId ? routes.open(sessionId, initialTopicId ?? preselection.activeTopicId ?? undefined) : preselection;
+      this.route = new RouteStore(this.db).open(sessionId, initialTopicId);
     } catch (error) {
       this.db.close();
       throw error;
