@@ -30,8 +30,9 @@ export class Bridge {
     const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members') };
     for (const binding of bindings) {
       const ns = namespace(account, binding.recipient.id);
-      const member = ctx.member({
+      const member = host.members.register(ctx, {
         namespace: ns, name: binding.name, handle: 'feishu-' + ns.slice(0, 10), color: { primary: '#176b85' },
+        suggest: false,
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const state = store.routes.open(member.id, binding.topicId);
@@ -170,7 +171,7 @@ export class Bridge {
 
   private queue(route: Route, message: Message, credential?: string) {
     if (!this.active(route, message.topicId) || !published(message) || message.from.kind !== 'member' ||
-        message.from.id.startsWith(this.ctx.name + ':') || message.visibility === 'shadow') return;
+        this.byMember.has(message.from.id) || message.visibility === 'shadow') return;
     if (!isPublic(message) && !(credential && Array.isArray(message.visibility) && message.visibility.includes(route.member.id))) return;
     const author = this.ctx.get('members').get(message.from.id)?.name ?? message.from.id;
     this.store.enqueue(route.member.id, message.topicId, message.id, author + '\n' + message.content, credential);

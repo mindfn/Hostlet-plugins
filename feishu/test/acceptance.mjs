@@ -167,6 +167,10 @@ try {
     passed('从 ' + initialVersion + ' 实际覆盖升级至 ' + version);
   }
   assert.equal((await status()).bindings.find((b) => b.topicId === one).memberId, dm);
+  for (const id of [dm, group]) {
+    assert.equal(members.get(id).suggest, false);
+    assert.equal(members.canReceive(id), true);
+  }
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
   await push('om_extra', 'oc_dm', '补充说明', question.id);
@@ -373,6 +377,7 @@ async function verifyRegistration(manualRoutes) {
     const connectionIsReady = () => until(async () => socket && (await status()).state === 'connected', 'scanned application WebSocket');
     await connectionIsReady();
     const memberId = (await status()).bindings.find((item) => item.topicId === topicId).memberId;
+    assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     if (region === 'lark') {
       await host.stop(); host = undefined; socket = undefined;
       await start(); await connectionIsReady();
