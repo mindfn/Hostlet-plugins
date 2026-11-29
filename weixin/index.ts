@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import type { Caller, ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { bridge } from './src/bridge.ts';
 import { checkCode, getCode, ILinkError, providerOrigin } from './src/ilink.ts';
@@ -52,6 +53,8 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       const topics = ctx.get('topics');
       const members = ctx.get('members');
       const host = { topics, members, messages: ctx.get('messages'), a2a: ctx.get('a2a') };
+      const allowProactivePush = ext.config.get('allowProactivePush') === true;
+      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
 
       const saved = ext.secrets.get('account');
       let binding: Binding | undefined;
@@ -66,11 +69,16 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(() => store.close());
       let live: ReturnType<typeof bridge> | undefined;
       const namespace = binding && createHash('sha256').update(binding.botId + '\0' + binding.peerId).digest('hex').slice(0, 16);
+      const collision = namespace && members.list().some(({ id, handle }) =>
+        id.startsWith(ext.id + ':') && id !== ext.id + ':' + namespace && handle === 'weixin',
+      );
       const member = namespace && ctx.member({
-        namespace, name: '微信', handle: 'weixin-' + namespace.slice(0, 8), color: { primary: '#16845a' },
+        namespace, name: collision ? '微信 ' + namespace.slice(0, 6) : '微信',
+        handle: collision ? 'weixin-' + namespace.slice(0, 6) : 'weixin',
+        color: { primary: '#07c160' }, suggest: allowProactivePush ? undefined : false,
         receive: ({ message, credential }) => {
           if (member && live && message.topicId !== store.route.activeTopicId) {
-            member.reply({ credential, content: '请在微信已绑定的主题发送。' });
+            if (allowProactivePush) member.reply({ credential, content: '请在微信的当前主题发送。' });
             return;
           }
           live?.queue(message, credential);
@@ -79,10 +87,6 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.on('message.appended', ({ message }) => live?.queue(message));
       ctx.on('message.changed', ({ message }) => live?.queue(message));
 
-      const active = (id: string) => {
-        const topic = topics.get(id);
-        return topic?.deletedAt === null && topic.archivedAt === null ? topic : undefined;
-      };
       const cache = home.storage.cacheFile<SavedAttempt>('plugin-qr', [ext.id]);
       const previous = cache.read();
       let attempt: Attempt | undefined;
@@ -113,37 +117,27 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
             ...(live ? live.status() : { state: saved ? 'invalid' : 'idle' }),
             ...(binding && topicId ? { topicId, topicTitle: topics.get(topicId)?.title } : {}),
             ...(member ? { handle: members.get(member.id)?.handle } : {}),
-            ...(attempt && attempt.expiresAt > Date.now() && topicId ? { loginTopicId: topicId } : {}),
           };
         },
       }));
       ctx.effect(entry.op({
-        name: 'weixin.topic_state', about: '读取当前主题和扫码前可选的初始主题。',
+        name: 'weixin.topic_state', about: '读取微信会话的当前主题。',
         http: ['POST', topicPath + '/state'], localPage: true,
         run(): ConfigurationOperationResult {
           if (saved && !binding) return { state: 'error', label: '扫码凭据无效，请断开后重新扫码' };
-          if (!live) {
-            const id = store.route.activeTopicId;
-            const picked = id ? active(id) : undefined;
-            return { state: 'done', label: '初始主题（可选）' + (picked ? ' · ' + picked.title : '') };
-          }
+          if (!live) return { state: 'done', label: '请先扫码连接微信' };
           const current = live.currentTopic();
           return { state: 'done', label: current?.title ?? '当前主题不可用，请选择主题' };
         },
       }));
       ctx.effect(entry.op({
-        name: 'weixin.select_topic', about: '在插件设置中选择初始主题或切换当前主题。', topic: 'topicId',
+        name: 'weixin.select_topic', about: '在插件设置中切换当前主题。', topic: 'topicId',
         input: { type: 'object', properties: { topicId: { type: 'string', description: '主题' } }, required: ['topicId'], additionalProperties: false },
         http: ['POST', topicPath + '/select'], localPage: true,
         run({ topicId }): ConfigurationOperationResult {
-          if (live) {
-            const result = live.selectTopic(topicId);
-            return { state: result.ok ? 'done' : 'error', label: result.text };
-          }
-          const picked = active(topicId);
-          if (!picked) return { state: 'error', label: '请选择一个活跃主题' };
-          store.route.select(topicId, () => undefined);
-          return { state: 'done', label: '初始主题（可选） · ' + picked.title };
+          if (!live) return { state: 'error', label: '请先扫码连接微信' };
+          const result = live.selectTopic(topicId);
+          return { state: result.ok ? 'done' : 'error', label: result.text };
         },
       }));
       ctx.effect(entry.op({
@@ -161,15 +155,10 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'weixin.qr_generate', about: '生成微信扫码挑战，可指定初始主题。', topic: 'topicId',
-        input: { type: 'object', properties: { topicId: { type: 'string', description: '初始主题（可选）' } }, additionalProperties: false },
+        name: 'weixin.qr_generate', about: '生成微信登录二维码。',
         http: ['POST', loginPath + '/generate'], localPage: true,
-        async run({ topicId }): Promise<ConfigurationOperationResult> {
+        async run(): Promise<ConfigurationOperationResult> {
           if (saved) return { state: 'error', label: '请先断开当前微信连接', step: 'disconnect' };
-          if (topicId !== undefined) {
-            if (!active(topicId)) return { state: 'error', label: '请选择一个活跃主题' };
-            store.route.select(topicId, () => undefined);
-          }
           if (attempt && (attempt.expiresAt > Date.now() || attempt.state === 'saving')) {
             if (!attempt.image) return { state: 'error', label: '二维码正在生成' };
             return { ...challenge(attempt, true), state: 'done' };
@@ -272,7 +261,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
 
-      if (binding && member) live = bridge(binding, member, host, store);
+      if (binding && member) live = bridge(binding, member, host, store, allowProactivePush);
       stop = async () => {
         attempt?.controller.abort();
         await live?.stop();

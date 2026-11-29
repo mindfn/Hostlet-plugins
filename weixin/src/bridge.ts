@@ -22,7 +22,7 @@ function canForward(message: Message, memberId: string): boolean {
     !!message.content.trim() && !message.parts.some((part) => part.type === 'card');
 }
 
-export function bridge(account: Account, member: PluginMember, host: Host, store: Store) {
+export function bridge(account: Account, member: PluginMember, host: Host, store: Store, allowProactivePush: boolean) {
   const controller = new AbortController();
   const { signal } = controller;
   let expired: string | undefined;
@@ -100,7 +100,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       let text = item.control;
       if (text === null) {
         const message = host.messages.get(item.id);
-        if (!message || message.topicId !== topic?.id || !canForward(message, member.id) || (item.floor && !host.messages.get(item.floor))) {
+        const allowed = item.floor ? !!host.messages.get(item.floor) : allowProactivePush;
+        if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id)) {
           store.settle(item.id);
           sendingError = undefined;
           transportBackoff = SEND_RETRY_DELAY_MS;
@@ -177,7 +178,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
       const floor = message.thread ?? message.replyTo;
       if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
-      else if (credential) store.queue(message.id, null, credential);
+      else if (allowProactivePush && credential) store.queue(message.id, null, credential);
     },
     status() {
       return {
