@@ -1,0 +1,59 @@
+{
+  "ns": "voice",
+  "eager": true,
+  "icons": {
+    "mic": "<rect x=\"9\" y=\"2\" width=\"6\" height=\"12\" rx=\"3\"/><path d=\"M19 10v1a7 7 0 0 1-14 0v-1\"/><path d=\"M12 18v4\"/><path d=\"M8 22h8\"/>",
+    "speaker": "<path d=\"M11 5 6 9H2v6h4l5 4V5z\"/><path d=\"M15.5 8.5a5 5 0 0 1 0 7\"/><path d=\"M19 5a10 10 0 0 1 0 14\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "mic": "语音输入",
+      "read": "朗读",
+      "recording": "正在录音，再点一次麦克风结束",
+      "transcribing": "正在转写…",
+      "empty": "没有听清，没写进草稿",
+      "noTopic": "先打开一个主题再录音",
+      "noMic": "浏览器没给麦克风权限",
+      "asrOff": "语音转文字没有开启：到插件设置里选择转写服务",
+      "playing": "正在朗读，再点一次停止"
+    },
+    "en": {
+      "mic": "Dictate",
+      "read": "Read aloud",
+      "recording": "Recording. Click the mic again to stop",
+      "transcribing": "Transcribing…",
+      "empty": "Nothing recognised; the draft is unchanged",
+      "noTopic": "Open a topic before recording",
+      "noMic": "The browser did not allow the microphone",
+      "asrOff": "Speech to text is off: choose a transcription service in the plugin settings",
+      "playing": "Reading aloud. Click again to stop"
+    }
+  },
+  "inserts": [
+    {
+      "id": "mic",
+      "anchor": "hlAttach",
+      "at": "after",
+      "node": {
+        "type": "button",
+        "iconOnly": true,
+        "icon": "mic",
+        "label": "t:voice.mic",
+        "act": "plugin:voice/mic",
+        "args": { "field": "$.inputId" },
+        "disabled": "$.input.sending"
+      }
+    },
+    {
+      "id": "read",
+      "anchor": "chat.msg",
+      "at": "inside",
+      "after": "msg.copy",
+      "node": {
+        "title": "t:voice.read",
+        "icon": "speaker",
+        "open": { "action": "plugin:voice/readAloud", "args": { "mid": "@mid" } }
+      }
+    }
+  ]
+}

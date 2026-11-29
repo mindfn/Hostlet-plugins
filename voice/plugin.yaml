@@ -1,0 +1,90 @@
+pluginId: voice
+version: 0.1.0
+name: 语音输入与朗读
+description:
+  default: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
+  translations:
+    zh: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
+    en: Dictate into the composer with glossary correction, read messages aloud, and let members transcribe and synthesise speech.
+steps:
+  - text: 朗读默认用 macOS 系统语音，不花钱、不联网。语音转文字默认关闭，需要选一个转写服务：本机 whisper.cpp（`brew install whisper-cpp` 并下载 ggml 模型）或云端（OpenAI / Gemini，按用量计费）。
+  - text: 云端服务用「密钥」页里的密钥：先在密钥页添加，再把密钥名字填到下面的「云端密钥」。
+  - text: 在输入框点麦克风开始录音，再点一次结束。转出的文字写进草稿，确认后自己发送。消息悬停条上的「朗读」播放这条消息。
+configuration:
+  - key: asrProvider
+    kind: select
+    label: 语音转文字服务
+    default: "off"
+    options:
+      - { value: "off", label: 关闭 }
+      - { value: whisper-cpp, label: 本机 whisper.cpp, hint: 免费，不联网；需要安装 whisper-cpp 和模型 }
+      - { value: openai, label: OpenAI 云端转写, hint: 按分钟计费 }
+      - { value: gemini, label: Gemini 云端转写, hint: 按用量计费 }
+  - key: asrModel
+    kind: string
+    label: 云端转写模型
+    description: 留空时 OpenAI 用 gpt-4o-mini-transcribe，Gemini 用 gemini-2.5-flash。
+  - key: whisperModel
+    kind: string
+    label: whisper.cpp 模型文件
+    description: ggml 模型的绝对路径，例如 ~/models/ggml-large-v3-turbo-q5_0.bin。
+    requiredWhen: { key: asrProvider, value: whisper-cpp }
+  - key: whisperCli
+    kind: string
+    label: whisper.cpp 命令
+    default: whisper-cli
+    description: 不在 PATH 里时填完整路径。
+  - key: language
+    kind: string
+    label: 识别语言
+    default: zh
+    description: 语言代码，例如 zh、en；留空自动识别。
+  - key: terms
+    kind: list
+    label: 校准术语
+    description: 每行一个。只写正确写法时作为识别提示并纠正大小写；写成「错写1, 错写2 => 正写」时直接替换。成员名和 @名 会自动加入。
+  - key: glossary
+    kind: boolean
+    label: 术语表校准
+    default: true
+    description: 转写后先用成员名和上面的术语纠正，并把「艾特 某某」变成 @提及。
+  - key: polish
+    kind: boolean
+    label: 模型润色
+    default: false
+    description: 术语校准之后再让模型修正同音字和标点。会用云端密钥并产生费用。
+  - key: polishModel
+    kind: string
+    label: 润色模型
+    description: 留空时按密钥协议选：OpenAI 用 gpt-4o-mini，Anthropic 用 claude-haiku-5-5，Gemini 用 gemini-2.5-flash。
+  - key: ttsProvider
+    kind: select
+    label: 朗读服务
+    default: system
+    options:
+      - { value: "off", label: 关闭 }
+      - { value: system, label: macOS 系统语音, hint: 免费，不联网 }
+      - { value: openai, label: OpenAI 云端朗读, hint: 按字数计费 }
+  - key: ttsVoice
+    kind: string
+    label: 音色
+    description: 系统语音填 `say -v '?'` 里的名字，例如 Tingting；OpenAI 填 alloy、nova 等。留空用默认。
+  - key: ttsModel
+    kind: string
+    label: 云端朗读模型
+    description: 留空时用 gpt-4o-mini-tts。
+  - key: ttsRate
+    kind: number
+    label: 系统语音语速
+    description: 每分钟字数，留空用系统默认。
+  - key: autoRead
+    kind: boolean
+    label: 自动朗读成员回复
+    default: false
+    description: 打开后，当前打开的主题里成员回复到达时自动朗读它的结论，不读过程消息。
+  - key: cloudKey
+    kind: string
+    label: 云端密钥
+    description: 「密钥」页里一条密钥的名字。云端转写、云端朗读和模型润色都用它。
+runtime:
+  entrypoint: index.ts
