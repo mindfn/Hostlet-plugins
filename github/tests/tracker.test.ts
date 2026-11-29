@@ -4,7 +4,9 @@ import { defaultGlobalIgnoreRules } from '../src/ignore.ts';
 import { fitByteBudget, mentionsAnyAccount, sanitizeExternalText } from '../src/model.ts';
 import { GitHubApiClient, GitHubApiError, type SubjectSnapshot } from '../src/github-api.ts';
 import { GitHubStore } from '../src/store.ts';
-import { GitHubTracker } from '../src/tracker.ts';
+import { GitHubTracker, type TrackerDelivery } from '../src/tracker.ts';
+
+type TopicNotification = Parameters<TrackerDelivery['sendTopicMessage']>[0];
 
 function baseSnapshot(overrides: Partial<SubjectSnapshot> = {}): SubjectSnapshot {
   const now = Date.now();
@@ -39,13 +41,13 @@ function baseSnapshot(overrides: Partial<SubjectSnapshot> = {}): SubjectSnapshot
   };
 }
 
-test('tracker: single canonical binding per subject, dual cursors, inline excerpt sanitization, review transitions, and ignore cursor advancement', async () => {
+test('tracker: single canonical binding per subject, dual cursors, structured inline excerpts, review transitions, and ignore cursor advancement', async () => {
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
     ignore: { ignoreAuthors: ['noisy-bot'], ignoreBots: true },
   });
-  const sent: Array<{ topicId: string; memberId: string | null; message: string }> = [];
+  const sent: TopicNotification[] = [];
   let current = baseSnapshot({
     conversationComments: [{
       id: 500, subjectKey: 'pr:acme/demo#42', repo: 'acme/demo', kind: 'pr', number: 42,
@@ -120,10 +122,10 @@ test('tracker: single canonical binding per subject, dual cursors, inline excerp
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.topicId, 'top_b');
   assert.equal(sent[0]!.memberId, '@codex');
-  assert.ok(sent[0]!.message.includes('src/pagination.ts:88'));
-  assert.ok(sent[0]!.message.includes('外部引文'));
-  assert.ok(!sent[0]!.message.includes('\u001b'));
-  assert.ok(!sent[0]!.message.includes('\u202e'));
+  assert.match(sent[0]!.content, /src\/pagination\.ts:88/);
+  assert.doesNotMatch(sent[0]!.content, /\u001b|\u202e|null check/);
+  assert.deepEqual(sent[0]!.parts.map((part) => part.type), ['excerpt', 'excerpt']);
+  assert.ok(sent[0]!.parts.some((part) => part.type === 'excerpt' && part.author === 'reviewer' && part.url?.endsWith('#discussion_r11') && part.text.includes('null check')));
   assert.equal(pollRes.binding.baseline.conversationCommentCursor, 501);
   assert.equal(pollRes.binding.baseline.inlineCommentCursor, 11);
 
@@ -135,7 +137,7 @@ test('tracker: single canonical binding per subject, dual cursors, inline excerp
   const termRes = await tracker.pollOne(pollRes.binding);
   assert.equal(termRes.binding.status, 'completed');
   assert.equal(sent.length, 2);
-  assert.ok(sent[1]!.message.includes('已合并'));
+  assert.ok(sent[1]!.content.includes('已合并'));
 
   store.close();
 });
@@ -146,7 +148,7 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
     repo: 'acme/demo',
     issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_repo', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 2, mentionMode: 'all', autoReply: true },
   });
-  const sent: Array<{ topicId: string; message: string }> = [];
+  const sent: TopicNotification[] = [];
   let comments: SubjectSnapshot['conversationComments'] = [];
 
   const fakeApi = {
@@ -194,8 +196,9 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
   const flushed = tracker.flushDigests({ now: Date.now() });
   assert.equal(flushed.flushedEntries, 2);
   assert.equal(sent.length, 1);
-  assert.ok(sent[0]!.message.includes('聚合动态'));
-  assert.ok(sent[0]!.message.includes('自动回复'));
+  assert.ok(sent[0]!.content.includes('聚合动态'));
+  assert.ok(sent[0]!.content.includes('自动回复'));
+  assert.deepEqual(sent[0]!.parts.map((part) => part.type === 'excerpt' && part.text), ['first comment', 'second comment']);
   assert.equal(store.listPendingDigests().length, 0);
 
   store.close();
@@ -207,7 +210,7 @@ test('tracker: per-item onlyMentioned override supersedes repo default and autoR
     repo: 'acme/demo',
     ignore: { onlyMentioned: false },
   });
-  const sent: Array<{ topicId: string; message: string }> = [];
+  const sent: TopicNotification[] = [];
   let comments: SubjectSnapshot['conversationComments'] = [];
   const fakeApi = {
     fetchSubjectSnapshot: async () => baseSnapshot({
@@ -251,7 +254,7 @@ test('tracker: per-item onlyMentioned override supersedes repo default and autoR
   const r2 = await tracker.pollOne(binding);
   assert.equal(r2.delivered, 1);
   assert.equal(sent.length, 1);
-  assert.ok(sent[0]!.message.includes('自动回复'));
+  assert.ok(sent[0]!.content.includes('自动回复'));
   store.close();
 });
 

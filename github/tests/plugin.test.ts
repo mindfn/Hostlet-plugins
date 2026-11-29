@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Ctx, Home, Op, Schema, Topic } from 'hostlet/sdk';
+import type { Ctx, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
 import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
 
@@ -13,7 +13,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const topicsMap = new Map<string, Topic>();
     let seq = 1;
     const ops = new Map<string, Op>();
-    const sentMessages: Array<{ topicId: string; targets?: string[]; content: string }> = [];
+    const sentMessages: PluginMemberSend[] = [];
     const registeredSchedules: Array<{ key: string; op: string; when: unknown }> = [];
     const disposers: Array<() => void> = [];
 
@@ -79,7 +79,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           // Newly arrived PR WITH @mindfn -> MUST auto-track!
           base.push({
             repo: 'acme/demo', kind: 'pr', number: 22, subjectKey: 'pr:acme/demo#22',
-            title: 'Mentioned PR', body: 'Hey @mindfn please review this', url: 'https://github.com/acme/demo/pull/22',
+            title: 'Mentioned PR', body: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22',
             author: 'dave', state: 'open', draft: false, labels: [],
             commentCount: 0, createdAt: 6200, updatedAt: 6200,
           });
@@ -128,12 +128,12 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         people: () => [{ id: '@lang', name: 'lang', handle: 'lang', kind: 'person', adapter: '', options: {}, enabled: true }],
         owner: () => ({ name: 'lang', handle: 'lang' }),
         get: (id: string) => (id === '@agy' ? { id: '@agy', name: 'Pollux', handle: 'agy', kind: 'agent', adapter: 'agy', options: {}, enabled: true } : undefined),
-      },
-      a2a: {
-        worksIn: () => true,
-        send: (msg: { topicId: string; targets?: string[]; content: string }) => {
-          sentMessages.push(msg);
-          return { message: {}, targets: msg.targets ?? [] };
+        register: (_ctx: Ctx, declaration: PluginMemberRegistration) => {
+          assert.equal(declaration.needsHandling, true);
+          return {
+            sender: { kind: 'member', id: 'github' },
+            send: (msg: PluginMemberSend) => { sentMessages.push(msg); },
+          };
         },
       },
       push: { send: () => {} },
@@ -197,7 +197,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     await repoUpdate.run({
       repo: 'acme/demo',
       issueRule: { enabled: true, topicMode: 'new_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
-      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'mention_only', notifyMode: 'immediate', autoReply: false },
+      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: null, mentionMode: 'mention_only', notifyMode: 'immediate', autoReply: false },
       ignore: { onlyMentioned: false },
       syncNow: true,
     }, caller);
@@ -219,6 +219,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(pr22.tracking!.autoReply, false);
     assert.equal(sentMessages.length, 2);
     assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
+    assert.equal(sentMessages[1]!.targets, undefined);
+    assert.doesNotMatch(sentMessages[1]!.content, /@agy comment text/);
+    assert.deepEqual(sentMessages[1]!.parts, [{ type: 'excerpt', author: 'dave', text: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22' }]);
     assert.ok(sentMessages.some((m) => m.content.includes('自动回复')));
 
     const boardView = ops.get('github.board_view')!;
