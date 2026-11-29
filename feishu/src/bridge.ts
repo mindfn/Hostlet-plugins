@@ -27,7 +27,7 @@ export class Bridge {
 
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[]) {
     this.ctx = ctx; this.store = store; this.api = api;
-    const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a') };
+    const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members') };
     for (const binding of bindings) {
       const ns = namespace(account, binding.recipient.id);
       const member = ctx.member({
