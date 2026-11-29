@@ -14,6 +14,7 @@ type RouteHost = {
   topics: Pick<Services['topics'], 'get' | 'list' | 'path' | 'create' | 'update'>;
   a2a: Pick<Services['a2a'], 'worksIn'>;
   members: Pick<Services['members'], 'list' | 'people' | 'canReceive'>;
+  config?: Pick<Services['config'], 'get'>;
 };
 
 export class RouteStore {
@@ -152,13 +153,17 @@ export class TopicRouter {
     return topic ? `当前主题是「${this.path(topic.id)}」（${topic.id}）` : this.unavailable(canSwitch);
   }
 
+  topicMembers(topicId: string) {
+    const { members, a2a } = this.host;
+    return [...members.list(), ...members.people()].filter(({ id }) =>
+      id !== this.memberId && members.canReceive(id) && a2a.worksIn(topicId, id),
+    );
+  }
+
   private memberList() {
     const topic = this.current();
     if (!topic) return this.unavailable();
-    const { members, a2a } = this.host;
-    const available = [...members.list(), ...members.people()].filter(({ id }) =>
-      id !== this.memberId && members.canReceive(id) && a2a.worksIn(topic.id, id),
-    );
+    const available = this.topicMembers(topic.id);
     if (!available.length) return '当前主题暂无可点名的成员。';
     return ['当前主题可点名的成员', ...available.map(({ name, handle }) => `${name} @${handle}`)].join('\n');
   }
@@ -208,9 +213,12 @@ export class TopicRouter {
         }
         case 'new': {
           if (!argument) return '请发送 /new <标题>。';
-          const { defaultMember } = input;
-          const topic = this.host.topics.create({ title: argument, defaultMember }, this.memberId);
-          this.host.topics.update(topic.id, { members: defaultMember ? [this.memberId, defaultMember] : [this.memberId] }, this.memberId);
+          const { topics, members, config } = this.host;
+          const defaultMember = [input.defaultMember, this.current()?.defaultMember, config?.get<string>('settings', 'a2a.defaultMember')]
+            .find((id): id is string => !!id && id !== this.memberId && members.canReceive(id));
+          const topic = topics.create({ title: argument, defaultMember }, this.memberId);
+          // A topic without a chosen member must remain eligible for the host's normal recipient selection.
+          if (defaultMember) topics.update(topic.id, { members: [this.memberId, defaultMember] }, this.memberId);
           return this.select(topic.id).text;
         }
       }

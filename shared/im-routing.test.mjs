@@ -28,6 +28,7 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
       update: (id, patch) => Object.assign(topics.get(id), patch),
     },
     a2a: { worksIn: (id, member) => topics.get(id)?.members?.includes(member) ?? true },
+    members: { canReceive: (id) => id === 'agent' },
   };
   const start = () => new TopicRouter(host, 'im-member', new RouteStore(db).open('conversation', old.id), (id) => {
     discarded.push(id);
