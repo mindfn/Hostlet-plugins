@@ -28,7 +28,7 @@ process.env.HOSTLET_PORT = hostPort;
 process.env.HOSTLET_TOPICS_DIR = join(home, 'topics');
 process.env.HOSTLET_LOG = 'silent';
 process.env.NO_PROXY = process.env.no_proxy = '127.0.0.1,localhost';
-const { startHost } = await import('hostlet');
+const { startHost } = await import(process.env.FEISHU_HOSTLET_ENTRY ?? 'hostlet');
 const appId = 'cli_fixture', token = 'fixture-verification', encryptKey = 'fixture-encryption';
 const sent = [], attempts = [], byUuid = new Map();
 let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0;
@@ -83,14 +83,14 @@ process.env.HTTPS_PROXY = process.env.https_proxy = process.env.FEISHU_FIXTURE_O
 let host;
 async function start() { host = await startHost(['--home', home]); assert.deepEqual(host.problems, []); }
 const http = async (path, body) => {
-  const res = await fetch(host.url + path, body === undefined ? {} : {
-    method: 'POST', headers: { origin: host.url, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  const res = await fetch(host.url + path, body === undefined ? { headers: { connection: 'close' } } : {
+    method: 'POST', headers: { connection: 'close', origin: host.url, 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const value = await res.json(); assert.equal(res.status, 200, JSON.stringify(value)); return value;
 };
 async function install(replace = false) {
   const res = await fetch(host.url + '/api/plugins/install/archive?filename=feishu.tgz' + (replace ? '&replace=1' : ''), {
-    method: 'POST', headers: { origin: host.url, 'content-type': 'application/octet-stream' }, body: replace ? archive : firstArchive,
+    method: 'POST', headers: { connection: 'close', origin: host.url, 'content-type': 'application/octet-stream' }, body: replace ? archive : firstArchive,
   });
   assert.equal(res.status, 200, await res.text());
   assert.equal((await http('/api/plugins/feishu')).state, 'started');
@@ -109,7 +109,7 @@ function event(id, chat, text, parent, group = false) {
       parent_id: parent, mentions: group && text.startsWith('@_user_1') ? [{ key: '@_user_1', id: { open_id: 'ou_robot' } }] : [] } };
 }
 const webhook = (data, headers = {}) => fetch('http://127.0.0.1:' + hookPort + '/feishu/events', {
-  method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof data === 'string' ? data : JSON.stringify(data),
+  method: 'POST', headers: { connection: 'close', 'content-type': 'application/json', ...headers }, body: typeof data === 'string' ? data : JSON.stringify(data),
 });
 async function push(id, chat, text, parent, group) {
   const res = await webhook(wrap(event(id, chat, text, parent, group)));
@@ -270,6 +270,7 @@ try {
   assert.equal((await status()).bindings.find((b) => b.memberId === dm).uncertain, 0);
   passed('注入入站写入中断后的两种持久状态，恢复后两条消息各出现一次');
   await verifyRegistration(routes);
+  await verifyDynamicRouting();
   console.log('Outbound messages ' + sent.length + '; token exchanges ' + tokenCalls + '; SDK connections ' + connectionCalls + '.');
 } finally {
   if (host) await host.stop();
@@ -352,7 +353,7 @@ async function verifyRegistration(manualRoutes) {
     const result = await outcome();
     assert.equal(result.saved, true);
     assert.equal((await qr('state')).step, 'disconnect');
-    assert.match((await qr('state')).label, /扫码接入主题/);
+    assert.match((await http('/api/plugins/feishu/route/state', {})).label, /扫码接入主题/);
     if (region === 'lark') {
       assert.deepEqual(registration.visits.slice(startAt), [
         ['accounts.feishu.cn', 'init'], ['accounts.feishu.cn', 'begin'], ['accounts.feishu.cn', 'poll'],
@@ -412,4 +413,167 @@ async function verifyRegistration(manualRoutes) {
     assert.equal((await credentials()).appSecret, undefined);
     passed(region + ' 扫码成功、原生密钥掩码、默认单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
   }
+}
+
+async function verifyDynamicRouting() {
+  const topics = () => host.runtime.get('topics');
+  const root = topics().create({ title: '路由验收' }).id;
+  const create = (title) => topics().create({ parentId: root, title }).id;
+  const old = create('原私聊'), next = create('切换目标'), groupTopic = create('原群聊'), forbidden = create('仅机主可见');
+  const manualTopic = create('表内私聊'), scanChat = 'oc_route_scan';
+  topics().update(forbidden, { members: ['owner'] });
+  const rows = [
+    { chatId: 'oc_route_dm', topicId: manualTopic, name: '手填路由单聊' },
+    { chatId: 'oc_route_group', topicId: groupTopic, name: '路由群' },
+  ];
+  await configure({ region: 'feishu', mode: 'webhook', bindings: JSON.stringify(rows) });
+  registration.outcome = 'confirmed';
+  await http('/api/plugins/feishu/qr/generate', { topicId: old });
+  await until(async () => (await http('/api/plugins/feishu/qr/status', {})).saved, '扫码应用授权');
+  await configure({ mode: 'webhook' });
+  const bindings = (await status()).bindings;
+  const dm = bindings.find((b) => b.name === '飞书单聊').memberId;
+  const [manual, group] = rows.map((row) => bindings.find((b) => b.name === row.name).memberId);
+  const active = async (id) => (await status()).bindings.find((b) => b.memberId === id).topicId;
+  const select = (conversation, topicId) => http('/api/plugins/feishu/route/select', { conversation, topicId });
+  assert.equal((await select(dm, old)).state, 'done');
+  async function incoming(id, chat, text, parent) {
+    const message = event(id, chat, text, parent, chat === rows[1].chatId);
+    // The scanner speaking in a group is still a participant of the table-managed route.
+    message.sender.sender_id.open_id = chat === rows[0].chatId ? 'ou_contact' : scanner;
+    const packet = wrap(message);
+    packet.header.app_id = qrAppId;
+    const res = await webhook(packet);
+    assert.equal(res.status, 200, await res.text());
+  }
+  async function command(id, text, pattern, chat = scanChat) {
+    const cursor = sent.length;
+    await incoming(id, chat, (chat === rows[1].chatId ? '@_user_1 ' : '') + text);
+    const recipient = chat === scanChat ? scanner : chat;
+    const result = await until(() => sent.slice(cursor).find((m) => m.chat === recipient && pattern.test(m.text)), text);
+    return result.text;
+  }
+  await command('om_route_where', '/where', /当前主题是「路由验收 › 原私聊」/);
+  const choices = await command('om_route_list', '/topics', /最近活跃的主题/);
+  assert.ok(!choices.includes(forbidden));
+  const number = choices.split('\n').find((line) => line.includes(next)).split('.')[0];
+  await command('om_route_invalid', '/use ' + forbidden, /所选主题不可用/);
+  assert.equal(await active(dm), old);
+  await incoming('om_route_anchor', scanChat, '留在旧主题的锚点');
+  rejectWord = '模拟旧主题投递失败';
+  await say(old, rejectWord + '甲', [dm]);
+  await say(old, rejectWord + '乙');
+  await until(() => attempts.filter((a) => a.text.includes(rejectWord)).length >= 2, '两条回信进入重试');
+  await command('om_route_switch', '/use ' + number, /原私聊」中未送达的 2 条回信已丢弃/);
+  assert.equal(await active(dm), next);
+  const notices = sent.filter((m) => m.text.includes('未送达的 2 条')).length;
+  await incoming('om_route_switch', scanChat, '/use ' + number);
+  rejectWord = undefined;
+  await host.stop(); host = undefined; await start();
+  assert.equal(await active(dm), next);
+  assert.equal(await active(group), groupTopic);
+  await incoming('om_route_stale', scanChat, '不能移入新主题的旧楼', 'om_route_anchor');
+  await incoming('om_route_plain', scanChat, '/未知命令');
+  assert.ok(timeline(next).some((m) => m.content === '/未知命令'));
+  assert.ok(!timeline(next).some((m) => m.content.includes('不能移入')));
+  await say(old, '旧主题后续公开发言');
+  await say(next, '只回到新主题单聊');
+  assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).chat, scanner);
+  assert.equal(sent.filter((m) => m.text.includes('未送达的 2 条')).length, notices);
+  assert.ok(!outbound('模拟旧主题投递失败') && !outbound('旧主题后续公开发言'));
+  passed('编号切换与命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
+
+  topics().archive(next);
+  const unavailable = await command('om_route_archived', '归档后拒收的来信', /当前主题不可用/);
+  assert.match(unavailable, /最近活跃的主题/);
+  assert.ok(!unavailable.includes(next) && !unavailable.includes(forbidden));
+  assert.ok(!timeline(next).some((m) => m.content.includes('归档后拒收')));
+  await command('om_route_by_id', '/use ' + old, /已切到「路由验收 › 原私聊」/);
+  await incoming('om_route_archived', scanChat, '归档后拒收的来信');
+  assert.ok(!timeline(old).some((m) => m.content.includes('归档后拒收')));
+  const denied = await select(dm, forbidden);
+  assert.equal(denied.state, 'error');
+  await command('om_route_new', '/new 私聊创建的路由主题', /已切到「私聊创建的路由主题」/);
+  const created = await active(dm);
+  await incoming('om_route_new', scanChat, '/new 私聊创建的路由主题');
+  assert.equal(topics().list().filter((t) => t.title === '私聊创建的路由主题').length, 1);
+  assert.deepEqual(topics().get(created).members, [dm]);
+  topics().update(created, { members: ['owner'] });
+  const removed = await command('om_route_member_removed', '成员移除后拒收的来信', /当前主题不可用/);
+  assert.ok(!removed.includes(created));
+  topics().remove(created);
+  await command('om_route_deleted', '/where', /当前主题不可用/);
+  const restored = await select(dm, old);
+  assert.equal(restored.state, 'done');
+  await until(() => sent.some((m) => m.chat === scanner && m.text.includes('私聊创建的路由主题') && m.text.startsWith('已切到「路由验收 › 原私聊」')), '设置切换后的 IM 通知');
+  passed('授权范围内的候选、归档与删除提示、移除成员拒收、按编号或 ID 恢复、重复 /new 仅建一个主题并纳入会话成员');
+
+  const guidance = '请机主在插件设置的绑定表中切换当前主题。';
+  // Restore representative outbox and route records from the 0.3.0 format into the isolated fixture.
+  await host.stop(); host = undefined;
+  const ledgerPath = join(home, 'data/feishu/messages.sqlite');
+  const ledger = new DatabaseSync(ledgerPath);
+  ledger.prepare('UPDATE im_routes SET active_topic=? WHERE conversation=?').run(old, manual);
+  for (const [i, member] of [manual, group].entries()) {
+    ledger.prepare('INSERT INTO im_commands(conversation,message,command,response,at) VALUES(?,?,?,?,?)')
+      .run(member, 'om_old_list_' + i, 'topics', '测试用旧列表', 0);
+    ledger.prepare("INSERT INTO outbound(member,host,topic,text) VALUES(?,?,'',?)")
+      .run(member, 'im:om_old_pending', '测试用旧列表待发');
+  }
+  ledger.close();
+  await start();
+  assert.equal(await active(dm), old);
+  const before = sent.length;
+  await incoming('om_route_group_unmentioned', rows[1].chatId, '/use ' + old);
+  for (const [i, row] of rows.entries()) {
+    const member = i === 0 ? manual : group;
+    assert.equal(await active(member), row.topicId);
+    const where = await command('om_table_where_' + i, '/where', /当前主题是/, row.chatId);
+    assert.equal(where, '当前主题是「路由验收 › ' + topics().get(row.topicId).title + '」（' + row.topicId + '）');
+    for (const [id, text] of [['om_old_list_', '/topics'], ['om_table_index_', '/use 1'],
+      ['om_table_id_', '/use ' + old], ['om_table_new_', '/new 表内禁止创建']]) {
+      assert.equal(await command(id + i, text, /绑定表/, row.chatId), guidance);
+      assert.equal(await active(member), row.topicId);
+    }
+    topics().archive(row.topicId);
+    for (const [id, text] of [['om_unavailable_where_', '/where'], ['om_unavailable_text_', '表内主题已失效']]) {
+      assert.equal(await command(id + i, text, /当前主题不可用/, row.chatId), '当前主题不可用。\n' + guidance);
+    }
+    assert.ok(!timeline(row.topicId).some((m) => m.content.includes('表内主题已失效')));
+    topics().unarchive(row.topicId);
+  }
+  assert.equal(sent.slice(before).filter((m) => m.chat === rows[1].chatId).length, 7);
+  assert.ok(!topics().list().some((t) => t.title === '表内禁止创建'));
+  const checked = new DatabaseSync(ledgerPath, { readOnly: true });
+  assert.equal(checked.prepare("SELECT count(*) AS n FROM outbound WHERE host='im:om_old_pending' AND state='skipped'").get().n, 2);
+  checked.close();
+  assert.ok(!outbound('测试用旧列表'));
+  const pendingAt = sent.length, attemptsAt = attempts.length;
+  rejectWord = '路由验收 › 表内私聊';
+  await incoming('om_table_where_pending', rows[0].chatId, '/where');
+  await until(() => attempts.slice(attemptsAt).some((m) => m.text.includes(rejectWord)), '表内 /where 排队重试');
+  topics().archive(manualTopic);
+  rejectWord = undefined;
+  const delayed = await until(() => sent.slice(pendingAt).find((m) => m.chat === rows[0].chatId), '归档后的命令回信');
+  assert.equal(delayed.text, '当前主题不可用。\n' + guidance);
+  topics().unarchive(manualTopic);
+  passed('手填私聊和群聊按表恢复，/where 只见当前主题，/topics、两种 /use 和 /new 均只回设置指引');
+  passed('扫码人从群中点名仍按表处理，失效提示和发送中途归档的 /where 只给改表指引，旧命令与排队回执均未带出列表');
+  const ownerChoice = await select(group, old);
+  assert.equal(ownerChoice.saved, true);
+  assert.equal(JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8')).bindings[1].topicId, old);
+  await command('om_route_group_where', '/where', /路由验收 › 原私聊/, rows[1].chatId);
+  await configure({ bindings: JSON.stringify(rows) });
+  await command('om_route_group_table', '/where', /路由验收 › 原群聊/, rows[1].chatId);
+  await incoming('om_route_group_plain', rows[1].chatId, '@_user_1 群聊仍按表接入');
+  assert.ok(timeline(groupTopic).some((m) => m.from.id === group && m.content.includes('群聊仍按表接入')));
+  await incoming('om_route_manual_plain', rows[0].chatId, '手填私聊仍按表接入');
+  assert.ok(timeline(manualTopic).some((m) => m.from.id === manual && m.content === '手填私聊仍按表接入'));
+  await say(old, '仅扫码单聊收取的公开回复');
+  assert.equal((await until(() => outbound('仅扫码单聊收取的公开回复'), '扫码单聊回信')).chat, scanner);
+  assert.ok(!sent.some((m) => m.chat !== scanner && m.text.includes('仅扫码单聊收取的公开回复')));
+  for (const topic of [old, next, groupTopic, manualTopic]) {
+    assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new)\b|^当前主题不可用|^已切到/.test(m.content)));
+  }
+  passed('群内点名和绑定表权限、设置中按会话切换、IM 命令与答复均未进入主题');
 }

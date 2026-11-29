@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 export type Region = 'feishu' | 'lark';
 export type Account = { region: Region; appId: string; appSecret: string };
 export type Recipient = { type: 'chat_id' | 'open_id'; id: string };
-export type Binding = { recipient: Recipient; topicId: string; name: string; target?: string };
+export type Binding = { recipient: Recipient; topicId?: string; name: string; target?: string };
 export const domain = (region: Region) => region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 
 export function namespace(account: Account, recipientId: string): string {
@@ -80,7 +80,7 @@ export function parseMessage(event: unknown): Inbound | undefined {
     parent: typeof m.parent_id === 'string' && m.parent_id || undefined, text, mentions };
 }
 
-export function inboundContent(message: Inbound, botId?: string): string | undefined {
+export function inboundText(message: Inbound, botId?: string): string | undefined {
   if (message.group && !message.mentions.some((m) => m.openId === botId && m.key !== '@_all')) return;
   // A single pass also distinguishes @_user_1 from @_user_10.
   const keys = new Map(message.mentions.map((m) => [m.key, m]));
@@ -89,8 +89,7 @@ export function inboundContent(message: Inbound, botId?: string): string | undef
     if (mention?.openId === botId) return '';
     return mention?.name ? '@' + mention.name : key;
   }).trim();
-  if (!body) return;
-  return message.group ? body + '\n\n（飞书群成员 ' + message.sender + '）' : body;
+  return body || undefined;
 }
 
 export class ApiError extends Error {

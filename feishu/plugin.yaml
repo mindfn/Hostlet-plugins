@@ -1,13 +1,13 @@
 pluginId: feishu
-version: 0.2.1
+version: 0.3.1
 name: 飞书 / Lark
 icon: icon.svg
 description:
   default: 把指定的飞书会话连接到主题，以会话成员身份收发消息和引用回复。
 steps:
-  - text: 生成二维码时选择接入主题，用飞书或 Lark 扫码并在手机上确认。该主题的公开消息会送到扫码人和机器人的单聊。
+  - text: 用飞书或 Lark 扫码授权单聊，可选择初始主题。扫码人的单聊中发送 /topics 查看可选主题，用 /use 切换。
   - text: 接入已有自建应用时填写 App ID 和 Secret，开启机器人，订阅 im.message.receive_v1，并授予接收和发送消息的权限。
-  - text: 群聊在绑定表中单独配置。群内点名机器人即可发到对应主题。
+  - text: 手填私聊和群聊按绑定表接入。机主在设置中切换这些会话的主题，群内发言需点名机器人。
   - text: 在飞书选择长连接接收事件。
     mode: websocket
   - text: 将专用 HTTPS 路径 /feishu/events 转到下方本机回调端口的同一路径，然后在飞书验证 URL。
@@ -38,6 +38,16 @@ configuration:
         render: button
         action: { method: feishu.disconnect }
         next: qr-generate
+  - key: feishu_current_topic
+    label: 当前主题
+    kind: operation
+    target: [bindings]
+    status: { method: feishu.route_state }
+    actions:
+      - id: select-topic
+        label: 切换主题
+        render: button
+        action: { method: feishu.route_select }
   - key: region
     label: 应用平台
     kind: select

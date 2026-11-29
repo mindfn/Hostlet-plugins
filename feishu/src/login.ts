@@ -27,7 +27,7 @@ interface ScannedApp {
   appId: string;
   region: Region;
   openId: string;
-  topicId: string;
+  topicId?: string;
 }
 
 function isOpenId(value: unknown): value is string {
@@ -39,7 +39,7 @@ export function readScannedApp(raw: string | undefined): ScannedApp | undefined 
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return; }
   const { appId, region, openId, topicId } = record(value);
-  if (typeof appId !== 'string' || !/^\S+$/.test(appId) || typeof topicId !== 'string' || !/^\S+$/.test(topicId) ||
+  if (typeof appId !== 'string' || !/^\S+$/.test(appId) || (topicId !== undefined && (typeof topicId !== 'string' || !/^\S+$/.test(topicId))) ||
       (region !== 'feishu' && region !== 'lark') || !isOpenId(openId)) return;
   return { appId, region, openId, topicId };
 }
@@ -99,7 +99,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
     const topic = topics.get(id);
     return topic && !topic.archivedAt && !topic.deletedAt;
   };
-  let attempt: { topicId: string; controller: AbortController; challenge?: Challenge } | undefined;
+  let attempt: { topicId?: string; controller: AbortController; challenge?: Challenge } | undefined;
   const cancel = () => {
     attempt?.controller.abort();
     attempt = undefined;
@@ -122,7 +122,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
     http: ['POST', path + '/state'], localPage: true,
     run(): ConfigurationOperationResult {
       if (configured) {
-        const label = scanned ? '扫码人的单聊已绑定到「' + (topics.get(scanned.topicId)?.title ?? scanned.topicId) + '」' : '已设置应用凭据';
+        const label = scanned ? '已授权扫码人的单聊' : '已设置应用凭据';
         return { state: 'done', step: 'disconnect', label };
       }
       const challenge = attempt?.challenge;
@@ -133,12 +133,12 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
     },
   }));
   ctx.effect(entry.op({
-    name: 'feishu.qr_generate', about: '生成二维码，将扫码人的单聊绑定到所选主题。', topic: 'topicId',
-    input: { type: 'object', properties: { topicId: { type: 'string', minLength: 1, description: '接入扫码人单聊的主题' } },
-      required: ['topicId'], additionalProperties: false },
+    name: 'feishu.qr_generate', about: '生成单聊授权二维码，可选择初始主题。', topic: 'topicId',
+    input: { type: 'object', properties: { topicId: { type: 'string', minLength: 1, description: '初始主题（可选）' } },
+      additionalProperties: false },
     http: ['POST', path + '/generate'], localPage: true,
     async run({ topicId }): Promise<ConfigurationOperationResult> {
-      if (!available(topicId)) return { state: 'error', label: '请选择一个活跃主题' };
+      if (topicId !== undefined && !available(topicId)) return { state: 'error', label: '请选择一个活跃主题' };
       if (configured) return { state: 'error', step: 'disconnect', label: '请先断开当前连接' };
       if (attempt?.challenge?.saving) return { state: 'pending', step: 'qr-status', label: '正在保存单聊绑定' };
       if (attempt?.challenge && attempt.challenge.expiresAt <= Date.now()) cancel();
@@ -182,7 +182,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
             cancel();
             return { state: 'error', label: '飞书未返回扫码人的 open_id，无法绑定单聊，请重新授权' };
           }
-          if (!available(current.topicId)) {
+          if (current.topicId !== undefined && !available(current.topicId)) {
             cancel();
             return { state: 'error', label: '所选主题已归档或删除，请选择其他主题重新扫码' };
           }
