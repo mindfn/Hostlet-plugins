@@ -169,6 +169,7 @@ try {
   assert.equal((await status()).bindings.find((b) => b.topicId === one).memberId, dm);
   for (const id of [dm, group]) {
     assert.equal(members.get(id).suggest, false);
+    assert.equal(members.get(id).needsHandling, true);
     assert.equal(members.canReceive(id), true);
   }
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
@@ -201,26 +202,32 @@ try {
   const a2a = host.runtime.get('a2a');
   a2a.send({ topicId: one, from: owner, targets: [], visibility: ['owner'], content: '机主限定' });
   a2a.send({ topicId: one, from: owner, targets: [dm], visibility: 'shadow', content: '隐藏通知' });
-  const secret = a2a.send({ topicId: one, from: owner, targets: [dm], visibility: ['owner', dm], content: '定向私信' }).message;
+  const secret = a2a.send({ topicId: one, from: owner, replyTo: head.id, targets: [dm], visibility: ['owner', dm], content: '定向私信' }).message;
   const target = await until(() => outbound('定向私信'), 'visible directed delivery');
-  await push('om_private', 'oc_dm', '可见范围内回复', target.id);
-  const privateAnswer = timeline(one, dm).find((m) => m.content === '可见范围内回复');
+  await push('om_private', 'oc_dm', '@echo 可见范围内回复', target.id);
+  const privateAnswer = timeline(one, dm).find((m) => m.content === '@echo 可见范围内回复');
+  assert.equal(privateAnswer.replyTo, secret.id);
+  assert.equal(privateAnswer.thread, head.id);
   assert.deepEqual(privateAnswer.visibility, secret.visibility);
+  assert.ok(!privateAnswer.to.includes(echo.id));
+  assert.ok(!timeline(one, echo.id).some((m) => m.id === privateAnswer.id));
   assert.ok(!timeline(one).some((m) => m.id === privateAnswer.id));
   assert.ok(!outbound('机主限定') && !outbound('隐藏通知'));
-  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, turnId: 'turn_fixture', read: [] });
+  const groupHead = timeline(two).find((m) => m.from.id === group && m.content.includes('群内提问'));
+  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, thread: groupHead.id, turnId: 'turn_fixture', read: [] });
   host.runtime.get('messages').closeReply(pending.id, { status: 'failed', content: '失败草稿', parts: [] });
   host.runtime.get('messages').reopenReply(pending.id, 'retry_fixture');
   host.runtime.get('messages').closeReply(pending.id, { status: 'completed', content: '重试完成', parts: [] });
   await until(() => outbound('重试完成'), 'message.changed after retry'); assert.ok(!outbound('失败草稿'));
   topics.update(two, { members: [echo.id] }); await say(two, '已移除群成员'); await push('om_excluded', 'oc_group', '@_user_1 名单外', undefined, true);
-  await say(one, '公开广播检验'); const broadcast = await until(() => outbound('公开广播检验'), 'broadcast');
-  assert.equal(broadcast.chat, 'oc_dm'); assert.ok(!outbound('已移除群成员'));
+  await say(one, '独立主线');
+  await say(one, '公开原楼检验', [], head.id); const replyToIm = await until(() => outbound('公开原楼检验'), 'scoped reply');
+  assert.equal(replyToIm.parent, 'om_in'); assert.ok(!outbound('独立主线')); assert.ok(!outbound('已移除群成员'));
   assert.ok(!timeline(two).some((m) => m.content.includes('名单外')));
   passed('公开订阅、私有定向回写、不可见及 shadow 不外发、名单移除、完成事件');
 
   rejectWord = '可恢复的发送';
-  await say(one, rejectWord); await until(() => attempts.some((a) => a.text.includes(rejectWord)), '503');
+  await say(one, rejectWord, [], head.id); await until(() => attempts.some((a) => a.text.includes(rejectWord)), '503');
   await host.stop(); host = undefined; rejectWord = undefined;
   await start(); await until(() => outbound('可恢复的发送'), 'persistent outbox after restart');
   const recoveries = attempts.filter((a) => a.text.includes('可恢复的发送'));
@@ -287,9 +294,8 @@ try {
 async function verifyRegistration(manualRoutes) {
   const topics = host.runtime.get('topics');
   const topicId = topics.create({ title: '扫码接入主题' }).id;
-  const elsewhere = topics.create({ title: '另一个扫码入口' }).id;
   const qr = (step, input = {}) => http('/api/plugins/feishu/qr/' + step, input);
-  const generate = (id = topicId) => qr('generate', { topicId: id });
+  const generate = () => qr('generate');
   const outcome = () => until(async () => {
     const next = await qr('status');
     return next.state !== 'pending' && next;
@@ -314,7 +320,6 @@ async function verifyRegistration(manualRoutes) {
   const first = await generate();
   assert.match(first.data.url, /^data:image\/png;base64,/);
   assert.equal((await generate()).data.url, first.data.url);
-  assert.equal((await generate(elsewhere)).state, 'error');
   assert.equal((await qr('state')).data.url, first.data.url);
   assert.deepEqual(registration.visits.map((visit) => visit[1]), ['init', 'begin']);
   const device = 'private-fixture-device-' + registration.challenge;
@@ -325,7 +330,7 @@ async function verifyRegistration(manualRoutes) {
   await http('/api/plugins/feishu/reload', {});
   assert.equal((await qr('state')).step, 'qr-generate');
   assert.equal((await qr('status')).state, 'error');
-  passed('同进程覆盖同版后生成 PNG、同主题复用与跨主题互斥、设备码仅存内存、未完成授权在插件重载时失效');
+  passed('同进程覆盖同版后生成 PNG、直接出码并复用同一挑战、设备码仅存内存、未完成授权在插件重载时失效');
 
   for (const [provider, expected] of [['access_denied', '拒绝'], ['expired_token', '过期'], ['deadline', '过期'], ['no-user', 'open_id']]) {
     registration.outcome = provider;
@@ -336,12 +341,8 @@ async function verifyRegistration(manualRoutes) {
     assert.equal((await status()).state, 'unconfigured');
     assert.equal((await credentials()).appSecret, undefined);
   }
-  registration.outcome = 'confirmed';
-  await generate(elsewhere);
-  topics.archive(elsewhere);
-  assert.match((await outcome()).label, /归档/);
   assert.equal((await credentials()).registeredApp, undefined);
-  passed('拒绝、服务端过期、本地到期、缺少扫码人及授权期间归档均未写入凭据或绑定');
+  passed('拒绝、服务端过期、本地到期及缺少扫码人均未写入凭据或绑定');
 
   const withOrphanSecret = await setRegistration({ registeredApp: JSON.stringify({ region: 'feishu' }), appSecret: qrSecret });
   assert.equal(withOrphanSecret.state, 'started');
@@ -357,7 +358,9 @@ async function verifyRegistration(manualRoutes) {
     const result = await outcome();
     assert.equal(result.saved, true);
     assert.equal((await qr('state')).step, 'disconnect');
-    assert.match((await http('/api/plugins/feishu/route/state', {})).label, /扫码接入主题/);
+    const memberId = (await status()).bindings.find((item) => item.topicId === null).memberId;
+    assert.match((await http('/api/plugins/feishu/route/state', {})).label, /尚未选择主题/);
+    assert.equal((await http('/api/plugins/feishu/route/select', { conversation: memberId, topicId })).state, 'done');
     if (region === 'lark') {
       assert.deepEqual(registration.visits.slice(startAt), [
         ['accounts.feishu.cn', 'init'], ['accounts.feishu.cn', 'begin'], ['accounts.feishu.cn', 'poll'],
@@ -365,7 +368,7 @@ async function verifyRegistration(manualRoutes) {
       ]);
     }
     const secrets = await credentials(), values = await settings();
-    assert.deepEqual(JSON.parse(secrets.registeredApp), { appId: qrAppId, region, openId: scanner, topicId });
+    assert.deepEqual(JSON.parse(secrets.registeredApp), { appId: qrAppId, region, openId: scanner });
     assert.equal(secrets.appSecret, qrSecret);
     assert.equal(values.region, region);
     assert.equal(values.mode, 'websocket');
@@ -376,14 +379,18 @@ async function verifyRegistration(manualRoutes) {
     }
     const connectionIsReady = () => until(async () => socket && (await status()).state === 'connected', 'scanned application WebSocket');
     await connectionIsReady();
-    const memberId = (await status()).bindings.find((item) => item.topicId === topicId).memberId;
+    assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
     assert.equal(host.runtime.get('members').get(memberId).suggest, false);
+    assert.equal(host.runtime.get('members').get(memberId).needsHandling, true);
     if (region === 'lark') {
       await host.stop(); host = undefined; socket = undefined;
       await start(); await connectionIsReady();
       assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
     }
     const chat = 'oc_scanned';
+    await configure({ allowProactivePush: 'true' });
+    await connectionIsReady();
+    assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     const firstWord = region + ' 主动首发';
     const head = (await say(topicId, firstWord, [memberId])).message;
     const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
@@ -407,7 +414,7 @@ async function verifyRegistration(manualRoutes) {
     const message = timeline(topicId).find((m) => m.content === text);
     assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
     const followup = region + ' 引用回信';
-    await say(topicId, followup, [], message.id);
+    await say(topicId, followup, [memberId], message.id);
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
 
     assert.equal((await qr('disconnect')).saved, true);
@@ -416,7 +423,7 @@ async function verifyRegistration(manualRoutes) {
     assert.deepEqual((await settings()).bindings, manualRoutes);
     assert.equal((await credentials()).registeredApp, undefined);
     assert.equal((await credentials()).appSecret, undefined);
-    passed(region + ' 扫码成功、原生密钥掩码、默认单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
+    passed(region + ' 扫码后选题、密钥掩码、开启主动推送后单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
   }
 }
 
@@ -431,9 +438,9 @@ async function verifyDynamicRouting() {
     { chatId: 'oc_route_dm', topicId: manualTopic, name: '手填路由单聊' },
     { chatId: 'oc_route_group', topicId: groupTopic, name: '路由群' },
   ];
-  await configure({ region: 'feishu', mode: 'webhook', bindings: JSON.stringify(rows) });
+  await configure({ region: 'feishu', mode: 'webhook', allowProactivePush: 'false', bindings: JSON.stringify(rows) });
   registration.outcome = 'confirmed';
-  await http('/api/plugins/feishu/qr/generate', { topicId: old });
+  await http('/api/plugins/feishu/qr/generate', {});
   await until(async () => (await http('/api/plugins/feishu/qr/status', {})).saved, '扫码应用授权');
   await configure({ mode: 'webhook' });
   const bindings = (await status()).bindings;
@@ -459,6 +466,10 @@ async function verifyDynamicRouting() {
     return result.text;
   }
   await command('om_route_where', '/where', /当前主题是「路由验收 › 原私聊」/);
+  assert.match(await command('om_route_help', '/help', /支持的命令/), /\/members/);
+  const roster = await command('om_route_members', '/members', /当前主题可点名的成员/);
+  const handles = roster.split('\n').slice(1).map((line) => line.slice(line.lastIndexOf('@') + 1));
+  assert.ok(handles.includes('echo') && !handles.includes(host.runtime.get('members').get(dm).handle));
   const choices = await command('om_route_list', '/topics', /最近活跃的主题/);
   assert.ok(!choices.includes(forbidden));
   const number = choices.split('\n').find((line) => line.includes(next)).split('.')[0];
@@ -466,8 +477,9 @@ async function verifyDynamicRouting() {
   assert.equal(await active(dm), old);
   await incoming('om_route_anchor', scanChat, '留在旧主题的锚点');
   rejectWord = '模拟旧主题投递失败';
-  await say(old, rejectWord + '甲', [dm]);
-  await say(old, rejectWord + '乙');
+  const oldHead = timeline(old).find((m) => m.content === '留在旧主题的锚点');
+  await say(old, rejectWord + '甲', [dm], oldHead.id);
+  await say(old, rejectWord + '乙', [], oldHead.id);
   await until(() => attempts.filter((a) => a.text.includes(rejectWord)).length >= 2, '两条回信进入重试');
   await command('om_route_switch', '/use ' + number, /原私聊」中未送达的 2 条回信已丢弃/);
   assert.equal(await active(dm), next);
@@ -482,8 +494,8 @@ async function verifyDynamicRouting() {
   assert.ok(timeline(next).some((m) => m.content === '/未知命令'));
   assert.ok(!timeline(next).some((m) => m.content.includes('不能移入')));
   await say(old, '旧主题后续公开发言');
-  await say(next, '只回到新主题单聊');
-  assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).chat, scanner);
+  await say(next, '只回到新主题单聊', [], timeline(next).find((m) => m.content === '/未知命令').id);
+  assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).parent, 'om_route_plain');
   assert.equal(sent.filter((m) => m.text.includes('未送达的 2 条')).length, notices);
   assert.ok(!outbound('模拟旧主题投递失败') && !outbound('旧主题后续公开发言'));
   passed('编号切换与命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
@@ -502,7 +514,9 @@ async function verifyDynamicRouting() {
   const created = await active(dm);
   await incoming('om_route_new', scanChat, '/new 私聊创建的路由主题');
   assert.equal(topics().list().filter((t) => t.title === '私聊创建的路由主题').length, 1);
-  assert.deepEqual(topics().get(created).members, [dm]);
+  const echo = host.runtime.get('members').list().find((profile) => profile.handle === 'echo');
+  const routing = host.runtime.get('a2a');
+  assert.ok(routing.worksIn(created, dm) && routing.worksIn(created, echo.id));
   topics().update(created, { members: ['owner'] });
   const removed = await command('om_route_member_removed', '成员移除后拒收的来信', /当前主题不可用/);
   assert.ok(!removed.includes(created));
@@ -511,7 +525,18 @@ async function verifyDynamicRouting() {
   const restored = await select(dm, old);
   assert.equal(restored.state, 'done');
   await until(() => sent.some((m) => m.chat === scanner && m.text.includes('私聊创建的路由主题') && m.text.startsWith('已切到「路由验收 › 原私聊」')), '设置切换后的 IM 通知');
-  passed('授权范围内的候选、归档与删除提示、移除成员拒收、按编号或 ID 恢复、重复 /new 仅建一个主题并纳入会话成员');
+  const config = host.runtime.get('config');
+  const previousDefault = config.get('settings', 'a2a.defaultMember');
+  config.set('settings', 'a2a.defaultMember', echo.id);
+  await command('om_route_new_default', '/new 有全局默认的主题', /已切到「有全局默认的主题」/);
+  const withDefault = topics().get(await active(dm));
+  assert.equal(withDefault.defaultMember, echo.id);
+  assert.deepEqual(withDefault.members, [dm, echo.id]);
+  await incoming('om_route_default_hello', scanChat, '新主题的普通来信');
+  assert.deepEqual(timeline(withDefault.id).find((m) => m.content === '新主题的普通来信').to, [echo.id]);
+  config.set('settings', 'a2a.defaultMember', previousDefault);
+  assert.equal((await select(dm, old)).state, 'done');
+  passed('主题准入、归档、删除和重复 /new，新主题中的普通来信可送达全局默认成员');
 
   const guidance = '请机主在插件设置的绑定表中切换当前主题。';
   // Restore representative outbox and route records from the 0.3.0 format into the isolated fixture.
@@ -533,6 +558,9 @@ async function verifyDynamicRouting() {
   for (const [i, row] of rows.entries()) {
     const member = i === 0 ? manual : group;
     assert.equal(await active(member), row.topicId);
+    const help = await command('om_table_help_' + i, '/help', /绑定表/, row.chatId);
+    assert.deepEqual(help.match(/\/[a-z]+/g), ['/where']);
+    assert.equal(await command('om_table_members_' + i, '/members', /绑定表/, row.chatId), guidance);
     const where = await command('om_table_where_' + i, '/where', /当前主题是/, row.chatId);
     assert.equal(where, '当前主题是「路由验收 › ' + topics().get(row.topicId).title + '」（' + row.topicId + '）');
     for (const [id, text] of [['om_old_list_', '/topics'], ['om_table_index_', '/use 1'],
@@ -547,7 +575,7 @@ async function verifyDynamicRouting() {
     assert.ok(!timeline(row.topicId).some((m) => m.content.includes('表内主题已失效')));
     topics().unarchive(row.topicId);
   }
-  assert.equal(sent.slice(before).filter((m) => m.chat === rows[1].chatId).length, 7);
+  assert.equal(sent.slice(before).filter((m) => m.chat === rows[1].chatId).length, 9);
   assert.ok(!topics().list().some((t) => t.title === '表内禁止创建'));
   const checked = new DatabaseSync(ledgerPath, { readOnly: true });
   assert.equal(checked.prepare("SELECT count(*) AS n FROM outbound WHERE host='im:om_old_pending' AND state='skipped'").get().n, 2);
@@ -574,11 +602,11 @@ async function verifyDynamicRouting() {
   assert.ok(timeline(groupTopic).some((m) => m.from.id === group && m.content.includes('群聊仍按表接入')));
   await incoming('om_route_manual_plain', rows[0].chatId, '手填私聊仍按表接入');
   assert.ok(timeline(manualTopic).some((m) => m.from.id === manual && m.content === '手填私聊仍按表接入'));
-  await say(old, '仅扫码单聊收取的公开回复');
-  assert.equal((await until(() => outbound('仅扫码单聊收取的公开回复'), '扫码单聊回信')).chat, scanner);
-  assert.ok(!sent.some((m) => m.chat !== scanner && m.text.includes('仅扫码单聊收取的公开回复')));
+  await say(old, '仅扫码单聊收取的公开回复', [], oldHead.id);
+  assert.equal((await until(() => outbound('仅扫码单聊收取的公开回复'), '扫码单聊回信')).parent, 'om_route_anchor');
+  assert.deepEqual(sent.filter((m) => m.text.endsWith('\n仅扫码单聊收取的公开回复')).map((m) => m.parent), ['om_route_anchor']);
   for (const topic of [old, next, groupTopic, manualTopic]) {
-    assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new)\b|^当前主题不可用|^已切到/.test(m.content)));
+    assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new|help|members)\b|^当前主题不可用|^已切到/.test(m.content)));
   }
   passed('群内点名和绑定表权限、设置中按会话切换、IM 命令与答复均未进入主题');
 }

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 export type Region = 'feishu' | 'lark';
 export type Account = { region: Region; appId: string; appSecret: string };
 export type Recipient = { type: 'chat_id' | 'open_id'; id: string };
-export type Binding = { recipient: Recipient; topicId?: string; name: string; target?: string };
+export type Binding = { recipient: Recipient; topicId?: string; name: string };
 export const domain = (region: Region) => region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 
 export function namespace(account: Account, recipientId: string): string {
@@ -24,7 +24,7 @@ export function bindingsFrom(value: unknown): Binding[] {
     if (!/^oc_[a-zA-Z0-9_-]+$/.test(chatId) || !topicId || !name) throw new Error('每个绑定需要 chat_id（oc_ 开头）、主题编号和会话成员姓名');
     if (used.has(chatId)) throw new Error('同一飞书会话只能绑定一次');
     used.add(chatId);
-    return { recipient: { type: 'chat_id', id: chatId }, topicId, name, target: text('target') || undefined };
+    return { recipient: { type: 'chat_id', id: chatId }, topicId, name };
   });
 }
 

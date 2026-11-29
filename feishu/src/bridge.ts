@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Ctx, Message, PluginMember } from 'hostlet/sdk';
+import { mentions, type Ctx, type Message, type PluginMember } from 'hostlet/sdk';
 import { ApiError, inboundText, namespace, parseMessage, type Account, type Binding, type FeishuApi, type Inbound } from './feishu.ts';
 import { TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
@@ -14,10 +14,17 @@ function chunks(text: string): string[] {
   return text.match(/[\s\S]{1,8000}/gu) ?? [];
 }
 
+function availableLabel(owners: Map<string, string>, memberId: string, base: string, suffix: (n: number) => string) {
+  let label = base;
+  for (let n = 2; owners.has(label) && owners.get(label) !== memberId; n++) label = base + suffix(n);
+  return label;
+}
+
 export class Bridge {
   private readonly ctx: Ctx;
   private readonly store: BridgeStore;
   private readonly api: FeishuApi;
+  private readonly allowProactivePush: boolean;
   private readonly byChat = new Map<string, Route>();
   private readonly byMember = new Map<string, Route>();
   private readonly direct?: Route;
@@ -25,16 +32,29 @@ export class Bridge {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
 
-  constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[]) {
+  constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[], allowProactivePush: boolean) {
     this.ctx = ctx; this.store = store; this.api = api;
-    const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members') };
+    this.allowProactivePush = allowProactivePush;
+    const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members'), config: ctx.get('config') };
+    const profiles = [...host.members.list(), ...host.members.people()];
+    const handles = new Map(profiles.map(({ id, handle }) => [handle, id]));
+    const sessionIds = new Set(bindings.map((binding) => ctx.name + ':' + namespace(account, binding.recipient.id)));
+    const names = new Map(profiles.filter(({ id }) => sessionIds.has(id)).map(({ id, name }) => [name, id]));
     for (const binding of bindings) {
       const ns = namespace(account, binding.recipient.id);
+      const id = ctx.name + ':' + ns;
+      const slug = binding.name.toLowerCase().replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '') || 'chat';
+      const base = binding.recipient.type === 'open_id' ? account.region : account.region + '-' + slug;
+      const name = availableLabel(names, id, binding.name, (n) => '（' + n + '）');
+      const handle = availableLabel(handles, id, base, (n) => '-' + n);
       const member = host.members.register(ctx, {
-        namespace: ns, name: binding.name, handle: 'feishu-' + ns.slice(0, 10), color: { primary: '#176b85' },
-        suggest: false,
+        namespace: ns, name, handle, color: { primary: '#176b85' },
+        needsHandling: true, suggest: false,
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
+      const profile = host.members.get(member.id)!;
+      handles.set(profile.handle, member.id);
+      names.set(profile.name, member.id);
       const state = store.routes.open(member.id, binding.topicId);
       const discard = (oldTopic: string) => store.discard(member.id, oldTopic);
       const router = new TopicRouter(host, member.id, state, discard);
@@ -62,7 +82,7 @@ export class Bridge {
       for (const row of store.unsettled(member.id)) this.reconcile(route, row);
     }
     const observe = ({ message }: { message: Message }) => {
-      if (!isPublic(message) || !published(message)) return;
+      if (!published(message)) return;
       for (const route of this.byMember.values()) {
         if (!message.to.includes(route.member.id)) this.queue(route, message);
       }
@@ -94,11 +114,19 @@ export class Bridge {
 
   private reader(route: Route) { return this.ctx.get('messages').forMember(route.member.id); }
 
+  private canForward(route: Route, message: Message, credential?: string | null) {
+    const memberId = route.member.id;
+    if (!this.active(route, message.topicId) || !published(message) || message.from.kind !== 'member' ||
+        this.byMember.has(message.from.id)) return false;
+    if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
+    if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
+    const head = message.thread && this.reader(route).get(message.thread);
+    return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
+  }
+
   private source(route: Route, row: OutgoingRow) {
-    if (!this.active(route, row.topic)) return;
     const message = this.reader(route).get(row.host);
-    if (!message || !published(message)) return;
-    if (isPublic(message) || (row.credential && Array.isArray(message.visibility) && message.visibility.includes(row.member))) return message;
+    if (message?.topicId === row.topic && this.canForward(route, message, row.credential)) return message;
   }
 
   // A send is synchronous. Reserve its next channel position before calling it. Only this
@@ -128,7 +156,7 @@ export class Bridge {
   }
 
   private accept(route: Route, input: Inbound, text: string) {
-    const { member, binding, router } = route;
+    const { member, router } = route;
     const existing = this.store.inbound(member.id, input.id);
     if (existing) {
       if (!existing.host) throw new Error('飞书入站回执待核对');
@@ -137,8 +165,7 @@ export class Bridge {
     if (this.store.hasControl(member.id, input.id)) return;
     const topic = router.current();
     const canSwitch = route === this.direct;
-    const command = router.command({ id: input.id, text, canSwitch,
-      defaultMember: binding.target ?? topic?.defaultMember ?? undefined });
+    const command = router.command({ id: input.id, text, canSwitch });
     if (command !== undefined || !topic) {
       this.notify(route, command ?? router.unavailable(canSwitch), 'im:' + input.id);
       return;
@@ -151,16 +178,17 @@ export class Bridge {
     const source = anchor && this.reader(route).get(anchor.host);
     if (anchor && (!source || source.topicId !== topic.id)) return;
     const credential = anchor?.credential && (!anchor.used || anchor.used === input.id) ? anchor.credential : undefined;
+    const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
+    const { targets } = mentions.parse(text, candidates);
     this.store.reserve(member.id, input.id, topic.id, this.ctx.get('messages').lastSeq(topic.id) + 1, hash(content));
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
-        message = member.reply({ credential, content });
+        message = member.reply({ credential, content, targets });
       } else {
-        const target = binding.target || topic.defaultMember;
-        message = member.send({ topicId: topic.id, content, threadable: true,
-          ...(target && { targets: [target] }), ...(source && { replyTo: source.id, visibility: source.visibility }) }).message;
+        message = member.send({ topicId: topic.id, content, targets, threadable: true,
+          ...(source && { replyTo: source.id, visibility: source.visibility }) }).message;
       }
     } catch (error) {
       this.reconcile(route, this.store.inbound(member.id, input.id)!);
@@ -170,9 +198,7 @@ export class Bridge {
   }
 
   private queue(route: Route, message: Message, credential?: string) {
-    if (!this.active(route, message.topicId) || !published(message) || message.from.kind !== 'member' ||
-        this.byMember.has(message.from.id) || message.visibility === 'shadow') return;
-    if (!isPublic(message) && !(credential && Array.isArray(message.visibility) && message.visibility.includes(route.member.id))) return;
+    if (!this.canForward(route, message, credential)) return;
     const author = this.ctx.get('members').get(message.from.id)?.name ?? message.from.id;
     this.store.enqueue(route.member.id, message.topicId, message.id, author + '\n' + message.content, credential);
     this.wake();
@@ -230,8 +256,8 @@ export class Bridge {
 
   private async deliver(route: Route, source: Message | undefined, row: OutgoingRow) {
     const texts = chunks(row.text);
-    const answerTo = source?.replyTo ?? source?.thread;
-    const parent = answerTo ? this.store.external(row.member, answerTo) : undefined;
+    const parent = (source?.replyTo && this.store.external(row.member, source.replyTo))
+      || (source?.thread && this.store.external(row.member, source.thread)) || undefined;
     for (let i = this.store.partCount(row); i < texts.length; i++) {
       if (this.stopped || (source && i > 0 && !this.source(route, row))) {
         if (!this.stopped) this.store.finish(row, 'skipped');

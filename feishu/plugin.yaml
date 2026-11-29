@@ -1,11 +1,11 @@
 pluginId: feishu
-version: 0.3.1
+version: 0.4.0
 name: 飞书 / Lark
 icon: icon.svg
 description:
   default: 把指定的飞书会话连接到主题，以会话成员身份收发消息和引用回复。
 steps:
-  - text: 用飞书或 Lark 扫码授权单聊，可选择初始主题。扫码人的单聊中发送 /topics 查看可选主题，用 /use 切换。
+  - text: 点「生成二维码」，用飞书或 Lark 扫码确认。在机器人单聊里发 /topics 选主题、/use 切换，或在下方「当前主题」里选择。
   - text: 接入已有自建应用时填写 App ID 和 Secret，开启机器人，订阅 im.message.receive_v1，并授予接收和发送消息的权限。
   - text: 手填私聊和群聊按绑定表接入。机主在设置中切换这些会话的主题，群内发言需点名机器人。
   - text: 在飞书选择长连接接收事件。
@@ -48,6 +48,11 @@ configuration:
         label: 切换主题
         render: button
         action: { method: feishu.route_select }
+  - key: allowProactivePush
+    label: 允许成员主动 @ 推送到飞书
+    kind: boolean
+    default: false
+    description: 默认只发送本会话从飞书发起那一楼的可见回复。开启后，主题中点名该会话的消息也会发送给它。
   - key: region
     label: 应用平台
     kind: select
@@ -93,7 +98,7 @@ configuration:
       - { key: chatId, label: 飞书 chat_id, kind: string, required: true }
       - { key: topicId, label: Hostlet 主题编号, kind: string, required: true }
       - { key: name, label: 会话成员姓名, kind: string, required: true }
-      - { key: target, label: 接收入站消息的成员编号（可选）, kind: string }
+      - { key: target, label: 旧版手填收件人, kind: string, hidden: true }
 configurationVariants:
   discriminator: mode
   branches:

@@ -94,12 +94,7 @@ async function createChallenge(signal: AbortSignal): Promise<Challenge> {
 
 export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: boolean, scanned?: ScannedApp): void {
   const entry = ctx.get('entry');
-  const topics = ctx.get('topics');
-  const available = (id: string) => {
-    const topic = topics.get(id);
-    return topic && !topic.archivedAt && !topic.deletedAt;
-  };
-  let attempt: { topicId?: string; controller: AbortController; challenge?: Challenge } | undefined;
+  let attempt: { controller: AbortController; challenge?: Challenge } | undefined;
   const cancel = () => {
     attempt?.controller.abort();
     attempt = undefined;
@@ -133,19 +128,15 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
     },
   }));
   ctx.effect(entry.op({
-    name: 'feishu.qr_generate', about: '生成单聊授权二维码，可选择初始主题。', topic: 'topicId',
-    input: { type: 'object', properties: { topicId: { type: 'string', minLength: 1, description: '初始主题（可选）' } },
-      additionalProperties: false },
+    name: 'feishu.qr_generate', about: '生成飞书或 Lark 单聊的授权二维码。',
     http: ['POST', path + '/generate'], localPage: true,
-    async run({ topicId }): Promise<ConfigurationOperationResult> {
-      if (topicId !== undefined && !available(topicId)) return { state: 'error', label: '请选择一个活跃主题' };
+    async run(): Promise<ConfigurationOperationResult> {
       if (configured) return { state: 'error', step: 'disconnect', label: '请先断开当前连接' };
       if (attempt?.challenge?.saving) return { state: 'pending', step: 'qr-status', label: '正在保存单聊绑定' };
       if (attempt?.challenge && attempt.challenge.expiresAt <= Date.now()) cancel();
-      if (attempt && attempt.topicId !== topicId) return { state: 'error', label: '另一主题正在等待扫码，请先完成或取消本次授权' };
       if (attempt && !attempt.challenge) return { state: 'error', label: '二维码正在生成' };
       if (attempt?.challenge) return { ...image(attempt.challenge), state: 'done' };
-      const current: NonNullable<typeof attempt> = { topicId, controller: new AbortController() };
+      const current: NonNullable<typeof attempt> = { controller: new AbortController() };
       attempt = current;
       try {
         current.challenge = await createChallenge(current.controller.signal);
@@ -182,12 +173,8 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
             cancel();
             return { state: 'error', label: '飞书未返回扫码人的 open_id，无法绑定单聊，请重新授权' };
           }
-          if (current.topicId !== undefined && !available(current.topicId)) {
-            cancel();
-            return { state: 'error', label: '所选主题已归档或删除，请选择其他主题重新扫码' };
-          }
           const registered: ScannedApp = { appId: reply.client_id, region: user.tenant_brand === 'lark' ? 'lark' : challenge.region,
-            openId: user.open_id, topicId: current.topicId };
+            openId: user.open_id };
           challenge.saving = true;
           await save({ registeredApp: JSON.stringify(registered), appSecret: reply.client_secret,
             region: registered.region, mode: 'websocket' }, caller);

@@ -11,7 +11,7 @@ import { listenWebhook } from './src/webhook.ts';
 export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id, title: '飞书 / Lark', group: '协作',
-    needs: ['a2a', 'members', 'messages', 'topics', 'entry'],
+    needs: ['a2a', 'members', 'messages', 'topics', 'entry', 'config'],
     async start(ctx) {
       const entry = ctx.get('entry');
       const config = ext.config.all();
@@ -43,7 +43,7 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       const controller = new AbortController();
       const store = new BridgeStore(home.path('data', ext.id));
       ctx.effect(() => store.close());
-      const active = new Bridge(ctx, store, new FeishuApi(account, controller.signal), account, bindings);
+      const active = new Bridge(ctx, store, new FeishuApi(account, controller.signal), account, bindings, config.allowProactivePush === true);
       bridge = active;
       registerRouteSettings(ctx, ext, active);
       ctx.effect(async () => { controller.abort(); await active.stop(); });

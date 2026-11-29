@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const options = { bundle: true, platform: 'node', target: 'node24', legalComments: 'eof' };
-const main = await build({ ...options, entryPoints: ['index.ts'], outfile: 'dist/index.mjs', format: 'esm', metafile: true,
+const main = await build({ ...options, entryPoints: ['index.ts'], outfile: 'dist/index.mjs', format: 'esm', metafile: true, external: ['hostlet/sdk'],
   banner: { js: "import { createRequire as hostletRequire } from 'node:module'; const require = hostletRequire(import.meta.url);" } });
 const worker = await build({ ...options, entryPoints: ['src/socket-worker.ts'], outfile: 'dist/socket.cjs', format: 'cjs', metafile: true });
 const packages = new Set();
