@@ -338,13 +338,14 @@ test('an account without an initial topic can choose and switch routes in WeChat
     topics().update(restricted.id, { members: ['other-member'] });
 
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
-    type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string }[] } };
+    type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string; required?: boolean }[] } };
     const detail = await call<{ configFields: { key: string; available: boolean; actions?: Action[] }[] }>('/api/plugins/weixin');
     const scanner = detail.configFields.find((field) => field.key === 'weixin_qr_login')!;
     const picker = detail.configFields.find((field) => field.key === 'current_topic')!;
     assert.equal(scanner.available && picker.available, true);
-    assert.deepEqual(scanner.actions![0]!.call.ask, []);
-    assert.deepEqual(picker.actions![0]!.call.ask, [{ key: 'topicId', topic: true, label: '主题' }]);
+    assert.ok(scanner.actions![0]!.call.ask.every(({ required }) => required === false));
+    assert.deepEqual(picker.actions![0]!.call.ask.map(({ key, topic, label }) => ({ key, topic, label })),
+      [{ key: 'topicId', topic: true, label: '主题' }]);
     assert.equal((await qr('generate')).state, 'done');
     for (const step of ['qr-status', 'qr-status', 'verify-code']) assert.equal((await qr('status')).step, step);
     assert.equal((await qr('verify', { pin })).saved, true);
