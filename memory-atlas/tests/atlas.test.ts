@@ -10,7 +10,7 @@ import { Ledger, revise } from '../src/ledger.ts';
 import type { Revision } from '../src/ledger.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-const hostRepo = realpathSync(join(repo, '..', 'multi-me'));
+const hostRepo = realpathSync(join(repo, '..', '..', 'hostlet'));
 type Host = { runtime: Ctx['runtime']; url: string; problems: string[]; stop(): Promise<void> };
 
 const api = '/api/memory-atlas';

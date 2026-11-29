@@ -4,7 +4,7 @@ Hostlet 外部记忆引擎。按实体、别名、人物画像、事件时间线
 
 ## 开发
 
-需要 Node 24 和已构建的 Hostlet SDK。在本仓库旁准备名为 `multi-me` 的 Hostlet 工作区或链接，执行宿主的 `npm run build`，再在本仓库运行 `npm run typecheck` 和 `npm test`。集成测试从源码宿主和构建宿主加载外部插件。
+需要 Node 24 和已构建的 Hostlet SDK。将 `hostlet` 与 `hostlet-plugins` 放在同一父目录。执行宿主的 `npm run build`，再在本插件目录运行 `npm run typecheck` 和 `npm test`。集成测试从源码宿主和构建宿主加载外部插件。
 
 通过 Hostlet 的本地目录插件安装入口选本仓库，插件清单为 `plugin.yaml`。在全局「记忆」或主题工作台的「记忆」里点「打开 Atlas」。任意引擎活跃时可管理登记的事实。选用 Atlas 并等索引同步完成后可浏览关系图和重建索引。旧管理地址 `/memory-ui/atlas/` 跳回站内记忆页的对应子标签。
 

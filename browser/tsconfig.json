@@ -1,17 +1,11 @@
 {
+  "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "module": "NodeNext",
-    "target": "ES2024",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "verbatimModuleSyntax": true,
-    "erasableSyntaxOnly": true,
-    "allowImportingTsExtensions": true,
-    "skipLibCheck": true,
-    "noEmit": true,
-    "typeRoots": ["../tools-mount/node_modules/@types"],
-    "types": ["node"],
-    "paths": { "hostlet/sdk": ["../tools-mount/dist/sdk/index.d.ts"] }
+    "skipLibCheck": true
   },
-  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": [
+    "index.ts",
+    "src/**/*.ts",
+    "tests/**/*.ts"
+  ]
 }

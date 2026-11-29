@@ -1,0 +1,10 @@
+# Hostlet 外部插件
+
+每个目录是一份可独立安装的插件包。把本仓和 `hostlet` 放在同一父目录，先在 `hostlet` 中执行 `npm run build`，再到各插件目录运行类型检查和测试。
+
+- [浏览器](browser/)提供共享浏览器。先在插件目录执行 `npm ci --omit=dev --no-bin-links`。
+- [GitHub 协作](github/)用于查看、登记和跟踪 GitHub 条目。
+- [Atlas](memory-atlas/)提供认知图谱记忆引擎。
+- [本地语义检索](memory-embed/)提供可选的本地向量记忆引擎。
+
+在 Hostlet 的「能力扩展」中选择「从目录安装」，选中对应的插件目录。配置和密钥由宿主管理。目录安装可从原路径更新。
