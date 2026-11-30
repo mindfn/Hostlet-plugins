@@ -1,4 +1,4 @@
-/* The settings page, workbench and member configuration share one service and voice selection. */
+/* The settings page and workbench share the capability panel and member voice editor. */
 export default function (ui) {
   const t = ui.t;
   const api = path => '/api/plugins/voice/' + path;
@@ -7,12 +7,19 @@ export default function (ui) {
   const shown = () => ui.shown('voice') || ui.shown('voice.manage');
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
   let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
-  let topic = currentTopic(), recording, requesting = false, captureJob;
+  let topic = currentTopic(), recording, requesting, captureJob;
   let playing, queue = [], seen = new Set();
 
   function updateState(next) {
     if ((enabled.tts && !next.tts) || (enabled.autoRead && !next.autoRead)) stopPlayback();
+    const changed = enabled.asr !== next.asr || enabled.tts !== next.tts;
     enabled = next;
+    if (!next.asr) {
+      if (requesting) requesting.cancelled = true;
+      if (captureJob) captureJob.cancelled = true;
+      if (recording) { release(recording); recording = undefined; mark(); }
+    }
+    if (changed) render(true);
   }
   async function refreshState() {
     const revision = ++stateRevision;
@@ -43,43 +50,87 @@ export default function (ui) {
   }
   function settingsChanged({ stop }) {
     if (stop) stopPlayback();
-    refreshState().then(() => { if (shown()) refresh(); }).catch(ui.fail);
+    refreshState().then(async () => { if (reading) await reading; if (shown()) await refresh(); }).catch(ui.fail);
   }
   refreshState().catch(ui.fail);
 
   const service = name => board?.services.find(s => s.service === name);
   const preference = (member, provider) => board?.profiles.find(p => p.member === member && p.provider === provider)?.voice || '';
   function panel() {
-    const tabs = ['services', 'members'].map(id => ({ id, label: t(id), selected: id === tab }));
+    const tabs = ['services', 'members', 'terms'].map(id => ({ id, label: t(id), selected: id === tab }));
     const vm = { tabs, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
-      membersTab: !!board && tab === 'members', device: board?.device || '', autoRead: !!board?.autoRead };
+      membersTab: !!board && tab === 'members', termsTab: !!board && tab === 'terms', device: board?.device || '' };
     if (!board) return vm;
-    for (const s of board.services) {
-      const effective = s.options.find(o => o.id === s.effective)?.label || s.effective;
-      vm[s.service] = { selected: s.selected, options: s.options.map(o => ({
-        v: o.id, label: o.id === 'auto' ? o.label + '（' + effective + '）' : o.label, why: o.ready ? '' : (o.cloud ? '先在高级配置中选择密钥' : '此服务尚未就绪'),
-      })) };
-    }
-    vm.models = board.local.map(m => {
-      const active = service(m.service).effective === m.id;
-      const status = m.busy ? '安装中' : active ? '已选用' : m.ready ? '已安装' : !m.fits ? '内存或可用空间不足' : m.log ? '安装失败' : '未安装';
-      return { ...m, detail: [t(m.service), m.recommended && '本机推荐', m.size, status].filter(Boolean).join(' · '),
-        button: m.busy ? '安装中' : active ? t('stop') : m.ready ? t('remove') : m.log ? t('retry') : t('install'),
-        disabled: m.busy || m.inUse || (!m.ready && !m.fits), hasLog: !!m.log };
+    vm.capabilities = board.services.map(s => {
+      const provider = s.options.find(o => o.id === s.resolved)?.label;
+      const detail = s.enabled ? provider || t('needService') : [t('paused'), provider].filter(Boolean).join(' · ');
+      return { id: s.service, label: t(s.service), enabled: s.enabled, detail };
     });
-    const provider = service('tts').effective;
+    vm.installations = board.local.filter(m => m.ready || m.busy || m.log).map(m => {
+      const active = service(m.service).effective === m.id;
+      let status = active ? t('selectedModel') : m.ready ? t('installedState') : t('failed');
+      if (m.busy) status = t('progress', m.step, t('step' + m.step));
+      const size = m.bytes ? t('sizeOnDisk', Math.round(m.bytes / (1024 * 1024))) : '';
+      return { ...m, detail: [t(m.service), status, size].filter(Boolean).join(' · '),
+        canRemove: m.ready && !active && !m.inUse && !m.busy, failed: !m.ready && !m.busy, hasLog: !!m.log };
+    });
+    vm.ttsOn = service('tts').enabled;
+    vm.autoRead = board.autoRead;
+    vm.glossary = board.glossary;
+    vm.terms = board.glossaryRecords;
+    const provider = service('tts').resolved;
     vm.members = [{ id: '*', name: t('defaultVoice') }, ...board.members].map(m => {
       const saved = preference(m.id, provider);
       const valid = saved && board.voices.some(v => v.id === saved);
-      return { ...m, detail: provider === 'off' ? '朗读已停用' : valid ? saved :
-        (saved ? saved + ' 已不可用 · ' : '') + (m.id === '*' ? '' : t('follow') + ' · ') + board.defaultVoice };
+      return { ...m, detail: valid ? saved : (m.id === '*' ? '' : t('follow') + ' · ') + (board.defaultVoice || t('paused')) };
     });
     return vm;
+  }
+  function install({ service: id, id: retry }) {
+    const candidates = board.local.filter(m => m.service === id && m.fits && !m.ready && !m.busy);
+    if (!candidates.length) { ui.dialog({ title: t('modelInstall'), text: t('noneToInstall') }); return; }
+    const initial = candidates.find(m => m.id === retry) || candidates.find(m => m.recommended) || candidates[0];
+    return modelInstallDialog(ui.dialog, {
+      id: 'voice-install-' + id, title: t(id) + ' · ' + t('modelInstall'), ok: t('install'), environment: board.device,
+      items: candidates.map(m => ({ v: m.id, title: m.label + (m.recommended ? ' · ' + t('recommend') : ''),
+        sub: m.size + ' · ' + t('requirement', m.memory, m.disk) })), selected: initial.id, missing: t('needService'),
+      install: model => change('models/install', { id: model })
+    });
+  }
+  function configure({ service: id }) {
+    const s = service(id);
+    const parameters = { asr: ['language', 'asrModel', 'whisperCli', 'whisperModel'], tts: ['ttsModel', 'ttsRate'], polish: ['polishModel'] }[id];
+    const initial = { ...board.settings };
+    const value = s.selected === 'off' && id !== 'polish' ? 'auto' : s.selected;
+    const choices = s.options.filter(o => o.ready || o.id === value || o.id === 'whisper-cpp');
+    ui.dialog({ title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [
+      { id: 'voice-provider', label: t('provider'), value, options: choices.map(o => [o.id, o.label]) },
+      ...parameters.map(key => ({ id: 'voice-param-' + key, label: t(key), value: String(initial[key]) }))
+    ], on: () => {
+      const settings = {};
+      for (const key of parameters) {
+        const raw = val('voice-param-' + key).trim();
+        if (raw === String(initial[key])) continue;
+        if (key === 'ttsRate') {
+          const rate = Number(raw);
+          if (!Number.isFinite(rate) || rate < 0) throw Error(t('rateError'));
+          settings[key] = rate;
+        } else settings[key] = raw;
+      }
+      return change('service', { service: id, id: val('voice-provider'), settings });
+    } });
+  }
+  function editTerm({ term }) {
+    const previous = board.glossaryRecords.find(r => r.term === term);
+    ui.dialog({ title: t(previous ? 'editTerm' : 'newTerm'), ok: t('save'), fields: [
+      { id: 'voice-term', label: t('standard'), value: previous?.term || '', req: true },
+      { id: 'voice-aliases', label: t('aliases'), value: previous?.aliases || '' }
+    ], on: () => change('term', { previous, record: { term: val('voice-term'), aliases: val('voice-aliases') } }) });
   }
   async function memberVoice({ memberId }) {
     await refresh();
     if (!board || boardError) throw Error(boardError || t('loading'));
-    const provider = service('tts').effective;
+    const provider = service('tts').resolved;
     const member = memberId === '*' ? { name: t('defaultVoice') } : board.members.find(m => m.id === memberId);
     if (!member) return;
     if (!board.voices.length) {
@@ -92,7 +143,7 @@ export default function (ui) {
     ui.dialog({ title: member.name + ' · ' + t('voice'), ok: t('save'), fields: [{
       id: 'voice-choice', label: t('voice'), value: initial,
       options: [['', label], ...voices.map(v => [v.id, v.id + (v.locale ? ' · ' + v.locale : '')])],
-      links: [{ label: t('listen'), act: ui.key('testVoice') }],
+      links: service('tts').enabled ? [{ label: t('listen'), act: ui.key('testVoice') }] : [],
     }], on: () => change('profile', { member: memberId, provider, voice: val('voice-choice') || '' }).catch(ui.fail) });
   }
 
@@ -150,7 +201,7 @@ export default function (ui) {
   function manual(mid) {
     const same = playing?.mid === mid;
     stopPlayback();
-    if (same || !currentTopic() || !mid) return;
+    if (same || !enabled.tts || !currentTopic() || !mid) return;
     queue.push({ mid, topic: currentTopic() }); playNext();
   }
   async function testVoice() {
@@ -212,12 +263,12 @@ export default function (ui) {
     const topicId = currentTopic(), draft = hlComposerDraft();
     if (!topicId || !draft) { toast(t('noTopic')); return; }
     const r = { topic: topicId, draft, thread: HU.floor?.thread || '', field: field || 'hl-input', chunks: [], frames: 0 };
-    requesting = true;
+    requesting = r;
     try {
       await refreshState();
       if (!enabled.asr) { toast(t('asrOff')); return; }
       r.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-      if (ui.signal.aborted || currentTopic() !== r.topic || hlComposerDraft() !== draft) { release(r); return; }
+      if (r.cancelled || !enabled.asr || ui.signal.aborted || currentTopic() !== r.topic || hlComposerDraft() !== draft) { release(r); return; }
       r.ctx = new AudioContext({ sampleRate: 16000 });
       r.rate = r.ctx.sampleRate;
       r.source = r.ctx.createMediaStreamSource(r.stream);
@@ -231,10 +282,10 @@ export default function (ui) {
       };
       r.source.connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
       if (r.ctx.state === 'suspended') await r.ctx.resume();
-      if (ui.signal.aborted) { release(r); return; }
+      if (r.cancelled || !enabled.asr || ui.signal.aborted) { release(r); return; }
       recording = r; mark(); toast(t('recording'));
     } catch (error) { release(r); if (error.name === 'NotAllowedError') toast(t('noMic')); else ui.fail(error); }
-    finally { requesting = false; }
+    finally { requesting = undefined; }
   }
   async function finish() {
     const r = recording;
@@ -247,7 +298,9 @@ export default function (ui) {
       const upload = await response(await fetch('/api/topics/' + encodeURIComponent(r.topic) + '/attachments?name=voice-' + Date.now() + '.wav',
         { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file, signal: ui.signal }));
       const asset = await upload.json();
+      if (r.cancelled) return;
       const result = await ui.request('POST', topicApi(r.topic, 'transcribe'), { file: asset.path });
+      if (r.cancelled || ui.signal.aborted) return;
       if (!result.text?.trim()) { toast(t('empty')); return; }
       if (!r.sent && !r.moved && currentTopic() === r.topic && hlComposerDraft() === r.draft && document.getElementById(r.field)) {
         A.insert({ into: r.field, text: result.text });
@@ -261,20 +314,32 @@ export default function (ui) {
   document.addEventListener('visibilitychange', visibility);
   return {
     models: { panel },
-    changes: { service(e) { change('service', { service: e.target.id.slice(6), id: e.target.value }).catch(ui.fail); } },
+    conditions: { asrOn: () => enabled.asr, ttsOn: () => enabled.tts },
     actions: {
       mic({ field }) { (recording ? finish() : record(field)).catch(ui.fail); },
       readAloud({ mid }) { manual(mid); },
       tab({ tab: id }) { tab = id; render(true); },
-      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice,
-      autoRead() { change('auto-read', { enabled: !board?.autoRead }).catch(ui.fail); },
-      model({ id }) {
-        const m = board?.local.find(x => x.id === id);
-        if (!m || m.busy) return;
-        if (service(m.service).effective === id) { change('service', { service: m.service, id: 'off' }).catch(ui.fail); return; }
-        if (!m.ready) { change('models/install', { id }).catch(ui.fail); return; }
-        ui.dialog({ title: t('removeModel'), text: '将删除 ' + m.label + ' 及它的专用运行环境。已保存的声线可在重装后继续使用。',
-          ok: t('remove'), danger: true, on: () => change('models/remove', { id }).catch(ui.fail) });
+      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
+      toggle({ service: id }) {
+        const s = service(id);
+        if (!s.enabled && id !== 'polish' && !s.options.some(o => o.ready && o.id === s.resolved)) {
+          if (s.options.some(o => o.ready && o.id !== 'auto')) configure({ service: id });
+          else install({ service: id });
+          return;
+        }
+        change('capability', { service: id, enabled: !s.enabled }).catch(ui.fail);
+      },
+      glossary() { change('glossary', { enabled: !board.glossary }).catch(ui.fail); },
+      deleteTerm({ term }) {
+        const previous = board.glossaryRecords.find(r => r.term === term);
+        if (previous) ui.dialog({ title: t('deleteTerm'), text: term, ok: t('deleteTerm'), danger: true,
+          on: () => change('term', { previous }) });
+      },
+      autoRead() { change('auto-read', { enabled: !board.autoRead }).catch(ui.fail); },
+      removeModel({ id }) {
+        const model = board.local.find(m => m.id === id);
+        if (model) ui.dialog({ title: t('removeModel'), text: t('removeDetail', model.label),
+          ok: t('remove'), danger: true, on: () => change('models/remove', { id }) });
       },
       logs({ id }) { const m = board?.local.find(x => x.id === id); if (m) ui.dialog({ title: m.label, text: m.log || '尚无安装记录' }); },
     },

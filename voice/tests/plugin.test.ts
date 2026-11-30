@@ -96,6 +96,53 @@ test('transcription uses the receipt for an existing topic attachment and reject
   } finally { h.done(); }
 });
 
+test('capability switches preserve providers and bypass both correction stages when disabled', async () => {
+  const settings = { asrProvider: 'openai', ttsProvider: 'openai', cloudKey: 'k', polish: true, glossary: true };
+  const requests: string[] = [];
+  const h = harness(settings, async (url, init) => {
+    requests.push(String(url));
+    assert.equal((init!.body as FormData).has('prompt'), false);
+    return Response.json({ text: '艾特 Vela' });
+  });
+  try {
+    const toggle = (service: string, enabled: boolean) => h.ops.get('voice.capability_set').run({ service, enabled });
+    const file = 'attachments/sample.webm';
+    writeFileSync(join(h.topic.dir, file), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const transcribe = () => h.ops.get('voice.transcribe').run({ topicId: h.topic.id, file });
+    await toggle('polish', false);
+    await toggle('tts', false);
+    await assert.rejects(() => h.ops.get('voice.speak').run({ topicId: h.topic.id, text: 'test' }), /朗读已停用/);
+    const result = await transcribe();
+    assert.equal(result.text, result.raw);
+    assert.deepEqual(result.calibrated, { glossary: false, polish: false });
+    assert.equal(requests.length, 1);
+    await toggle('asr', false);
+    await assert.rejects(transcribe, /没有开启/);
+    await toggle('asr', true);
+    await toggle('tts', true);
+    assert.equal(settings.asrProvider, 'openai');
+    assert.equal(settings.ttsProvider, 'openai');
+    assert.equal(settings.polish, true);
+    assert.equal(settings.glossary, true);
+  } finally { h.done(); }
+});
+
+test('the panel edits individual terms without overwriting a concurrent change', () => {
+  const before = { term: 'Hostlet', aliases: '霍斯特莱特' };
+  const settings = { glossaryRecords: [before] };
+  const h = harness(settings, async () => new Response());
+  const edit = (args: object) => h.ops.get('voice.term_set').run(args);
+  try {
+    const next = { term: 'Hostlet', aliases: '霍斯特莱特，或斯特' };
+    edit({ previous: before, record: next });
+    assert.throws(() => edit({ previous: before }), /已经改动/);
+    edit({ record: { term: 'PDL' } });
+    assert.throws(() => edit({ record: { term: 'pdl' } }), /已存在/);
+    edit({ previous: next });
+    assert.deepEqual(settings.glossaryRecords, [{ term: 'PDL', aliases: '' }]);
+  } finally { h.done(); }
+});
+
 test('speak: system voice reads a message conclusion into files/ and caches it', async () => {
   let runs = 0;
   const exec = async (file: string, args: string[]) => {

@@ -1,5 +1,5 @@
 import { spawn, execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir, totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -64,6 +64,20 @@ function command(exe: string, args: string[], signal: AbortSignal, log: (s: stri
   });
 }
 
+function weightBytes(dir: string): number {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).reduce((total, file) => {
+      const path = join(dir, file.name);
+      if (file.isDirectory()) return total + weightBytes(path);
+      if (!file.isFile() || file.name.endsWith('.lock') || file.name.endsWith('.metadata')) return total;
+      return total + (statSync(path, { throwIfNoEntry: false })?.size ?? 0);
+    }, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+}
+
 /** Only directories named by the built-in catalogue are ever created or removed. */
 export class LocalModels {
   private readonly root: string;
@@ -101,9 +115,14 @@ export class LocalModels {
   }
   private readonly stop = new AbortController();
   private readonly installs = new Map<string, Promise<void>>();
+  private readonly steps = new Map<string, number>();
   private readonly logs = new Map<string, string>();
   private readonly running = new Map<string, number>();
-  constructor(root: string) { this.root = root; mkdirSync(root, { recursive: true }); this.deviceReady = this.detectDevice(); }
+  private readonly changed: () => void;
+  constructor(root: string, changed: () => void = () => {}) {
+    this.root = root; this.changed = changed;
+    mkdirSync(root, { recursive: true }); this.deviceReady = this.detectDevice();
+  }
 
   model(id: string) { return models.find(m => m.id === id); }
   private dir(m: Model) { return join(this.root, m.id); }
@@ -123,7 +142,8 @@ export class LocalModels {
       id: m.id, label: m.label, service: m.service, size: m.size, backend: m.backend,
       fits: supported(m, this.nativeMlx) && disk >= m.disk && memory >= m.memory, memory: m.memory, disk: m.disk,
       ready: this.ready(m.id), busy: this.installs.has(m.id), inUse: !!this.running.get(m.id),
-      log: this.logs.get(m.id) || '',
+      log: this.logs.get(m.id) || '', step: this.steps.get(m.id) ?? 0,
+      bytes: this.steps.get(m.id) === 3 ? weightBytes(this.weights(m)) : 0,
     }));
   }
   install(id: string) {
@@ -136,8 +156,13 @@ export class LocalModels {
     const job = this.prepare(m, append).catch((error: Error) => {
       append('\n安装失败：' + error.message);
       rmSync(this.dir(m), { recursive: true, force: true });
-    }).finally(() => this.installs.delete(id));
+    }).finally(() => {
+      this.installs.delete(id);
+      this.steps.delete(id);
+      if (!this.stop.signal.aborted) this.changed();
+    });
     this.installs.set(id, job);
+    this.changed();
   }
   private async prepare(m: Model, log: (s: string) => void) {
     const dir = this.dir(m);
@@ -146,15 +171,19 @@ export class LocalModels {
     const py = this.python(m);
     const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(30 * 60_000)]);
     const run = (exe: string, args: string[]) => command(exe, args, signal, log);
-    if (await onPath('uv')) {
+    this.steps.set(m.id, 1);
+    const uv = await onPath('uv');
+    if (uv) {
       const python = mlx ? 'cpython-3.12-macos-aarch64-none' : '3.12';
       await run('uv', ['venv', '--python', python, join(dir, 'venv')]);
-      await run('uv', ['pip', 'install', '--python', py, ...wheels[m.backend], 'socksio>=1,<2']);
     } else {
       const exe = process.platform === 'win32' ? 'python' : 'python3';
       await run(exe, ['-m', 'venv', join(dir, 'venv')]);
-      await run(py, ['-m', 'pip', 'install', ...wheels[m.backend]]);
     }
+    this.steps.set(m.id, 2);
+    if (uv) await run('uv', ['pip', 'install', '--python', py, ...wheels[m.backend], 'socksio>=1,<2']);
+    else await run(py, ['-m', 'pip', 'install', ...wheels[m.backend]]);
+    this.steps.set(m.id, 3);
     log('\n准备模型权重并检查是否可用…\n');
     await run(py, [pythonScript, 'install', m.backend, m.repo, this.weights(m)]);
     writeFileSync(join(dir, 'ready.tmp'), m.repo + '\n');

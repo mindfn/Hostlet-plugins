@@ -29,7 +29,8 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
       const config = ext?.config ?? { get: (k: string) => memory.get(k), all: () => Object.fromEntries(memory),
         set(k: string, value: Setting | null) { if (value === null) memory.delete(k); else memory.set(k, value); } };
       const read = <T>(name: string, fallback: T) => (config.get(name) ?? fallback) as T;
-      const local = new LocalModels(home.path('data', 'voice', 'models'));
+      const local = new LocalModels(home.path('data', 'voice', 'models'),
+        () => ctx.get('push').send('voice.settings.changed', { stop: false }));
       const native = new NativeSpeech(home.path('data', 'voice', 'native'), opts.exec);
       const manager = new VoiceManagement(config, members, local, native);
       ctx.effect(() => local.close());
@@ -50,7 +51,7 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
       async function dictate(audio: Audio) {
         const provider = await manager.effective('asr');
         if (provider === 'off') throw new HttpError(409, '语音转文字没有开启，请到「设置 → 语音」选择服务');
-        const useTerms = read('glossary', true);
+        const useTerms = manager.enabled('polish') && read('glossary', true);
         const terms = buildGlossary(members.list().filter(m => m.enabled && m.kind === 'agent'),
           read<GlossaryRecord[]>('glossaryRecords', []));
         const hints = useTerms ? terms.words.slice(0, 80) : [];
