@@ -116,11 +116,5 @@
       ],
       "expand": [{ "type": "markdown", "text": "@body", "when": "@body" }]
     }
-  },
-  "inserts": [{
-    "id": "atlas.memory.management",
-    "anchor": "memory.engine.slot",
-    "at": "after",
-    "node": { "type": "box", "blocks": [{ "type": "view", "id": "atlas.memory" }] }
-  }]
+  }
 }
