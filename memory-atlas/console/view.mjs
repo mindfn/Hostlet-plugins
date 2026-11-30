@@ -222,8 +222,7 @@ export default function (ui) {
       graphLoading: showGraph && pending && !g, nodeDetail: g && nodeEvidence(), pickNode: g?.nodes.length && !selected,
       indexReady: ready(), overview, rebuilding, ...healthModel(),
       indexNotice: !overview ? (pending ? '正在读取索引状态' : '')
-        : !overview.sync ? '在上方选择「认知图谱记忆」后可查看 Atlas 索引。'
-          : overview.sync.state === 'error' ? overview.sync.error : !ready() ? 'Atlas 索引正在同步' : '',
+        : overview.sync?.state === 'error' ? overview.sync.error : !ready() ? 'Atlas 索引正在同步' : '',
     };
   }
 
@@ -249,7 +248,7 @@ export default function (ui) {
     return pickNode(next.focus);
   }
   async function refresh() {
-    if (!tab || !ui.shown('memory')) return;
+    if (ui.signal.aborted || !tab || !ui.shown('memory')) return;
     const kind = tab, request = ++serial;
     pending = true;
     error = undefined;
@@ -363,7 +362,7 @@ export default function (ui) {
   actions.entityDetail = async ({ id }) => {
     try {
       const [item, status] = await Promise.all([get('entities', { id, limit: 12 }), get('overview')]);
-      if (tab !== 'entities' || !ui.shown('memory')) return;
+      if (ui.signal.aborted || tab !== 'entities' || !ui.shown('memory')) return;
       overview = status;
       ui.dialog({ title: '提及与关联记录', detail: entityEvidence(item, true),
         body: { type: 'view', id: 'atlas.evidence', data: '$.detail' } });
@@ -410,13 +409,15 @@ export default function (ui) {
       if (shown === visible) return;
       visible = shown;
       if (!shown) { serial++; return; }
-      const url = new URL(location.href), legacy = url.searchParams.get('memory-atlas');
-      if (legacy !== null) {
+      const url = new URL(location.href);
+      const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
+      if (legacy === null) return refresh();
+      return ui.request('GET', '/api/memory').then(({ panel }) => {
+        if (ui.signal.aborted || panel !== 'atlas.memory' || !visible || location.href !== url.href) return;
         url.searchParams.delete('memory-atlas');
         history.replaceState(history.state, '', url);
         return tabTo(Object.hasOwn(tabs, legacy) ? legacy : 'profiles');
-      }
-      return refresh();
+      }).catch(ui.fail);
     },
     dispose() {
       serial++;
