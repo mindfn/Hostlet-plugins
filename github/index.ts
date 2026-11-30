@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Caller, ConsoleFragment, Disposer, ExternalPluginContext, Home, Op, Plugin, Schema, Services, Topic } from 'hostlet/sdk';
 import {
@@ -29,7 +28,6 @@ import { GitHubTracker, type TrackerDelivery } from './src/tracker.ts';
 import { GitHubBoardService } from './src/board.ts';
 
 const API = '/api/plugins/github';
-const BOARD_VIEW = 'github.board';
 const BOARD_PAGE_SIZE = 20;
 const SYNC_SCHEDULE_KEY = 'plugin:github:sync';
 
@@ -114,7 +112,7 @@ export interface GitHubPluginOptions {
   disableAutoBoardRefresh?: boolean;
 }
 
-export default function githubPlugin(home: Home, ext?: ExternalPluginContext, testOpts: GitHubPluginOptions = {}): Plugin {
+export default function githubPlugin(home: Home, ext: ExternalPluginContext, testOpts: GitHubPluginOptions = {}): Plugin {
   return {
     name: 'github',
     title: 'GitHub 协作',
@@ -140,30 +138,7 @@ export default function githubPlugin(home: Home, ext?: ExternalPluginContext, te
       const store = new GitHubStore(testOpts.dbPath ?? home.path('data', 'github', 'github.db'));
       ctx.effect(() => store.close());
 
-      // Reuse saved hub topic or any existing top-level topic already bound to `github.board`.
-      const hubFile = home.path('data', 'github', 'topic.json');
-      const savedHubId = existsSync(hubFile)
-        ? ((JSON.parse(readFileSync(hubFile, 'utf8')) as { id?: string }).id ?? '')
-        : '';
-      let hubTopic = savedHubId ? topics.get(savedHubId) : undefined;
-      if (!hubTopic || hubTopic.deletedAt !== null) {
-        const listFn = (topics as unknown as { list?: () => Topic[] }).list;
-        hubTopic = listFn?.().find((t) =>
-          t.deletedAt === null && t.archivedAt === null && t.parentId === null && t.view?.main === BOARD_VIEW,
-        );
-      }
-      if (!hubTopic || hubTopic.deletedAt !== null) {
-        hubTopic = topics.create({
-          title: 'GitHub',
-          summary: '集中管理跟踪的 GitHub 仓库、PR / Issue 看板与唯一跟踪归属。',
-        }, by);
-        topics.update(hubTopic.id, {
-          pinned: true,
-          view: { main: BOARD_VIEW, panel: 'chat' },
-        }, by);
-      }
-      mkdirSync(dirname(hubFile), { recursive: true });
-      writeFileSync(hubFile, `${JSON.stringify({ id: hubTopic.id }, null, 2)}\n`);
+      const hubTopic = ext.topic();
       const hubId = hubTopic.id;
 
       const publish = () => push.send('github.changed', {});
