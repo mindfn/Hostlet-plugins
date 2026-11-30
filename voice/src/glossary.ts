@@ -39,9 +39,9 @@ export function parseTerms(lines: readonly string[]): Rule[] {
   return rules;
 }
 
-export function buildGlossary(members: readonly MemberName[], terms: readonly string[]): Glossary {
-  const rules = parseTerms(terms);
-  const mentions = members.filter((m) => m.handle).map((m) => ({ names: [...new Set([m.name, m.handle].filter(Boolean))], handle: m.handle }));
+export function buildGlossary(members: readonly MemberName[], terms: readonly string[], records: readonly { term: string; aliases: string }[] = []): Glossary {
+  const rules = [...parseTerms(terms), ...records.filter(r => typeof r?.term === 'string' && typeof r.aliases === 'string').map(r => ({ to: r.term.trim(), from: r.aliases.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean) })).filter(r => r.to && r.from.length)];
+  const mentions = members.filter((m) => m.handle).map((m) => ({ names: [...new Set([m.name, m.handle, ...rules.filter(r => r.to === m.name || r.to === '@' + m.handle).flatMap(r => r.from)].filter(Boolean))], handle: m.handle }));
   for (const m of members) if (m.name) rules.push({ from: [m.name], to: m.name });
   const words = [...new Set([...rules.map((r) => r.to), ...members.flatMap((m) => [m.name, `@${m.handle}`].filter((x) => x && x !== '@'))])];
   return { rules, words, mentions };

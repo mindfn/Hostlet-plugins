@@ -1,5 +1,6 @@
 pluginId: voice
-version: 0.1.0
+version: 0.2.0
+console: console
 name: 语音输入与朗读
 description:
   default: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
@@ -7,15 +8,21 @@ description:
     zh: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
     en: Dictate into the composer with glossary correction, read messages aloud, and let members transcribe and synthesise speech.
 steps:
-  - text: 朗读默认用 macOS 系统语音，不花钱、不联网。语音转文字默认关闭，需要选一个转写服务：本机 whisper.cpp（`brew install whisper-cpp` 并下载 ggml 模型）或云端（OpenAI / Gemini，按用量计费）。
+  - text: 启用后到「设置 → 语音」选择、安装或卸载模型，按设备推荐本地服务。到「设置 → 成员」点击成员的「朗读声线」选音色。
   - text: 云端服务用「密钥」页里的密钥：先在密钥页添加，再把密钥名字填到下面的「云端密钥」。
   - text: 在输入框点麦克风开始录音，再点一次结束。转出的文字写进草稿，确认后自己发送。消息悬停条上的「朗读」播放这条消息。
 configuration:
   - key: asrProvider
     kind: select
     label: 语音转文字服务
-    default: "off"
+    default: auto
     options:
+      - { value: auto, label: 自动（本机就绪的服务） }
+      - { value: apple, label: Apple Speech }
+      - { value: qwen-asr-8bit, label: Qwen3-ASR 8bit }
+      - { value: qwen-asr-4bit, label: Qwen3-ASR 4bit }
+      - { value: whisper-base, label: faster-whisper base }
+      - { value: whisper-turbo, label: faster-whisper turbo }
       - { value: "off", label: 关闭 }
       - { value: whisper-cpp, label: 本机 whisper.cpp, hint: 免费，不联网；需要安装 whisper-cpp 和模型 }
       - { value: openai, label: OpenAI 云端转写, hint: 按分钟计费 }
@@ -39,6 +46,15 @@ configuration:
     label: 识别语言
     default: zh
     description: 语言代码，例如 zh、en；留空自动识别。
+  - key: glossaryRecords
+    kind: records
+    label: 术语与口述别名
+    default:
+      - { term: Hostlet, aliases: '霍斯特莱特, 获斯特莱特, 或斯特莱特, Hostlit' }
+      - { term: Vela, aliases: '维拉' }
+    recordFields:
+      - { key: term, kind: string, label: 标准写法, required: true }
+      - { key: aliases, kind: string, label: 口述别名（逗号分隔）, required: true }
   - key: terms
     kind: list
     label: 校准术语
@@ -53,6 +69,16 @@ configuration:
     label: 模型润色
     default: false
     description: 术语校准之后再让模型修正同音字和标点。会用云端密钥并产生费用。
+  - key: polishProvider
+    kind: select
+    label: 润色服务
+    default: cloud
+    options:
+      - { value: cloud, label: 云端密钥对应的服务 }
+      - { value: qwen-polish-7b, label: Qwen2.5 7B 4bit }
+      - { value: qwen-polish-14b, label: Qwen2.5 14B 4bit }
+      - { value: qwen-polish-35b, label: Qwen3.5 35B-A3B 4bit }
+      - { value: qwen-polish-3b, label: Qwen2.5 3B }
   - key: polishModel
     kind: string
     label: 润色模型
@@ -60,8 +86,12 @@ configuration:
   - key: ttsProvider
     kind: select
     label: 朗读服务
-    default: system
+    default: auto
     options:
+      - { value: auto, label: 自动（本机就绪的服务） }
+      - { value: sapi, label: Windows 系统语音 }
+      - { value: kokoro, label: Kokoro }
+      - { value: piper, label: Piper }
       - { value: "off", label: 关闭 }
       - { value: system, label: macOS 系统语音, hint: 免费，不联网 }
       - { value: openai, label: OpenAI 云端朗读, hint: 按字数计费 }
@@ -77,6 +107,15 @@ configuration:
     kind: number
     label: 系统语音语速
     description: 每分钟字数，留空用系统默认。
+  - key: memberVoices
+    kind: records
+    label: 成员朗读声线
+    hidden: true
+    default: []
+    recordFields:
+      - { key: member, kind: string, label: 成员编号, required: true }
+      - { key: provider, kind: string, label: 朗读服务, required: true }
+      - { key: voice, kind: string, label: 音色, required: true }
   - key: autoRead
     kind: boolean
     label: 自动朗读成员回复

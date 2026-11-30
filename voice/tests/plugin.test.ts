@@ -11,12 +11,14 @@ type Handler = (req: any) => unknown;
 function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?: any) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-voice-test-'));
   const topic = { id: 'top_1', title: 'T', dir: join(dir, 'top_1'), parentId: null } as any;
-  mkdirSync(topic.dir, { recursive: true });
+  mkdirSync(join(topic.dir, 'attachments'), { recursive: true });
   const ops = new Map<string, any>();
   const routes = new Map<string, Handler>();
   const messages = new Map<string, any>();
   const home = { path: (...p: string[]) => join(dir, ...p) } as any;
-  const ext = { id: 'voice', dir, config: { get: (k: string) => config[k], all: () => config, set() {} }, secrets: { get: () => undefined } } as any;
+  const ext = { id: 'voice', dir, config: { get: (k: string) => config[k], all: () => config, set(k: string, v: unknown) { config[k] = v; } }, secrets: { get: () => undefined } } as any;
+  const roster = [{ id: 'm1', kind: 'agent', name: 'Clay', handle: 'claude', enabled: true },
+    { id: 'm2', kind: 'agent', name: 'Vela', handle: 'astra', enabled: true }];
   const services: Record<string, any> = {
     entry: {
       op: (d: any) => { ops.set(d.name, d); return () => {}; },
@@ -24,9 +26,10 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
       group: () => () => {},
       invoke: async () => [],
     },
+    push: { send() {} },
     topics: { get: (id: string) => (id === topic.id ? topic : undefined) },
-    members: { list: () => [{ id: 'm1', kind: 'agent', name: 'Clay', handle: 'claude', enabled: true }] },
-    messages: { get: (id: string) => messages.get(id) },
+    members: { list: () => roster, get: (id: string) => roster.find(m => m.id === id) },
+    messages: { forMember: () => ({ get: (id: string) => messages.get(id) }) },
   };
   const ctx = {
     name: 'voice',
@@ -51,8 +54,8 @@ test('transcribe: cloud ASR with hints, glossary calibration, then optional poli
   }) as typeof fetch;
   const h = harness({ asrProvider: 'openai', cloudKey: 'k', terms: ['后斯特 => Hostlet'], polish: false }, fake);
   try {
-    writeFileSync(join(h.topic.dir, 'v.webm'), Buffer.from('fake-audio'));
-    const out = await h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'v.webm' }) as any;
+    writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const out = await h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }) as any;
     assert.equal(out.raw, '艾特 clay 看一下后斯特的进度');
     assert.equal(out.text, '@claude 看一下Hostlet的进度');
     const form = calls[0]!.body as FormData;
@@ -65,34 +68,38 @@ test('transcribe: cloud ASR with hints, glossary calibration, then optional poli
 
   const h2 = harness({ asrProvider: 'openai', cloudKey: 'k', polish: true, glossary: false }, fake);
   try {
-    writeFileSync(join(h2.topic.dir, 'v.webm'), Buffer.from('fake-audio'));
-    const out = await h2.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'v.webm' }) as any;
-    assert.equal(out.text, '@claude 看一下 Hostlet 的进度。');
+    writeFileSync(join(h2.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const out = await h2.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }) as any;
+    assert.equal(out.text, out.raw);
+    assert.match(out.warning, /改变了点名/);
   } finally { h2.done(); }
 });
 
 test('transcribe is refused while ASR is off', async () => {
-  const h = harness({}, (async () => new Response('')) as any);
+  const h = harness({ asrProvider: 'off' }, (async () => new Response('')) as any);
   try {
-    writeFileSync(join(h.topic.dir, 'v.webm'), Buffer.from('a'));
-    await assert.rejects(() => h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'v.webm' }), /没有开启/);
+    writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    await assert.rejects(() => h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }), /没有开启/);
   } finally { h.done(); }
 });
 
-test('console dictation keeps the recording as an attachment', async () => {
-  const fake = (async () => Response.json({ text: 'hello' })) as any;
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, fake);
+test('transcription uses the receipt for an existing topic attachment and rejects a disguised file', async () => {
+  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, (async () => Response.json({ text: 'hello' })) as any);
   try {
-    const out = await h.routes.get('POST /api/plugins/voice/topics/:topicId/dictate')!({ params: { topicId: 'top_1' }, query: new URLSearchParams('type=audio/webm'), body: Buffer.from('xx') }) as any;
-    assert.equal(out.text, 'hello');
-    assert.match(out.path, /^attachments\/voice-.*\.webm$/);
-    assert.ok(existsSync(join(h.topic.dir, out.path)));
+    const path = 'attachments/voice-2.webm';
+    writeFileSync(join(h.topic.dir, path), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const op = h.ops.get('voice.transcribe');
+    assert.equal((await op.run({ topicId: h.topic.id, file: 'res:topic/top_1/' + path })).text, 'hello');
+    await assert.rejects(() => op.run({ topicId: h.topic.id, file: 'res:topic/top_2/' + path }), /当前主题/);
+    writeFileSync(join(h.topic.dir, path), 'plain text');
+    await assert.rejects(() => op.run({ topicId: h.topic.id, file: path }), /格式/);
   } finally { h.done(); }
 });
 
 test('speak: system voice reads a message conclusion into files/ and caches it', async () => {
   let runs = 0;
   const exec = async (file: string, args: string[]) => {
+    if (file === '/usr/bin/say') return { stdout: 'Tingting zh_CN # 你好\nMeijia zh_TW # 你好', stderr: '' };
     assert.equal(file, 'say');
     runs++;
     const text = readFileSync(args[args.indexOf('-f') + 1]!, 'utf8');
@@ -105,14 +112,62 @@ test('speak: system voice reads a message conclusion into files/ and caches it',
   try {
     h.messages.set('msg_1', { id: 'msg_1', topicId: 'top_1', content: '', attachments: [], parts: [{ type: 'text', text: '先查一下' }, { type: 'text', text: '**结论**：已合入。' }] });
     const out = await h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_1', name: 'reply' }) as any;
-    assert.equal(out.path, 'files/reply.m4a');
+    assert.equal(out.path, 'files/voice/reply.m4a');
     await h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_1', name: 'reply' });
     assert.equal(runs, 1, 'second read is served from the cache');
-    assert.ok(existsSync(join(h.topic.dir, 'files/reply (2).m4a')));
-    await assert.rejects(() => h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_x' }), /没有这条消息/);
+    assert.ok(existsSync(join(h.topic.dir, 'files/voice/reply (2).m4a')));
+    await assert.rejects(() => h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_x' }), /没有这条可见消息/);
   } finally { h.done(); }
 });
 
 test('speakable turns markdown into plain speech', () => {
   assert.equal(speakable('## 结果\n- 看 [RFC](files/a.md) 和 `voice.speak`\n```ts\nx\n```\n详见 https://x.y/z'), '结果\n看 RFC 和 voice.speak\n（代码略）\n详见 链接');
+});
+
+test('two authors, a member reading another member, and per-provider inheritance', async () => {
+  const voices: string[] = [], spoken: string[] = [];
+  const fake: typeof fetch = async (_url, init) => {
+    const input = JSON.parse(String(init?.body)); voices.push(input.voice); spoken.push(input.input);
+    return new Response('mp3');
+  };
+  const h = harness({ ttsProvider: 'openai', cloudKey: 'k' }, fake);
+  const call = (name: string, args: any, caller?: any) => h.ops.get('voice.' + name).run(args, caller);
+  const member = { topicId: h.topic.id, member: { id: 'm1' } };
+  try {
+    await call('profile_set', { member: 'm1', provider: 'openai', voice: 'onyx' });
+    await call('profile_set', { member: 'm2', provider: 'openai', voice: 'nova' });
+    await call('profile_set', { member: '*', provider: 'openai', voice: 'sage' });
+    const content = '这是成员的结论。'.repeat(38);
+    h.messages.set('b', { topicId: h.topic.id, from: { kind: 'member', id: 'm2' }, content, attachments: [], parts: [] });
+    const speak = (input: any) => call('speak', { topicId: h.topic.id, ...input }, member);
+    const work = await speak({ text: '自由文本' });
+    const read = await speak({ messageId: 'b', purpose: 'preview' });
+    const gist = [...content].slice(0, 200).join('');
+    await speak({ sourceMessageId: 'b', text: gist, purpose: 'preview' });
+    assert.match(work.path, /^files\/voice\//);
+    assert.match(read.path, /^tmp\/voice\//);
+    assert.deepEqual(voices, ['onyx', 'nova', 'nova']); assert.equal(spoken[2], gist);
+    await assert.rejects(() => speak({ sourceMessageId: 'b', text: '不是该条结论', purpose: 'preview' }), /原始结论/);
+    await call('profile_set', { member: 'm1', provider: 'openai', voice: '' });
+    await speak({ text: '继承全局' }); assert.equal(voices.at(-1), 'sage');
+    await assert.rejects(() => call('speak', { topicId: 'other', text: 'abc' }, member), /当前主题/);
+    assert.equal(h.ops.get('voice.speak').agent, true);
+    assert.equal(h.ops.get('voice.transcribe').agent, true);
+    for (const op of ['profile_set', 'model_install', 'model_remove', 'service_set']) assert.equal(h.ops.get('voice.' + op).agent, undefined);
+  } finally { h.done(); }
+});
+
+test('glossary, polishing and fallback can be used independently', async () => {
+  const fake: typeof fetch = async url => String(url).endsWith('/transcriptions') ?
+    Response.json({ text: '艾特维拉 不发4170' }) : Response.json({ choices: [{ message: { content: '@astra，不发4170。' } }] });
+  const settings = { asrProvider: 'openai', cloudKey: 'k', glossary: true, polish: true, glossaryRecords: [{ term: 'Vela', aliases: '维拉' }] };
+  const h = harness(settings, fake);
+  try {
+    writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const convert = () => h.ops.get('voice.transcribe').run({ topicId: h.topic.id, file: 'attachments/v.webm' });
+    assert.equal((await convert()).text, '@astra，不发4170。');
+    settings.polish = false; assert.equal((await convert()).text, '@astra 不发4170');
+    settings.glossary = false; assert.equal((await convert()).text, '艾特维拉 不发4170');
+    settings.polish = true; const out = await convert(); assert.equal(out.text, out.raw); assert.ok(out.warning);
+  } finally { h.done(); }
 });

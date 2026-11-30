@@ -1,4 +1,4 @@
-import { messageGist, stripMentionMarks } from 'hostlet/sdk';
+import { withoutLeadingAttachments, stripMentionMarks } from 'hostlet/sdk';
 import type { Message } from 'hostlet/sdk';
 
 /**
@@ -12,9 +12,7 @@ export function speechText(source: Pick<Message, 'content' | 'attachments' | 'pa
 
 function conclusion(message: Pick<Message, 'content' | 'attachments' | 'parts'>): string {
   const said = message.parts.flatMap((part) => (part.type === 'text' && part.text.trim() && part.text.trim() !== 'NO_REPLY' ? [part.text.trim()] : []));
-  if (said.length > 1) return said[said.length - 1]!;
-  // One text part or none: the host's own choice, which also drops leading attachment marks.
-  return said.length === 1 ? said[0]! : messageGist(message);
+  return said.at(-1) || withoutLeadingAttachments(message);
 }
 
 export function speakable(markdown: string): string {

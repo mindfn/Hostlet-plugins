@@ -94,7 +94,7 @@ async function whisperCpp(req: TranscribeRequest, opts: AsrOptions, env: Provide
   if (!opts.whisperModel) throw new Error('本机转写需要在插件设置里填 whisper.cpp 模型文件路径（ggml-*.bin）');
   return withTemp(async (dir) => {
     const input = join(dir, `in.${audioExt(req.audio.mime)}`);
-    const wav = join(dir, 'in.wav');
+    const wav = join(dir, 'decoded.wav');
     await writeFile(input, req.audio.bytes);
     // whisper.cpp reads 16 kHz mono PCM WAV; the browser records webm/opus or mp4/aac.
     await env.exec('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav]);
