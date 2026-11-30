@@ -10,6 +10,8 @@
 
 术语设在插件配置的「术语与口述别名」里。明确说出「艾特维拉」可校正为成员的 @ 名，单说「维拉」会保留显示名。术语校正和模型润色可分别关闭。模型润色超时或改动数字、否定与点名时，返回润色前的文字。
 
+在 0.1 试听版手工保存过「校准术语」的机主，覆盖安装前可一次性转换配置。停用语音插件，在包内运行 `node scripts/convert-0.1-glossary.mjs /原路径/plugins/voice/settings.json /临时路径/voice-settings.json`。核对新文件里的 `glossaryRecords` 后，用它替换原配置并升级。没有保存过自定义术语的安装可直接升级。
+
 成员可调用 `voice.transcribe` 和 `voice.speak`，随包的 voice skill 说明参数与声线来源。正式音频在 `files/voice/`，网页试听暂存在 `tmp/voice/`。云端服务须在密钥页添加密钥，并在插件高级配置中选择。
 
 ## 开发与打包

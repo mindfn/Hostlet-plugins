@@ -2,8 +2,7 @@
  * The first calibration step: a glossary that fixes what a recogniser predictably gets wrong.
  *
  * Entries come from two places. Members give their name and handle, so "艾特 clay" becomes "@claude" and
- * "clay" becomes "Clay". The owner's terms in the plugin settings add project words, one per line: either the
- * correct spelling alone (used as a recognition hint and to fix letter case), or `错写1, 错写2 => 正写`.
+ * "clay" becomes "Clay". Each project glossary record gives a canonical spelling and optional spoken aliases.
  */
 
 export interface Rule {
@@ -13,6 +12,7 @@ export interface Rule {
 }
 
 export interface MemberName { name: string; handle: string }
+export interface GlossaryRecord { term: string; aliases?: string }
 
 export interface Glossary {
   rules: Rule[];
@@ -22,26 +22,18 @@ export interface Glossary {
   mentions: { names: string[]; handle: string }[];
 }
 
-export function parseTerms(lines: readonly string[]): Rule[] {
+export function buildGlossary(members: readonly MemberName[], records: readonly GlossaryRecord[]): Glossary {
   const rules: Rule[] = [];
-  for (const raw of lines.flatMap((x) => x.split(/\r?\n/))) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const arrow = line.split(/\s*(?:=>|→|->)\s*/);
-    if (arrow.length >= 2) {
-      const to = arrow[arrow.length - 1]!.trim();
-      const from = arrow.slice(0, -1).join(',').split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
-      if (to && from.length) rules.push({ from, to });
-    } else {
-      rules.push({ from: [line], to: line });
-    }
+  for (const record of records) {
+    const term = record.term.trim();
+    if (!term) continue;
+    const aliases = (record.aliases || '').split(/[,，、\n]/).map(alias => alias.trim()).filter(Boolean);
+    rules.push({ to: term, from: [...new Set([term, ...aliases])] });
   }
-  return rules;
-}
-
-export function buildGlossary(members: readonly MemberName[], terms: readonly string[], records: readonly { term: string; aliases: string }[] = []): Glossary {
-  const rules = [...parseTerms(terms), ...records.filter(r => typeof r?.term === 'string' && typeof r.aliases === 'string').map(r => ({ to: r.term.trim(), from: r.aliases.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean) })).filter(r => r.to && r.from.length)];
-  const mentions = members.filter((m) => m.handle).map((m) => ({ names: [...new Set([m.name, m.handle, ...rules.filter(r => r.to === m.name || r.to === '@' + m.handle).flatMap(r => r.from)].filter(Boolean))], handle: m.handle }));
+  const mentions = members.filter(m => m.handle).map(m => {
+    const aliases = rules.filter(r => r.to === m.name || r.to === '@' + m.handle).flatMap(r => r.from);
+    return { names: [...new Set([m.name, m.handle, ...aliases].filter(Boolean))], handle: m.handle };
+  });
   for (const m of members) if (m.name) rules.push({ from: [m.name], to: m.name });
   const words = [...new Set([...rules.map((r) => r.to), ...members.flatMap((m) => [m.name, `@${m.handle}`].filter((x) => x && x !== '@'))])];
   return { rules, words, mentions };

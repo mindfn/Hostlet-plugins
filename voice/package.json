@@ -1,9 +1,9 @@
 {
   "name": "hostlet-plugin-voice",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "README.md"],
+  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts/convert-0.1-glossary.mjs", "README.md"],
   "engines": {
     "node": ">=24"
   },

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { HANDLED, HttpError, OWNER_ID, messageGist, requireTopic, type ApiKey, type Caller, type ExternalPluginContext,
+import { HttpError, OWNER_ID, messageGist, requireTopic, type ApiKey, type Caller, type ExternalPluginContext,
   type Home, type Message, type Plugin, type Setting, type Topic } from 'hostlet/sdk';
-import { applyGlossary, buildGlossary } from './src/glossary.ts';
+import { applyGlossary, buildGlossary, type GlossaryRecord } from './src/glossary.ts';
 import { audioExt, defaultExec, mimeOfExt, polish, speak, transcribe, type Audio, type Exec, type Fetch, type ProviderEnv } from './src/providers.ts';
 import { speechText } from './src/speech-text.ts';
 import { destination, publishAudio, readRecording } from './src/audio-files.ts';
@@ -51,8 +51,8 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         const provider = await manager.effective('asr');
         if (provider === 'off') throw new HttpError(409, '语音转文字没有开启，请到「设置 → 语音」选择服务');
         const useTerms = read('glossary', true);
-        const terms = buildGlossary(members.list().filter(m => m.enabled && m.kind === 'agent'), read('terms', []),
-          read<{ term: string; aliases: string }[]>('glossaryRecords', []));
+        const terms = buildGlossary(members.list().filter(m => m.enabled && m.kind === 'agent'),
+          read<GlossaryRecord[]>('glossaryRecords', []));
         const hints = useTerms ? terms.words.slice(0, 80) : [];
         const language = read('language', 'zh');
         const expand = (p: string) => p.replace(/^~(?=[/\\])/, process.env.HOME || '');
@@ -152,14 +152,6 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
       ctx.effect(entry.route('GET', API + '/state', async () => ({
         asr: await manager.effective('asr') !== 'off', tts: await manager.effective('tts') !== 'off', autoRead: read('autoRead', false),
       })));
-      // Already-open 0.1 clients can finish playback while the console reloads the plugin.
-      ctx.effect(entry.route('GET', API + '/topics/:topicId/messages/:messageId/speech', async ({ params, res }) => {
-        const topic = topicFor(params.topicId!);
-        const result = await speakFor({ topicId: topic.id, messageId: params.messageId!, purpose: 'preview' });
-        const bytes = readFileSync(join(topic.dir, result.path));
-        res.writeHead(200, { 'content-type': result.mime, 'cache-control': 'no-store' });
-        res.end(bytes); return HANDLED;
-      }));
     },
   };
 }

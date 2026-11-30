@@ -1,5 +1,5 @@
 pluginId: voice
-version: 0.2.0
+version: 0.2.1
 console: console
 name: 语音输入与朗读
 description:
@@ -54,11 +54,7 @@ configuration:
       - { term: Vela, aliases: '维拉' }
     recordFields:
       - { key: term, kind: string, label: 标准写法, required: true }
-      - { key: aliases, kind: string, label: 口述别名（逗号分隔）, required: true }
-  - key: terms
-    kind: list
-    label: 校准术语
-    description: 每行一个。只写正确写法时作为识别提示并纠正大小写；写成「错写1, 错写2 => 正写」时直接替换。成员名和 @名 会自动加入。
+      - { key: aliases, kind: string, label: 口述别名（可选，逗号分隔） }
   - key: glossary
     kind: boolean
     label: 术语表校准

@@ -52,7 +52,7 @@ test('transcribe: cloud ASR with hints, glossary calibration, then optional poli
     if (url.endsWith('/chat/completions')) return Response.json({ choices: [{ message: { content: '@claude 看一下 Hostlet 的进度。' } }] });
     return new Response('no', { status: 404 });
   }) as typeof fetch;
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k', terms: ['后斯特 => Hostlet'], polish: false }, fake);
+  const h = harness({ asrProvider: 'openai', cloudKey: 'k', glossaryRecords: [{ term: 'Hostlet', aliases: '后斯特' }], polish: false }, fake);
   try {
     writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
     const out = await h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }) as any;
