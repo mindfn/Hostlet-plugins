@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -85,6 +86,19 @@ async function testEmbedHost(home = testDirectory('memory-embed-')) {
 const search = (t: Host, q: string, opts?: Record<string, string>) =>
   json<MemorySearchResult>(t, '/api/memory/search?' + new URLSearchParams({ q, ...opts }));
 const selectMemory = (t: Host, id: 'embed' | 'fts-tree') => json(t, '/api/memory/engine', 'POST', { id });
+type OpenApi = { paths: Record<string, Record<string, { operationId?: string }>> };
+async function operationIds(t: Host): Promise<string[]> {
+  const doc = await json<OpenApi>(t, '/api/openapi.json');
+  return Object.values(doc.paths).flatMap((methods) => Object.values(methods).map((op) => op.operationId).filter((id): id is string => !!id));
+}
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 test('memory falls back to the built-in tree while the configured engine plugin is stopped', async () => {
   const home = testDirectory('memory-fallback-');
@@ -109,17 +123,27 @@ test('memory falls back to the built-in tree while the configured engine plugin 
   assert.equal((await status()).unavailableEngineId, undefined);
   assert.equal(readPluginSettings(home, 'memory').engine, 'fts-tree');
   await json(t, '/api/plugins/memory-embed/switch', 'POST', { action: 'enable' });
-  assert.equal((await request(t, embedApi)).status, 200);
+  assert.equal((await request(t, embedApi)).status, 404);
+  assert.equal((await request(t, '/api/memory/engines/embed/configure', 'POST', { model: BGE_MODEL })).status, 404);
+  assert.equal((await request(t, '/api/memory/engines/embed/model/start', 'POST')).status, 404);
+  assert.deepEqual((await operationIds(t)).filter((id) => id.startsWith('memory_embed.')), []);
   const identity = t.host.runtime.get('members').get('memory-embed');
   assert.deepEqual([identity?.id, identity?.kind, identity?.suggest], ['memory-embed', 'plugin', false]);
   await selectMemory(t, 'embed');
-  assert.equal((await request(t, '/api/memory/engines/fts-tree/inspect')).status, 409);
+  assert.equal((await request(t, embedApi)).status, 200);
+  assert.deepEqual((await operationIds(t)).filter((id) => id.startsWith('memory_embed.')).sort(), [
+    'memory_embed.configure', 'memory_embed.model', 'memory_embed.preview',
+  ]);
+  assert.equal((await request(t, '/api/memory/engines/fts-tree/inspect')).status, 404);
   assert.equal((await search(t, 'baseretrieval')).by, 'lexical');
   await json(t, '/api/plugins/memory-embed/switch', 'POST', { action: 'disable' });
+  assert.equal((await request(t, embedApi)).status, 404);
+  assert.deepEqual((await operationIds(t)).filter((id) => id.startsWith('memory_embed.')), []);
   assert.equal((await search(t, 'baseretrieval')).by, 'graph');
   assert.equal((await status()).unavailableEngineId, 'embed');
   await json(t, '/api/plugins/memory-embed/switch', 'POST', { action: 'enable' });
   assert.equal((await search(t, 'baseretrieval')).by, 'lexical');
+  assert.equal((await request(t, embedApi)).status, 200);
   assert.equal((await status()).unavailableEngineId, undefined);
   await t.close();
 });
@@ -409,5 +433,195 @@ if (process.argv.includes('--download')) {
   mkdirSync(join(dir, 'models'));
   assert.equal((await request(t, api + '/model/uninstall', 'POST')).status, 200);
   for (const file of [fastenv, join(dir, 'venv-mlx'), join(dir, 'models'), marker]) assert.equal(existsSync(file), false, file);
+  await t.close();
+});
+
+test('embed withdraws routes, stops its worker, guards stale calls and preserves data across engine switches', { skip: process.platform === 'win32' }, async () => {
+  const home = testDirectory('memory-switch-worker-');
+  const dir = join(home, 'data', 'memory-embed');
+  const bin = join(dir, 'venv', 'bin');
+  mkdirSync(bin, { recursive: true });
+  writePluginSettings(home, 'memory', { engine: 'embed' });
+  writeFileSync(join(dir, 'installed.json'), JSON.stringify({ model: BGE_MODEL }));
+  writeFileSync(join(bin, 'python'), `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+fs.appendFileSync('worker-pids.jsonl', JSON.stringify(process.pid) + '\\n');
+console.log(JSON.stringify({ ready: true, dim: 2 }));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, texts } = JSON.parse(line);
+  const respond = () => {
+    const vectors = texts.map((text) => text === 'signalword' || text.includes('close meaning') ? [1, 0] : [0.1, 1]);
+    console.log(JSON.stringify({ id, vectors }));
+  };
+  if (fs.existsSync('hold-embed')) {
+    fs.writeFileSync('embed-waiting', String(id));
+    const timer = setInterval(() => {
+      if (!fs.existsSync('hold-embed')) {
+        clearInterval(timer);
+        respond();
+      }
+    }, 10);
+  } else {
+    respond();
+  }
+});
+`, { mode: 0o700 });
+  const t = await testEmbedHost(home);
+  const topic = t.topics.create({ title: 'Switch worker safety' });
+  const meaning = t.messages.publish({ topicId: topic.id, from: owner, content: 'close meaning preserved' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'baseline lexical entry' });
+  const memory = t.host.runtime.get('memory');
+  await memory.rebuild();
+  const total = Object.values((await memory.status()).counts).reduce((sum, count) => sum + count, 0);
+  const engine = (await t.host.runtime.serial('memory.engines', {})).find(({ id }) => id === 'embed');
+  await until(() => engine!.status().rows!.some((row) => row.label === '已向量化' && Number(row.value) === total), 'worker to vectorize initial corpus');
+  const pids = () => readFileSync(join(dir, 'worker-pids.jsonl'), 'utf8').trim().split('\n').map(Number);
+  assert.equal(pids().length, 1);
+  const firstPid = pids()[0]!;
+  assert.equal(alive(firstPid), true);
+
+  // Hold a semantic search inside the serial queue so a switch and a stale embed op queue behind it.
+  writeFileSync(join(dir, 'hold-embed'), '');
+  const slowSearch = request(t, '/api/memory/search?q=signalword&mode=semantic');
+  await until(() => existsSync(join(dir, 'embed-waiting')), 'semantic search to enter the worker');
+  const switching = selectMemory(t, 'fts-tree');
+  await delay(40);
+  const stale = request(t, '/api/memory/engines/embed/model/start', 'POST');
+  await delay(40);
+  unlinkSync(join(dir, 'hold-embed'));
+  const [searchRes, , staleRes] = await Promise.all([slowSearch, switching, stale]);
+  assert.equal(searchRes.status, 200);
+  assert.equal(staleRes.status, 409);
+
+  // After switching away, exclusive operations are gone and the worker is stopped.
+  assert.equal(alive(firstPid), false);
+  assert.deepEqual(pids(), [firstPid]);
+  assert.deepEqual((await operationIds(t)).filter((id) => id.startsWith('memory_embed.')), []);
+  assert.equal((await request(t, '/api/memory/engines/embed/preview')).status, 404);
+  assert.equal((await request(t, '/api/memory/engines/embed/configure', 'POST', { model: BGE_MODEL })).status, 404);
+  assert.equal((await request(t, '/api/memory/engines/embed/model/start', 'POST')).status, 404);
+
+  const indexPath = join(home, 'plugins', 'memory', 'engines', 'embed', 'index.db');
+  const snapshot = () => {
+    const reader = new DatabaseSync(indexPath, { readOnly: true });
+    try {
+      return reader.prepare('SELECT count(*) AS docs, count(vector) AS vectors FROM items').get() as { docs: number; vectors: number };
+    } finally {
+      reader.close();
+    }
+  };
+  const beforeInactive = snapshot();
+  assert.equal(beforeInactive.vectors, total);
+
+  // Edits while fts-tree is active must not wake embed or mutate its saved index.
+  const added = t.messages.publish({ topicId: topic.id, from: owner, content: 'close meaning while inactive' });
+  assert.equal((await search(t, 'inactive')).hits[0]?.id, added.id);
+  await delay(100);
+  assert.deepEqual(pids(), [firstPid]);
+  assert.deepEqual(snapshot(), beforeInactive);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'installed.json'), 'utf8')), { model: BGE_MODEL });
+
+  // Switching back restores operations, restarts the worker, reconciles edits and reuses preserved data.
+  await selectMemory(t, 'embed');
+  assert.equal((await request(t, '/api/memory/engines/embed/preview')).status, 200);
+  assert.deepEqual((await operationIds(t)).filter((id) => id.startsWith('memory_embed.')).sort(), [
+    'memory_embed.configure', 'memory_embed.model', 'memory_embed.preview',
+  ]);
+  await until(() => engine!.modes()[0]?.id === 'hybrid' && engine!.status().rows!.some((row) => row.label === '已向量化' && Number(row.value) === total + 1),
+    're-activated worker to reconcile and vectorize new message');
+  assert.equal(pids().length, 2);
+  const semantic = await search(t, 'signalword', { kinds: 'message', mode: 'semantic' });
+  assert.equal(semantic.by, 'semantic');
+  assert.deepEqual(new Set(semantic.hits.map((hit) => hit.id)), new Set([meaning.id, added.id]));
+  await t.close();
+});
+
+test('embed aborts an in-flight installation when switched away, preserves prior installation and installs cleanly after switching back', { skip: process.platform === 'win32' }, async (test) => {
+  const home = testDirectory('memory-switch-install-');
+  const dir = join(home, 'data', 'memory-embed');
+  const venvBin = join(dir, 'venv', 'bin');
+  const bin = join(home, 'test-bin');
+  mkdirSync(join(dir, 'models'), { recursive: true });
+  mkdirSync(venvBin, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(dir, 'installed.json'), JSON.stringify({ model: BGE_MODEL }));
+  writeFileSync(join(dir, 'models', 'preserved.bin'), 'keep-me');
+  writeFileSync(join(bin, 'uv'), `#!${process.execPath}
+const fs = require('node:fs');
+const { join } = require('node:path');
+const bin = require('node:path').dirname(process.argv[1]);
+const args = process.argv.slice(2);
+if (args[0] === 'venv') {
+  const target = join(args.at(-1), 'bin');
+  fs.mkdirSync(target, { recursive: true });
+  fs.copyFileSync(join(bin, 'python-fixture'), join(target, 'python'));
+}
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'python-fixture'), `#!${process.execPath}
+const fs = require('node:fs');
+const downloading = process.argv.includes('--download');
+fs.appendFileSync('runs.jsonl', JSON.stringify({ downloading, pid: process.pid, model: process.argv[process.argv.indexOf('--model') + 1] }) + '\\n');
+if (downloading) {
+  fs.writeFileSync('installer.pid', String(process.pid));
+  fs.writeFileSync('downloading', process.argv[process.argv.indexOf('--model') + 1]);
+  setInterval(() => { if (fs.existsSync('finish-download')) process.exit(0); }, 10);
+} else {
+  console.log(JSON.stringify({ ready: true, dim: 2 }));
+  require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+    const { id, texts } = JSON.parse(line);
+    console.log(JSON.stringify({ id, vectors: texts.map(() => [1, 0]) }));
+  });
+}
+`, { mode: 0o700 });
+  copyFileSync(join(bin, 'python-fixture'), join(venvBin, 'python'));
+  const prevPath = process.env.PATH!;
+  process.env.PATH = bin + ':' + prevPath;
+  test.after(() => { process.env.PATH = prevPath; });
+
+  const t = await testEmbedHost(home);
+  const api = '/api/memory/engines/embed';
+  const status = () => json<MemoryStatus>(t, '/api/memory');
+  const engine = (await t.host.runtime.serial('memory.engines', {})).find(({ id }) => id === 'embed');
+  await selectMemory(t, 'embed');
+  await until(() => engine!.modes()[0]?.id === 'hybrid', 'prior installed model to auto-start');
+  assert.equal((await request(t, api + '/model/stop', 'POST')).status, 200);
+  assert.equal((await status()).engine?.state, 'stopped');
+  type RunRecord = { downloading: boolean; pid: number; model: string };
+  const runs = () => readFileSync(join(dir, 'runs.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as RunRecord);
+  const runsBeforeInstall = runs().length;
+
+  const next = 'intfloat/multilingual-e5-large';
+  assert.equal((await request(t, api + '/configure', 'POST', { model: next, install: true })).status, 200);
+  await until(() => existsSync(join(dir, 'downloading')), 'in-flight installation to reach download');
+  const installerPid = Number(readFileSync(join(dir, 'installer.pid'), 'utf8'));
+  assert.equal(alive(installerPid), true);
+  assert.equal((await status()).engine?.toggle?.busy, true);
+
+  // Switching away must abort the installer without overwriting prior installed files or emitting install notices.
+  await selectMemory(t, 'fts-tree');
+  assert.equal(alive(installerPid), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'installed.json'), 'utf8')), { model: BGE_MODEL });
+  assert.equal(readFileSync(join(dir, 'models', 'preserved.bin'), 'utf8'), 'keep-me');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'memory.install'), false);
+  assert.ok(runs().slice(runsBeforeInstall).every((r) => r.downloading));
+  assert.equal((await request(t, api + '/preview')).status, 404);
+
+  // Switching back shows a clean non-busy state, still recognizes the prior model, and allows a fresh install.
+  await selectMemory(t, 'embed');
+  const resumed = await status();
+  assert.equal(resumed.engine?.state, 'missing');
+  assert.equal(resumed.engine?.toggle?.busy, false);
+  assert.equal(resumed.engine?.error, '');
+  assert.equal((await request(t, api + '/configure', 'POST', { model: BGE_MODEL })).status, 200);
+  assert.equal((await status()).engine?.state, 'stopped');
+
+  unlinkSync(join(dir, 'downloading'));
+  assert.equal((await request(t, api + '/configure', 'POST', { model: next, install: true })).status, 200);
+  await until(() => existsSync(join(dir, 'downloading')), 'second installation to start after switching back');
+  writeFileSync(join(dir, 'finish-download'), '');
+  await until(() => (JSON.parse(readFileSync(join(dir, 'installed.json'), 'utf8')) as { model: string }).model === next, 'fresh install to finish');
+  assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'memory.install'), true);
+  await until(() => engine!.modes()[0]?.id === 'hybrid', 'installed model to auto-start cleanly');
   await t.close();
 });

@@ -88,7 +88,7 @@ export default function memoryEmbedPlugin(home: Home, ext: ExternalPluginContext
     title: '本地语义检索',
     about: '在设备上运行嵌入模型，为记忆提供语义和混合检索。',
     group: '给成员的工具',
-    needs: ['members', 'notices', 'entry', 'i18n', 'push'],
+    needs: ['members', 'notices', 'memory', 'i18n', 'push'],
     start: (ctx) => registerEmbed(ctx, home, ext),
   };
 }
@@ -98,7 +98,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     name: '本地语义检索', handle: 'memory-embed', color: { primary: '#54834a' }, suggest: false,
   });
   const notices = ctx.get('notices');
-  const entry = ctx.get('entry');
+  const memory = ctx.get('memory');
   const push = ctx.get('push');
   ctx.effect(ctx.get('i18n').register('memoryEmbed', noticeText));
   const dir = home.path('data', ext.id);
@@ -122,7 +122,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   const modelEnv = (backend: EmbedBackend): Record<string, string> => backend === 'mlx' ? { HF_HOME: models, HF_HUB_CACHE: models } : {};
 
   let opened: MemoryEngineContext | undefined;
-  let db: DatabaseSync;
+  let db: DatabaseSync | undefined;
   let fresh = true;
   let state: ModelState = 'missing';
   let error = '';
@@ -131,7 +131,8 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   let child: Child | undefined;
   let installer: Child | undefined;
   let installation: Promise<void> | undefined;
-  const installing = new AbortController();
+  let installAbort: AbortController | undefined;
+  let disposed = false;
   let runningModel = '';
   let nextId = 1;
   let indexing: Promise<void> | undefined;
@@ -150,18 +151,19 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     changed();
   };
 
-  async function step(command: string, args: string[], env: Record<string, string> = {}) {
-    installing.signal.throwIfAborted();
+  async function step(signal: AbortSignal, command: string, args: string[], env: Record<string, string> = {}) {
+    signal.throwIfAborted();
     note(`$ ${command} ${args.join(' ')}`);
-    const run = startChild(command, args, { cwd: dir, env, onLine: note });
+    const run = startChild(command, args, { cwd: dir, env, onLine: (line) => { if (!signal.aborted) note(line); } });
     installer = run;
     const done = await run.exited;
-    installer = undefined;
-    installing.signal.throwIfAborted();
+    if (installer === run) installer = undefined;
+    signal.throwIfAborted();
     if (done.code !== 0) throw new Error(done.stderr.trim().split('\n').slice(-3).join('\n') || `${command} 退出，code ${done.code}`);
   }
 
-  async function install() {
+  async function install(abort: AbortController) {
+    const { signal } = abort;
     const selected = model();
     const backend = backendOf(selected);
     const { label, runtime } = BACKENDS[backend];
@@ -176,33 +178,36 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
       mkdirSync(dir, { recursive: true });
       note(`${label} · 模型目录所在的盘剩余 ${available.toFixed(1)} GB。`);
       const uv = await onPath('uv');
+      signal.throwIfAborted();
       if (!uv && !(await onPath('python3'))) throw new Error('没有找到 python3，也没有 uv。先装其中一个再来。');
+      signal.throwIfAborted();
       if (!existsSync(python)) {
-        if (uv) await step('uv', ['venv', '--python', backend === 'mlx' ? 'cpython-3.12-macos-aarch64-none' : '3.12', venv]);
-        else if (backend === 'mlx') await step('/usr/bin/arch', ['-arm64', 'python3', '-m', 'venv', venv]);
-        else await step('python3', ['-m', 'venv', venv]);
+        if (uv) await step(signal, 'uv', ['venv', '--python', backend === 'mlx' ? 'cpython-3.12-macos-aarch64-none' : '3.12', venv]);
+        else if (backend === 'mlx') await step(signal, '/usr/bin/arch', ['-arm64', 'python3', '-m', 'venv', venv]);
+        else await step(signal, 'python3', ['-m', 'venv', venv]);
       }
       const pip = uv ? ['pip', 'install', '--python', python] : ['-m', 'pip', 'install'];
       try {
-        await step(uv ? 'uv' : python, [...pip, ...runtime]);
+        await step(signal, uv ? 'uv' : python, [...pip, ...runtime]);
       } catch (problem) {
-        installing.signal.throwIfAborted();
+        signal.throwIfAborted();
         note(`装运行库没成功（${errorText(problem).split('\n').pop()}），换镜像再试一次。`);
-        await step(uv ? 'uv' : python, [...pip, '--index-url', PIP_MIRROR, ...runtime]);
+        await step(signal, uv ? 'uv' : python, [...pip, '--index-url', PIP_MIRROR, ...runtime]);
       }
       for (let attempt = 1; ; attempt++) {
         try {
-          await step(python, [...modelArgs(selected, backend), '--download'], {
+          await step(signal, python, [...modelArgs(selected, backend), '--download'], {
             ...modelEnv(backend), HF_HUB_DOWNLOAD_TIMEOUT: '60', ...(attempt > 1 ? { HF_ENDPOINT: HF_MIRROR } : {}),
           });
           break;
         } catch (problem) {
-          installing.signal.throwIfAborted();
+          signal.throwIfAborted();
           if (attempt >= DOWNLOAD_ATTEMPTS) throw problem;
           note(`下载模型第 ${attempt} 次没成功（${errorText(problem).split('\n').pop()}），${5 * attempt} 秒后换镜像再试。`);
-          await wait(5000 * attempt, undefined, { signal: installing.signal });
+          await wait(5000 * attempt, undefined, { signal });
         }
       }
+      signal.throwIfAborted();
       writeFileSync(marker + '.tmp', JSON.stringify({ backend, model: selected, runtime }, null, 2) + '\n');
       renameSync(marker + '.tmp', marker);
       note('装好了。');
@@ -216,7 +221,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
       set(installed() ? 'stopped' : 'missing');
       if (autoStart()) start();
     } catch (problem) {
-      if (installing.signal.aborted) return;
+      if (signal.aborted) return;
       const errLine = errorText(problem).split('\n').pop() ?? '';
       notices.add({
         from: sender,
@@ -230,7 +235,21 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   }
 
   function beginInstall(): void {
-    if (state === 'missing' && !installation) installation = install().finally(() => { installation = undefined; });
+    if (disposed || !opened || state !== 'missing' || installation) return;
+    const abort = new AbortController();
+    installAbort = abort;
+    installation = install(abort).finally(() => {
+      if (installAbort === abort) installAbort = undefined;
+      installation = undefined;
+    });
+  }
+
+  async function cancelInstall(): Promise<void> {
+    const abort = installAbort;
+    installAbort = undefined;
+    abort?.abort();
+    installer?.kill(true);
+    await installation;
   }
 
   function rejectPending(message: string) {
@@ -239,7 +258,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   }
 
   function start(): void {
-    if (installing.signal.aborted || !opened || (state !== 'stopped' && state !== 'failed')) return;
+    if (disposed || !opened || (state !== 'stopped' && state !== 'failed')) return;
     runningModel = model();
     const backend = backendOf(runningModel);
     set('starting');
@@ -247,7 +266,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     const run = startChild(pythonOf(backend), modelArgs(runningModel, backend), {
       cwd: dir, env: backend === 'mlx' ? { ...modelEnv(backend), HF_HUB_OFFLINE: '1' } : undefined,
       onLine(line) {
-        if (child !== run) return;
+        if (child !== run || !opened) return;
         let data: { ready?: boolean; dim?: number; id?: number; vectors?: number[][]; error?: string };
         try {
           data = JSON.parse(line);
@@ -276,7 +295,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     });
     child = run;
     void run.exited.then(({ code, stderr }) => {
-      if (child !== run) return;
+      if (child !== run || !opened) return;
       child = undefined;
       rejectPending('模型进程退出了');
       const problem = stderr.trim().split('\n').slice(-3).join('\n') || `模型进程退出，code ${code}`;
@@ -309,72 +328,75 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     });
   }
 
-  async function fill(run: Child, selected: string): Promise<void> {
-    const todo = db.prepare('SELECT id, doc, fingerprint FROM items WHERE vector IS NULL OR model IS NOT ? LIMIT ?');
-    const save = db.prepare('UPDATE items SET vector = ?, model = ? WHERE id = ? AND fingerprint = ?');
+  async function fill(run: Child, selected: string, activeDb: DatabaseSync): Promise<void> {
+    const todo = activeDb.prepare('SELECT id, doc, fingerprint FROM items WHERE vector IS NULL OR model IS NOT ? LIMIT ?');
+    const save = activeDb.prepare('UPDATE items SET vector = ?, model = ? WHERE id = ? AND fingerprint = ?');
     const batch = backendOf(runningModel) === 'mlx' ? 8 : BATCH;
-    while (child === run && state === 'running') {
+    while (child === run && opened && db === activeDb && state === 'running') {
       const rows = todo.all(selected, batch) as (Indexed & { fingerprint: string })[];
       if (!rows.length) return;
       const vectors = await embed(rows.map((row) => (JSON.parse(row.doc) as MemoryDoc).text.slice(0, 2000)), 'passage');
-      if (child !== run) return;
+      if (child !== run || !opened || db !== activeDb) return;
       rows.forEach((row, i) => save.run(new Uint8Array(new Float32Array(vectors[i]!).buffer), selected, row.id, row.fingerprint));
       changed();
     }
   }
 
   function index(): void {
-    if (indexing || state !== 'running') return;
-    const run = child!;
-    indexing = fill(run, vectorModel(runningModel)).catch((problem) => {
-      if (child === run) {
+    if (indexing || !opened || !db || state !== 'running' || !child) return;
+    const run = child;
+    indexing = fill(run, vectorModel(runningModel), db).catch((problem) => {
+      if (child === run && opened) {
         error = errorText(problem);
         ctx.runtime.onError('embed indexing', problem);
         changed();
       }
     }).finally(() => {
       indexing = undefined;
-      if (child && child !== run) index();
+      if (child && child !== run && opened && db && state === 'running') index();
     });
   }
 
   function write(docs: MemoryDoc[]): void {
     if (!docs.length) return;
-    const upsert = db.prepare(`
+    const activeDb = db!;
+    const upsert = activeDb.prepare(`
       INSERT INTO items (id, kind, topic_id, state, created_at, fingerprint, doc, search_text)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, topic_id = excluded.topic_id, state = excluded.state,
         created_at = excluded.created_at, fingerprint = excluded.fingerprint, doc = excluded.doc, search_text = excluded.search_text,
         vector = CASE WHEN json_extract(items.doc, '$.text') = json_extract(excluded.doc, '$.text') THEN items.vector END
     `);
-    db.exec('BEGIN');
+    activeDb.exec('BEGIN');
     try {
       for (const doc of docs) {
         const searchText = [...new Set([doc.title, ...doc.tags, doc.text].filter(Boolean))].join('\n');
         upsert.run(doc.id, doc.kind, doc.topicId, doc.state, doc.createdAt, doc.fingerprint, JSON.stringify(doc), searchText);
       }
-      db.exec('COMMIT');
+      activeDb.exec('COMMIT');
     } catch (problem) {
-      db.exec('ROLLBACK');
+      activeDb.exec('ROLLBACK');
       throw problem;
     }
     index();
   }
 
   function lookup(from: string, selected: Filter, scope: Filter, order: string, limit: number): { total: number; hits: RankedDoc[] } {
+    const activeDb = db!;
     const sql = `FROM ${from} WHERE (${selected.sql})${scope.sql}`;
     const args = [...selected.args, ...scope.args];
-    const total = (db.prepare('SELECT count(*) AS n ' + sql).get(...args) as { n: number }).n;
-    const hits = limit && total ? (db.prepare(`SELECT m.doc ${sql} ORDER BY ${order}m.created_at DESC, m.id LIMIT ?`).all(...args, limit) as { doc: string }[])
+    const total = (activeDb.prepare('SELECT count(*) AS n ' + sql).get(...args) as { n: number }).n;
+    const hits = limit && total ? (activeDb.prepare(`SELECT m.doc ${sql} ORDER BY ${order}m.created_at DESC, m.id LIMIT ?`).all(...args, limit) as { doc: string }[])
       .map((row) => JSON.parse(row.doc) as MemoryDoc) : [];
     return { total, hits };
   }
 
   async function semanticRanks(query: string, scope: Filter): Promise<Rank[]> {
+    const activeDb = db!;
     const selected = vectorModel(runningModel);
     const [q] = await embed([query], 'query');
     const qNorm = vectorNorm(q!);
-    const rows = db.prepare(`SELECT m.id, m.vector FROM items m WHERE m.vector IS NOT NULL AND m.model = ?${scope.sql}`)
+    const rows = activeDb.prepare(`SELECT m.id, m.vector FROM items m WHERE m.vector IS NOT NULL AND m.model = ?${scope.sql}`)
       .all(selected, ...scope.args) as { id: string; vector: Uint8Array }[];
     return rows.flatMap(({ id, vector }) => {
       const values = new Float32Array(vector.buffer, vector.byteOffset, vector.byteLength / 4);
@@ -386,6 +408,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   }
 
   async function search(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<RankedDoc>> {
+    const activeDb = db!;
     const scope = filters(opts);
     const direct = exact(query);
     if (direct) return { by: 'exact', ...lookup('items m', direct, scope, '', opts.limit) };
@@ -397,11 +420,11 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     let ranked = await semanticRanks(query, scope);
     if (mode === 'hybrid') {
       const words = lexical(query);
-      const ids = db.prepare(`SELECT m.id FROM ${words.from} WHERE (${words.where.sql})${scope.sql} ORDER BY ${words.order}m.created_at DESC, m.id`)
+      const ids = activeDb.prepare(`SELECT m.id FROM ${words.from} WHERE (${words.where.sql})${scope.sql} ORDER BY ${words.order}m.created_at DESC, m.id`)
         .all(...words.where.args, ...scope.args) as { id: string }[];
       ranked = reciprocalRankFusion(ranked, ids);
     }
-    const get = db.prepare('SELECT doc FROM items WHERE id = ?');
+    const get = activeDb.prepare('SELECT doc FROM items WHERE id = ?');
     const hits = ranked.slice(0, opts.limit).map(({ id, score }) => ({ ...JSON.parse((get.get(id) as Indexed).doc) as MemoryDoc, score }));
     return { by: mode, total: ranked.length, hits };
   }
@@ -413,9 +436,10 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     title: '本地语义检索',
     about: '用 trigram 按文字找。启动本地模型后，也可按意思找。',
     open(context) {
-      db = new DatabaseSync(join(context.dir, 'index.db'));
-      fresh = !db.prepare("SELECT name FROM sqlite_schema WHERE name = 'items'").get();
-      db.exec(`
+      const activeDb = new DatabaseSync(join(context.dir, 'index.db'));
+      db = activeDb;
+      fresh = !activeDb.prepare("SELECT name FROM sqlite_schema WHERE name = 'items'").get();
+      activeDb.exec(`
         CREATE TABLE IF NOT EXISTS items (
           id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, topic_id TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL,
           fingerprint TEXT NOT NULL, doc TEXT NOT NULL, search_text TEXT NOT NULL, vector BLOB, model TEXT
@@ -434,22 +458,26 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
         END;
       `);
       opened = context;
-      if (state !== 'installing') set(installed() ? 'stopped' : 'missing');
+      set(installed() ? 'stopped' : 'missing');
       if (autoStart()) start();
     },
     async close() {
       opened = undefined;
       const run = stop();
-      await Promise.all([run?.exited, indexing]);
-      db.close();
+      await Promise.all([cancelInstall(), run?.exited, indexing]);
+      state = installed() ? 'stopped' : 'missing';
+      error = '';
+      const current = db;
+      db = undefined;
+      current?.close();
     },
     needsRebuild: () => fresh,
     fingerprints() {
-      const rows = db.prepare('SELECT id, fingerprint FROM items').all() as { id: string; fingerprint: string }[];
+      const rows = db!.prepare('SELECT id, fingerprint FROM items').all() as { id: string; fingerprint: string }[];
       return new Map(rows.map((row) => [row.id, row.fingerprint]));
     },
     async rebuild(docs) {
-      db.exec('DELETE FROM items');
+      db!.exec('DELETE FROM items');
       let batch: MemoryDoc[] = [];
       for await (const doc of docs) {
         batch.push(doc);
@@ -463,16 +491,16 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     },
     upsert: write,
     remove(ids) {
-      db.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(ids));
+      db!.prepare('DELETE FROM items WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(ids));
     },
     removeTopic(topicId) {
-      db.prepare('DELETE FROM items WHERE topic_id = ?').run(topicId);
+      db!.prepare('DELETE FROM items WHERE topic_id = ?').run(topicId);
     },
     modes,
     search,
     status(): MemoryEngineStatus {
       const [label, tone] = MODEL_STATES[state];
-      const count = (db.prepare('SELECT count(*) AS n FROM items WHERE vector IS NOT NULL AND model = ?').get(vectorModel(model())) as { n: number }).n;
+      const count = (db!.prepare('SELECT count(*) AS n FROM items WHERE vector IS NOT NULL AND model = ?').get(vectorModel(model())) as { n: number }).n;
       const backend = backendOf(model());
       const { label: backendLabel, runtime } = BACKENDS[backend];
       const uninstall = [venvOf('fastembed'), venvOf('mlx'), models, marker].some(existsSync);
@@ -498,61 +526,62 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
 
   // Notify the console after the runtime has removed the engine hook on unload.
   ctx.effect(() => push.send('memory.changed', {}));
-  ctx.hook('memory.engines', () => engine);
-  ctx.effect(entry.group('memory_embed', '本地语义检索引擎'));
-  ctx.effect(entry.op({
-    name: 'memory_embed.preview', about: '查看本机环境和可用的语义模型。',
-    http: ['GET', API + '/preview'],
-    run: () => embedPreview(diskPath(), model(), installed(), device),
-  }));
-  ctx.effect(entry.op({
-    name: 'memory_embed.configure', about: '在语义模型停用时选择模型并按需安装。',
-    input: object({ model: { type: 'string' }, install: { type: 'boolean' } }, ['model']),
-    http: ['POST', API + '/configure'],
-    run({ model: requested, install }: { model: string; install?: boolean }) {
-      if (!opened) throw new HttpError(409, '请先选用本地语义检索引擎');
-      if (busy() || state === 'running') throw new HttpError(409, '请在模型停用后设置');
-      const selected = requested.trim();
-      checkModel(selected, device);
-      if (model() !== selected) {
-        ext.config.set('model', selected);
-        dim = 0;
-        lines = [];
-        set(installed() ? 'stopped' : 'missing');
-      }
-      if (install) beginInstall();
-      return { model: selected };
-    },
-  }));
-  ctx.effect(entry.op({
-    name: 'memory_embed.model', about: '安装、启动、停止或卸载本地模型。',
-    input: object({ action: { type: 'string', enum: ['install', 'start', 'stop', 'uninstall'] } }, ['action']),
-    http: ['POST', MODEL_ROUTE + '/:action'],
-    async run({ action }: { action: 'install' | 'start' | 'stop' | 'uninstall' }) {
-      if (!opened) throw new HttpError(409, '请先选用本地语义检索引擎');
-      if (action === 'install') {
-        checkModel(model(), device);
-        beginInstall();
-      } else if (action === 'start') {
-        checkModel(model(), device);
-        start();
-      } else if (action === 'stop') {
-        await stop()?.exited;
-      } else {
-        if (state === 'installing') throw new HttpError(409, '正在安装，等它结束再卸载');
-        await stop()?.exited;
-        for (const path of [venvOf('fastembed'), venvOf('mlx'), models, marker]) rmSync(path, { recursive: true, force: true });
-        dim = 0;
-        lines = ['已卸载环境和模型文件。当前可以按文字找。'];
-        set('missing');
-      }
-    },
-  }));
   ctx.effect(async () => {
-    installing.abort();
-    installer?.kill(true);
+    disposed = true;
+    opened = undefined;
     const run = stop();
-    await Promise.all([installation, run?.exited, indexing]);
+    await Promise.all([cancelInstall(), run?.exited, indexing]);
+  });
+  memory.registerEngine(ctx, engine, {
+    register(scope) {
+      scope.group('memory_embed', '本地语义检索引擎');
+      scope.op({
+        name: 'memory_embed.preview', about: '查看本机环境和可用的语义模型。',
+        http: ['GET', API + '/preview'],
+        run: () => embedPreview(diskPath(), model(), installed(), device),
+      });
+      scope.op({
+        name: 'memory_embed.configure', about: '在语义模型停用时选择模型并按需安装。',
+        input: object({ model: { type: 'string' }, install: { type: 'boolean' } }, ['model']),
+        http: ['POST', API + '/configure'],
+        run({ model: requested, install }: { model: string; install?: boolean }) {
+          if (busy() || state === 'running') throw new HttpError(409, '请在模型停用后设置');
+          const selected = requested.trim();
+          checkModel(selected, device);
+          if (model() !== selected) {
+            ext.config.set('model', selected);
+            dim = 0;
+            lines = [];
+            set(installed() ? 'stopped' : 'missing');
+          }
+          if (install) beginInstall();
+          return { model: selected };
+        },
+      });
+      scope.op({
+        name: 'memory_embed.model', about: '安装、启动、停止或卸载本地模型。',
+        input: object({ action: { type: 'string', enum: ['install', 'start', 'stop', 'uninstall'] } }, ['action']),
+        http: ['POST', MODEL_ROUTE + '/:action'],
+        async run({ action }: { action: 'install' | 'start' | 'stop' | 'uninstall' }) {
+          if (action === 'install') {
+            checkModel(model(), device);
+            beginInstall();
+          } else if (action === 'start') {
+            checkModel(model(), device);
+            start();
+          } else if (action === 'stop') {
+            await Promise.all([stop()?.exited, indexing]);
+          } else {
+            if (state === 'installing') throw new HttpError(409, '正在安装，等它结束再卸载');
+            await Promise.all([stop()?.exited, indexing]);
+            for (const path of [venvOf('fastembed'), venvOf('mlx'), models, marker]) rmSync(path, { recursive: true, force: true });
+            dim = 0;
+            lines = ['已卸载环境和模型文件。当前可以按文字找。'];
+            set('missing');
+          }
+        },
+      });
+    },
   });
   push.send('memory.changed', {});
 }
