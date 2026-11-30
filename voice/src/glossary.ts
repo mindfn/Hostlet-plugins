@@ -47,8 +47,8 @@ function spelling(word: string): string {
   return latin(word) ? `(?<![A-Za-z0-9_])${body}(?![A-Za-z0-9_])` : body;
 }
 
-/** Spoken cues for "@": the letters, the Chinese loan word, the symbol itself. */
-const AT = '(?:@|＠|艾特|爱特|at(?=\\s))';
+/** Apple Speech can transcribe the spoken 艾特 as 派特. Each cue must be followed by a member name. */
+const AT = '(?:@|＠|艾特|爱特|派特|at(?=\\s))';
 
 export function applyGlossary(text: string, glossary: Glossary): string {
   let out = text;

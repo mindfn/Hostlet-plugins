@@ -17,6 +17,17 @@ test('turns a spoken at into a mention and fixes names and terms', () => {
   assert.equal(applyGlossary('at dex 和 umbra 一起看 host let', g), '@codex 和 Umbra 一起看 Hostlet');
 });
 
+test('calibrates the 派特 cue from the Apple Speech recording only before a known member', () => {
+  const glossary = buildGlossary([{ name: 'Vela', handle: 'astra' }], [
+    { term: 'Vela', aliases: '维拉' }, { term: 'Hostlet', aliases: '获斯特莱特' },
+  ]);
+  assert.equal(applyGlossary('请派特维拉检查获斯特莱特的语音插件 4170上的草稿先保留。', glossary),
+    '请@astra检查Hostlet的语音插件 4170上的草稿先保留。');
+  assert.equal(applyGlossary('派特 Vela 看一下', glossary), '@astra 看一下');
+  assert.equal(applyGlossary('派特在等维拉，特派员和派特 Velasco 也在。', glossary),
+    '派特在等Vela，特派员和派特 Velasco 也在。');
+});
+
 test('leaves existing mentions and longer words alone', () => {
   const g = buildGlossary(members, []);
   assert.equal(applyGlossary('@claude 和 Dexter', g), '@claude 和 Dexter');
