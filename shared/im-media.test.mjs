@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,6 +53,14 @@ test('readTopicAttachment validates topic attachments path, symlinks, existence 
     const dirLink = await readTopicAttachment(symlinkTopic, 'attachments/secret.txt', 10);
     assert.equal(dirLink.ok, false);
     assert.match(dirLink.reason, /目录无效/);
+
+    if (process.platform !== 'win32') {
+      const fifo = join(dir, 'attachments', 'pipe.fifo');
+      execFileSync('mkfifo', [fifo]);
+      const fifoRes = await readTopicAttachment(dir, 'attachments/pipe.fifo', 10);
+      assert.equal(fifoRes.ok, false);
+      assert.match(fifoRes.reason, /普通文件/);
+    }
 
     if (typeof process.getuid === 'function' && process.getuid() !== 0) {
       const locked = join(dir, 'attachments', 'locked.txt');

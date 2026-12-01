@@ -63,12 +63,13 @@ export type TopicAttachmentResult =
   | { ok: false; name: string; reason: string };
 
 const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
 
 function readErrorReason(error: unknown): string {
   const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
   if (code === 'ENOENT' || code === 'ENOTDIR') return '附件文件不存在';
   if (code === 'ELOOP') return '附件不允许为符号链接';
-  if (code === 'EISDIR') return '附件不是普通文件';
+  if (code === 'EISDIR' || code === 'ENXIO') return '附件不是普通文件';
   return '附件文件无法读取';
 }
 
@@ -90,7 +91,7 @@ export async function readTopicAttachment(topicDir: string, relPath: string, max
   const full = join(attDir, name);
   let handle;
   try {
-    handle = await open(full, constants.O_RDONLY | O_NOFOLLOW);
+    handle = await open(full, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch (error) {
     return { ok: false, name, reason: readErrorReason(error) };
   }
