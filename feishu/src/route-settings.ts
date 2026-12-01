@@ -26,7 +26,7 @@ export function registerRouteSettings(ctx: Ctx, ext: ExternalPluginContext, brid
       ...(choices.length > 1 && { conversation: { type: 'string', description: '飞书会话', oneOf: choices } }),
       topicId: { type: 'string', minLength: 1, description: '当前主题' },
     }, required: choices.length > 1 ? ['conversation', 'topicId'] : ['topicId'], additionalProperties: false } }),
-    async run({ conversation, topicId }, caller): Promise<ConfigurationOperationResult> {
+    async run({ conversation, topicId }): Promise<ConfigurationOperationResult> {
       if (savingTable) return { state: 'error', label: '会话绑定表正在保存，请稍后重试' };
       const id = conversation ?? choices[0]?.const;
       const route = bridge?.conversations().find((item) => item.memberId === id);
@@ -45,8 +45,7 @@ export function registerRouteSettings(ctx: Ctx, ext: ExternalPluginContext, brid
         bindings[index] = { ...bindings[index], topicId };
         savingTable = true;
         try {
-          await entry.invoke('host.plugin_config_set', { name: ext.id, operation: 'feishu_current_topic',
-            updates: { bindings: JSON.stringify(bindings) } }, caller);
+          await ext.config.applyOperation('feishu_current_topic', { bindings: JSON.stringify(bindings) });
           return { state: 'done', label: binding.name + ' · ' + topic.title, saved: true };
         } finally {
           savingTable = false;

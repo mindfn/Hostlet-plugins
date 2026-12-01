@@ -75,11 +75,6 @@ export function registerPanel(ctx: Ctx, manager: VoiceManagement, config: Extern
       changed(); return { ok: true };
     },
   }));
-  effect(entry.op({
-    name: 'voice.autoread_set', about: '开启或关闭自动朗读', http: ['POST', API + '/auto-read'],
-    input: { type: 'object', properties: { enabled: { type: 'boolean' } }, required: ['enabled'] },
-    run({ enabled }: { enabled: boolean }) { config.set('autoRead', enabled); changed(!enabled); return { ok: true }; },
-  }));
   effect(entry.route('POST', API + '/preview', async ({ body, res }) => {
     const { provider, voice } = (body ?? {}) as { provider?: string; voice?: string };
     if (!provider || !voice || provider !== await manager.effective('tts') ||

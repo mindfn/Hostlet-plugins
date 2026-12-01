@@ -45,9 +45,9 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     host = await startHost(['--home', home]);
     assert.deepEqual(host.problems, []);
 
-    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>): Promise<T> => {
+    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>, method = 'POST'): Promise<T> => {
       const response = await fetch(host!.url + path, body === undefined ? { headers: { connection: 'close' } } : {
-        method: 'POST',
+        method,
         headers: { connection: 'close', origin: host!.url, 'content-type': body instanceof Uint8Array ? 'application/octet-stream' : 'application/json' },
         body: body instanceof Uint8Array ? body : JSON.stringify(body),
       }).catch((error: unknown) => { throw new Error('Host request failed: ' + path, { cause: error }); });
@@ -58,7 +58,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const install = (replace = false, name = filename, file = archive) =>
       call('/api/plugins/install/archive?filename=' + name + (replace ? '&replace=1' : ''), file);
     const status = () => call('/api/weixin/status');
-    const enablePush = () => call('/api/plugins/weixin/config', { updates: { allowProactivePush: 'true' } });
+    const enablePush = () => call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
     const workOnly = (rows: typeof provider.sent) => rows.filter((row) => !row.client_id.startsWith('hostlet-im-'));
     const work = () => workOnly(provider.sent);
     const get = () => host!.runtime;
@@ -114,7 +114,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const savedAccount = readFileSync(secret, 'utf8');
     assert.ok(savedAccount.includes(token));
     if (!previous) assert.ok(!savedAccount.includes(target.id));
-    assert.ok(!JSON.stringify(await call('/api/plugins/weixin')).includes(token));
+    assert.ok(!JSON.stringify(await call('/api/config?scope=plugin:weixin')).includes(token));
     assert.ok(!JSON.stringify(linked).includes(token));
 
     provider.batches.set('', { cursor: 'cursor-one', messages: [
@@ -330,9 +330,9 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.deepEqual(host.problems, []);
     const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' }));
     const archive = new Uint8Array(readFileSync(join(root, packed[0].filename)));
-    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>): Promise<T> => {
+    const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>, method = 'POST'): Promise<T> => {
       const response = await fetch(host.url + path, body === undefined ? {} : {
-        method: 'POST',
+        method,
         headers: { origin: host.url, 'content-type': body instanceof Uint8Array ? 'application/octet-stream' : 'application/json' },
         body: body instanceof Uint8Array ? body : JSON.stringify(body),
       });
@@ -358,14 +358,15 @@ test('an account without an initial topic can choose and switch routes in WeChat
 
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
     type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string; required?: boolean }[] } };
-    const detail = await call<{ configFields: { key: string; available: boolean; actions?: Action[]; default?: boolean }[] }>('/api/plugins/weixin');
-    const scanner = detail.configFields.find((field) => field.key === 'weixin_qr_login')!;
-    const picker = detail.configFields.find((field) => field.key === 'current_topic')!;
+    const projection = await call<{ groups: { fields: { key: string; available: boolean; actions?: Action[]; default?: boolean }[] }[] }>('/api/config?scope=plugin:weixin');
+    const fields = projection.groups[0]!.fields;
+    const scanner = fields.find((field) => field.key === 'weixin_qr_login')!;
+    const picker = fields.find((field) => field.key === 'current_topic')!;
     assert.equal(scanner.available && picker.available, true);
     assert.deepEqual(scanner.actions![0]!.call.ask, []);
     assert.deepEqual(picker.actions![0]!.call.ask.map(({ key, topic, label }) => ({ key, topic, label })),
       [{ key: 'topicId', topic: true, label: '主题' }]);
-    assert.equal(detail.configFields.find((field) => field.key === 'allowProactivePush')?.default, false);
+    assert.equal(fields.find((field) => field.key === 'allowProactivePush')?.default, false);
     assert.match(readFileSync(join(home, 'plugins/weixin/skills/weixin/SKILL.md'), 'utf8'), /\/members/);
     assert.equal((await qr('generate')).state, 'done');
     for (const step of ['qr-status', 'qr-status', 'verify-code']) assert.equal((await qr('status')).step, step);
@@ -449,11 +450,11 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await until(() => sent(/^已切到「接入前的主题」，「独立的新主题」中未送达的 0 条回信已丢弃$/), 'console selection announces its switch in WeChat');
     assert.equal((await status()).topicId, before.id);
     assert.equal(sentWork(waiting), false);
-    await call('/api/plugins/weixin/config', { updates: { allowProactivePush: 'true' } });
+    await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
     assert.equal(rt().get('members').get(member.id)?.suggest, false);
     const pushed = await sendTo(before.id, '开启后的主动推送');
     await until(() => sentWork(pushed), 'direct dispatch works after the owner enables push');
-    await call('/api/plugins/weixin/config', { updates: { allowProactivePush: 'false' } });
+    await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'false' } }, 'PUT');
     assert.equal(rt().get('members').get(member.id)?.suggest, false);
     assert.equal([...messages(before.id), ...messages(after.id), ...messages(created.id)]
       .some((message) => /^\/(use |where$|topics$|new |help$|members$)/.test(message.content)), false);

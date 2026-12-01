@@ -33,8 +33,6 @@
       "remove": "卸载",
       "choose": "选用",
       "refresh": "刷新",
-      "advanced": "云端接入配置",
-      "auto": "自动朗读成员结论",
       "loading": "正在读取语音服务…",
       "logs": "安装日志",
       "emptyModels": "当前设备没有可安装的模型",
@@ -112,8 +110,6 @@
       "remove": "Uninstall",
       "choose": "Use",
       "refresh": "Refresh",
-      "advanced": "Cloud connection",
-      "auto": "Read member summaries automatically",
       "loading": "Loading voice services…",
       "logs": "Installation log",
       "emptyModels": "No installable models for this device",
@@ -323,21 +319,13 @@
           }
         },
         {
-          "type": "settings",
+          "type": "component",
+          "use": "configForm",
+          "props": "$.autoReadForm",
           "when": [
             "$.servicesTab",
-            "$.ttsOn"
-          ],
-          "rows": [
-            {
-              "label": "t:voice.auto",
-              "control": {
-                "type": "switch",
-                "act": "plugin:voice/autoRead",
-                "value": "$.autoRead",
-                "label": "t:voice.auto"
-              }
-            }
+            "$.ttsOn",
+            "$.autoReadForm"
           ]
         },
         {
@@ -360,13 +348,13 @@
           ]
         },
         {
-          "type": "button",
-          "label": "t:voice.advanced",
-          "act": "hlGo",
-          "args": {
-            "a": "#plugins/voice"
-          },
-          "when": "$.servicesTab"
+          "type": "component",
+          "use": "configForm",
+          "props": "$.cloudForm",
+          "when": [
+            "$.servicesTab",
+            "$.cloudForm"
+          ]
         },
         {
           "type": "list",

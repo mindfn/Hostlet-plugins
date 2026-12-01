@@ -26,8 +26,9 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
     start(ctx) {
       const entry = ctx.get('entry'), members = ctx.get('members'), topics = ctx.get('topics'), messages = ctx.get('messages');
       const memory = new Map<string, Setting>();
-      const config = ext?.config ?? { get: (k: string) => memory.get(k), all: () => Object.fromEntries(memory),
-        set(k: string, value: Setting | null) { if (value === null) memory.delete(k); else memory.set(k, value); } };
+      const config: ExternalPluginContext['config'] = ext?.config ?? { get: (k: string) => memory.get(k), all: () => Object.fromEntries(memory),
+        set(k: string, value: Setting | null) { if (value === null) memory.delete(k); else memory.set(k, value); },
+        declare: () => () => {}, applyOperation: async () => ({ saved: true, scope: 'plugin:voice' }) };
       const read = <T>(name: string, fallback: T) => (config.get(name) ?? fallback) as T;
       const local = new LocalModels(home.path('data', 'voice', 'models'),
         () => ctx.get('push').send('voice.settings.changed', { stop: false }));

@@ -1,6 +1,6 @@
 // Feishu app registration follows the device flow used by Clowder AI's MIT connector.
 import QRCode from 'qrcode';
-import type { Caller, ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
+import type { ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
 import { record, type Region } from './feishu.ts';
 
 const registration = {
@@ -101,9 +101,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
   };
   ctx.effect(cancel);
 
-  const save = (updates: Record<string, string | null>, caller: Caller) => entry.invoke('host.plugin_config_set', {
-    name: ext.id, operation: field, updates,
-  }, caller);
+  const save = (updates: Record<string, string | null>) => ext.config.applyOperation(field, updates);
   const expired: ConfigurationOperationResult = { state: 'error', step: 'qr-generate', label: '二维码已过期，请重新生成' };
   const waiting = (challenge: Challenge): ConfigurationOperationResult => ({
     state: 'pending', label: '请用飞书或 Lark 扫码授权', expiresAt: challenge.expiresAt, pollAfter: challenge.interval,
@@ -151,7 +149,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
   ctx.effect(entry.op({
     name: 'feishu.qr_status', about: '轮询飞书授权状态，确认后保存凭据。',
     http: ['POST', path + '/status'], localPage: true,
-    async run(_input, caller): Promise<ConfigurationOperationResult> {
+    async run(_input): Promise<ConfigurationOperationResult> {
       const current = attempt, challenge = current?.challenge;
       if (!current || !challenge) return expired;
       if (challenge.saving) return waiting(challenge);
@@ -177,7 +175,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
             openId: user.open_id };
           challenge.saving = true;
           await save({ registeredApp: JSON.stringify(registered), appSecret: reply.client_secret,
-            region: registered.region, mode: 'websocket' }, caller);
+            region: registered.region, mode: 'websocket' });
           return { state: 'done', label: '已授权并绑定扫码人的单聊', render: 'status', saved: true };
         }
         if (reply.error === 'slow_down') challenge.interval += 5000;
@@ -199,10 +197,10 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
   ctx.effect(entry.op({
     name: 'feishu.disconnect', about: '断开飞书连接并清除应用凭据。',
     http: ['POST', path + '/disconnect'], localPage: true,
-    async run(_input, caller): Promise<ConfigurationOperationResult> {
+    async run(_input): Promise<ConfigurationOperationResult> {
       if (attempt?.challenge?.saving) return { state: 'error', label: '正在保存，请稍候' };
       cancel();
-      if (configured) await save({ appId: null, appSecret: null, registeredApp: null }, caller);
+      if (configured) await save({ appId: null, appSecret: null, registeredApp: null });
       return { state: 'done', label: '已断开', render: 'status', saved: true };
     },
   }));

@@ -75,7 +75,9 @@ export default function (ui) {
         canRemove: m.ready && !active && !m.inUse && !m.busy, failed: !m.ready && !m.busy, hasLog: !!m.log };
     });
     vm.ttsOn = service('tts').enabled;
-    vm.autoRead = board.autoRead;
+    const config = hlConfigGroup('plugin:voice'), autoField = hlConfigField('plugin:voice', 'autoRead'), cloudField = hlConfigField('plugin:voice', 'cloudKey');
+    vm.autoReadForm = autoField ? cfModel({ ...config, stateKey: 'voice:autoRead', steps: [], fields: [{ ...autoField, hidden: false, value: board.autoRead }] }) : null;
+    vm.cloudForm = cloudField ? cfModel({ ...config, stateKey: 'voice:cloud', steps: [], fields: [cloudField] }) : null;
     vm.glossary = board.glossary;
     vm.terms = board.glossaryRecords;
     const provider = service('tts').resolved;
@@ -100,25 +102,32 @@ export default function (ui) {
   function configure({ service: id }) {
     const s = service(id);
     const parameters = { asr: ['language', 'asrModel', 'whisperCli', 'whisperModel'], tts: ['ttsModel', 'ttsRate'], polish: ['polishModel'] }[id];
+    const providerKey = { asr: 'asrProvider', tts: 'ttsProvider', polish: 'polishProvider' }[id];
     const initial = { ...board.settings };
     const value = s.selected === 'off' && id !== 'polish' ? 'auto' : s.selected;
     const choices = s.options.filter(o => o.ready || o.id === value || o.id === 'whisper-cpp');
-    ui.dialog({ title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [
-      { id: 'voice-provider', label: t('provider'), value, options: choices.map(o => [o.id, o.label]) },
-      ...parameters.map(key => ({ id: 'voice-param-' + key, label: t(key), value: String(initial[key]) }))
-    ], on: () => {
-      const settings = {};
+    const scope = 'voice-configure:' + id;
+    const fields = [providerKey, ...parameters].map(key => {
+      const field = hlConfigField('plugin:voice', key);
+      if (!field) return null;
+      return { ...field, hidden: false, value: key === providerKey ? value : initial[key],
+        ...(key === providerKey ? { options: choices.map(o => ({ value: o.id, label: o.label })) } : {}) };
+    }).filter(Boolean);
+    const detail = { scope, stateKey: scope, steps: [], fields, commitMode: 'external' };
+    cfReset(scope);
+    const popup = { title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [], on: () => {
+      const values = cfValues(detail), settings = {};
       for (const key of parameters) {
-        const raw = val('voice-param-' + key).trim();
-        if (raw === String(initial[key])) continue;
-        if (key === 'ttsRate') {
-          const rate = Number(raw);
-          if (!Number.isFinite(rate) || rate < 0) throw Error(t('rateError'));
-          settings[key] = rate;
-        } else settings[key] = raw;
+        const raw = values[key];
+        if (String(raw ?? '') === String(initial[key])) continue;
+        if (key === 'ttsRate' && (!Number.isFinite(raw) || raw < 0)) throw Error(t('rateError'));
+        settings[key] = raw;
       }
-      return change('service', { service: id, id: val('voice-provider'), settings });
-    } });
+      return change('service', { service: id, id: values[providerKey], settings });
+    } };
+    Object.defineProperty(popup, 'voiceConfigForm', { get: () => cfModel(detail) });
+    popup.body = { type: 'component', use: 'configForm', props: '$.voiceConfigForm' };
+    ui.dialog(popup);
   }
   function editTerm({ term }) {
     const previous = board.glossaryRecords.find(r => r.term === term);
@@ -335,7 +344,6 @@ export default function (ui) {
         if (previous) ui.dialog({ title: t('deleteTerm'), text: term, ok: t('deleteTerm'), danger: true,
           on: () => change('term', { previous }) });
       },
-      autoRead() { change('auto-read', { enabled: !board.autoRead }).catch(ui.fail); },
       removeModel({ id }) {
         const model = board.local.find(m => m.id === id);
         if (model) ui.dialog({ title: t('removeModel'), text: t('removeDetail', model.label),

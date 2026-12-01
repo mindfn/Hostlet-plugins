@@ -82,9 +82,9 @@ process.env.FEISHU_FIXTURE_ORIGIN = 'http://127.0.0.1:' + remote.address().port;
 process.env.HTTPS_PROXY = process.env.https_proxy = process.env.FEISHU_FIXTURE_ORIGIN;
 let host;
 async function start() { host = await startHost(['--home', home]); assert.deepEqual(host.problems, []); }
-const http = async (path, body) => {
+const http = async (path, body, method = 'POST') => {
   const res = await fetch(host.url + path, body === undefined ? { headers: { connection: 'close' } } : {
-    method: 'POST', headers: { connection: 'close', origin: host.url, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method, headers: { connection: 'close', origin: host.url, 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const value = await res.json(); assert.equal(res.status, 200, JSON.stringify(value)); return value;
 };
@@ -96,7 +96,7 @@ async function install(replace = false) {
   assert.equal((await http('/api/plugins/feishu')).state, 'started');
 }
 const status = () => http('/api/plugins/feishu/status');
-const configure = (updates) => http('/api/plugins/feishu/config', { updates });
+const configure = (updates) => http('/api/config', { scope: 'plugin:feishu', updates }, 'PUT');
 const owner = { kind: 'member', id: 'owner' };
 async function until(read, label) {
   for (let i = 0; i < 300; i++) { const v = await read(); if (v) return v; await delay(20); }
@@ -303,7 +303,7 @@ async function verifyRegistration(manualRoutes) {
   const credentials = async () => JSON.parse(await readFile(join(home, 'secrets/feishu.json'), 'utf8'));
   const settings = async () => JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8'));
 
-  const setRegistration = (updates) => http('/api/plugins/feishu/config', { operation: 'feishu_qr_login', updates });
+  const setRegistration = (updates) => host.runtime.get('config').patch('plugin:feishu', updates, { owner: 'feishu', operation: 'feishu_qr_login' });
   const withManualApp = await setRegistration({ registeredApp: '{' });
   assert.equal(withManualApp.state, 'started');
   const manual = await status();

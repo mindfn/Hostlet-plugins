@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import type { Caller, ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { bridge } from './src/bridge.ts';
 import { checkCode, getCode, ILinkError, providerOrigin } from './src/ilink.ts';
 import type { Account } from './src/ilink.ts';
@@ -101,10 +101,8 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       function remember({ id, expiresAt, code, image, state }: Attempt) {
         return cache.refresh(async () => ({ id, expiresAt, code, image, state }));
       }
-      async function save(account: (Account & { sessionId: string }) | null, caller: Caller) {
-        await entry.invoke('host.plugin_config_set', {
-          name: ext.id, operation: 'weixin_qr_login', updates: { account: account ? JSON.stringify(account) : null },
-        }, caller);
+      async function save(account: (Account & { sessionId: string }) | null) {
+        await ext.config.applyOperation('weixin_qr_login', { account: account ? JSON.stringify(account) : null });
       }
 
       ctx.effect(entry.group('weixin', '把微信个人号私聊接到当前 Hostlet 主题。'));
@@ -185,7 +183,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
           }
         },
       }));
-      async function poll(caller: Caller, pin?: string): Promise<ConfigurationOperationResult> {
+      async function poll(pin?: string): Promise<ConfigurationOperationResult> {
         const expired: ConfigurationOperationResult = { state: 'error', label: '二维码已过期，请重新生成', step: 'qr-generate' };
         const current = attempt;
         if (!current) return expired;
@@ -211,7 +209,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
             case 'confirmed':
               current.state = 'saving';
               cache.discard();
-              await save({ ...result.account, sessionId: current.id }, caller);
+              await save({ ...result.account, sessionId: current.id });
               return { state: 'done', render: 'status', label: '已连接微信', saved: true };
             case 'expired':
               cancel();
@@ -239,24 +237,24 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.op({
         name: 'weixin.qr_status', about: '查询二维码状态并在确认后保存扫码凭据。',
         http: ['POST', loginPath + '/status'], localPage: true,
-        run: (_input, caller) => poll(caller),
+        run: () => poll(),
       }));
       ctx.effect(entry.op({
         name: 'weixin.verify_code', about: '提交当前扫码的微信验证码。',
         input: { type: 'object', properties: { pin: { type: 'string', description: '微信验证码' } }, required: ['pin'], additionalProperties: false },
         http: ['POST', loginPath + '/verify'], localPage: true,
-        run({ pin }, caller) {
+        run({ pin }) {
           if (!/^[0-9]{4,8}$/.test(pin)) throw new Error('请输入 4 至 8 位数字验证码');
-          return poll(caller, pin);
+          return poll(pin);
         },
       }));
       ctx.effect(entry.op({
         name: 'weixin.disconnect', about: '取消正在进行的扫码，或清除微信登录凭据和绑定。',
         http: ['POST', loginPath + '/disconnect'], localPage: true,
-        async run(_input, caller): Promise<ConfigurationOperationResult> {
+        async run(_input): Promise<ConfigurationOperationResult> {
           if (attempt?.state === 'saving') return { state: 'error', label: '正在保存，请稍候' };
           cancel();
-          if (saved) await save(null, caller);
+          if (saved) await save(null);
           return { state: 'done', render: 'status', label: '已断开', saved: true };
         },
       }));
