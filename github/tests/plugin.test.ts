@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Ctx, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Topic } from 'hostlet/sdk';
+import type { Ctx, ExternalPluginContext, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
 import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
 
@@ -159,8 +159,24 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     } as unknown as Ctx;
 
     const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
-    const plugin = githubPlugin(home, undefined, { apiClient: fakeApi, disableAutoBoardRefresh: true });
+    const ext = {
+      id: 'github', dir,
+      config: { get: () => undefined, all: () => ({}), set: () => {} },
+      secrets: { get: () => undefined },
+      topic: () => {
+        const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github' && topic.deletedAt === null);
+        if (bound) return bound;
+        const created = (services.topics as { create(input: { title: string }): Topic }).create({ title: 'GitHub' });
+        created.plugin = 'github';
+        created.pinned = true;
+        created.view = { main: 'github.board', panel: 'chat' };
+        return created;
+      },
+    } as ExternalPluginContext;
+    const plugin = githubPlugin(home, ext, { apiClient: fakeApi, disableAutoBoardRefresh: true });
     await plugin.start(ctx);
+    const hub = [...topicsMap.values()].find((topic) => topic.plugin === 'github');
+    assert.ok(hub, 'the hub topic comes from ext.topic()');
 
     const agentOps = [...ops.values()].filter((op) => op.agent === true);
     const checkDescriptions = (schema: Schema) => {
