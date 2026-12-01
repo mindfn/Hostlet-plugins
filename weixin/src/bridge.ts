@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mentions } from 'hostlet/sdk';
-import type { Message, PluginMember, Services } from 'hostlet/sdk';
+import type { Message, PluginMember, PluginMemberAttachment, Services } from 'hostlet/sdk';
+import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
 import { TopicRouter } from '../../shared/im-routing.mts';
-import { getUpdates, ILinkError, sendText } from './ilink.ts';
-import type { Account } from './ilink.ts';
+import { downloadMedia, getUpdates, ILinkError, sendFile, sendImage, sendText, uploadMedia, WEIXIN_MEDIA_MAX_BYTES } from './ilink.ts';
+import type { Account, InboundMedia } from './ilink.ts';
 import type { Store } from './store.ts';
 
 const SEND_RETRY_DELAY_MS = 1_000;
+type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 
 interface Host {
   a2a: Services['a2a'];
@@ -21,7 +23,14 @@ function canForward(message: Message, memberId: string): boolean {
   return message.from.kind === 'member' && message.from.id !== memberId &&
     (message.visibility === undefined || message.visibility === 'all') &&
     message.seq !== null && (message.status === null || message.status === 'completed') &&
-    !!message.content.trim() && !message.parts.some((part) => part.type === 'card');
+    (!!message.content.trim() || message.attachments.length > 0) && !message.parts.some((part) => part.type === 'card');
+}
+
+function downloadFailureText(media: InboundMedia): string {
+  if (media.kind === 'image') return '［图片下载失败］';
+  if (media.kind === 'voice') return '［语音下载失败］';
+  if (media.kind === 'video') return '［视频下载失败］';
+  return '［文件下载失败］' + (media.fileName ? ' ' + media.fileName : '');
 }
 
 export function bridge(account: Account, member: PluginMember, host: Host, store: Store, allowProactivePush: boolean) {
@@ -59,12 +68,24 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         pollingError = undefined;
         for (const inbound of update.messages) {
           if (store.seen(inbound.id)) continue;
-          const response = router.command({ id: inbound.id, text: inbound.text });
+          const response = !inbound.media.length ? router.command({ id: inbound.id, text: inbound.text }) : undefined;
           const topic = router.current();
           if (response !== undefined || !topic) {
             store.respond(inbound.id, inbound.context, response ?? router.unavailable());
             continue;
           }
+          const attachments: PluginMemberAttachment[] = [];
+          const fallbacks: string[] = [];
+          for (const media of inbound.media) {
+            try {
+              attachments.push(await downloadMedia(media, signal));
+            } catch (error) {
+              if (signal.aborted) throw error;
+              fallbacks.push(downloadFailureText(media));
+            }
+          }
+          const content = [inbound.text, ...fallbacks].filter(Boolean).join('\n');
+          if (!content && !attachments.length) continue;
           const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
           const { targets } = mentions.parse(inbound.text, candidates);
           const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
@@ -72,10 +93,10 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           const anchor = source?.topicId === topic.id ? source : undefined;
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           const message = credential
-            ? member.reply({ credential, content: inbound.text, targets })
+            ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }) })
             : member.send({
-              topicId: topic.id, threadable: true, content: inbound.text, replyTo: anchor?.id,
-              targets,
+              topicId: topic.id, threadable: true, content, replyTo: anchor?.id,
+              targets, ...(attachments.length && { attachments }),
             }).message;
           store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
         }
@@ -99,8 +120,11 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         await sleep(500);
         continue;
       }
-      let text = item.control;
-      if (text === null) {
+      const parts: OutboundPart[] = [];
+      let topicDir: string | undefined;
+      if (item.control !== null) {
+        parts.push({ kind: 'text', text: item.control });
+      } else {
         const message = host.messages.get(item.id);
         const allowed = item.floor ? !!host.messages.get(item.floor) : allowProactivePush;
         if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id)) {
@@ -109,8 +133,12 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           transportBackoff = SEND_RETRY_DELAY_MS;
           continue;
         }
-        const name = host.members.get(message.from.id)?.name ?? message.from.id;
-        text = `【${name}】\n${message.content.trim()}`;
+        topicDir = host.topics.get(message.topicId)?.dir;
+        if (message.content.trim()) {
+          const name = host.members.get(message.from.id)?.name ?? message.from.id;
+          parts.push({ kind: 'text', text: `【${name}】\n${message.content.trim()}` });
+        }
+        for (const path of message.attachments) parts.push({ kind: 'attachment', path });
       }
       const { context } = store.session();
       if (!context) {
@@ -124,9 +152,34 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       });
       transmitting = work;
       let providerId: string | undefined;
+      let failed = false;
       try {
-        providerId = await sendText(account, 'hostlet-' + item.id, text, context, sendSignal);
+        for (let i = store.sentParts(item.id); i < parts.length; i++) {
+          const part = parts[i]!;
+          const clientId = i === 0 ? 'hostlet-' + item.id : `hostlet-${item.id}-p${i}`;
+          let sentId: string | undefined;
+          if (part.kind === 'text') {
+            sentId = await sendText(account, clientId, part.text, context, sendSignal);
+          } else {
+            const loaded = topicDir
+              ? await readTopicAttachment(topicDir, part.path, WEIXIN_MEDIA_MAX_BYTES)
+              : { ok: false as const, name: part.path, reason: '主题目录不可用' };
+            if (!loaded.ok) {
+              sentId = await sendText(account, clientId, `［附件未发送：${loaded.name}（${loaded.reason}）］`, context, sendSignal);
+            } else if (isImageName(loaded.name)) {
+              const uploaded = await uploadMedia(account, loaded.data, 1, sendSignal);
+              sentId = await sendImage(account, clientId, uploaded, context, sendSignal);
+            } else {
+              const uploaded = await uploadMedia(account, loaded.data, 3, sendSignal);
+              sentId = await sendFile(account, clientId, uploaded, loaded.name, context, sendSignal);
+            }
+          }
+          if (work?.signal.aborted) break;
+          store.recordPart(item.id, i, item.control === null ? sentId : undefined);
+        }
+        providerId = item.control === null ? store.firstProviderId(item.id) : undefined;
       } catch (error) {
+        failed = true;
         if (signal.aborted || expire(error)) return;
         if (work?.signal.aborted) continue;
         if (!(error instanceof ILinkError)) throw error;
@@ -150,8 +203,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       } finally {
         transmitting = undefined;
       }
-      if (work?.signal.aborted) continue;
-      store.settle(item.id, { state: 'sent', providerId: item.control === null ? providerId : undefined });
+      if (failed || work?.signal.aborted) continue;
+      store.settle(item.id, { state: 'sent', providerId });
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
     }

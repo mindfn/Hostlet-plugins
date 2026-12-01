@@ -13,5 +13,5 @@
       "hostlet/sdk": ["../../hostlet/dist/sdk/index.d.ts"]
     }
   },
-  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts", "../shared/im-routing.mts"]
+  "include": ["index.ts", "src/**/*.ts", "tests/**/*.ts", "../shared/im-routing.mts", "../shared/im-media.mts"]
 }

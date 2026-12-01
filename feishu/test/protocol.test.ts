@@ -71,11 +71,20 @@ test('localized rich text and media descriptions exclude platform resource keys'
   const make = (type: string, content: object) => parseMessage({
     sender: { sender_type: 'user', sender_id: { open_id: 'ou_user' } },
     message: { chat_type: 'p2p', chat_id: 'oc_room', message_id: 'om_event', message_type: type, content: JSON.stringify(content) },
-  })?.text;
+  });
   const post = { title: '标题', content: [[{ tag: 'text', text: '正文' }, { tag: 'img', image_key: 'internal' }]] };
-  assert.equal(make('post', post), '标题\n正文［图片］');
-  assert.equal(make('post', { zh_cn: post }), make('post', post));
-  assert.equal(make('file', { file_key: 'internal', file_name: '计划.pdf' }), '［文件］ 计划.pdf');
+  const parsedPost = make('post', post)!;
+  assert.equal(parsedPost.text, '标题\n正文');
+  assert.deepEqual(parsedPost.media, [{ kind: 'image', key: 'internal' }]);
+  assert.deepEqual(make('post', { zh_cn: post }), parsedPost);
+  const parsedFile = make('file', { file_key: 'internal', file_name: '计划.pdf' })!;
+  assert.equal(parsedFile.text, '');
+  assert.deepEqual(parsedFile.media, [{ kind: 'file', key: 'internal', name: '计划.pdf' }]);
+  assert.equal(inboundText(parsedFile), '');
+  const parsedImage = make('image', { image_key: 'img_1' })!;
+  assert.equal(parsedImage.text, '');
+  assert.deepEqual(parsedImage.media, [{ kind: 'image', key: 'img_1' }]);
+  assert.equal(inboundText(parsedImage), '');
 });
 test('binding identity survives renaming and secret rotation, and separates regions, apps and chats', () => {
   const account = { region: 'feishu' as const, appId: 'cli_test', appSecret: 'one' };

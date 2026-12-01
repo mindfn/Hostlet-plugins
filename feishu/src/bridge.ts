@@ -1,13 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mentions, type Ctx, type Message, type PluginMember } from 'hostlet/sdk';
-import { ApiError, inboundText, namespace, parseMessage, type Account, type Binding, type FeishuApi, type Inbound } from './feishu.ts';
+import { mentions, type Ctx, type Message, type PluginMember, type PluginMemberAttachment } from 'hostlet/sdk';
+import {
+  ApiError, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, inboundText, inferFeishuFileType, namespace, parseMessage,
+  type Account, type Binding, type FeishuApi, type Inbound, type InboundMedia,
+} from './feishu.ts';
+import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
 import { TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
+type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const inboundHash = (content: string, attachments: number) => attachments ? hash(content + '\0att:' + attachments) : hash(content);
 const isPublic = (m: Message) => m.visibility === undefined || m.visibility === 'all';
-const published = (m: Message) => m.seq !== null && !m.deletedAt && (m.status === null || m.status === 'completed') && !!m.content.trim();
+const published = (m: Message) => m.seq !== null && !m.deletedAt && (m.status === null || m.status === 'completed')
+  && (!!m.content.trim() || m.attachments.length > 0);
+
+function downloadFailureText(media: InboundMedia): string {
+  if (media.kind === 'image') return '［图片下载失败］';
+  if (media.kind === 'audio') return '［语音下载失败］';
+  return '［文件下载失败］' + (media.name ? ' ' + media.name : '');
+}
 
 function chunks(text: string): string[] {
   // 8,000 Unicode scalars leave room for double JSON escaping within Feishu's 150 KB request limit.
@@ -133,7 +146,7 @@ export class Bridge {
   // plugin can publish under its identity; reconcile on load, before accepting any new input.
   private reconcile(route: Route, row: IncomingRow) {
     const found = this.reader(route).page(row.topic, { from: row.seq, limit: 1 })[0];
-    if (found?.seq === row.seq && found.from.id === row.member && hash(found.content) === row.hash) {
+    if (found?.seq === row.seq && found.from.id === row.member && inboundHash(found.content, found.attachments.length) === row.hash) {
       this.store.received(row.member, row.external, found.id);
     } else if ((found?.seq === row.seq && found.from.id !== row.member) || this.ctx.get('messages').lastSeq(row.topic) < row.seq) {
       this.store.release(row.member, row.external);
@@ -151,11 +164,11 @@ export class Bridge {
       const bot = input.group ? await this.api.botId() : undefined;
       if (this.stopped) throw new Error('飞书正在重载');
       const text = inboundText(input, bot);
-      if (text) this.accept(route, input, text);
+      if (text !== undefined) await this.accept(route, input, text);
     });
   }
 
-  private accept(route: Route, input: Inbound, text: string) {
+  private async accept(route: Route, input: Inbound, text: string) {
     const { member, router } = route;
     const existing = this.store.inbound(member.id, input.id);
     if (existing) {
@@ -165,29 +178,43 @@ export class Bridge {
     if (this.store.hasControl(member.id, input.id)) return;
     const topic = router.current();
     const canSwitch = route === this.direct;
-    const command = router.command({ id: input.id, text, canSwitch });
+    const command = !input.media.length ? router.command({ id: input.id, text, canSwitch }) : undefined;
     if (command !== undefined || !topic) {
       this.notify(route, command ?? router.unavailable(canSwitch), 'im:' + input.id);
       return;
     }
-    const content = input.group ? text + '\n\n（飞书群成员 ' + input.sender + '）' : text;
     const anchor = input.parent ? this.store.anchor(member.id, input.parent) : undefined;
     // An unbridged Feishu parent has no Hostlet floor. A known foreign or unsettled parent must stay scoped.
     if (input.parent && !anchor && this.store.knowsExternal(input.parent)) return;
     if (anchor && anchor.topic !== topic.id) return;
     const source = anchor && this.reader(route).get(anchor.host);
     if (anchor && (!source || source.topicId !== topic.id)) return;
+    const attachments: PluginMemberAttachment[] = [];
+    const fallbacks: string[] = [];
+    for (const item of input.media) {
+      try {
+        attachments.push(await this.api.downloadResource(input.id, item));
+      } catch (error) {
+        if (this.stopped) throw error;
+        fallbacks.push(downloadFailureText(item));
+      }
+    }
+    if (this.stopped) throw new Error('飞书正在重载');
+    const body = [text, ...fallbacks].filter(Boolean).join('\n');
+    const content = input.group ? [body, '（飞书群成员 ' + input.sender + '）'].filter(Boolean).join('\n\n') : body;
+    if (!content && !attachments.length) return;
     const credential = anchor?.credential && (!anchor.used || anchor.used === input.id) ? anchor.credential : undefined;
     const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
     const { targets } = mentions.parse(text, candidates);
-    this.store.reserve(member.id, input.id, topic.id, this.ctx.get('messages').lastSeq(topic.id) + 1, hash(content));
+    this.store.reserve(member.id, input.id, topic.id, this.ctx.get('messages').lastSeq(topic.id) + 1, inboundHash(content, attachments.length));
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
-        message = member.reply({ credential, content, targets });
+        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }) });
       } else {
         message = member.send({ topicId: topic.id, content, targets, threadable: true,
+          ...(attachments.length && { attachments }),
           ...(source && { replyTo: source.id, visibility: source.visibility }) }).message;
       }
     } catch (error) {
@@ -200,7 +227,8 @@ export class Bridge {
   private queue(route: Route, message: Message, credential?: string) {
     if (!this.canForward(route, message, credential)) return;
     const author = this.ctx.get('members').get(message.from.id)?.name ?? message.from.id;
-    this.store.enqueue(route.member.id, message.topicId, message.id, author + '\n' + message.content, credential);
+    const text = message.content.trim() ? author + '\n' + message.content : '';
+    this.store.enqueue(route.member.id, message.topicId, message.id, text, credential);
     this.wake();
   }
 
@@ -255,16 +283,40 @@ export class Bridge {
   }
 
   private async deliver(route: Route, source: Message | undefined, row: OutgoingRow) {
-    const texts = chunks(row.text);
+    const parts: OutboundPart[] = [
+      ...(row.text.trim() ? chunks(row.text).map((text): OutboundPart => ({ kind: 'text', text })) : []),
+      ...(source?.attachments.map((path): OutboundPart => ({ kind: 'attachment', path })) ?? []),
+    ];
     const parent = (source?.replyTo && this.store.external(row.member, source.replyTo))
       || (source?.thread && this.store.external(row.member, source.thread)) || undefined;
-    for (let i = this.store.partCount(row); i < texts.length; i++) {
+    const topicDir = source ? this.ctx.get('topics').get(source.topicId)?.dir : undefined;
+    for (let i = this.store.partCount(row); i < parts.length; i++) {
       if (this.stopped || (source && i > 0 && !this.source(route, row))) {
         if (!this.stopped) this.store.finish(row, 'skipped');
         return;
       }
+      const part = parts[i]!;
       const uuid = hash([row.member, row.host, i].join('\0')).slice(0, 40);
-      const id = await this.api.send(route.binding.recipient, texts[i]!, uuid, parent);
+      let id: string;
+      if (part.kind === 'text') {
+        id = await this.api.send(route.binding.recipient, part.text, uuid, parent);
+      } else {
+        const loaded = topicDir
+          ? await readTopicAttachment(topicDir, part.path, FEISHU_FILE_MAX_BYTES)
+          : { ok: false as const, name: part.path, reason: '主题目录不可用' };
+        if (!loaded.ok) {
+          id = await this.api.send(route.binding.recipient, `［附件未发送：${loaded.name}（${loaded.reason}）］`, uuid, parent);
+        } else if (isImageName(loaded.name) && loaded.data.byteLength <= FEISHU_IMAGE_MAX_BYTES) {
+          const imageKey = await this.api.uploadImage(loaded.data, loaded.name);
+          id = await this.api.sendMessage(route.binding.recipient, 'image', { image_key: imageKey }, uuid, parent);
+        } else if (loaded.name.toLowerCase().endsWith('.opus')) {
+          const fileKey = await this.api.uploadFile(loaded.data, loaded.name, 'opus');
+          id = await this.api.sendMessage(route.binding.recipient, 'audio', { file_key: fileKey }, uuid, parent);
+        } else {
+          const fileKey = await this.api.uploadFile(loaded.data, loaded.name, inferFeishuFileType(loaded.name));
+          id = await this.api.sendMessage(route.binding.recipient, 'file', { file_key: fileKey }, uuid, parent);
+        }
+      }
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');

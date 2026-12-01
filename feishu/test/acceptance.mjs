@@ -31,15 +31,45 @@ process.env.NO_PROXY = process.env.no_proxy = '127.0.0.1,localhost';
 const { startHost } = await import(process.env.FEISHU_HOSTLET_ENTRY ?? 'hostlet');
 const appId = 'cli_fixture', token = 'fixture-verification', encryptKey = 'fixture-encryption';
 const sent = [], attempts = [], byUuid = new Map();
+const inboundResources = new Map();
+const uploadedImages = new Map();
+const uploadedFiles = new Map();
 let rejectWord, socket, ack, tokenCalls = 0, connectionCalls = 0, botCalls = 0;
 const registration = new RegistrationFixture();
 const remote = createServer(async (req, res) => {
   const raw = []; for await (const part of req) raw.push(part);
+  const rawBytes = Buffer.concat(raw);
   function json(status, value) { res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value)); }
   const pathname = new URL(req.url, 'http://localhost').pathname;
-  const content = Buffer.concat(raw).toString();
+  const content = rawBytes.toString();
   if (pathname === '/oauth/v1/app/registration') {
     return json(...registration.reply(req.headers['x-fixture-host'], content));
+  }
+  const resourceMatch = pathname.match(/^\/open-apis\/im\/v1\/messages\/([^/]+)\/resources\/([^/]+)$/);
+  if (resourceMatch) {
+    assert.equal(req.headers.authorization, 'Bearer fixture-tenant');
+    const key = decodeURIComponent(resourceMatch[1]) + ':' + decodeURIComponent(resourceMatch[2]);
+    const item = inboundResources.get(key);
+    if (!item) return res.writeHead(404).end();
+    res.writeHead(200, { 'content-type': item.contentType || 'application/octet-stream' }).end(item.bytes);
+    return;
+  }
+  if (pathname === '/open-apis/im/v1/images' || pathname === '/open-apis/im/v1/files') {
+    assert.equal(req.headers.authorization, 'Bearer fixture-tenant');
+    const form = await new Response(rawBytes, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+    if (pathname === '/open-apis/im/v1/images') {
+      assert.equal(form.get('image_type'), 'message');
+      const file = form.get('image');
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const key = 'img_up_' + (uploadedImages.size + 1);
+      uploadedImages.set(key, { name: file.name, bytes });
+      return json(200, { code: 0, data: { image_key: key } });
+    }
+    const file = form.get('file');
+    const bytes = Buffer.from(await file.arrayBuffer());
+    const key = 'file_up_' + (uploadedFiles.size + 1);
+    uploadedFiles.set(key, { fileType: form.get('file_type'), fileName: form.get('file_name'), bytes });
+    return json(200, { code: 0, data: { file_key: key } });
   }
   const body = content ? JSON.parse(content) : {};
   if (pathname === '/callback/ws/endpoint') {
@@ -58,13 +88,14 @@ const remote = createServer(async (req, res) => {
   const parent = pathname.match(/^\/open-apis\/im\/v1\/messages\/([^/]+)\/reply$/)?.[1];
   const idType = new URL(req.url, 'http://localhost').searchParams.get('receive_id_type');
   assert.ok(parent || (pathname === '/open-apis/im/v1/messages' && ['chat_id', 'open_id'].includes(idType)), req.url);
-  assert.equal(body.msg_type, 'text');
-  const text = JSON.parse(body.content).text;
-  attempts.push({ uuid: body.uuid, text, chat: body.receive_id, parent });
+  assert.ok(['text', 'image', 'file', 'audio'].includes(body.msg_type), body.msg_type);
+  const parsed = JSON.parse(body.content);
+  const text = typeof parsed.text === 'string' ? parsed.text : '';
+  attempts.push({ uuid: body.uuid, msgType: body.msg_type, text, payload: parsed, chat: body.receive_id, parent });
   if (rejectWord && text.includes(rejectWord)) return json(503, {});
   if (!byUuid.has(body.uuid)) {
     const id = 'om_sent_' + (sent.length + 1);
-    sent.push({ text, chat: body.receive_id, idType, domain: req.headers['x-fixture-host'], parent, id, uuid: body.uuid }); byUuid.set(body.uuid, id);
+    sent.push({ msgType: body.msg_type, text, payload: parsed, chat: body.receive_id, idType, domain: req.headers['x-fixture-host'], parent, id, uuid: body.uuid }); byUuid.set(body.uuid, id);
   }
   return json(200, { code: 0, data: { message_id: byUuid.get(body.uuid) } });
 });
@@ -282,6 +313,7 @@ try {
   passed('注入入站写入中断后的两种持久状态，恢复后两条消息各出现一次');
   await verifyRegistration(routes);
   await verifyDynamicRouting();
+  await verifyAttachments();
   console.log('Outbound messages ' + sent.length + '; token exchanges ' + tokenCalls + '; SDK connections ' + connectionCalls + '.');
 } finally {
   if (host) await host.stop();
@@ -630,4 +662,109 @@ async function verifyDynamicRouting() {
     assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new|help|members)\b|^当前主题不可用|^已切到/.test(m.content)));
   }
   passed('群内点名和绑定表权限、设置中按会话切换、IM 命令与答复均未进入主题');
+}
+
+async function verifyAttachments() {
+  const topics = host.runtime.get('topics');
+  const topicId = topics.create({ title: '飞书原生附件验收' }).id;
+  const attPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+  const attPdf = Buffer.from('%PDF-1.7 feishu-inbound-file');
+  const replyPng = Buffer.from('89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24', 'hex');
+  const outPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000030000000308060000005628b5bf', 'hex');
+  const outPdf = Buffer.from('%PDF-1.7 hostlet-outbound-spec');
+  await http('/api/plugins/feishu/qr/disconnect', {});
+  await configure({
+    mode: 'webhook', region: 'feishu', appId, appSecret: 'fixture-secret',
+    verificationToken: token, encryptKey: null, allowProactivePush: true,
+    bindings: [{ chatId: 'oc_att', topicId, name: '附件测试单聊' }],
+  });
+  const dmId = (await status()).bindings[0].memberId;
+  const pushRaw = async (msg) => {
+    const res = await webhook(JSON.stringify(wrap({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_att_user' } },
+      message: { chat_id: 'oc_att', chat_type: 'p2p', ...msg },
+    })));
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  // 1. Inbound image-only & file-only messages
+  inboundResources.set('om_att_img:img_in_1', { bytes: attPng, contentType: 'image/png' });
+  await pushRaw({ message_id: 'om_att_img', message_type: 'image', content: JSON.stringify({ image_key: 'img_in_1' }) });
+  inboundResources.set('om_att_file:file_in_1', { bytes: attPdf, contentType: 'application/pdf' });
+  await pushRaw({ message_id: 'om_att_file', message_type: 'file', content: JSON.stringify({ file_key: 'file_in_1', file_name: '需求说明.pdf' }) });
+  // 2. Inbound rich post with text + embedded image
+  inboundResources.set('om_att_post:img_post_1', { bytes: attPng, contentType: 'image/png' });
+  await pushRaw({
+    message_id: 'om_att_post', message_type: 'post',
+    content: JSON.stringify({ title: '图文说明', content: [[{ tag: 'text', text: '请看附图' }, { tag: 'img', image_key: 'img_post_1' }]] }),
+  });
+
+  const hist = timeline(topicId);
+  const imgMsg = hist.find((m) => m.from.id === dmId && m.content === '' && m.attachments.length === 1);
+  assert.ok(imgMsg, 'image-only inbound saved');
+  assert.equal(imgMsg.attachments[0], 'attachments/image.png');
+  const dlImg = await fetch(host.url + '/api/topics/' + topicId + '/attachments/image.png');
+  assert.equal(dlImg.status, 200);
+  assert.deepEqual(Buffer.from(await dlImg.arrayBuffer()), attPng);
+
+  const fileMsg = hist.find((m) => m.attachments.includes('attachments/需求说明.pdf'));
+  assert.ok(fileMsg && fileMsg.content === '', 'file-only inbound saved');
+  const dlFile = await fetch(host.url + '/api/topics/' + topicId + '/attachments/' + encodeURIComponent('需求说明.pdf'));
+  assert.equal(dlFile.status, 200);
+  assert.deepEqual(Buffer.from(await dlFile.arrayBuffer()), attPdf);
+
+  const postMsg = hist.find((m) => m.content === '图文说明\n请看附图');
+  assert.ok(postMsg && postMsg.attachments.length === 1 && postMsg.attachments[0].endsWith('.png'));
+
+  // 3. Outbound text + image + pdf attachment in the image floor, plus attachment-only outbound
+  const uploadHost = async (name, bytes) => {
+    const res = await fetch(host.url + '/api/topics/' + topicId + '/attachments?name=' + encodeURIComponent(name), {
+      method: 'POST', headers: { origin: host.url, 'content-type': 'application/octet-stream' }, body: bytes,
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).path;
+  };
+  const outPngPath = await uploadHost('diagram.png', outPng);
+  const outPdfPath = await uploadHost('plan.pdf', outPdf);
+  const sentBefore = sent.length;
+  await http('/api/topics/' + topicId + '/messages', {
+    content: '附上设计图和文档', replyTo: imgMsg.id, attachments: [outPngPath, outPdfPath], targets: [],
+  });
+  await until(() => sent.length >= sentBefore + 3, 'feishu receives text + image + file');
+  const batch = sent.slice(sentBefore, sentBefore + 3);
+  assert.deepEqual(batch.map((m) => m.msgType), ['text', 'image', 'file']);
+  assert.ok(batch.every((m) => m.parent === 'om_att_img'));
+  assert.deepEqual(uploadedImages.get(batch[1].payload.image_key).bytes, outPng);
+  const upFile = uploadedFiles.get(batch[2].payload.file_key);
+  assert.equal(upFile.fileType, 'pdf');
+  assert.equal(upFile.fileName, 'plan.pdf');
+  assert.deepEqual(upFile.bytes, outPdf);
+
+  // Attachment-only outbound message (no text)
+  const sentBeforeOnly = sent.length;
+  await http('/api/topics/' + topicId + '/messages', {
+    content: '', replyTo: imgMsg.id, attachments: [outPngPath], targets: [],
+  });
+  await until(() => sent.length >= sentBeforeOnly + 1, 'feishu receives image-only outbound');
+  assert.equal(sent[sentBeforeOnly].msgType, 'image');
+  assert.deepEqual(uploadedImages.get(sent[sentBeforeOnly].payload.image_key).bytes, outPng);
+
+  // 4. Proactive targeted message -> Feishu user replies with an image via credentialed member.reply
+  const sentBeforeProactive = sent.length;
+  const proactive = await http('/api/topics/' + topicId + '/messages', {
+    content: '请回传截图', targets: [dmId],
+  });
+  await until(() => sent.length >= sentBeforeProactive + 1, 'feishu receives proactive prompt');
+  const proactiveExternalId = sent[sentBeforeProactive].id;
+  inboundResources.set('om_att_reply_img:img_reply_1', { bytes: replyPng, contentType: 'image/png' });
+  await pushRaw({
+    message_id: 'om_att_reply_img', parent_id: proactiveExternalId, message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_reply_1' }),
+  });
+  const replyMsg = timeline(topicId).find((m) => m.replyTo === proactive.message.id && m.from.id === dmId);
+  assert.ok(replyMsg && replyMsg.content === '' && replyMsg.attachments.length === 1);
+  assert.equal(replyMsg.thread, proactive.message.id);
+  const dlReply = await fetch(host.url + '/api/topics/' + topicId + '/attachments/' + encodeURIComponent(replyMsg.attachments[0].replace(/^attachments\//, '')));
+  assert.deepEqual(Buffer.from(await dlReply.arrayBuffer()), replyPng);
+  passed('飞书原生图片与文件双向收发、图文混排及凭据回复附件验收通过');
 }

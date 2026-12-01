@@ -1,11 +1,14 @@
 // Weixin Personal iLink transport adapted from the Clowder AI connector (MIT).
-import { randomInt } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomInt } from 'node:crypto';
+import { fetchBoundedBytes, MediaSizeError, sniffImageExt } from '../../shared/im-media.mts';
 
 const ORIGIN = 'https://ilinkai.weixin.qq.com';
+const CDN_ORIGIN = 'https://novac2c.cdn.weixin.qq.com/c2c';
 const VERSION = '2.4.8';
-const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.1.5' };
+const BASE_INFO = { channel_version: VERSION, bot_agent: 'Hostlet/0.2.0' };
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x020408) };
 const ID_FIELDS = new Set(['message_id', 'svr_id']);
+export const WEIXIN_MEDIA_MAX_BYTES = 30 * 1024 * 1024;
 
 interface ProviderError { ret?: number; errcode?: number; errmsg?: string }
 interface CodeResponse extends ProviderError { qrcode?: string; qrcode_img_content?: string }
@@ -17,6 +20,20 @@ interface ScanResponse extends ProviderError {
   baseurl?: string;
   redirect_host?: string;
 }
+interface ILinkMediaRef {
+  encrypt_query_param?: string;
+  full_url?: string;
+  aes_key?: string;
+}
+interface ProviderItem {
+  type?: number;
+  text_item?: { text?: string };
+  image_item?: { media?: ILinkMediaRef; aeskey?: string };
+  voice_item?: { text?: string; media?: ILinkMediaRef };
+  file_item?: { file_name?: string; media?: ILinkMediaRef };
+  video_item?: { media?: ILinkMediaRef };
+  ref_msg?: { svr_id?: string };
+}
 interface ProviderMessage {
   message_id?: string;
   client_id?: string;
@@ -26,10 +43,11 @@ interface ProviderMessage {
   message_type?: number;
   message_state?: number;
   delete_time_ms?: number;
-  item_list?: { type?: number; text_item?: { text?: string }; ref_msg?: { svr_id?: string } }[];
+  item_list?: ProviderItem[];
 }
 interface UpdateResponse extends ProviderError { get_updates_buf?: string; msgs?: ProviderMessage[] }
 interface SendResponse extends ProviderError { message_id?: string }
+interface UploadUrlResponse extends ProviderError { upload_param?: string; upload_full_url?: string }
 
 export interface Account {
   origin: string;
@@ -38,10 +56,19 @@ export interface Account {
   token: string;
 }
 
+export interface InboundMedia {
+  kind: 'image' | 'file' | 'voice' | 'video';
+  encryptQueryParam?: string;
+  fullUrl?: string;
+  aesKey: string;
+  fileName?: string;
+}
+
 export interface Inbound {
   id: string;
   context: string;
   text: string;
+  media: InboundMedia[];
   quote?: string;
 }
 
@@ -159,6 +186,50 @@ export async function checkCode(code: { origin: string; payload: string }, pin: 
   }
 }
 
+function cdnFullUrl(input: string, field: 'full_url' | 'upload_full_url'): string {
+  if (!URL.canParse(input)) throw new ILinkError(`iLink 返回了无法使用的 ${field}`);
+  const url = new URL(input);
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'https:' || (host !== 'cdn.weixin.qq.com' && !host.endsWith('.cdn.weixin.qq.com'))) {
+    throw new ILinkError(`iLink 返回了非微信 CDN 的 ${field}`);
+  }
+  return url.toString();
+}
+
+export function decodeAesKey(aesKey: string): Buffer {
+  if (/^[0-9a-f]{32}$/i.test(aesKey)) return Buffer.from(aesKey, 'hex');
+  let normalized = aesKey.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4;
+  if (pad === 2) normalized += '==';
+  else if (pad === 3) normalized += '=';
+  const key = Buffer.from(normalized, 'base64');
+  if (key.length === 16) return key;
+  if (key.length === 32) {
+    const hex = key.toString('ascii');
+    if (/^[0-9a-f]{32}$/i.test(hex)) return Buffer.from(hex, 'hex');
+  }
+  throw new ILinkError('微信附件密钥格式无效');
+}
+
+export function encryptAesEcb(plaintext: Buffer, key: Buffer): Buffer {
+  const cipher = createCipheriv('aes-128-ecb', key, null);
+  return Buffer.concat([cipher.update(plaintext), cipher.final()]);
+}
+
+export function decryptAesEcb(ciphertext: Buffer, key: Buffer): Buffer {
+  const decipher = createDecipheriv('aes-128-ecb', key, null);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+function mediaRefFrom(media: ILinkMediaRef | undefined, fallbackKey?: string): Omit<InboundMedia, 'kind' | 'fileName'> | undefined {
+  const aesKey = present(media?.aes_key) ? media.aes_key : present(fallbackKey) ? fallbackKey : '';
+  if (!aesKey) return;
+  const fullUrl = present(media?.full_url) ? media.full_url : undefined;
+  const encryptQueryParam = present(media?.encrypt_query_param) ? media.encrypt_query_param : undefined;
+  if (!fullUrl && !encryptQueryParam) return;
+  return { aesKey, ...(fullUrl && { fullUrl }), ...(encryptQueryParam && { encryptQueryParam }) };
+}
+
 export async function getUpdates(account: Account, cursor: string, signal: AbortSignal) {
   const data = await request<UpdateResponse>(api(account.origin, 'getupdates'), {
     method: 'POST', headers: postHeaders(account.token),
@@ -170,28 +241,152 @@ export async function getUpdates(account: Account, cursor: string, signal: Abort
     if (message.from_user_id !== account.peerId || message.group_id || message.delete_time_ms ||
         (message.message_type !== undefined && message.message_type !== 1) ||
         message.message_state === 1 || !present(message.context_token)) continue;
-    const text = (message.item_list ?? []).flatMap((item) =>
-      (item.type === 1 || item.type === undefined) && present(item.text_item?.text) ? [item.text_item.text] : [],
-    ).join('\n').trim();
-    if (!text) continue;
+    const texts: string[] = [];
+    const media: InboundMedia[] = [];
+    for (const item of message.item_list ?? []) {
+      const type = item.type ?? 1;
+      if (type === 1) {
+        if (present(item.text_item?.text)) texts.push(item.text_item.text);
+      } else if (type === 2) {
+        const ref = mediaRefFrom(item.image_item?.media, item.image_item?.aeskey);
+        if (ref) media.push({ kind: 'image', ...ref });
+      } else if (type === 3) {
+        if (present(item.voice_item?.text)) texts.push(item.voice_item.text);
+        const ref = mediaRefFrom(item.voice_item?.media);
+        if (ref) media.push({ kind: 'voice', ...ref });
+      } else if (type === 4) {
+        const fileName = present(item.file_item?.file_name) ? item.file_item.file_name.trim() : undefined;
+        const ref = mediaRefFrom(item.file_item?.media);
+        if (ref) media.push({ kind: 'file', ...ref, ...(fileName && { fileName }) });
+        else if (fileName) texts.push(`[文件] ${fileName}`);
+      } else if (type === 5) {
+        const ref = mediaRefFrom(item.video_item?.media);
+        if (ref) media.push({ kind: 'video', ...ref });
+      }
+    }
+    const text = texts.join('\n').trim();
+    if (!text && !media.length) continue;
     const id = present(message.message_id) ? 'message:' + message.message_id :
       present(message.client_id) ? 'client:' + message.client_id : `batch:${next}:${index}`;
     const quote = message.item_list?.find((item) => present(item.ref_msg?.svr_id))?.ref_msg?.svr_id;
-    messages.push({ id, text, context: message.context_token, quote });
+    messages.push({ id, text, media, context: message.context_token, quote });
   }
   return { cursor: next, messages };
 }
 
-export async function sendText(account: Account, clientId: string, text: string, context: string, signal: AbortSignal) {
+export async function downloadMedia(media: InboundMedia, signal: AbortSignal): Promise<{ name: string; data: Buffer }> {
+  const url = media.fullUrl
+    ? cdnFullUrl(media.fullUrl, 'full_url')
+    : `${CDN_ORIGIN}/download?encrypted_query_param=${encodeURIComponent(media.encryptQueryParam!)}`;
+  let response: Response;
+  let ciphertext: Buffer;
+  try {
+    ({ response, bytes: ciphertext } = await fetchBoundedBytes(url, {
+      method: 'GET',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    }, WEIXIN_MEDIA_MAX_BYTES + 32));
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof MediaSizeError) throw new ILinkError(error.message, 'rejected');
+    throw new ILinkError('微信 CDN 下载请求未完成', 'transport');
+  }
+  if (!response.ok) throw new ILinkError(`微信 CDN 下载 HTTP ${response.status}`, response.status >= 500 ? 'transport' : 'rejected');
+  const data = decryptAesEcb(ciphertext, decodeAesKey(media.aesKey));
+  const name = media.kind === 'image'
+    ? 'image' + sniffImageExt(data)
+    : media.kind === 'voice'
+      ? 'voice.silk'
+      : media.kind === 'video'
+        ? 'video.mp4'
+        : (media.fileName || 'file');
+  return { name, data };
+}
+
+export interface UploadedMedia {
+  downloadParam: string;
+  aesKeyBase64: string;
+  fileSizeCiphertext: number;
+}
+
+export async function uploadMedia(account: Account, data: Buffer, mediaType: 1 | 3, signal: AbortSignal): Promise<UploadedMedia> {
+  const rawsize = data.length;
+  const rawfilemd5 = createHash('md5').update(data).digest('hex');
+  const filesize = Math.ceil((rawsize + 1) / 16) * 16;
+  const filekey = randomBytes(16).toString('hex');
+  const aeskey = randomBytes(16);
+  const aesKeyHex = aeskey.toString('hex');
+  const meta = await request<UploadUrlResponse>(api(account.origin, 'getuploadurl'), {
+    method: 'POST', headers: postHeaders(account.token),
+    body: JSON.stringify({
+      filekey, media_type: mediaType, to_user_id: account.peerId, rawsize, rawfilemd5, filesize,
+      no_need_thumb: true, aeskey: aesKeyHex, base_info: BASE_INFO,
+    }),
+  }, signal, 15_000);
+  const cdnUrl = present(meta.upload_full_url)
+    ? cdnFullUrl(meta.upload_full_url, 'upload_full_url')
+    : present(meta.upload_param)
+      ? `${CDN_ORIGIN}/upload?encrypted_query_param=${encodeURIComponent(meta.upload_param)}&filekey=${encodeURIComponent(filekey)}`
+      : '';
+  if (!cdnUrl) throw new ILinkError('iLink 未返回附件上传地址');
+  const ciphertext = encryptAesEcb(data, aeskey);
+  let response: Response;
+  try {
+    response = await fetch(cdnUrl, {
+      method: 'POST', redirect: 'error',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(ciphertext),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    });
+  } catch {
+    signal.throwIfAborted();
+    throw new ILinkError('微信 CDN 上传请求未完成', 'transport');
+  }
+  if (!response.ok) {
+    throw new ILinkError(`微信 CDN 上传 HTTP ${response.status}`, response.status >= 500 || response.status === 429 ? 'transport' : 'rejected');
+  }
+  const downloadParam = response.headers.get('x-encrypted-param');
+  if (!present(downloadParam)) throw new ILinkError('微信 CDN 未返回附件下载参数', 'transport');
+  return {
+    downloadParam,
+    aesKeyBase64: Buffer.from(aesKeyHex).toString('base64'),
+    fileSizeCiphertext: filesize,
+  };
+}
+
+async function sendItem(account: Account, clientId: string, item: Record<string, unknown>, context: string, signal: AbortSignal) {
   const result = await request<SendResponse>(api(account.origin, 'sendmessage'), {
     method: 'POST', headers: postHeaders(account.token),
     body: JSON.stringify({
       msg: {
         from_user_id: '', to_user_id: account.peerId, client_id: clientId, context_token: context,
-        message_type: 2, message_state: 2, item_list: [{ type: 1, text_item: { text } }],
+        message_type: 2, message_state: 2, item_list: [item],
       },
       base_info: BASE_INFO,
     }),
   }, signal, 15_000);
   return present(result.message_id) ? result.message_id : undefined;
+}
+
+export async function sendText(account: Account, clientId: string, text: string, context: string, signal: AbortSignal) {
+  return sendItem(account, clientId, { type: 1, text_item: { text } }, context, signal);
+}
+
+export async function sendImage(account: Account, clientId: string, uploaded: UploadedMedia, context: string, signal: AbortSignal) {
+  return sendItem(account, clientId, {
+    type: 2,
+    image_item: {
+      media: { encrypt_query_param: uploaded.downloadParam, aes_key: uploaded.aesKeyBase64, encrypt_type: 1 },
+      mid_size: uploaded.fileSizeCiphertext,
+    },
+  }, context, signal);
+}
+
+export async function sendFile(account: Account, clientId: string, uploaded: UploadedMedia, fileName: string, context: string, signal: AbortSignal) {
+  return sendItem(account, clientId, {
+    type: 4,
+    file_item: {
+      media: { encrypt_query_param: uploaded.downloadParam, aes_key: uploaded.aesKeyBase64, encrypt_type: 1 },
+      file_name: fileName,
+    },
+  }, context, signal);
 }

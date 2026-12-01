@@ -42,10 +42,17 @@ export class Store {
           id TEXT PRIMARY KEY REFERENCES outbox (id) ON DELETE CASCADE,
           text TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS outbox_parts (
+          id TEXT NOT NULL REFERENCES outbox (id) ON DELETE CASCADE,
+          part INTEGER NOT NULL,
+          provider_id TEXT,
+          PRIMARY KEY (id, part)
+        );
+        CREATE INDEX IF NOT EXISTS outbox_parts_provider ON outbox_parts (provider_id) WHERE provider_id IS NOT NULL;
       `);
       if (this.db.prepare('SELECT session FROM state WHERE slot = 1').get()?.session !== sessionId) {
         this.transaction(() => {
-          this.db.exec('DELETE FROM inbound; DELETE FROM outbox; DELETE FROM state');
+          this.db.exec('DELETE FROM inbound; DELETE FROM outbox_parts; DELETE FROM outbox; DELETE FROM state');
           this.db.prepare('INSERT INTO state (slot, session) VALUES (1, ?)').run(sessionId);
         });
       }
@@ -164,9 +171,24 @@ export class Store {
     `).get(OUTBOX_SENT)?.reason as string | undefined;
   }
 
+  sentParts(id: string): number {
+    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM outbox_parts WHERE id = ?').get(id)?.n ?? 0);
+  }
+
+  recordPart(id: string, part: number, providerId?: string) {
+    this.db.prepare('INSERT OR REPLACE INTO outbox_parts (id, part, provider_id) VALUES (?, ?, ?)').run(id, part, providerId ?? null);
+  }
+
+  firstProviderId(id: string): string | undefined {
+    const row = this.db.prepare('SELECT provider_id FROM outbox_parts WHERE id = ? AND provider_id IS NOT NULL ORDER BY part LIMIT 1')
+      .get(id) as { provider_id: string } | undefined;
+    return row?.provider_id;
+  }
+
   quoted(providerId: string) {
-    return this.db.prepare('SELECT id, credential FROM outbox WHERE provider_id = ?').get(providerId) as
-      { id: string; credential: string | null } | undefined;
+    return (this.db.prepare('SELECT id, credential FROM outbox WHERE provider_id = ?').get(providerId)
+      ?? this.db.prepare('SELECT outbox.id, outbox.credential FROM outbox_parts JOIN outbox ON outbox.id = outbox_parts.id WHERE outbox_parts.provider_id = ? LIMIT 1')
+        .get(providerId)) as { id: string; credential: string | null } | undefined;
   }
 
   close() { this.db.close(); }
