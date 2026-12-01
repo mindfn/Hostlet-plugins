@@ -76,7 +76,7 @@ export default function (ui) {
     });
     vm.ttsOn = service('tts').enabled;
     const config = hlConfigGroup('plugin:voice'), autoField = hlConfigField('plugin:voice', 'autoRead'), cloudField = hlConfigField('plugin:voice', 'cloudKey');
-    vm.autoReadForm = autoField ? cfModel({ ...config, stateKey: 'voice:autoRead', steps: [], fields: [{ ...autoField, hidden: false, value: board.autoRead }] }) : null;
+    vm.autoReadForm = autoField ? cfModel({ ...config, stateKey: 'voice:autoRead', steps: [], fields: [autoField] }) : null;
     vm.cloudForm = cloudField ? cfModel({ ...config, stateKey: 'voice:cloud', steps: [], fields: [cloudField] }) : null;
     vm.glossary = board.glossary;
     vm.terms = board.glossaryRecords;

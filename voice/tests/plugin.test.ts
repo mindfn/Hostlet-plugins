@@ -218,3 +218,11 @@ test('glossary, polishing and fallback can be used independently', async () => {
     settings.polish = true; const out = await convert(); assert.equal(out.text, out.raw); assert.ok(out.warning);
   } finally { h.done(); }
 });
+
+test('autoRead is declared visible for unified saving and voice view consumes the declared field directly', () => {
+  const manifest = readFileSync(new URL('../plugin.yaml', import.meta.url), 'utf8');
+  const autoReadSection = manifest.slice(manifest.indexOf('- key: autoRead'), manifest.indexOf('- key: cloudKey'));
+  assert.doesNotMatch(autoReadSection, /^\s*hidden:\s*true/m);
+  const view = readFileSync(new URL('../console/view.mjs', import.meta.url), 'utf8');
+  assert.match(view, /fields:\s*\[autoField\]/);
+});

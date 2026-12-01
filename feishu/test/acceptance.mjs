@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash, createCipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -303,7 +303,13 @@ async function verifyRegistration(manualRoutes) {
   const credentials = async () => JSON.parse(await readFile(join(home, 'secrets/feishu.json'), 'utf8'));
   const settings = async () => JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8'));
 
-  const setRegistration = (updates) => host.runtime.get('config').patch('plugin:feishu', updates, { owner: 'feishu', operation: 'feishu_qr_login' });
+  const setRegistration = async (updates) => {
+    const file = join(home, 'secrets/feishu.json');
+    const current = await credentials().catch(() => ({}));
+    await writeFile(file, JSON.stringify({ ...current, ...updates }, null, 2) + '\n', { mode: 0o600 });
+    const [reloaded] = await http('/api/plugins/feishu/reload', {});
+    return reloaded;
+  };
   const withManualApp = await setRegistration({ registeredApp: '{' });
   assert.equal(withManualApp.state, 'started');
   const manual = await status();
@@ -527,14 +533,14 @@ async function verifyDynamicRouting() {
   await until(() => sent.some((m) => m.chat === scanner && m.text.includes('私聊创建的路由主题') && m.text.startsWith('已切到「路由验收 › 原私聊」')), '设置切换后的 IM 通知');
   const config = host.runtime.get('config');
   const previousDefault = config.get('settings', 'a2a.defaultMember');
-  config.set('settings', 'a2a.defaultMember', echo.id);
+  await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': echo.id } }, 'PUT');
   await command('om_route_new_default', '/new 有全局默认的主题', /已切到「有全局默认的主题」/);
   const withDefault = topics().get(await active(dm));
   assert.equal(withDefault.defaultMember, echo.id);
   assert.deepEqual(withDefault.members, [dm, echo.id]);
   await incoming('om_route_default_hello', scanChat, '新主题的普通来信');
   assert.deepEqual(timeline(withDefault.id).find((m) => m.content === '新主题的普通来信').to, [echo.id]);
-  config.set('settings', 'a2a.defaultMember', previousDefault);
+  await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': previousDefault } }, 'PUT');
   assert.equal((await select(dm, old)).state, 'done');
   passed('主题准入、归档、删除和重复 /new，新主题中的普通来信可送达全局默认成员');
 

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import type { ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import type { ConfigSaveResult, ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import { bridge } from './src/bridge.ts';
 import { checkCode, getCode, ILinkError, providerOrigin } from './src/ilink.ts';
 import type { Account } from './src/ilink.ts';
@@ -12,6 +12,11 @@ const QRCode: typeof import('qrcode') = createRequire(import.meta.url)('qrcode')
 const QR_TTL = 5 * 60_000;
 const loginPath = '/api/plugins/weixin/qr';
 const topicPath = '/api/plugins/weixin/topic';
+const savedResult = (result: ConfigSaveResult) => ({
+  reloadError: result.reloadError,
+  runtimeState: result.state,
+  ...(result.reloadError ? { label: `配置已保存，但运行态未生效：${result.reloadError}` } : {}),
+});
 
 type Binding = Account & { sessionId: string; topicId?: string };
 type Attempt = {
@@ -102,7 +107,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         return cache.refresh(async () => ({ id, expiresAt, code, image, state }));
       }
       async function save(account: (Account & { sessionId: string }) | null) {
-        await ext.config.applyOperation('weixin_qr_login', { account: account ? JSON.stringify(account) : null });
+        return ext.config.applyOperation('weixin_qr_login', { account: account ? JSON.stringify(account) : null });
       }
 
       ctx.effect(entry.group('weixin', '把微信个人号私聊接到当前 Hostlet 主题。'));
@@ -209,8 +214,8 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
             case 'confirmed':
               current.state = 'saving';
               cache.discard();
-              await save({ ...result.account, sessionId: current.id });
-              return { state: 'done', render: 'status', label: '已连接微信', saved: true };
+              const saved = await save({ ...result.account, sessionId: current.id });
+              return { state: 'done', render: 'status', label: '已连接微信', saved: true, ...savedResult(saved) };
             case 'expired':
               cancel();
               return expired;
@@ -254,8 +259,8 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         async run(_input): Promise<ConfigurationOperationResult> {
           if (attempt?.state === 'saving') return { state: 'error', label: '正在保存，请稍候' };
           cancel();
-          if (saved) await save(null);
-          return { state: 'done', render: 'status', label: '已断开', saved: true };
+          const result = saved ? await save(null) : undefined;
+          return { state: 'done', render: 'status', label: '已断开', saved: true, ...(result ? savedResult(result) : {}) };
         },
       }));
 

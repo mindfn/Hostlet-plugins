@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, createCipheriv, createHash } from 'node:crypto';
 import { bindingsFrom, domain, inboundText, namespace, parseMessage } from '../src/feishu.ts';
-import { readScannedApp } from '../src/login.ts';
+import { readScannedApp, registerLogin } from '../src/login.ts';
+import { registerRouteSettings } from '../src/route-settings.ts';
 import { decodeWebhook } from '../src/webhook.ts';
 
 const config = { appId: 'cli_test', token: 'test-verification', encryptKey: 'test-encrypt' };
@@ -86,4 +87,44 @@ test('binding identity survives renaming and secret rotation, and separates regi
   assert.equal(bindingsFrom([route])[0]!.name, '研发');
   assert.throws(() => bindingsFrom([route, route]), /绑定一次/);
   assert.equal(domain('lark'), 'https://open.larksuite.com');
+});
+
+test('login disconnect and route topic switch propagate applyOperation reloadError instead of reporting clean success', async () => {
+  const ops = new Map<string, { run: (input: any) => Promise<any> | any }>();
+  const ctx: any = {
+    effect: () => {},
+    get: (name: string) => {
+      if (name === 'entry') return { op: (decl: any) => { ops.set(decl.name, decl); return () => {}; } };
+      if (name === 'topics') return { get: (id: string) => id === 'top_next' ? { id, title: '目标主题', deletedAt: null, archivedAt: null } : undefined };
+      if (name === 'a2a') return { worksIn: () => true };
+      throw new Error(`unexpected service ${name}`);
+    },
+  };
+  const ext: any = {
+    id: 'feishu', dir: '.',
+    config: {
+      get: (key: string) => key === 'bindings' ? [{ name: '研发', topicId: 'top_old', chatId: 'oc_a' }] : undefined,
+      all: () => ({}),
+      set: () => {},
+      declare: () => () => {},
+      applyOperation: async () => ({ saved: true, scope: 'plugin:feishu', state: 'failed', reloadError: 'feishu start failed' }),
+    },
+    secrets: { get: () => undefined },
+    topic: () => { throw new Error('unused'); },
+  };
+  registerLogin(ctx, ext, true);
+  registerRouteSettings(ctx, ext, {
+    conversations: () => [{ memberId: 'm_1', name: '研发', binding: { name: '研发', topicId: 'top_old', recipient: { type: 'chat_id', id: 'oc_a' } } }],
+  } as any);
+  const disconnected = await ops.get('feishu.disconnect')!.run({});
+  assert.equal(disconnected.saved, true);
+  assert.equal(disconnected.reloadError, 'feishu start failed');
+  assert.equal(disconnected.runtimeState, 'failed');
+  assert.match(disconnected.label, /配置已保存，但运行态未生效：feishu start failed/);
+
+  const switched = await ops.get('feishu.route_select')!.run({ conversation: 'm_1', topicId: 'top_next' });
+  assert.equal(switched.saved, true);
+  assert.equal(switched.reloadError, 'feishu start failed');
+  assert.equal(switched.runtimeState, 'failed');
+  assert.match(switched.label, /配置已保存，但运行态未生效：feishu start failed/);
 });

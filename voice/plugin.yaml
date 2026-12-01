@@ -141,7 +141,6 @@ configuration:
       - { key: provider, kind: string, label: 朗读服务, required: true }
       - { key: voice, kind: string, label: 音色, required: true }
   - key: autoRead
-    hidden: true
     kind: boolean
     label: 自动朗读成员回复
     default: false

@@ -354,7 +354,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     topics().update(restricted.id, { members: ['other-member'] });
     const assistant = rt().get('members').save({ name: '示例成员', handle: 'assistant', adapter: 'echo' });
     const explicit = rt().get('members').save({ name: '指定成员', handle: 'design', adapter: 'echo' });
-    rt().get('config').set('settings', 'a2a.defaultMember', assistant.id);
+    await call('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': assistant.id } }, 'PUT');
 
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
     type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string; required?: boolean }[] } };
@@ -462,6 +462,57 @@ test('an account without an initial topic can choose and switch routes in WeChat
   } finally {
     await host.stop();
     await provider.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('weixin disconnect propagates applyOperation reloadError to the operation form', async () => {
+  const { readPlugin } = await import(pathToFileURL(join(hostRepo, 'src/core/plugins/index.ts')).href);
+  const ops = new Map<string, { run: (input: any) => Promise<any> | any }>();
+  const savedAccount = JSON.stringify({
+    token: 'tok', baseUrl: 'https://ilink.example', botId: 'bot@im.bot', userId: 'u@im.wechat', sessionId: 's1',
+  });
+  const root = mkdtempSync(join(tmpdir(), 'weixin-reload-err-'));
+  try {
+    const ext: any = {
+      id: 'weixin', dir: repo,
+      config: {
+        get: () => undefined, all: () => ({}), set: () => {}, declare: () => () => {},
+        applyOperation: async () => ({ saved: true, scope: 'plugin:weixin', state: 'failed', reloadError: 'weixin start failed' }),
+      },
+      secrets: { get: (key: string) => key === 'account' ? savedAccount : undefined },
+      topic: () => { throw new Error('unused'); },
+    };
+    const plugin = await readPlugin(join(repo, 'dist/weixin/index.ts'), {
+      path: (...p: string[]) => join(root, ...p),
+      storage: { cacheFile: (parts: string | string[]) => ({
+        path: join(root, ...(Array.isArray(parts) ? parts : [parts])),
+        read: () => undefined,
+        refresh: async (fn: () => Promise<unknown>) => fn(),
+        discard: () => {},
+      }) },
+    }, ext);
+    await plugin.start({
+      effect: () => {},
+      get: (name: string) => {
+        if (name === 'entry') return { group: () => () => {}, op: (decl: any) => { ops.set(decl.name, decl); return () => {}; } };
+        if (name === 'topics') return { all: () => [], get: () => undefined };
+        if (name === 'members') return { register: () => ({ id: 'weixin:bot', send: () => {}, reply: () => {} }) };
+        if (name === 'a2a') return {};
+        if (name === 'messages') return {};
+        if (name === 'store') return { db: { exec: () => {}, prepare: () => ({ get: () => undefined, all: () => [], run: () => {} }) } };
+        return {};
+      },
+      on: () => {},
+      hook: () => {},
+    } as any);
+    const result = await ops.get('weixin.disconnect')!.run({});
+    assert.equal(result.saved, true);
+    assert.equal(result.reloadError, 'weixin start failed');
+    assert.equal(result.runtimeState, 'failed');
+    assert.match(result.label, /配置已保存，但运行态未生效：weixin start failed/);
+    await plugin.stop?.({ force: true });
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
