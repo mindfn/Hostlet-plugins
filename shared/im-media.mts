@@ -1,4 +1,5 @@
-import { readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 const RASTER_IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
@@ -61,17 +62,59 @@ export type TopicAttachmentResult =
   | { ok: true; name: string; data: Buffer }
   | { ok: false; name: string; reason: string };
 
+const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+
+function readErrorReason(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+  if (code === 'ENOENT' || code === 'ENOTDIR') return '附件文件不存在';
+  if (code === 'ELOOP') return '附件不允许为符号链接';
+  if (code === 'EISDIR') return '附件不是普通文件';
+  return '附件文件无法读取';
+}
+
 export async function readTopicAttachment(topicDir: string, relPath: string, maxBytes: number): Promise<TopicAttachmentResult> {
   const name = basename(relPath);
-  if (!name || relPath !== `attachments/${name}`) return { ok: false, name: name || 'file', reason: '附件路径无效' };
-  const full = join(topicDir, relPath);
-  let info;
-  try {
-    info = await stat(full);
-  } catch {
-    return { ok: false, name, reason: '附件文件不存在' };
+  if (!name || name === '.' || name === '..' || name.includes('\\') || relPath !== `attachments/${name}`) {
+    return { ok: false, name: name || 'file', reason: '附件路径无效' };
   }
-  if (!info.isFile()) return { ok: false, name, reason: '附件不是普通文件' };
-  if (info.size > maxBytes) return { ok: false, name, reason: `超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）` };
-  return { ok: true, name, data: await readFile(full) };
+  let attDir: string;
+  try {
+    const topicRoot = await realpath(topicDir);
+    attDir = join(topicRoot, 'attachments');
+    const attInfo = await lstat(attDir);
+    if (attInfo.isSymbolicLink() || !attInfo.isDirectory()) return { ok: false, name, reason: '附件目录无效' };
+    if (await realpath(attDir) !== attDir) return { ok: false, name, reason: '附件目录无效' };
+  } catch (error) {
+    return { ok: false, name, reason: readErrorReason(error) };
+  }
+  const full = join(attDir, name);
+  let handle;
+  try {
+    handle = await open(full, constants.O_RDONLY | O_NOFOLLOW);
+  } catch (error) {
+    return { ok: false, name, reason: readErrorReason(error) };
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, name, reason: '附件不是普通文件' };
+    const limitReason = `超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）`;
+    if (info.size > maxBytes) return { ok: false, name, reason: limitReason };
+    const chunkSize = Math.min(64 * 1024, Math.max(1, maxBytes + 1));
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const want = Math.min(chunkSize, maxBytes - total + 1);
+      const buf = Buffer.allocUnsafe(want);
+      const { bytesRead } = await handle.read(buf, 0, want, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) return { ok: false, name, reason: limitReason };
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+    return { ok: true, name, data: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total) };
+  } catch (error) {
+    return { ok: false, name, reason: readErrorReason(error) };
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }

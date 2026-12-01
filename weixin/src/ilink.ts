@@ -60,7 +60,7 @@ export interface InboundMedia {
   kind: 'image' | 'file' | 'voice' | 'video';
   encryptQueryParam?: string;
   fullUrl?: string;
-  aesKey: string;
+  aesKey?: string;
   fileName?: string;
 }
 
@@ -221,13 +221,20 @@ export function decryptAesEcb(ciphertext: Buffer, key: Buffer): Buffer {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
-function mediaRefFrom(media: ILinkMediaRef | undefined, fallbackKey?: string): Omit<InboundMedia, 'kind' | 'fileName'> | undefined {
-  const aesKey = present(media?.aes_key) ? media.aes_key : present(fallbackKey) ? fallbackKey : '';
-  if (!aesKey) return;
+function mediaRefFrom(
+  media: ILinkMediaRef | undefined,
+  options?: { preferredKey?: string; allowPlaintext?: boolean },
+): Omit<InboundMedia, 'kind' | 'fileName'> | undefined {
   const fullUrl = present(media?.full_url) ? media.full_url : undefined;
   const encryptQueryParam = present(media?.encrypt_query_param) ? media.encrypt_query_param : undefined;
   if (!fullUrl && !encryptQueryParam) return;
-  return { aesKey, ...(fullUrl && { fullUrl }), ...(encryptQueryParam && { encryptQueryParam }) };
+  const aesKey = present(options?.preferredKey)
+    ? options.preferredKey
+    : present(media?.aes_key)
+      ? media.aes_key
+      : undefined;
+  if (!aesKey && !options?.allowPlaintext) return;
+  return { ...(aesKey && { aesKey }), ...(fullUrl && { fullUrl }), ...(encryptQueryParam && { encryptQueryParam }) };
 }
 
 export async function getUpdates(account: Account, cursor: string, signal: AbortSignal) {
@@ -248,7 +255,7 @@ export async function getUpdates(account: Account, cursor: string, signal: Abort
       if (type === 1) {
         if (present(item.text_item?.text)) texts.push(item.text_item.text);
       } else if (type === 2) {
-        const ref = mediaRefFrom(item.image_item?.media, item.image_item?.aeskey);
+        const ref = mediaRefFrom(item.image_item?.media, { preferredKey: item.image_item?.aeskey, allowPlaintext: true });
         if (ref) media.push({ kind: 'image', ...ref });
       } else if (type === 3) {
         if (present(item.voice_item?.text)) texts.push(item.voice_item.text);
@@ -291,7 +298,7 @@ export async function downloadMedia(media: InboundMedia, signal: AbortSignal): P
     throw new ILinkError('微信 CDN 下载请求未完成', 'transport');
   }
   if (!response.ok) throw new ILinkError(`微信 CDN 下载 HTTP ${response.status}`, response.status >= 500 ? 'transport' : 'rejected');
-  const data = decryptAesEcb(ciphertext, decodeAesKey(media.aesKey));
+  const data = media.aesKey ? decryptAesEcb(ciphertext, decodeAesKey(media.aesKey)) : ciphertext;
   const name = media.kind === 'image'
     ? 'image' + sniffImageExt(data)
     : media.kind === 'voice'
@@ -305,6 +312,7 @@ export async function downloadMedia(media: InboundMedia, signal: AbortSignal): P
 export interface UploadedMedia {
   downloadParam: string;
   aesKeyBase64: string;
+  fileSize: number;
   fileSizeCiphertext: number;
 }
 
@@ -349,6 +357,7 @@ export async function uploadMedia(account: Account, data: Buffer, mediaType: 1 |
   return {
     downloadParam,
     aesKeyBase64: Buffer.from(aesKeyHex).toString('base64'),
+    fileSize: rawsize,
     fileSizeCiphertext: filesize,
   };
 }
@@ -387,6 +396,7 @@ export async function sendFile(account: Account, clientId: string, uploaded: Upl
     file_item: {
       media: { encrypt_query_param: uploaded.downloadParam, aes_key: uploaded.aesKeyBase64, encrypt_type: 1 },
       file_name: fileName,
+      len: String(uploaded.fileSize),
     },
   }, context, signal);
 }

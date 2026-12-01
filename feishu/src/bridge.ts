@@ -200,22 +200,30 @@ export class Bridge {
       }
     }
     if (this.stopped) throw new Error('飞书正在重载');
+    const currentTopic = router.current();
+    if (!currentTopic) {
+      this.notify(route, router.unavailable(canSwitch), 'im:' + input.id);
+      return;
+    }
+    if (anchor && anchor.topic !== currentTopic.id) return;
+    const currentSource = anchor && this.reader(route).get(anchor.host);
+    if (anchor && (!currentSource || currentSource.topicId !== currentTopic.id)) return;
     const body = [text, ...fallbacks].filter(Boolean).join('\n');
     const content = input.group ? [body, '（飞书群成员 ' + input.sender + '）'].filter(Boolean).join('\n\n') : body;
     if (!content && !attachments.length) return;
     const credential = anchor?.credential && (!anchor.used || anchor.used === input.id) ? anchor.credential : undefined;
-    const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
+    const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
     const { targets } = mentions.parse(text, candidates);
-    this.store.reserve(member.id, input.id, topic.id, this.ctx.get('messages').lastSeq(topic.id) + 1, inboundHash(content, attachments.length));
+    this.store.reserve(member.id, input.id, currentTopic.id, this.ctx.get('messages').lastSeq(currentTopic.id) + 1, inboundHash(content, attachments.length));
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
         message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }) });
       } else {
-        message = member.send({ topicId: topic.id, content, targets, threadable: true,
+        message = member.send({ topicId: currentTopic.id, content, targets, threadable: true,
           ...(attachments.length && { attachments }),
-          ...(source && { replyTo: source.id, visibility: source.visibility }) }).message;
+          ...(currentSource && { replyTo: currentSource.id, visibility: currentSource.visibility }) }).message;
       }
     } catch (error) {
       this.reconcile(route, this.store.inbound(member.id, input.id)!);

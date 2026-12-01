@@ -84,18 +84,24 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
               fallbacks.push(downloadFailureText(media));
             }
           }
+          signal.throwIfAborted();
+          const currentTopic = router.current();
+          if (!currentTopic) {
+            store.respond(inbound.id, inbound.context, router.unavailable());
+            continue;
+          }
           const content = [inbound.text, ...fallbacks].filter(Boolean).join('\n');
           if (!content && !attachments.length) continue;
-          const candidates = router.topicMembers(topic.id).map(({ id, handle }) => ({ memberId: id, handle }));
+          const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
           const { targets } = mentions.parse(inbound.text, candidates);
           const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
           const source = quoted && host.messages.get(quoted.id);
-          const anchor = source?.topicId === topic.id ? source : undefined;
+          const anchor = source?.topicId === currentTopic.id ? source : undefined;
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           const message = credential
             ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }) })
             : member.send({
-              topicId: topic.id, threadable: true, content, replyTo: anchor?.id,
+              topicId: currentTopic.id, threadable: true, content, replyTo: anchor?.id,
               targets, ...(attachments.length && { attachments }),
             }).message;
           store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);

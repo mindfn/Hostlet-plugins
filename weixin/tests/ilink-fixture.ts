@@ -17,7 +17,7 @@ interface SentItem {
   type?: number;
   text_item?: { text: string };
   image_item?: { media: { encrypt_query_param: string; aes_key: string; encrypt_type: number }; mid_size: number };
-  file_item?: { media: { encrypt_query_param: string; aes_key: string; encrypt_type: number }; file_name: string };
+  file_item?: { media: { encrypt_query_param: string; aes_key: string; encrypt_type: number }; file_name: string; len?: string };
 }
 
 interface Sent {
@@ -38,6 +38,7 @@ export async function ilinkFixture() {
   const batches = new Map<string, { cursor: string; messages: ReturnType<typeof inbound>[] }>();
   const sendResponses = new Map<string, SendResponse | SendResponse[]>();
   const cdnFiles = new Map<string, Buffer>();
+  const cdnHooks = new Map<string, () => Promise<void> | void>();
   const uploaded = new Map<string, { mediaType: number; plaintext: Buffer }>();
   const pendingUploads = new Map<string, { aeskey: string; mediaType: number }>();
   const faults: unknown[] = [];
@@ -58,6 +59,7 @@ export async function ilinkFixture() {
       const raw = Buffer.concat(content);
       if (url.pathname === '/c2c/download') {
         const param = url.searchParams.get('encrypted_query_param') ?? '';
+        await cdnHooks.get(param)?.();
         const bytes = cdnFiles.get(param);
         if (!bytes) return res.writeHead(404).end();
         res.writeHead(200, { 'content-type': 'application/octet-stream' });
@@ -154,7 +156,7 @@ export async function ilinkFixture() {
     return realFetch(input, init);
   };
   return {
-    batches, attempts, sent, receipts, cursors, faults, sendResponses, cdnFiles, uploaded,
+    batches, attempts, sent, receipts, cursors, faults, sendResponses, cdnFiles, cdnHooks, uploaded,
     pause(value: boolean) { paused = value; },
     expire() { expired = true; },
     async close() {

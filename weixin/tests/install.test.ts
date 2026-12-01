@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
@@ -554,13 +554,15 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
     const member = host.runtime.get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
 
-    // 1. Encrypted inbound image & file from WeChat CDN
+    // 1. Encrypted inbound image (image_item.aeskey overrides media.aes_key), plaintext image & file from WeChat CDN
     const inPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+    const plainPng = Buffer.from('89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e', 'hex');
     const inPdf = Buffer.from('%PDF-1.7 weixin-inbound-doc');
     const replyPng = Buffer.from('89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24', 'hex');
     const key1 = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
     const key2 = Buffer.from('ffeeddccbbaa99887766554433221100', 'hex');
     provider.cdnFiles.set('enc_img_1', encryptAesEcb(inPng, key1));
+    provider.cdnFiles.set('plain_img_1', plainPng);
     provider.cdnFiles.set('enc_file_1', encryptAesEcb(inPdf, key2));
     provider.cdnFiles.set('enc_reply_1', encryptAesEcb(replyPng, key1));
 
@@ -568,21 +570,34 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
       cursor: 'att1',
       messages: [
         inbound('101', '', 'att-ctx', {
-          item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'enc_img_1', aes_key: Buffer.from(key1.toString('hex')).toString('base64') } } }],
+          item_list: [{
+            type: 2,
+            image_item: {
+              aeskey: key1.toString('hex'),
+              media: { encrypt_query_param: 'enc_img_1', aes_key: Buffer.from(key2.toString('hex')).toString('base64') },
+            },
+          }],
         }),
         inbound('102', '', 'att-ctx', {
           item_list: [{ type: 4, file_item: { file_name: '方案.pdf', media: { encrypt_query_param: 'enc_file_1', aes_key: key2.toString('hex') } } }],
+        }),
+        inbound('105', '', 'att-ctx', {
+          item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'plain_img_1' } } }],
         }),
       ],
     });
     const messages = () => host.runtime.get('messages').page(topic.id);
     await until(() => messages().some((m) => m.attachments.includes('attachments/image.png')) &&
-      messages().some((m) => m.attachments.includes('attachments/方案.pdf')), 'WeChat inbound image and file saved');
+      messages().some((m) => m.attachments.includes('attachments/image (2).png')) &&
+      messages().some((m) => m.attachments.includes('attachments/方案.pdf')), 'WeChat inbound encrypted image, plaintext image and file saved');
     const imgMsg = messages().find((m) => m.attachments.includes('attachments/image.png'))!;
+    const plainImgMsg = messages().find((m) => m.attachments.includes('attachments/image (2).png'))!;
     const fileMsg = messages().find((m) => m.attachments.includes('attachments/方案.pdf'))!;
     assert.equal(imgMsg.content, '');
+    assert.equal(plainImgMsg.content, '');
     assert.equal(fileMsg.content, '');
     assert.deepEqual(Buffer.from(await (await fetch(host.url + '/api/topics/' + topic.id + '/attachments/image.png')).arrayBuffer()), inPng);
+    assert.deepEqual(Buffer.from(await (await fetch(host.url + '/api/topics/' + topic.id + '/attachments/' + encodeURIComponent('image (2).png'))).arrayBuffer()), plainPng);
     assert.deepEqual(Buffer.from(await (await fetch(host.url + '/api/topics/' + topic.id + '/attachments/' + encodeURIComponent('方案.pdf'))).arrayBuffer()), inPdf);
 
     // 2. Outbound text + image + pdf attachment in the WeChat floor, plus attachment-only image
@@ -607,6 +622,7 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     const fileItem = outParts[2]!.item_list[0]!.file_item!;
     assert.equal(outParts[2]!.item_list[0]!.type, 4);
     assert.equal(fileItem.file_name, 'report.pdf');
+    assert.equal(fileItem.len, String(outPdf.length));
     assert.deepEqual(provider.uploaded.get(fileItem.media.encrypt_query_param), { mediaType: 3, plaintext: outPdf });
 
     // Attachment-only outbound message (empty text)
@@ -649,6 +665,75 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
       encodeURIComponent(replyMsg.attachments[0]!.replace(/^attachments\//, '')))).arrayBuffer()), replyPng);
     const quoteImgMsg = messages().find((m) => m.content === '引用刚才那张图')!;
     assert.equal(quoteImgMsg.thread, imgMsg.id);
+
+    // 4. Outbound symlink attachment falls back gracefully without crashing deliver()
+    const outsideSecret = join(root, 'outside-secret.txt');
+    writeFileSync(outsideSecret, 'never-leak-this');
+    symlinkSync(outsideSecret, join(topic.dir, 'attachments', 'evil.txt'));
+    const symlinkMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+      content: '', replyTo: imgMsg.id, attachments: ['attachments/evil.txt'], targets: [],
+    });
+    const afterSymlink = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+      content: '符号链接之后的正常消息', replyTo: imgMsg.id, targets: [],
+    });
+    await until(() => provider.sent.some((m) => m.client_id === 'hostlet-' + afterSymlink.message.id), 'deliver continues after rejected symlink attachment');
+    const symlinkSent = provider.sent.find((m) => m.client_id === 'hostlet-' + symlinkMsg.message.id)!;
+    assert.match(sentText(symlinkSent), /［附件未发送：evil\.txt（附件不允许为符号链接）］/);
+    assert.doesNotMatch(sentText(symlinkSent), /never-leak-this/);
+    assert.equal((await call<{ state: string }>('/api/weixin/status')).state, 'bound');
+
+    // 5. Quoted image-only download failure falls back on the original floor and lets the batch advance
+    const proactive2 = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+      content: '请再发一张图', targets: [member.id],
+    });
+    await until(() => provider.receipts.has('hostlet-' + proactive2.message.id), 'second proactive prompt delivered');
+    const proactive2Receipt = provider.receipts.get('hostlet-' + proactive2.message.id)!;
+    provider.batches.set('att2', {
+      cursor: 'att3',
+      messages: [
+        inbound('106', '', 'att-ctx', {
+          item_list: [{
+            type: 2,
+            image_item: { media: { encrypt_query_param: 'missing_img_404' } },
+            ref_msg: { svr_id: proactive2Receipt },
+          }],
+        }),
+        inbound('107', '下载失败后的下一条消息', 'att-ctx'),
+      ],
+    });
+    await until(() => messages().some((m) => m.replyTo === proactive2.message.id && m.content === '［图片下载失败］') &&
+      messages().some((m) => m.content === '下载失败后的下一条消息'), 'quoted download failure posts fallback and batch continues');
+    const failedReply = messages().find((m) => m.replyTo === proactive2.message.id && m.from.id === member.id)!;
+    assert.deepEqual([failedReply.thread, failedReply.attachments], [proactive2.message.id, []]);
+
+    // 6. Topic switch during an in-flight CDN download routes the attachment to the newly selected topic
+    const topicB = host.runtime.get('topics').create({ title: '切换后的附件主题' });
+    const slowPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000050000000508060000008df26e2e', 'hex');
+    provider.cdnFiles.set('slow_img_1', slowPng);
+    let markStarted!: () => void;
+    let releaseDownload!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+    const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    provider.cdnHooks.set('slow_img_1', async () => {
+      markStarted();
+      await downloadGate;
+    });
+    const topicACountBefore = messages().length;
+    provider.batches.set('att3', {
+      cursor: 'att4',
+      messages: [
+        inbound('108', '', 'att-ctx', {
+          item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'slow_img_1' } } }],
+        }),
+      ],
+    });
+    await downloadStarted;
+    assert.equal((await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select', { topicId: topicB.id })).state, 'done');
+    releaseDownload();
+    const messagesB = () => host.runtime.get('messages').page(topicB.id);
+    await until(() => messagesB().some((m) => m.attachments.includes('attachments/image.png')), 'in-flight download lands in the switched topic');
+    assert.equal(messages().length, topicACountBefore);
+    assert.deepEqual(Buffer.from(await (await fetch(host.url + '/api/topics/' + topicB.id + '/attachments/image.png')).arrayBuffer()), slowPng);
     assert.deepEqual(provider.faults, []);
   } finally {
     await host.stop();
