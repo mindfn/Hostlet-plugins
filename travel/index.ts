@@ -190,6 +190,10 @@ export default function travelPlugin(
           const t = topics.get(topicId);
           return t && t.deletedAt === null ? t.dir : undefined;
         },
+        getTopicTitle: (topicId) => {
+          const t = topics.get(topicId);
+          return t && t.deletedAt === null ? t.title : undefined;
+        },
         getDailyMoveHoursWarn: getDailyWarnHours,
         getMapClientConfig: () => {
           const amapJsKey = typeof readConfig('amapJsKey') === 'string' && String(readConfig('amapJsKey')).trim()
@@ -577,6 +581,23 @@ export default function travelPlugin(
         run: (args: any, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
           return service.upsertTrip({ ...args, topicId });
+        },
+      });
+
+      // 6b. Delete trip bound to a topic (cascades days, stops, legs)
+      op({
+        short: 'trip_delete',
+        about: '删除当前（或指定）主题绑定的结构化行程数据（级联清理日程、点位与路段，不删除主题聊天与已导出的 artifacts/ 文件）。',
+        http: ['POST', `${API}/trip-delete`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object({
+          topicId: describe(string, '主题编号（成员在当前主题可省略）'),
+        }),
+        run: (args: { topicId?: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.deleteTrip(topicId);
         },
       });
 

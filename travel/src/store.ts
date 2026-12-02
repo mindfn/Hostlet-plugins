@@ -439,6 +439,11 @@ export class TravelStore {
     return this.getTripById(tripId)!;
   }
 
+  deleteTripByTopic(topicId: string): boolean {
+    const res = this.db.prepare('DELETE FROM trips WHERE topic_id = ?').run(topicId);
+    return Number(res.changes) > 0;
+  }
+
   listDays(tripId: string): TripDay[] {
     const rows = this.db
       .prepare('SELECT * FROM trip_days WHERE trip_id = ? ORDER BY day_index ASC')

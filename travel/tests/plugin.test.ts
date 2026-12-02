@@ -1357,3 +1357,47 @@ test('in-flight route response is discarded when returnPoint/endpoint, leg setti
     h.cleanup();
   }
 });
+
+test('trip_list includes owning topicTitle and trip_delete cascades days/stops/legs cleanly', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '临时测试行程',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { dayIndex: 1, kind: 'sight', name: '华山游客中心', coord: { lat: 34.5382, lng: 110.0981, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+
+    const listed = await h.ops.get('travel.trip_list').run({}, caller);
+    assert.equal(listed.trips.length, 1);
+    assert.equal(listed.trips[0].topicId, h.topic.id);
+    assert.equal(listed.trips[0].topicTitle, '元旦三天 · 华山');
+
+    const del1 = await h.ops.get('travel.trip_delete').run({}, caller);
+    assert.equal(del1.deleted, true);
+
+    const del2 = await h.ops.get('travel.trip_delete').run({}, caller);
+    assert.equal(del2.deleted, false);
+
+    const afterGet = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.equal(afterGet.exists, false);
+
+    const afterBoard = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.topic.id }),
+    }) as any;
+    assert.equal(afterBoard.hasTrip, false);
+    assert.equal(afterBoard.trips.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});

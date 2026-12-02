@@ -151,19 +151,36 @@ export default function (ui) {
             load,
             pending,
             loading: true,
+            ready: false,
             hasTrip: false,
-            showEmptyIndex: false,
+            showCurrentEmpty: false,
+            showCurrentTrip: false,
+            showAllTrips: false,
+            showCreateBtn: false,
             error: lastError,
           };
         }
+
+        const scope = st.scope === 'all' ? 'all' : 'current';
+        const trips = board.trips || [];
+        const tripListProps = {
+          topicId,
+          trips,
+          mapConfig: board.mapConfig || {},
+        };
 
         if (!board.hasTrip) {
           return {
             load,
             pending,
             loading: false,
+            ready: true,
+            scope,
             hasTrip: false,
-            showEmptyIndex: true,
+            showCurrentEmpty: scope === 'current',
+            showCurrentTrip: false,
+            showAllTrips: scope === 'all',
+            showCreateBtn: scope === 'current',
             error: lastError,
             mapFrameKey: `travel-map-${topicId}`,
             mapSrc: '/travel-ui/map.html',
@@ -185,9 +202,10 @@ export default function (ui) {
             tripIndexProps: {
               topicId,
               topicTitle: HL.topic?.title || '',
-              trips: board.trips || [],
+              tripCount: trips.length,
               mapConfig: board.mapConfig || {},
             },
+            tripListProps,
           };
         }
 
@@ -208,8 +226,13 @@ export default function (ui) {
           load,
           pending,
           loading: false,
+          ready: true,
+          scope,
           hasTrip: true,
-          showEmptyIndex: false,
+          showCurrentEmpty: false,
+          showCurrentTrip: scope === 'current',
+          showAllTrips: scope === 'all',
+          showCreateBtn: false,
           busy: busy || !!pending,
           error: lastError,
           tab,
@@ -219,6 +242,7 @@ export default function (ui) {
           isTableTab: tab === 'table',
           isSwimlaneTab: tab === 'swimlane',
           isChecklistTab: tab === 'checklist',
+          tripListProps,
           headerProps: {
             trip: bundle.trip,
             stats: bundle.stats,

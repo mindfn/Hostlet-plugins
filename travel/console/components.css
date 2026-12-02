@@ -175,10 +175,24 @@
   border-color: var(--accent);
   background: var(--btn-soft-hover, var(--bg-raised));
 }
+.tr-trip-card-current {
+  border-color: color-mix(in srgb, var(--ok, #10b981) 50%, var(--line));
+}
+.tr-trip-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
 .tr-trip-card-title {
   font-weight: var(--fw-bold, 600);
   font-size: var(--fs-m, 13px);
   color: var(--fg-strong);
+}
+.tr-trip-card-topic {
+  font-size: var(--fs-xs, 11px);
+  color: var(--fg-faint, var(--fg-muted));
+  margin-top: 3px;
 }
 .tr-trip-card-sub {
   font-size: var(--fs-s, 12px);

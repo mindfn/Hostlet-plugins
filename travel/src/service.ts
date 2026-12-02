@@ -28,6 +28,7 @@ export interface TravelServiceOptions {
   store: TravelStore;
   router: MapRouter;
   getTopicDir: (topicId: string) => string | undefined;
+  getTopicTitle?: (topicId: string) => string | undefined;
   getDailyMoveHoursWarn: () => number;
   getMapClientConfig: () => {
     amapJsKey?: string;
@@ -53,6 +54,7 @@ export class TravelService {
   readonly store: TravelStore;
   readonly router: MapRouter;
   private readonly getTopicDir: (topicId: string) => string | undefined;
+  private readonly getTopicTitle?: (topicId: string) => string | undefined;
   private readonly getDailyMoveHoursWarn: () => number;
   private readonly getMapClientConfig: TravelServiceOptions['getMapClientConfig'];
   private readonly onChanged?: (topicId: string) => void;
@@ -61,6 +63,7 @@ export class TravelService {
     this.store = opts.store;
     this.router = opts.router;
     this.getTopicDir = opts.getTopicDir;
+    this.getTopicTitle = opts.getTopicTitle;
     this.getDailyMoveHoursWarn = opts.getDailyMoveHoursWarn;
     this.getMapClientConfig = opts.getMapClientConfig;
     this.onChanged = opts.onChanged;
@@ -212,6 +215,7 @@ export class TravelService {
       return {
         id: t.id,
         topicId: t.topicId,
+        topicTitle: this.getTopicTitle?.(t.topicId) ?? '',
         title: t.title,
         region: t.region,
         primaryMode: t.primaryMode,
@@ -245,6 +249,12 @@ export class TravelService {
     this.syncAnchorStops(trip);
     this.onChanged?.(trip.topicId);
     return this.requireBundle(trip.topicId);
+  }
+
+  deleteTrip(topicId: string): { deleted: boolean; topicId: string } {
+    const deleted = this.store.deleteTripByTopic(topicId);
+    if (deleted) this.onChanged?.(topicId);
+    return { deleted, topicId };
   }
 
   upsertDay(topicId: string, input: Omit<UpsertDayInput, 'tripId'>): TripBundle {

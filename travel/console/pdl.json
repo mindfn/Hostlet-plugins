@@ -6,6 +6,8 @@
   "i18n": {
     "zh": {
       "title": "行程规划",
+      "scopeCurrent": "当前行程",
+      "scopeAll": "全部行程",
       "tabMap": "交互地图与同步",
       "tabTable": "行程总表",
       "tabSwimlane": "泳道图",
@@ -19,6 +21,8 @@
     },
     "en": {
       "title": "Travel Plan",
+      "scopeCurrent": "Current Trip",
+      "scopeAll": "All Trips",
       "tabMap": "Map & Sync",
       "tabTable": "Itinerary Table",
       "tabSwimlane": "Swimlane",
@@ -66,44 +70,84 @@
           "when": "$.loading"
         },
         {
-          "type": "box",
-          "when": "$.showEmptyIndex",
-          "blocks": [
+          "type": "toolbar",
+          "when": "$.ready",
+          "items": [
             {
-              "type": "toolbar",
-              "items": [
-                { "type": "label", "text": "旅行与地图规划 · 尚未建行程" },
-                { "type": "grow" },
-                { "type": "button", "label": "t:travel.createTrip", "icon": "plus", "act": "plugin:travel/openTripDialog" }
+              "type": "seg",
+              "value": "$.scope",
+              "act": "plugSet",
+              "args": { "k": "scope" },
+              "options": [
+                { "v": "current", "label": "t:travel.scopeCurrent" },
+                { "v": "all", "label": "t:travel.scopeAll" }
               ]
             },
+            { "type": "grow" },
             {
-              "type": "split",
-              "variant": "aside",
-              "left": [
-                {
-                  "type": "frame",
-                  "key": "$.mapFrameKey",
-                  "src": "$.mapSrc",
-                  "title": "t:travel.mapTitle",
-                  "tall": true,
-                  "message": "$.emptyMapPayload",
-                  "on": { "message": "plugin:travel/mapMessage" }
-                }
-              ],
-              "right": [
-                {
-                  "type": "component",
-                  "use": "plugin:travel/tripIndex",
-                  "props": "$.tripIndexProps"
-                }
-              ]
+              "type": "button",
+              "label": "t:travel.createTrip",
+              "icon": "plus",
+              "act": "plugin:travel/openTripDialog",
+              "when": "$.showCreateBtn"
+            },
+            {
+              "type": "button",
+              "label": "t:travel.recompute",
+              "icon": "refresh",
+              "act": "plugin:travel/recompute",
+              "disabled": "$.busy",
+              "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "label": "t:travel.syncPhone",
+              "icon": "link",
+              "act": "plugin:travel/syncPhone",
+              "disabled": "$.busy",
+              "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "label": "t:travel.editTrip",
+              "icon": "pen",
+              "act": "plugin:travel/openTripDialog",
+              "when": "$.showCurrentTrip"
+            }
+          ]
+        },
+        {
+          "type": "component",
+          "use": "plugin:travel/tripList",
+          "props": "$.tripListProps",
+          "when": "$.showAllTrips"
+        },
+        {
+          "type": "split",
+          "variant": "aside",
+          "when": "$.showCurrentEmpty",
+          "left": [
+            {
+              "type": "frame",
+              "key": "$.mapFrameKey",
+              "src": "$.mapSrc",
+              "title": "t:travel.mapTitle",
+              "tall": true,
+              "message": "$.emptyMapPayload",
+              "on": { "message": "plugin:travel/mapMessage" }
+            }
+          ],
+          "right": [
+            {
+              "type": "component",
+              "use": "plugin:travel/tripIndex",
+              "props": "$.tripIndexProps"
             }
           ]
         },
         {
           "type": "box",
-          "when": "$.hasTrip",
+          "when": "$.showCurrentTrip",
           "blocks": [
             {
               "type": "component",
@@ -132,27 +176,6 @@
                   "value": "$.dayFilter",
                   "options": "$.dayOptions",
                   "change": "plugin:travel/filterDay"
-                },
-                { "type": "grow" },
-                {
-                  "type": "button",
-                  "label": "t:travel.recompute",
-                  "icon": "refresh",
-                  "act": "plugin:travel/recompute",
-                  "disabled": "$.busy"
-                },
-                {
-                  "type": "button",
-                  "label": "t:travel.syncPhone",
-                  "icon": "link",
-                  "act": "plugin:travel/syncPhone",
-                  "disabled": "$.busy"
-                },
-                {
-                  "type": "button",
-                  "label": "t:travel.editTrip",
-                  "icon": "pen",
-                  "act": "plugin:travel/openTripDialog"
                 }
               ]
             },
