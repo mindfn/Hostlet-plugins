@@ -446,6 +446,46 @@ export class TravelStore {
     return rows.map((r) => this.rowToDay(r));
   }
 
+  getDay(tripId: string, dayIndex: number): TripDay | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM trip_days WHERE trip_id = ? AND day_index = ?')
+      .get(tripId, dayIndex) as Record<string, unknown> | undefined;
+    return row ? this.rowToDay(row) : undefined;
+  }
+
+  /**
+   * Atomically update ONLY weather_json for a day, guarded by expected date & timezone
+   * so an in-flight weather response can never clobber a rescheduled day or revert title/notes.
+   */
+  updateDayWeather(
+    tripId: string,
+    dayIndex: number,
+    weather: WeatherSnapshot | null,
+    expected: { date: string | null; timezone: string },
+  ): boolean {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE trip_days SET weather_json = ?, updated_at = ?
+         WHERE trip_id = ? AND day_index = ? AND COALESCE(date, '') = ? AND timezone = ?`,
+      )
+      .run(weather ? JSON.stringify(weather) : null, now, tripId, dayIndex, expected.date ?? '', expected.timezone);
+    const updated = Number(res.changes) > 0;
+    if (updated) this.bumpVersion(tripId, now);
+    return updated;
+  }
+
+  /** Update ONLY elevation_m on an existing stop if still unset, without touching any other fields. */
+  updateStopElevation(tripId: string, stopId: string, elevationM: number): boolean {
+    const now = Date.now();
+    const res = this.db
+      .prepare('UPDATE trip_stops SET elevation_m = ?, updated_at = ? WHERE id = ? AND trip_id = ? AND elevation_m IS NULL')
+      .run(elevationM, now, stopId, tripId);
+    const updated = Number(res.changes) > 0;
+    if (updated) this.bumpVersion(tripId, now);
+    return updated;
+  }
+
   upsertDay(input: UpsertDayInput): TripDay {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
@@ -841,6 +881,32 @@ export class TravelStore {
       );
     this.bumpVersion(input.tripId, now);
     return this.rowToLeg(this.db.prepare('SELECT * FROM trip_legs WHERE id = ?').get(id) as Record<string, unknown>);
+  }
+
+  /**
+   * Invalidate only computed route fields on non-manual legs touching `stopId`,
+   * preserving user-configured mode, avoidHighways, times, and leaving unrelated legs intact.
+   */
+  invalidateAutoLegsForStop(tripId: string, stopId: string): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE trip_legs SET
+          distance_meters = NULL,
+          duration_seconds = NULL,
+          toll_yuan = NULL,
+          route_summary = NULL,
+          polyline = NULL,
+          polyline_crs = NULL,
+          warnings_json = '[]',
+          nav_url = NULL,
+          updated_at = ?
+        WHERE trip_id = ? AND manual_override = 0 AND (from_stop_id = ? OR to_stop_id = ?)`,
+      )
+      .run(now, tripId, stopId, stopId);
+    const changed = Number(res.changes);
+    if (changed > 0) this.bumpVersion(tripId, now);
+    return changed;
   }
 
   /** Delete non-manual legs on a day whose (from,to) pair is no longer in `keepPairs`. */

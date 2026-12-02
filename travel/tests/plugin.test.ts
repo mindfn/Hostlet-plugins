@@ -808,3 +808,287 @@ test('round-trip returnPoint:null, cross-day reorder refreshes Day 2 opening leg
     h.cleanup();
   }
 });
+
+test('changing returnPoint or origin only invalidates affected leg metrics and preserves unrelated same-day legs and mode/avoidHighways', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    const narita = {
+      name: '成田机场',
+      city: '千叶',
+      timezone: 'Asia/Tokyo',
+      coord: { lat: 35.772, lng: 140.3929, crs: 'wgs84' as const },
+    };
+    const haneda = {
+      name: '羽田机场',
+      city: '东京',
+      timezone: 'Asia/Tokyo',
+      coord: { lat: 35.5494, lng: 139.7798, crs: 'wgs84' as const },
+    };
+
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '东京返程锚点一致性回归测试',
+        region: 'intl',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Tokyo',
+        origin: narita,
+        returnPoint: haneda,
+        startDate: '2026-12-02',
+        endDate: '2026-12-02',
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run(
+      { dayIndex: 1, date: '2026-12-02', timezone: 'Asia/Tokyo', title: 'Day 1 · 东京市区' },
+      caller,
+    );
+
+    const ueno = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '上野公园', startTime: '10:00', coord: { lat: 35.7148, lng: 139.7731, crs: 'wgs84' } },
+        caller,
+      )
+    ).stop;
+    const sensoji = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '浅草寺', startTime: '13:00', coord: { lat: 35.7148, lng: 139.7967, crs: 'wgs84' } },
+        caller,
+      )
+    ).stop;
+
+    const initialRec = await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+    const originAnchor = initialRec.bundle.stops.find((s: any) => s.kind === 'origin');
+    const returnAnchor = initialRec.bundle.stops.find((s: any) => s.kind === 'return');
+    assert.ok(originAnchor && returnAnchor);
+
+    // Customize non-manual auto legs:
+    // 1) Ueno -> Senso-ji as walk
+    // 2) Senso-ji -> Return as motorcycle + avoidHighways
+    // 3) Origin -> Ueno as transit
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: ueno.id, toStopId: sensoji.id, mode: 'walk', avoidHighways: false, manualOverride: false },
+      caller,
+    );
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: sensoji.id, toStopId: returnAnchor.id, mode: 'motorcycle', avoidHighways: true, manualOverride: false },
+      caller,
+    );
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: originAnchor.id, toStopId: ueno.id, mode: 'transit', avoidHighways: false, manualOverride: false },
+      caller,
+    );
+    const beforeChange = (await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller)).bundle;
+    const walkBefore = beforeChange.legs.find((l: any) => l.fromStopId === ueno.id && l.toStopId === sensoji.id);
+    assert.equal(walkBefore?.mode, 'walk');
+    assert.ok((walkBefore?.distanceMeters ?? 0) > 1000);
+
+    // Change returnPoint from Haneda to Narita (same as origin)
+    const afterReturnChange = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '东京返程锚点一致性回归测试',
+        origin: narita,
+        returnPoint: narita,
+      },
+      caller,
+    );
+
+    // Immediately after editing returnPoint (before recompute):
+    // - Unrelated Ueno -> Senso-ji walk leg MUST remain completely intact
+    const walkImmediate = afterReturnChange.legs.find((l: any) => l.fromStopId === ueno.id && l.toStopId === sensoji.id);
+    assert.equal(walkImmediate?.mode, 'walk', 'unrelated walk leg must not be deleted on returnPoint change');
+    assert.equal(walkImmediate?.distanceMeters, walkBefore.distanceMeters, 'unrelated walk leg metrics must remain intact');
+
+    // - Affected Senso-ji -> Return leg MUST keep mode/avoidHighways while invalidating stale Haneda metrics
+    const returnImmediate = afterReturnChange.legs.find((l: any) => l.fromStopId === sensoji.id && l.toStopId === returnAnchor.id);
+    assert.equal(returnImmediate?.mode, 'motorcycle', 'affected return leg must preserve user mode');
+    assert.equal(returnImmediate?.avoidHighways, true, 'affected return leg must preserve avoidHighways');
+    assert.equal(returnImmediate?.distanceMeters, undefined, 'affected return leg stale distance must be invalidated');
+    assert.equal(returnImmediate?.durationSeconds, undefined, 'affected return leg stale duration must be invalidated');
+
+    // After recompute: Ueno -> Senso-ji MUST still be walk (NOT reset to drive), and return leg still motorcycle+avoidHighways
+    const afterRecompute = (await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller)).bundle;
+    const walkAfter = afterRecompute.legs.find((l: any) => l.fromStopId === ueno.id && l.toStopId === sensoji.id);
+    assert.equal(walkAfter?.mode, 'walk', 'unrelated leg must remain walk after recompute');
+    const returnAfter = afterRecompute.legs.find((l: any) => l.fromStopId === sensoji.id && l.toStopId === returnAnchor.id);
+    assert.equal(returnAfter?.mode, 'motorcycle', 'return leg must remain motorcycle after recompute');
+    assert.equal(returnAfter?.avoidHighways, true, 'return leg must keep avoidHighways after recompute');
+    assert.ok((returnAfter?.distanceMeters ?? 0) > 45_000, 'recomputed return leg should reflect Senso-ji -> Narita distance');
+
+    // Also verify changing origin preserves Ueno -> Senso-ji walk and Origin -> Ueno transit mode
+    const afterOriginChange = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '东京返程锚点一致性回归测试',
+        origin: haneda,
+        returnPoint: narita,
+      },
+      caller,
+    );
+    const originImmediate = afterOriginChange.legs.find((l: any) => l.fromStopId === originAnchor.id && l.toStopId === ueno.id);
+    assert.equal(originImmediate?.mode, 'transit', 'affected origin leg must preserve mode');
+    assert.equal(originImmediate?.distanceMeters, undefined, 'affected origin leg stale metrics must be invalidated');
+    const walkAfterOrigin = afterOriginChange.legs.find((l: any) => l.fromStopId === ueno.id && l.toStopId === sensoji.id);
+    assert.equal(walkAfterOrigin?.mode, 'walk');
+    assert.ok((walkAfterOrigin?.distanceMeters ?? 0) > 1000);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('in-flight weather response cannot overwrite rescheduled day, changed query point, or revert concurrent title edits', async () => {
+  const makeGate = () => {
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((r) => { markStarted = r; });
+    const released = new Promise<void>((r) => { release = r; });
+    return { started, markStarted, release, released };
+  };
+
+  const gate1 = makeGate(); // Day 1: Ueno
+  const gate2 = makeGate(); // Day 2: Senso-ji
+  const gate3 = makeGate(); // Day 3: Tokyo Tower
+
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('api.open-meteo.com')) {
+      if (url.includes('latitude=35.7148')) {
+        gate1.markStarted();
+        await gate1.released;
+        return Response.json({
+          timezone: 'Asia/Tokyo',
+          elevation: 25,
+          daily: {
+            time: ['2026-12-02'],
+            weather_code: [0],
+            temperature_2m_min: [4],
+            temperature_2m_max: [13],
+            precipitation_probability_max: [10],
+            wind_speed_10m_max: [12],
+          },
+        });
+      }
+      if (url.includes('latitude=35.71')) {
+        gate2.markStarted();
+        await gate2.released;
+        return Response.json({
+          timezone: 'Asia/Tokyo',
+          elevation: 10,
+          daily: {
+            time: ['2026-12-03'],
+            weather_code: [1],
+            temperature_2m_min: [5],
+            temperature_2m_max: [14],
+            precipitation_probability_max: [20],
+            wind_speed_10m_max: [15],
+          },
+        });
+      }
+      if (url.includes('latitude=35.6586')) {
+        gate3.markStarted();
+        await gate3.released;
+        return Response.json({
+          timezone: 'Asia/Tokyo',
+          elevation: 33,
+          daily: {
+            time: ['2026-12-04'],
+            weather_code: [2],
+            temperature_2m_min: [6],
+            temperature_2m_max: [15],
+            precipitation_probability_max: [15],
+            wind_speed_10m_max: [14],
+          },
+        });
+      }
+    }
+    return new Response('unexpected ' + url, { status: 404 });
+  }) as typeof fetch;
+
+  const h = createHarness({ fetchImpl: fakeFetch });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '在途天气竞态回归测试',
+        region: 'intl',
+        primaryMode: 'transit',
+        homeTimezone: 'Asia/Tokyo',
+        origin: { name: '东京站', city: '东京', timezone: 'Asia/Tokyo', coord: { lat: 35.6812, lng: 139.7671, crs: 'wgs84' } },
+        startDate: '2026-12-02',
+        endDate: '2026-12-04',
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 1, date: '2026-12-02', timezone: 'Asia/Tokyo', title: 'Day 1 旧标题' }, caller);
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 2, date: '2026-12-03', timezone: 'Asia/Tokyo', title: 'Day 2 旧标题' }, caller);
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 3, date: '2026-12-04', timezone: 'Asia/Tokyo', title: 'Day 3 旧标题' }, caller);
+
+    await h.ops.get('travel.stop_upsert').run(
+      { dayIndex: 1, kind: 'sight', name: '上野公园', coord: { lat: 35.7148, lng: 139.7731, crs: 'wgs84' } },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { dayIndex: 2, kind: 'sight', name: '浅草寺', coord: { lat: 35.71, lng: 139.7967, crs: 'wgs84' } },
+      caller,
+    );
+    const d3Stop = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 3, kind: 'sight', name: '东京塔', coord: { lat: 35.6586, lng: 139.7454, crs: 'wgs84' } },
+        caller,
+      )
+    ).stop;
+
+    // Case A: While Day 1 (2026-12-02) weather is in flight, reschedule to 2027-04-01 AND change title
+    const pending1 = h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: true }, caller);
+    await gate1.started;
+    const mid1 = await h.ops.get('travel.day_upsert').run(
+      { dayIndex: 1, date: '2027-04-01', title: 'Day 1 改期后新标题' },
+      caller,
+    );
+    assert.equal(mid1.days.find((d: any) => d.dayIndex === 1)?.weather, undefined);
+    gate1.release();
+    const res1 = await pending1;
+    assert.equal(res1.updatedWeatherDays, 0, 'stale in-flight weather for 2026-12-02 must be discarded');
+    const day1After = res1.bundle.days.find((d: any) => d.dayIndex === 1);
+    assert.equal(day1After?.date, '2027-04-01');
+    assert.equal(day1After?.title, 'Day 1 改期后新标题', 'in-flight weather must NEVER revert concurrent title edit');
+    assert.equal(day1After?.weather, undefined, 'rescheduled day must NOT be overwritten with stale Dec 2 weather');
+
+    // Case B: While Day 2 weather is in flight, change ONLY title (date/tz/query point unchanged)
+    const pending2 = h.ops.get('travel.recompute_routes').run({ dayIndex: 2, refreshWeather: true }, caller);
+    await gate2.started;
+    await h.ops.get('travel.day_upsert').run(
+      { dayIndex: 2, title: 'Day 2 并发新标题' },
+      caller,
+    );
+    gate2.release();
+    const res2 = await pending2;
+    assert.equal(res2.updatedWeatherDays, 1, 'matching date/tz/coord weather should still write back');
+    const day2After = res2.bundle.days.find((d: any) => d.dayIndex === 2);
+    assert.equal(day2After?.title, 'Day 2 并发新标题', 'weather writeback must update weather_json only and preserve title');
+    assert.equal(day2After?.weather?.unavailable, false);
+
+    // Case C: While Day 3 weather is in flight, move query stop to Osaka (coord changed!)
+    const pending3 = h.ops.get('travel.recompute_routes').run({ dayIndex: 3, refreshWeather: true }, caller);
+    await gate3.started;
+    await h.ops.get('travel.stop_upsert').run(
+      {
+        id: d3Stop.id,
+        dayIndex: 3,
+        kind: 'sight',
+        name: '大阪城',
+        coord: { lat: 34.6873, lng: 135.5262, crs: 'wgs84' },
+      },
+      caller,
+    );
+    gate3.release();
+    const res3 = await pending3;
+    assert.equal(res3.updatedWeatherDays, 0, 'stale weather for moved query point must be discarded');
+    const day3After = res3.bundle.days.find((d: any) => d.dayIndex === 3);
+    assert.equal(day3After?.weather, undefined, 'changed query point must not receive old Tokyo weather');
+    const stop3After = res3.bundle.stops.find((s: any) => s.id === d3Stop.id);
+    assert.equal(stop3After?.name, '大阪城', 'elevation writeback must not revert renamed stop');
+    assert.equal(stop3After?.elevationM, undefined, 'stale Tokyo elevation must not be written to Osaka coord');
+  } finally {
+    h.cleanup();
+  }
+});

@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { convertPoint, haversineMeters } from './geo.ts';
+import { convertPoint, haversineMeters, type GeoPoint } from './geo.ts';
 import {
   buildDayNavLinks,
   buildGpx,
@@ -42,6 +42,12 @@ export interface TravelServiceOptions {
 
 const originAnchorId = (tripId: string) => `anchor_origin_${tripId}`;
 const returnAnchorId = (tripId: string) => `anchor_return_${tripId}`;
+
+function sameCoord(a?: GeoPoint, b?: GeoPoint): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.lat === b.lat && a.lng === b.lng && a.crs === b.crs;
+}
 
 export class TravelService {
   readonly store: TravelStore;
@@ -86,6 +92,10 @@ export class TravelService {
     if (customOrigin) {
       if (allStops.some((s) => s.id === oId)) this.store.removeStop(trip.id, oId);
     } else if (trip.origin.coord) {
+      const prevOrigin = allStops.find((s) => s.id === oId);
+      const originChanged =
+        !!prevOrigin &&
+        (!sameCoord(prevOrigin.coord, trip.origin.coord) || prevOrigin.timezone !== trip.origin.timezone);
       this.store.upsertStop({
         id: oId,
         tripId: trip.id,
@@ -100,6 +110,14 @@ export class TravelService {
           ? { provider: trip.origin.provider ?? trip.defaultProvider, poiId: trip.origin.poiId }
           : undefined,
       });
+      if (originChanged) {
+        // Invalidate only computed metrics on legs touching the origin anchor, keeping mode/avoidHighways & other legs intact
+        this.store.invalidateAutoLegsForStop(trip.id, oId);
+      }
+      if (prevOrigin && prevOrigin.dayIndex !== firstDay) {
+        const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevOrigin.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
+        this.store.deleteStaleAutoLegs(trip.id, prevOrigin.dayIndex, keep);
+      }
     }
 
     // Return anchor: defaults to trip.origin (round-trip) when returnPoint is null/omitted once itinerary has >=1 destination stop
@@ -113,11 +131,9 @@ export class TravelService {
       if (freshStops.some((s) => s.id === rId)) this.store.removeStop(trip.id, rId);
     } else {
       const prevReturn = freshStops.find((s) => s.id === rId);
-      const coordChanged =
-        prevReturn?.coord &&
-        (prevReturn.coord.lat !== effectiveReturn.coord.lat ||
-          prevReturn.coord.lng !== effectiveReturn.coord.lng ||
-          prevReturn.coord.crs !== effectiveReturn.coord.crs);
+      const returnChanged =
+        !!prevReturn &&
+        (!sameCoord(prevReturn.coord, effectiveReturn.coord) || prevReturn.timezone !== effectiveReturn.timezone);
       const lastDayStops = this.store.listStops(trip.id, lastDay).filter((s) => s.id !== rId);
       this.store.upsertStop({
         id: rId,
@@ -133,11 +149,21 @@ export class TravelService {
           ? { provider: effectiveReturn.provider ?? trip.defaultProvider, poiId: effectiveReturn.poiId }
           : undefined,
       });
-      if (coordChanged && prevReturn) {
-        // Drop stale auto legs referencing the old returnPoint location until recomputed
-        this.store.deleteStaleAutoLegs(trip.id, prevReturn.dayIndex, new Set());
+      if (returnChanged) {
+        // Invalidate only computed metrics on legs touching the return anchor, keeping mode/avoidHighways & other legs intact
+        this.store.invalidateAutoLegsForStop(trip.id, rId);
+      }
+      if (prevReturn && prevReturn.dayIndex !== lastDay) {
+        const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevReturn.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
+        this.store.deleteStaleAutoLegs(trip.id, prevReturn.dayIndex, keep);
       }
     }
+  }
+
+  /** Pick the deterministic weather query anchor stop for a day. */
+  private pickWeatherAnchorStop(tripId: string, dayIndex: number): TripStop | undefined {
+    const dayStops = this.store.listStops(tripId, dayIndex).filter((s) => s.status !== 'skipped');
+    return dayStops.find((s) => s.coord && s.kind !== 'origin' && s.kind !== 'return') ?? dayStops.find((s) => s.coord);
   }
 
   /** Expand a set of mutated days to also include each immediately following day (for cross-day opening legs). */
@@ -244,6 +270,7 @@ export class TravelService {
     this.syncAnchorStops(trip);
 
     const dayChanged = prevDayIndex != null && prevDayIndex !== stop.dayIndex;
+    const coordChanged = !!prev && prev.tripId === trip.id && !sameCoord(prev.coord, stop.coord);
     const baseDays = Array.from(new Set([prevDayIndex, stop.dayIndex].filter((d): d is number => d != null)));
     const affectedDays = this.expandWithFollowingDays(trip.id, baseDays);
 
@@ -256,8 +283,10 @@ export class TravelService {
         const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
         this.store.deleteStaleAutoLegs(trip.id, d, keep);
       }
+      if (coordChanged) this.store.invalidateAutoLegsForStop(trip.id, stop.id);
       this.onChanged?.(topicId);
     } else {
+      if (coordChanged) this.store.invalidateAutoLegsForStop(trip.id, stop.id);
       this.onChanged?.(topicId);
     }
     return { stop: this.store.getStop(stop.id) ?? stop, bundle: this.requireBundle(topicId) };
@@ -357,8 +386,7 @@ export class TravelService {
     const weatherWarnings: string[] = [];
 
     for (const dayIndex of targetDays) {
-      const day = this.store.listDays(trip.id).find((d) => d.dayIndex === dayIndex);
-      const dayStops = this.store.listStops(trip.id, dayIndex).filter((s) => s.status !== 'skipped');
+      const day = this.store.getDay(trip.id, dayIndex);
 
       // Snapshot existing legs BEFORE any deletion so per-leg mode & avoidHighways are preserved!
       const prevLegsByPair = new Map<string, TripLeg>();
@@ -423,62 +451,84 @@ export class TravelService {
       this.store.deleteStaleAutoLegs(trip.id, dayIndex, keepPairs);
 
       if (opts.refreshWeather) {
-        const anchorStop = dayStops.find((s) => s.coord && s.kind !== 'origin' && s.kind !== 'return') ?? dayStops.find((s) => s.coord);
-        if (day && anchorStop?.coord) {
+        const weatherDay = this.store.getDay(trip.id, dayIndex);
+        const anchorStop = this.pickWeatherAnchorStop(trip.id, dayIndex);
+        if (weatherDay && anchorStop?.coord) {
+          const expectedDate = weatherDay.date ?? null;
+          const expectedTimezone = weatherDay.timezone;
+          const expectedStopId = anchorStop.id;
+          const expectedCoord = { ...anchorStop.coord };
           try {
             const w = await this.router.getWeather({
-              coord: anchorStop.coord,
-              timezone: day.timezone,
+              coord: expectedCoord,
+              timezone: expectedTimezone,
               days: 16,
             });
-            const matched = day.date
-              ? w.forecast.find((f) => f.date === day.date)
-              : w.forecast[dayIndex - 1];
 
-            if (matched) {
-              this.store.upsertDay({
-                tripId: trip.id,
-                dayIndex,
-                title: day.title,
-                weather: {
-                  source: w.source,
-                  summary: matched.summary,
-                  tempMinC: matched.tempMinC,
-                  tempMaxC: matched.tempMaxC,
-                  precipProb: matched.precipProb,
-                  windMaxKmh: matched.windMaxKmh,
-                  unavailable: false,
-                  fetchedAt: Date.now(),
-                },
-              });
-              updatedWeatherDays++;
-            } else {
-              const latestAvail = w.forecast[w.forecast.length - 1]?.date;
-              const msg = day.date
-                ? `暂无 ${day.date} 天气预报（当前预报窗口仅覆盖至 ${latestAvail ?? '近 16 天'}）`
-                : `Day ${dayIndex} 超出当前天气预报范围，暂无预报`;
-              weatherWarnings.push(msg);
-              this.store.upsertDay({
-                tripId: trip.id,
-                dayIndex,
-                title: day.title,
-                weather: {
-                  source: w.source,
-                  summary: msg,
-                  unavailable: true,
-                  fetchedAt: Date.now(),
-                },
-              });
+            // Re-verify day date, timezone, and query point before writing back so in-flight responses
+            // can never overwrite a rescheduled day or revert concurrent edits (e.g. title).
+            const currentDay = this.store.getDay(trip.id, dayIndex);
+            const currentAnchor = this.pickWeatherAnchorStop(trip.id, dayIndex);
+            const stillMatches =
+              !!currentDay &&
+              (currentDay.date ?? null) === expectedDate &&
+              currentDay.timezone === expectedTimezone &&
+              !!currentAnchor &&
+              currentAnchor.id === expectedStopId &&
+              sameCoord(currentAnchor.coord, expectedCoord);
+
+            if (stillMatches) {
+              const matched = expectedDate
+                ? w.forecast.find((f) => f.date === expectedDate)
+                : w.forecast[dayIndex - 1];
+
+              if (matched) {
+                const wrote = this.store.updateDayWeather(
+                  trip.id,
+                  dayIndex,
+                  {
+                    source: w.source,
+                    summary: matched.summary,
+                    tempMinC: matched.tempMinC,
+                    tempMaxC: matched.tempMaxC,
+                    precipProb: matched.precipProb,
+                    windMaxKmh: matched.windMaxKmh,
+                    unavailable: false,
+                    fetchedAt: Date.now(),
+                  },
+                  { date: expectedDate, timezone: expectedTimezone },
+                );
+                if (wrote) updatedWeatherDays++;
+              } else {
+                const latestAvail = w.forecast[w.forecast.length - 1]?.date;
+                const msg = expectedDate
+                  ? `暂无 ${expectedDate} 天气预报（当前预报窗口仅覆盖至 ${latestAvail ?? '近 16 天'}）`
+                  : `Day ${dayIndex} 超出当前天气预报范围，暂无预报`;
+                const wrote = this.store.updateDayWeather(
+                  trip.id,
+                  dayIndex,
+                  {
+                    source: w.source,
+                    summary: msg,
+                    unavailable: true,
+                    fetchedAt: Date.now(),
+                  },
+                  { date: expectedDate, timezone: expectedTimezone },
+                );
+                if (wrote) weatherWarnings.push(msg);
+              }
             }
-            if (w.elevationM != null && anchorStop.elevationM == null) {
-              this.store.upsertStop({
-                id: anchorStop.id,
-                tripId: trip.id,
-                dayIndex: anchorStop.dayIndex,
-                kind: anchorStop.kind,
-                name: anchorStop.name,
-                elevationM: w.elevationM,
-              });
+
+            if (w.elevationM != null) {
+              const latestStop = this.store.getStop(expectedStopId);
+              if (
+                latestStop &&
+                latestStop.tripId === trip.id &&
+                latestStop.elevationM == null &&
+                sameCoord(latestStop.coord, expectedCoord)
+              ) {
+                this.store.updateStopElevation(trip.id, expectedStopId, w.elevationM);
+              }
             }
           } catch {
             // Keep existing weather snapshot if upstream weather temporarily unavailable
