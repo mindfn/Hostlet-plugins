@@ -17,6 +17,7 @@ import { buildGpx, buildKml } from './src/exporters.ts';
 import {
   MAP_PROVIDERS,
   PHYSICAL_LOADS,
+  PREP_CATEGORIES,
   REGIONS,
   STOP_KINDS,
   STOP_STATUSES,
@@ -24,6 +25,7 @@ import {
   TRANSPORT_MODES,
   type MapProviderId,
   type PhysicalLoad,
+  type PrepCategory,
   type StopKind,
   type StopStatus,
   type TimeSlot,
@@ -192,14 +194,14 @@ export default function travelPlugin(
       ctx.on('topic.updated', ({ topic, trashChanged }) => {
         const affected = new Set<string>([topic.id, ...(trashChanged ?? [])]);
         for (const id of affected) {
-          if (store.getTripByTopic(id)) {
+          if (store.listTripsByTopic(id).length > 0) {
             push.send('travel.trips.changed', {});
             return;
           }
         }
       });
       ctx.on('topic.purged', ({ topicIds }) => {
-        if (topicIds.some((id) => store.getTripByTopic(id))) {
+        if (topicIds.some((id) => store.listTripsByTopic(id).length > 0)) {
           push.send('travel.trips.changed', {});
         }
       });
@@ -425,14 +427,16 @@ export default function travelPlugin(
       ctx.effect(
         entry.route('GET', `${API}/board`, ({ query }) => {
           const topicId = query.get('topicId')?.trim() || '';
-          return service.buildBoardPayload(topicId);
+          const tripId = query.get('tripId')?.trim() || undefined;
+          return service.buildBoardPayload(topicId, tripId);
         }),
       );
 
       ctx.effect(
         entry.route('GET', `${API}/export.kml`, ({ query, res }) => {
           const topicId = query.get('topicId')?.trim() || '';
-          const bundle = service.requireBundle(topicId);
+          const tripId = query.get('tripId')?.trim() || undefined;
+          const bundle = service.requireBundle(topicId, tripId);
           const xml = buildKml(bundle);
           res.writeHead(200, {
             'content-type': 'application/vnd.google-earth.kml+xml; charset=utf-8',
@@ -446,7 +450,8 @@ export default function travelPlugin(
       ctx.effect(
         entry.route('GET', `${API}/export.gpx`, ({ query, res }) => {
           const topicId = query.get('topicId')?.trim() || '';
-          const bundle = service.requireBundle(topicId);
+          const tripId = query.get('tripId')?.trim() || undefined;
+          const bundle = service.requireBundle(topicId, tripId);
           const xml = buildGpx(bundle);
           res.writeHead(200, {
             'content-type': 'application/gpx+xml; charset=utf-8',
@@ -564,23 +569,25 @@ export default function travelPlugin(
       // 5. Get trip bundle
       op({
         short: 'trip_get',
-        about: '读取当前（或指定）主题的完整结构化行程、统计指标、显式时区汇总与 8 维度核对报告。',
+        about: '读取当前（或指定）主题的完整结构化行程、候选方案列表、统计指标、显式时区汇总、8 维度核对与行前准备清单。',
         http: ['GET', `${API}/trip`],
         agent: true,
         input: object({
           topicId: describe(string, '主题编号，省略时读取当前主题'),
+          tripId: describe(string, '可选：指定同一主题下的某套方案编号，省略时读取当前激活方案'),
         }),
-        run: (args: { topicId?: string }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          const bundle = service.getBundle(topicId);
-          return bundle ? { exists: true, ...bundle } : { exists: false, topicId };
+          const plans = service.listTopicPlans(topicId);
+          const bundle = service.getBundle(topicId, args.tripId);
+          return bundle ? { exists: true, plans, ...bundle } : { exists: false, topicId, plans };
         },
       });
 
-      // 6. Upsert trip metadata (requires explicit origin & timezone)
+      // 6. Upsert trip metadata (requires explicit origin & timezone; supports multi-plan per topic)
       op({
         short: 'trip_upsert',
-        about: '创建或更新当前主题的行程元信息；必须显式提供出发点（origin）与 IANA 时区。',
+        about: '创建或更新当前主题的行程方案元信息；必须显式提供出发点（origin）与 IANA 时区；传 createNew: true 可在同一主题下新增备选方案。',
         http: ['POST', `${API}/trip`],
         topic: 'topicId',
         reach: 'own',
@@ -588,9 +595,11 @@ export default function travelPlugin(
         input: object(
           {
             topicId: describe(string, '主题编号（成员在当前主题可省略）'),
-            title: describe(string, '行程标题，如「元旦三天 · 华山」'),
+            tripId: describe(string, '可选：要更新的方案编号；省略时更新当前激活方案'),
+            createNew: describe(boolean, '为 true 时在当前主题下新建一套候选方案并设为激活方案'),
+            title: describe(string, '方案标题，如「方案 A · 西峰上北峰下」'),
             region: describe(enumeration(REGIONS), '区域：cn 国内 / intl 海外 / mixed 跨境混合'),
-            defaultProvider: describe(enumeration(MAP_PROVIDERS), '默认地图服务商'),
+            defaultProvider: describe(enumeration(MAP_PROVIDERS), '默认地图服务商（amap / google）'),
             primaryMode: describe(enumeration(TRANSPORT_MODES), '默认出行方式（单段可单独覆盖）'),
             homeTimezone: describe(string, '主 IANA 时区，默认随 origin.timezone'),
             origin: describe(anchorPlaceSchema, '必填：显式出发点（首程大交通起算点）'),
@@ -610,20 +619,42 @@ export default function travelPlugin(
         },
       });
 
-      // 6b. Delete trip bound to a topic (cascades days, stops, legs)
+      // 6a. Activate a specific plan within the topic
+      op({
+        short: 'trip_activate',
+        about: '切换当前主题的激活方案（同一主题有多套候选方案时使用）。',
+        http: ['POST', `${API}/trip-activate`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: describe(string, '主题编号（成员在当前主题可省略）'),
+            tripId: describe(string, '要切换为激活状态的方案编号'),
+          },
+          ['tripId'],
+        ),
+        run: (args: { topicId?: string; tripId: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.activateTrip(topicId, args.tripId);
+        },
+      });
+
+      // 6b. Delete a trip plan bound to a topic (cascades days, stops, legs, prep items)
       op({
         short: 'trip_delete',
-        about: '删除当前（或指定）主题绑定的结构化行程数据（级联清理日程、点位与路段，不删除主题聊天与已导出的 artifacts/ 文件）。',
+        about: '删除当前（或指定）方案的结构化行程数据（级联清理日程、点位、路段与行前清单，不删除主题聊天与已导出的 artifacts/ 文件）。',
         http: ['POST', `${API}/trip-delete`],
         topic: 'topicId',
         reach: 'own',
         agent: true,
         input: object({
           topicId: describe(string, '主题编号（成员在当前主题可省略）'),
+          tripId: describe(string, '可选：要删除的方案编号；省略时删除当前激活方案'),
         }),
-        run: (args: { topicId?: string }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          return service.deleteTrip(topicId);
+          return service.deleteTrip(topicId, args.tripId);
         },
       });
 
@@ -638,6 +669,7 @@ export default function travelPlugin(
         input: object(
           {
             topicId: string,
+            tripId: string,
             dayIndex: describe(integer, '第几天（从 1 开始）'),
             title: describe(string, '当日标题'),
             date: nullableString,
@@ -667,6 +699,7 @@ export default function travelPlugin(
         input: object(
           {
             topicId: string,
+            tripId: string,
             id: describe(string, '已有 stopId；省略则新增'),
             dayIndex: describe(integer, '所属第几天（从 1 开始）'),
             orderIndex: describe(integer, '当日顺序（从 0 开始，省略追加到末尾）'),
@@ -708,14 +741,15 @@ export default function travelPlugin(
         input: object(
           {
             topicId: string,
+            tripId: string,
             stopId: describe(string, '要删除的点位编号'),
             recomputeAdjacent: boolean,
           },
           ['stopId'],
         ),
-        run: (args: { topicId?: string; stopId: string; recomputeAdjacent?: boolean }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string; stopId: string; recomputeAdjacent?: boolean }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          return service.removeStop(topicId, args.stopId, !!args.recomputeAdjacent);
+          return service.removeStop(topicId, args.stopId, !!args.recomputeAdjacent, args.tripId);
         },
       });
 
@@ -730,6 +764,7 @@ export default function travelPlugin(
         input: object(
           {
             topicId: string,
+            tripId: string,
             items: {
               type: 'array',
               items: object({ stopId: string, dayIndex: integer, orderIndex: integer }, ['stopId', 'dayIndex', 'orderIndex']),
@@ -738,9 +773,9 @@ export default function travelPlugin(
           },
           ['items'],
         ),
-        run: (args: { topicId?: string; items: { stopId: string; dayIndex: number; orderIndex: number }[]; recompute?: boolean }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string; items: { stopId: string; dayIndex: number; orderIndex: number }[]; recompute?: boolean }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          return service.reorderStops(topicId, args.items, !!args.recompute);
+          return service.reorderStops(topicId, args.items, !!args.recompute, args.tripId);
         },
       });
 
@@ -755,6 +790,7 @@ export default function travelPlugin(
         input: object(
           {
             topicId: string,
+            tripId: string,
             id: string,
             dayIndex: integer,
             fromStopId: string,
@@ -796,13 +832,15 @@ export default function travelPlugin(
         agent: true,
         input: object({
           topicId: string,
+          tripId: string,
           dayIndex: describe(integer, '仅重算指定天；省略则重算全部天'),
           refreshWeather: describe(boolean, '是否同时刷新每日天气与海拔，默认 true'),
           forceOverwriteManual: describe(boolean, '是否强制覆盖手工录入段，默认 false'),
         }),
-        run: (args: { topicId?: string; dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string; dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
           return service.recomputeRoutes(topicId, {
+            tripId: args.tripId,
             dayIndex: args.dayIndex,
             refreshWeather: args.refreshWeather ?? true,
             forceOverwriteManual: !!args.forceOverwriteManual,
@@ -820,15 +858,62 @@ export default function travelPlugin(
         agent: true,
         input: object({
           topicId: string,
+          tripId: string,
         }),
-        run: (args: { topicId?: string }, caller: Caller) => {
+        run: (args: { topicId?: string; tripId?: string }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          return service.syncPhoneAndExports(topicId);
+          return service.syncPhoneAndExports(topicId, args.tripId);
+        },
+      });
+
+      // 14. Upsert prep checklist todo item (human & agent shared)
+      op({
+        short: 'prep_upsert',
+        about: '新增、编辑或勾选行前准备清单事项（如证件、手机、充电宝、装备、预订核对），人与成员共享同一真源。',
+        http: ['POST', `${API}/prep`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object({
+          topicId: string,
+          tripId: string,
+          id: describe(string, '已有事项编号；省略则新增'),
+          category: describe(enumeration(PREP_CATEGORIES), '分类：docs/electronics/gear/health/booking/general'),
+          text: describe(string, '准备事项内容，如「身份证与高铁购票确认」「充电宝（20000mAh）」'),
+          done: describe(boolean, '是否已完成/已打包'),
+          note: describe(nullableString, '补充备注'),
+          orderIndex: integer,
+        }),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertPrepItem(topicId, args);
+        },
+      });
+
+      // 15. Delete prep checklist todo item
+      op({
+        short: 'prep_delete',
+        about: '删除一条行前准备清单事项。',
+        http: ['POST', `${API}/prep-delete`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            id: describe(string, '要删除的准备事项编号'),
+          },
+          ['id'],
+        ),
+        run: (args: { topicId?: string; tripId?: string; id: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.deletePrepItem(topicId, args.id, args.tripId);
         },
       });
 
       // Ensure unused enum imports stay type-checked
-      void (null as unknown as PhysicalLoad | StopKind | StopStatus | TimeSlot | TripRegion | MapProviderId);
+      void (null as unknown as PhysicalLoad | PrepCategory | StopKind | StopStatus | TimeSlot | TripRegion | MapProviderId);
     },
   };
 }

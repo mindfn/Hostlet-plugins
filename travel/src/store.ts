@@ -15,6 +15,8 @@ import {
   type PhoneSyncSummary,
   type PhysicalLoad,
   type PoiMetadata,
+  type PrepCategory,
+  type PrepItem,
   type StopAlternative,
   type StopKind,
   type StopStatus,
@@ -45,6 +47,8 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 
 export interface UpsertTripInput {
   topicId: string;
+  tripId?: string;
+  createNew?: boolean;
   title: string;
   region?: TripRegion;
   defaultProvider?: MapProviderId;
@@ -58,6 +62,16 @@ export interface UpsertTripInput {
   budgetTotal?: number | null;
   gearAndSafetyNotes?: string | null;
   baseVersion?: number;
+}
+
+export interface UpsertPrepItemInput {
+  id?: string;
+  tripId: string;
+  category?: PrepCategory;
+  text?: string;
+  done?: boolean;
+  note?: string | null;
+  orderIndex?: number;
 }
 
 export interface UpsertDayInput {
@@ -141,7 +155,7 @@ export class TravelStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS trips (
         id TEXT PRIMARY KEY,
-        topic_id TEXT NOT NULL UNIQUE,
+        topic_id TEXT NOT NULL,
         title TEXT NOT NULL,
         region TEXT NOT NULL DEFAULT 'cn',
         default_provider TEXT NOT NULL DEFAULT 'amap',
@@ -155,6 +169,7 @@ export class TravelStore {
         budget_total REAL,
         gear_and_safety_notes TEXT,
         phone_sync_json TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
         version INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -232,12 +247,81 @@ export class TravelStore {
       );
       CREATE INDEX IF NOT EXISTS idx_trip_legs_day ON trip_legs(trip_id, day_index);
 
+      CREATE TABLE IF NOT EXISTS trip_prep_items (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        category TEXT NOT NULL DEFAULT 'general',
+        text TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        order_index INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_trip_prep_order ON trip_prep_items(trip_id, order_index);
+
       CREATE TABLE IF NOT EXISTS api_cache (
         cache_key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
     `);
+
+    // Lossless upgrade from 0.1.x schema where `trips.topic_id` had a UNIQUE constraint and no `is_active` column
+    const tableSqlRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trips'")
+      .get() as { sql?: string } | undefined;
+    const tripsSql = String(tableSqlRow?.sql ?? '');
+    const needsMultiPlanMigration = /topic_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(tripsSql) || !/\bis_active\b/i.test(tripsSql);
+    if (needsMultiPlanMigration) {
+      const cols = (this.db.prepare('PRAGMA table_info(trips)').all() as { name?: string }[]).map((c) => c.name);
+      const hasIsActive = cols.includes('is_active');
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        this.db.exec(`
+          BEGIN;
+          CREATE TABLE trips_v2 (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            region TEXT NOT NULL DEFAULT 'cn',
+            default_provider TEXT NOT NULL DEFAULT 'amap',
+            primary_mode TEXT NOT NULL DEFAULT 'drive',
+            home_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+            origin_json TEXT NOT NULL,
+            return_point_json TEXT,
+            start_date TEXT,
+            end_date TEXT,
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            budget_total REAL,
+            gear_and_safety_notes TEXT,
+            phone_sync_json TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          INSERT INTO trips_v2 (
+            id, topic_id, title, region, default_provider, primary_mode, home_timezone,
+            origin_json, return_point_json, start_date, end_date, currency, budget_total,
+            gear_and_safety_notes, phone_sync_json, is_active, version, created_at, updated_at
+          )
+          SELECT
+            id, topic_id, title, region, default_provider, primary_mode, home_timezone,
+            origin_json, return_point_json, start_date, end_date, currency, budget_total,
+            gear_and_safety_notes, phone_sync_json, ${hasIsActive ? 'is_active' : '1'}, version, created_at, updated_at
+          FROM trips;
+          DROP TABLE trips;
+          ALTER TABLE trips_v2 RENAME TO trips;
+          COMMIT;
+        `);
+      } catch (err) {
+        try { this.db.exec('ROLLBACK;'); } catch {}
+        throw err;
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_trips_topic_active ON trips(topic_id, is_active DESC, updated_at DESC);');
   }
 
   private bumpVersion(tripId: string, now = Date.now()): void {
@@ -261,8 +345,22 @@ export class TravelStore {
       budgetTotal: typeof row.budget_total === 'number' ? row.budget_total : undefined,
       gearAndSafetyNotes: typeof row.gear_and_safety_notes === 'string' ? row.gear_and_safety_notes : undefined,
       phoneSync: row.phone_sync_json ? parseJson<PhoneSyncSummary | undefined>(row.phone_sync_json, undefined) : undefined,
+      isActive: Number(row.is_active ?? 1) === 1,
       version: Number(row.version ?? 1),
       createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private rowToPrepItem(row: Record<string, unknown>): PrepItem {
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      category: (typeof row.category === 'string' ? row.category : 'general') as PrepCategory,
+      text: String(row.text),
+      done: Number(row.done ?? 0) === 1,
+      note: typeof row.note === 'string' ? row.note : undefined,
+      orderIndex: Number(row.order_index ?? 0),
       updatedAt: Number(row.updated_at),
     };
   }
@@ -345,9 +443,31 @@ export class TravelStore {
     return rows.map((r) => this.rowToTrip(r));
   }
 
-  getTripByTopic(topicId: string): Trip | undefined {
-    const row = this.db.prepare('SELECT * FROM trips WHERE topic_id = ?').get(topicId) as Record<string, unknown> | undefined;
+  listTripsByTopic(topicId: string): Trip[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trips WHERE topic_id = ? ORDER BY created_at ASC, id ASC')
+      .all(topicId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTrip(r));
+  }
+
+  getTripByTopic(topicId: string, tripId?: string): Trip | undefined {
+    if (tripId) {
+      const row = this.db
+        .prepare('SELECT * FROM trips WHERE topic_id = ? AND id = ?')
+        .get(topicId, tripId) as Record<string, unknown> | undefined;
+      return row ? this.rowToTrip(row) : undefined;
+    }
+    const row = this.db
+      .prepare('SELECT * FROM trips WHERE topic_id = ? ORDER BY is_active DESC, updated_at DESC, created_at ASC LIMIT 1')
+      .get(topicId) as Record<string, unknown> | undefined;
     return row ? this.rowToTrip(row) : undefined;
+  }
+
+  setActiveTrip(topicId: string, tripId: string): Trip | undefined {
+    const target = this.getTripByTopic(topicId, tripId);
+    if (!target) return undefined;
+    this.db.prepare('UPDATE trips SET is_active = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE topic_id = ?').run(tripId, topicId);
+    return this.getTripById(tripId);
   }
 
   getTripById(tripId: string): Trip | undefined {
@@ -366,7 +486,15 @@ export class TravelStore {
       returnPoint = { ...input.returnPoint, timezone: assertValidTimezone(input.returnPoint.timezone, 'returnPoint.timezone') };
     }
 
-    const existing = this.getTripByTopic(input.topicId);
+    let existing: Trip | undefined;
+    if (!input.createNew) {
+      if (input.tripId) {
+        existing = this.getTripByTopic(input.topicId, input.tripId);
+        if (!existing) throw new Error(`方案不存在或不属于当前主题: ${input.tripId}`);
+      } else {
+        existing = this.getTripByTopic(input.topicId);
+      }
+    }
     const now = Date.now();
     if (existing) {
       if (input.baseVersion != null && input.baseVersion !== existing.version) {
@@ -402,13 +530,14 @@ export class TravelStore {
     }
 
     const id = genId('trip');
+    this.db.prepare('UPDATE trips SET is_active = 0 WHERE topic_id = ?').run(input.topicId);
     this.db
       .prepare(
         `INSERT INTO trips (
           id, topic_id, title, region, default_provider, primary_mode, home_timezone,
           origin_json, return_point_json, start_date, end_date, currency, budget_total,
-          gear_and_safety_notes, version, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          gear_and_safety_notes, is_active, version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
       )
       .run(
         id,
@@ -445,9 +574,93 @@ export class TravelStore {
     return this.getTripById(tripId);
   }
 
-  deleteTripByTopic(topicId: string): boolean {
-    const res = this.db.prepare('DELETE FROM trips WHERE topic_id = ?').run(topicId);
-    return Number(res.changes) > 0;
+  deleteTripByTopic(topicId: string, tripId?: string): boolean {
+    const target = this.getTripByTopic(topicId, tripId);
+    if (!target) return false;
+    const res = this.db.prepare('DELETE FROM trips WHERE id = ? AND topic_id = ?').run(target.id, topicId);
+    const deleted = Number(res.changes) > 0;
+    if (deleted && target.isActive) {
+      const next = this.db
+        .prepare('SELECT id FROM trips WHERE topic_id = ? ORDER BY updated_at DESC, created_at ASC LIMIT 1')
+        .get(topicId) as { id?: string } | undefined;
+      if (next?.id) {
+        this.db.prepare('UPDATE trips SET is_active = 1 WHERE id = ?').run(next.id);
+      }
+    }
+    return deleted;
+  }
+
+  listPrepItems(tripId: string): PrepItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trip_prep_items WHERE trip_id = ? ORDER BY order_index ASC, updated_at ASC, id ASC')
+      .all(tripId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToPrepItem(r));
+  }
+
+  upsertPrepItem(input: UpsertPrepItemInput): PrepItem {
+    const now = Date.now();
+    if (input.id) {
+      const existingRow = this.db
+        .prepare('SELECT * FROM trip_prep_items WHERE id = ? AND trip_id = ?')
+        .get(input.id, input.tripId) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const prev = this.rowToPrepItem(existingRow);
+        const nextText = input.text !== undefined ? input.text.trim() : prev.text;
+        if (!nextText) throw new Error('准备事项内容不能为空');
+        this.db
+          .prepare(
+            `UPDATE trip_prep_items SET
+              category = ?, text = ?, done = ?, note = ?, order_index = ?, updated_at = ?
+            WHERE id = ? AND trip_id = ?`,
+          )
+          .run(
+            input.category ?? prev.category,
+            nextText,
+            input.done !== undefined ? (input.done ? 1 : 0) : (prev.done ? 1 : 0),
+            input.note === undefined ? prev.note ?? null : input.note,
+            input.orderIndex ?? prev.orderIndex,
+            now,
+            prev.id,
+            input.tripId,
+          );
+        this.bumpVersion(input.tripId, now);
+        const updated = this.db.prepare('SELECT * FROM trip_prep_items WHERE id = ?').get(prev.id) as Record<string, unknown>;
+        return this.rowToPrepItem(updated);
+      }
+    }
+
+    const text = (input.text ?? '').trim();
+    if (!text) throw new Error('准备事项内容不能为空');
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(order_index), -1) AS m FROM trip_prep_items WHERE trip_id = ?')
+      .get(input.tripId) as { m?: number } | undefined;
+    const orderIndex = input.orderIndex ?? (Number(maxRow?.m ?? -1) + 1);
+    const id = input.id || genId('prep');
+    this.db
+      .prepare(
+        `INSERT INTO trip_prep_items (id, trip_id, category, text, done, note, order_index, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        input.category ?? 'general',
+        text,
+        input.done ? 1 : 0,
+        input.note ?? null,
+        orderIndex,
+        now,
+      );
+    this.bumpVersion(input.tripId, now);
+    const inserted = this.db.prepare('SELECT * FROM trip_prep_items WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.rowToPrepItem(inserted);
+  }
+
+  deletePrepItem(tripId: string, itemId: string): boolean {
+    const res = this.db.prepare('DELETE FROM trip_prep_items WHERE trip_id = ? AND id = ?').run(tripId, itemId);
+    const deleted = Number(res.changes) > 0;
+    if (deleted) this.bumpVersion(tripId);
+    return deleted;
   }
 
   listDays(tripId: string): TripDay[] {
@@ -971,14 +1184,15 @@ export class TravelStore {
     this.db.prepare('DELETE FROM trip_legs WHERE trip_id = ? AND day_index = ? AND manual_override = 0').run(tripId, dayIndex);
   }
 
-  getBundle(topicId: string, dailyMoveHoursWarn = 6): TripBundle | undefined {
-    const trip = this.getTripByTopic(topicId);
+  getBundle(topicId: string, dailyMoveHoursWarn = 6, tripId?: string): TripBundle | undefined {
+    const trip = this.getTripByTopic(topicId, tripId);
     if (!trip) return undefined;
     const days = this.listDays(trip.id);
     const stops = this.listStops(trip.id);
     const legs = this.listLegs(trip.id);
+    const prepItems = this.listPrepItems(trip.id);
     const { stats, checklist } = analyzeTrip(trip, days, stops, legs, dailyMoveHoursWarn);
-    return { trip, days, stops, legs, stats, checklist };
+    return { trip, days, stops, legs, stats, checklist, prepItems };
   }
 
   getCache<T>(key: string): T | undefined {

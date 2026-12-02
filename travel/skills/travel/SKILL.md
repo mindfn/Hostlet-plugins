@@ -9,10 +9,11 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 
 ## 核心铁律
 
-1. **先读现状，拒绝重来**：进入任何旅行子主题先调 `travel.trip_get`，已建行程只在原真源上增量修改。
-2. **显式出发点与显式 IANA 时区**：创建行程前若不知道**出发点（城市/站点/机场）**、**是否异地返程**、**出行日期**或**出行方式**，先向人确认；所有 `timezone` 必须传显式 IANA 时区（如 `Asia/Shanghai`、`Asia/Tokyo`、`America/Los_Angeles`），绝不假设宿主机器本地时区。首程（出发点 → Day 1 首站）与返程（末站 → 返程点）必须作为正式点位与路段起算。
-3. **数据必须真实可验证**：景点、餐饮、住宿、补给、枢纽先调 `travel.search_poi` 查实 `coord` 与 `poiId`；驾车/摩旅/公交/步行/骑行里程耗时调 `travel.plan_route`；天气与海拔调 `travel.weather`。查不到真实数据的班次余票、临时禁限摩、索道实时停运风险须明确标注「需现场核验」，不要编造。
-4. **全场景多模态覆盖**：摩旅、汽车自驾、单城探索、跨省多景点（高铁 + 城际公交 + 索道 + 步行）均通过每段 `leg` 的独立 `mode` 表达；高铁、航班、索道、摆渡车等非道路段用 `travel.leg_upsert` 录入班次、跨时区出发/到达当地时间与换乘缓冲（`transferBufferMinutes`）。
+1. **先读现状，拒绝重来**：进入任何旅行子主题先调 `travel.trip_get`（返回当前激活方案、`plans` 候选方案列表、点位与 `prepItems` 行前清单），已建行程只在原真源上增量修改；人在地图上手动搜索添加或点击标记的点位、在泳道右侧编辑的备注、以及在行前清单勾选/新增的事项都会直接写入同一真源，读取后请尊重并衔接人的修改。
+2. **同主题多方案优先**：当同一次出行需要对比多套路线（如方案 A / 方案 B）时，优先在同一主题内用 `travel.trip_upsert({ createNew: true, ... })` 创建备选方案，并用 `travel.trip_activate({ tripId })` 切换，不必另开子主题。
+3. **显式出发点与显式 IANA 时区**：创建行程前若不知道**出发点（城市/站点/机场）**、**是否异地返程**、**出行日期**或**出行方式**，先向人确认；所有 `timezone` 必须传显式 IANA 时区（如 `Asia/Shanghai`、`Asia/Tokyo`、`America/Los_Angeles`），绝不假设宿主机器本地时区。首程（出发点 → Day 1 首站）与返程（末站 → 返程点）必须作为正式点位与路段起算。
+4. **数据必须真实可验证**：景点、餐饮、住宿、补给、枢纽先调 `travel.search_poi` 查实 `coord` 与 `poiId`；驾车/摩旅/公交/步行/骑行里程耗时调 `travel.plan_route`；天气与海拔调 `travel.weather`。查不到真实数据的班次余票、临时禁限摩、索道实时停运风险须明确标注「需现场核验」，不要编造。
+5. **全场景多模态覆盖**：摩旅、汽车自驾、单城探索、跨省多景点（高铁 + 城际公交 + 索道 + 步行）均通过每段 `leg` 的独立 `mode` 表达；高铁、航班、索道、摆渡车等非道路段用 `travel.leg_upsert` 录入班次、跨时区出发/到达当地时间与换乘缓冲（`transferBufferMinutes`）。
 
 ## 标准规划与迭代流程
 
@@ -41,10 +42,11 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 | `travel.search_poi` | 查真实 POI、坐标与 `poiId` |
 | `travel.plan_route` | 算真实多模态里程、耗时、折线与导航链接 |
 | `travel.weather` | 查 16 天天气预报与海拔（Open-Meteo / 高德） |
-| `travel.trip_list` / `travel.trip_get` | 查全部行程或读取当前行程真源与 8 维度核对 |
-| `travel.trip_upsert` | 初始化或修改行程元信息（含显式出发点与时区） |
+| `travel.trip_list` / `travel.trip_get` | 查全部行程或读取当前方案真源、`plans` 候选列表、8 维度核对与行前清单 |
+| `travel.trip_upsert` / `trip_activate` / `trip_delete` | 创建/修改方案（`createNew: true` 增备选方案）、切换激活方案、删除指定方案 |
 | `travel.day_upsert` | 维护每日时区、多城、体能负荷、天气与环境安全提示 |
 | `travel.stop_upsert` / `stop_remove` / `stop_reorder` | 增量增删改与调序点位 |
 | `travel.leg_upsert` | 手工录入高铁/航班/索道/跨时区段与换乘缓冲 |
+| `travel.prep_upsert` / `prep_delete` | 维护行前准备 Todo 清单（证件/电子/装备/药品/预订），人与成员共建 |
 | `travel.recompute_routes` | 批量重算道路路段并刷新天气与海拔 |
 | `travel.sync_phone` | 刷新高德个人专属地图二维码、Google 链接与 KML/GPX/Markdown |

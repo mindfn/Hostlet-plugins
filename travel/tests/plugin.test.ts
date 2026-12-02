@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import travelPlugin from '../index.ts';
 import { buildDayNavLinks } from '../src/exporters.ts';
 import type { AtomicFsOps } from '../src/service.ts';
+import { TravelStore } from '../src/store.ts';
 
 function createHarness(opts: {
   config?: Record<string, unknown>;
@@ -1864,6 +1866,298 @@ test('console view.mjs syncPhone shows discarded warning toast and bumps boardRe
     assert.equal(toasts.length, 1);
     assert.match(toasts[0]!.msg, /已刷新手机地图链接/);
     assert.equal(toasts[0]!.tone, undefined);
+  } finally {
+    g.S = prevS;
+    g.HL = prevHL;
+    g.render = prevRender;
+    g.toast = prevToast;
+  }
+});
+
+test('lossless 0.1.x -> 0.2.0 SQLite migration preserves trips/days/stops/legs and unlocks multi-plan & prep items', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-travel-mig-'));
+  const dbPath = join(dir, 'travel.db');
+  try {
+    // 1. Seed legacy 0.1.2 schema (topic_id UNIQUE, no is_active, no trip_prep_items)
+    const legacy = new DatabaseSync(dbPath);
+    const now = Date.now();
+    legacy.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE trips (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        region TEXT NOT NULL DEFAULT 'cn',
+        default_provider TEXT NOT NULL DEFAULT 'amap',
+        primary_mode TEXT NOT NULL DEFAULT 'drive',
+        home_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        origin_json TEXT NOT NULL,
+        return_point_json TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        currency TEXT NOT NULL DEFAULT 'CNY',
+        budget_total REAL,
+        gear_and_safety_notes TEXT,
+        phone_sync_json TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE trip_days (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        date TEXT,
+        timezone TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cities_json TEXT NOT NULL DEFAULT '[]',
+        physical_load TEXT,
+        weather_json TEXT,
+        environment_notes TEXT,
+        safety_notes TEXT,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(trip_id, day_index)
+      );
+      CREATE TABLE trip_stops (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        order_index INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        city TEXT,
+        timezone TEXT NOT NULL,
+        time_slot TEXT,
+        start_time TEXT,
+        end_time TEXT,
+        stay_minutes INTEGER,
+        coord_json TEXT,
+        elevation_m REAL,
+        poi_json TEXT,
+        cost_estimate REAL,
+        booking_note TEXT,
+        risk_note TEXT,
+        notes TEXT,
+        alternatives_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'planned',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE trip_legs (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        from_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
+        to_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'manual',
+        avoid_highways INTEGER NOT NULL DEFAULT 0,
+        departure_local_time TEXT,
+        departure_timezone TEXT,
+        arrival_local_time TEXT,
+        arrival_timezone TEXT,
+        distance_meters REAL,
+        duration_seconds REAL,
+        toll_yuan REAL,
+        transfer_buffer_minutes INTEGER,
+        transit_details_json TEXT,
+        route_summary TEXT,
+        polyline TEXT,
+        polyline_crs TEXT,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        nav_url TEXT,
+        manual_override INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        CHECK(from_stop_id != to_stop_id),
+        UNIQUE(trip_id, from_stop_id, to_stop_id)
+      );
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO trips (id, topic_id, title, origin_json, version, created_at, updated_at)
+         VALUES ('trip_legacy_1', 'top_legacy', '老版本华山行程', '{"name":"华山北站","city":"渭南","timezone":"Asia/Shanghai"}', 3, ?, ?)`,
+      )
+      .run(now, now);
+    legacy
+      .prepare(`INSERT INTO trip_days (id, trip_id, day_index, timezone, title, updated_at) VALUES ('d1', 'trip_legacy_1', 1, 'Asia/Shanghai', 'Day 1', ?)`)
+      .run(now);
+    legacy
+      .prepare(`INSERT INTO trip_stops (id, trip_id, day_index, order_index, kind, name, timezone, updated_at) VALUES ('s1', 'trip_legacy_1', 1, 0, 'sight', '西峰', 'Asia/Shanghai', ?)`)
+      .run(now);
+    legacy.close();
+
+    // 2. Open with 0.2.0 TravelStore -> lossless migration
+    const store = new TravelStore(dbPath);
+    try {
+      const legacyBundle = store.getBundle('top_legacy');
+      assert.equal(legacyBundle?.trip.id, 'trip_legacy_1');
+      assert.equal(legacyBundle?.trip.title, '老版本华山行程');
+      assert.equal(legacyBundle?.trip.isActive, true);
+      assert.equal(legacyBundle?.stops.length, 1);
+      assert.equal(legacyBundle?.stops[0]?.name, '西峰');
+
+      // Now creating a 2nd plan in the SAME topic succeeds!
+      const planB = store.upsertTrip({
+        topicId: 'top_legacy',
+        createNew: true,
+        title: '同主题备选方案 B',
+        origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai' },
+      });
+      assert.notEqual(planB.id, 'trip_legacy_1');
+      assert.equal(store.listTripsByTopic('top_legacy').length, 2);
+
+      // Prep items work on migrated trip
+      const prep = store.upsertPrepItem({ tripId: 'trip_legacy_1', category: 'docs', text: '身份证', done: true });
+      assert.equal(prep.done, true);
+      assert.equal(store.listPrepItems('trip_legacy_1').length, 1);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-plan per topic: createNew, trip_activate, isolated stops, selective trip_delete, and interactive prep checklist export', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    // 1. Create Plan A + stop + prep items
+    const planA = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '方案 A · 西上北下',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'transit',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '深圳宝安机场', city: '深圳', timezone: 'Asia/Shanghai', coord: { lat: 22.6393, lng: 113.8107, crs: 'gcj02' } },
+        startDate: '2026-12-31',
+        endDate: '2027-01-03',
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { dayIndex: 1, kind: 'sight', name: '华山西峰', coord: { lat: 34.4801, lng: 110.0752, crs: 'gcj02' } },
+      caller,
+    );
+    const p1 = await h.ops.get('travel.prep_upsert').run({ category: 'docs', text: '身份证', done: true, note: '随身携带' }, caller);
+    const p2 = await h.ops.get('travel.prep_upsert').run({ category: 'electronics', text: '充电宝', done: false }, caller);
+    assert.equal(p2.bundle.prepItems.length, 2);
+
+    // 2. Create Plan B inside the SAME topic
+    const planB = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '方案 B · 古道登北峰',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'walk',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai', coord: { lat: 22.6097, lng: 114.0295, crs: 'gcj02' } },
+        startDate: '2027-01-01',
+        endDate: '2027-01-03',
+      },
+      caller,
+    );
+    assert.notEqual(planA.trip.id, planB.trip.id);
+
+    // Board returns BOTH plans in topicPlans and Plan B as active
+    const boardB = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.topic.id }),
+    }) as any;
+    assert.equal(boardB.topicPlans.length, 2);
+    assert.equal(boardB.activeTripId, planB.trip.id);
+    assert.equal(boardB.bundle.stops.some((s: any) => s.name === '华山西峰'), false, 'Plan B stops must stay isolated from Plan A');
+
+    // Switch active plan back to Plan A
+    const activatedA = await h.ops.get('travel.trip_activate').run({ tripId: planA.trip.id }, caller);
+    assert.equal(activatedA.trip.id, planA.trip.id);
+    assert.equal(activatedA.stops.some((s: any) => s.name === '华山西峰'), true);
+    assert.equal(activatedA.prepItems.length, 2);
+
+    // Export Plan A includes prep checklist in itinerary.md
+    await h.ops.get('travel.sync_phone').run({}, caller);
+    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
+    assert.match(md, /## 行前准备清单/);
+    assert.match(md, /- \[x\] 身份证（随身携带）/);
+    assert.match(md, /- \[ \] 充电宝/);
+
+    // Delete prep item p2
+    const afterDelPrep = await h.ops.get('travel.prep_delete').run({ id: p2.item.id }, caller);
+    assert.equal(afterDelPrep.deleted, true);
+    assert.equal(afterDelPrep.bundle.prepItems.length, 1);
+    assert.equal(afterDelPrep.bundle.prepItems[0].id, p1.item.id);
+
+    // Selectively delete ONLY Plan B -> Plan A remains intact!
+    const delB = await h.ops.get('travel.trip_delete').run({ tripId: planB.trip.id }, caller);
+    assert.equal(delB.deleted, true);
+    const afterDelBoard = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.topic.id }),
+    }) as any;
+    assert.equal(afterDelBoard.topicPlans.length, 1);
+    assert.equal(afterDelBoard.activeTripId, planA.trip.id);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('console view.mjs 0.2.0 handles plan switch, map POI search relay, and prep toggle cleanly', async () => {
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prevS = g.S;
+  const prevHL = g.HL;
+  const prevRender = g.render;
+  const prevToast = g.toast;
+
+  const calls: { method: string; path: string; body: any }[] = [];
+  const postedToFrame: any[] = [];
+  g.S = { plug: {} };
+  g.HL = { topic: { id: 'top_v2_ui', title: '0.2.0 测试' } };
+  g.render = () => {};
+  g.toast = () => {};
+
+  try {
+    const bindings = viewMod({
+      request: async (method: string, path: string, body: any) => {
+        calls.push({ method, path, body });
+        if (path.endsWith('/search-poi')) {
+          return {
+            candidates: [
+              { provider: 'amap', poiId: 'B01', name: '华山北站', city: '渭南', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+      dialog: () => {},
+    });
+
+    // 1. Plan dropdown change triggers trip-activate with Event.target.value
+    await bindings.changes.selectPlan({ target: { value: 'trip_plan_b' } });
+    assert.equal(calls[0]?.path, '/api/plugins/travel/trip-activate');
+    assert.deepEqual(calls[0]?.body, { topicId: 'top_v2_ui', tripId: 'trip_plan_b' });
+
+    // 2. Map iframe searchPoi relays real search results back to frameEl
+    const fakeFrame = {
+      contentWindow: {
+        postMessage: (msg: any) => postedToFrame.push(msg),
+      },
+    };
+    const prevWin = g.window;
+    g.window = { location: { origin: 'http://127.0.0.1:4170' } };
+    try {
+      await bindings.actions.mapMessage({ type: 'searchPoi', query: '华山北站' }, fakeFrame);
+    } finally {
+      g.window = prevWin;
+    }
+    assert.equal(postedToFrame.length, 1);
+    assert.equal(postedToFrame[0].type, 'travel-search-results');
+    assert.equal(postedToFrame[0].results[0].name, '华山北站');
+
+    // 3. Prep item toggle hits /prep with boolean done
+    await bindings.actions.togglePrepItem({ itemId: 'prep_1', done: 'true' });
+    const prepCall = calls.find((c) => c.path === '/api/plugins/travel/prep');
+    assert.deepEqual(prepCall?.body, { topicId: 'top_v2_ui', tripId: 'trip_plan_b', id: 'prep_1', done: true });
   } finally {
     g.S = prevS;
     g.HL = prevHL;

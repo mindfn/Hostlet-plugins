@@ -40,6 +40,20 @@ export type TimeSlot = (typeof TIME_SLOTS)[number];
 export const STOP_STATUSES = ['planned', 'optional', 'done', 'skipped'] as const;
 export type StopStatus = (typeof STOP_STATUSES)[number];
 
+export const PREP_CATEGORIES = ['docs', 'electronics', 'gear', 'health', 'booking', 'general'] as const;
+export type PrepCategory = (typeof PREP_CATEGORIES)[number];
+
+export interface PrepItem {
+  id: string;
+  tripId: string;
+  category: PrepCategory;
+  text: string;
+  done: boolean;
+  note?: string;
+  orderIndex: number;
+  updatedAt: number;
+}
+
 export interface AnchorPlace {
   name: string;
   city: string;
@@ -86,6 +100,7 @@ export interface Trip {
   budgetTotal?: number;
   gearAndSafetyNotes?: string;
   phoneSync?: PhoneSyncSummary;
+  isActive: boolean;
   version: number;
   createdAt: number;
   updatedAt: number;
@@ -200,6 +215,7 @@ export interface TripBundle {
   legs: TripLeg[];
   stats: TripStats;
   checklist: ChecklistItem[];
+  prepItems: PrepItem[];
 }
 
 export interface DayStat {

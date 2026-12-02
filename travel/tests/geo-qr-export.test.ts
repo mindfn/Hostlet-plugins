@@ -112,6 +112,7 @@ test('IANA timezone validation, cross-timezone delta, and 8-dimension checklist 
     endDate: '2027-01-03',
     currency: 'CNY',
     gearAndSafetyNotes: '防风冲锋衣、冰爪、头灯',
+    isActive: true,
     version: 2,
     createdAt: now,
     updatedAt: now,
@@ -194,7 +195,7 @@ test('IANA timezone validation, cross-timezone delta, and 8-dimension checklist 
   assert.equal(checklist.find((c) => c.id === 'transport')?.status, 'warn');
   assert.equal(checklist.find((c) => c.id === 'safety')?.status, 'warn');
 
-  const bundle: TripBundle = { trip, days, stops, legs, stats, checklist };
+  const bundle: TripBundle = { trip, days, stops, legs, stats, checklist, prepItems: [] };
   const kml = buildKml(bundle);
   assert.match(kml, /<kml xmlns="http:\/\/www\.opengis\.net\/kml\/2\.2">/);
   assert.match(kml, /<Folder>/);

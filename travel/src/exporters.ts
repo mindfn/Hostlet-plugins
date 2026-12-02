@@ -495,6 +495,14 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
     lines.push(`- ${icon} **${item.label}**：${item.summary}`);
   }
   lines.push('');
+  if (bundle.prepItems && bundle.prepItems.length > 0) {
+    lines.push('## 行前准备清单');
+    lines.push('');
+    for (const p of bundle.prepItems) {
+      lines.push(`- [${p.done ? 'x' : ' '}] ${p.text}${p.note ? `（${p.note}）` : ''}`);
+    }
+    lines.push('');
+  }
   lines.push(`> 由 Hostlet 旅行与地图规划插件自动同步（版本 v${trip.version}）`);
   lines.push('');
   return lines.join('\n');
