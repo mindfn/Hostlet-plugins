@@ -9,9 +9,13 @@ export default function (ui) {
     return HL.topic?.id || '';
   }
 
-  function activeTripIdFor(topicId) {
+  function visibleTripIdFor(topicId) {
     const st = stateFor(topicId);
-    return st.tripId || st._board?.activeTripId || st._board?.bundle?.trip?.id || '';
+    if (st._board) {
+      if (!st._board.hasTrip) return '';
+      return st._board.bundle?.trip?.id || st._board.activeTripId || '';
+    }
+    return st.tripId || '';
   }
 
   async function postJson(path, body) {
@@ -118,7 +122,10 @@ export default function (ui) {
   ];
 
   function buildTripDialog(existing, createNew = false) {
-    const t = createNew ? {} : (existing || {});
+    const targetTopicId = currentTopicId();
+    const targetTripId = createNew ? '' : (existing?.id || '');
+    const isCreate = createNew || !targetTripId;
+    const t = isCreate ? {} : (existing || {});
     const o = t.origin || {};
     const currentTz = o.timezone || t.homeTimezone || 'Asia/Shanghai';
     const tzOptions = IANA_TIMEZONE_OPTIONS.some((opt) => opt[0] === currentTz)
@@ -176,7 +183,6 @@ export default function (ui) {
         { id: 'tr-safety', label: '装备、法规与应急总注（可选）', value: t.gearAndSafetyNotes || '' },
       ],
       on: async () => {
-        const topicId = currentTopicId();
         const title = (val('tr-title') || '').trim();
         const originName = (val('tr-origin-name') || '').trim();
         const originCity = (val('tr-origin-city') || '').trim();
@@ -190,17 +196,17 @@ export default function (ui) {
           throw new Error('返程日期不能早于出发日期');
         }
         const saved = await postJson('trip', {
-          topicId,
-          ...(createNew ? { createNew: true } : existing?.id ? { tripId: existing.id } : {}),
+          topicId: targetTopicId,
+          ...(isCreate ? { createNew: true } : { tripId: targetTripId }),
           title,
           region: val('tr-region') || 'cn',
           defaultProvider: val('tr-provider') || 'amap',
           primaryMode: val('tr-mode') || 'drive',
           homeTimezone: originTz,
           origin: {
-            ...(o.coord && !createNew ? { coord: o.coord } : {}),
-            ...(o.poiId && !createNew ? { poiId: o.poiId } : {}),
-            ...(o.provider && !createNew ? { provider: o.provider } : {}),
+            ...(o.coord && !isCreate ? { coord: o.coord } : {}),
+            ...(o.poiId && !isCreate ? { poiId: o.poiId } : {}),
+            ...(o.provider && !isCreate ? { provider: o.provider } : {}),
             name: originName,
             city: originCity,
             timezone: originTz,
@@ -209,20 +215,33 @@ export default function (ui) {
           endDate,
           gearAndSafetyNotes: (val('tr-safety') || '').trim() || null,
         });
-        const st = stateFor(topicId);
-        if (saved?.trip?.id) st.tripId = saved.trip.id;
+        const st = stateFor(targetTopicId);
+        const boundId = saved?.trip?.id || targetTripId;
+        if (boundId) st.tripId = boundId;
         st.scope = 'current';
         st.boardRev = (st.boardRev || 0) + 1;
         render(true);
-        if (typeof toast === 'function') toast(createNew ? '已新建候选方案并切换为当前方案' : '方案信息已保存');
+        if (typeof toast === 'function') toast(isCreate ? '已新建候选方案并切换为当前方案' : '方案信息已保存');
       },
     };
   }
 
+  function isOutsideChina(pt) {
+    if (!pt || typeof pt.lat !== 'number' || typeof pt.lng !== 'number') return false;
+    return pt.lng < 72.004 || pt.lng > 137.8347 || pt.lat < 0.8293 || pt.lat > 55.8271;
+  }
+
+  function isInJapan(pt) {
+    if (!pt || typeof pt.lat !== 'number' || typeof pt.lng !== 'number') return false;
+    return pt.lat >= 24 && pt.lat <= 46 && pt.lng >= 128 && pt.lng <= 146 && isOutsideChina(pt);
+  }
+
   function buildAddStopDialog(opts = {}) {
-    const topicId = currentTopicId();
-    const st = stateFor(topicId);
-    const bundle = st._board?.bundle;
+    const targetTopicId = currentTopicId();
+    const st = stateFor(targetTopicId);
+    const bundle = st._board?.hasTrip ? st._board.bundle : null;
+    const pinnedTripId = visibleTripIdFor(targetTopicId);
+    const hasExistingTrip = Boolean(pinnedTripId);
     const days = bundle?.days || [];
     const defaultDay = opts.dayIndex || (st.dayFilter && st.dayFilter !== 'all' ? Number(st.dayFilter) : 1);
     const maxDay = Math.max(days.length, defaultDay, 1);
@@ -234,14 +253,55 @@ export default function (ui) {
     const coord = opts.coord || null;
     const poi = opts.poi || null;
     const coordLabel = coord ? `${Number(coord.lat).toFixed(5)}, ${Number(coord.lng).toFixed(5)} (${coord.crs || 'wgs84'})` : '';
+    const looksIntl = poi?.provider === 'google' || isOutsideChina(coord);
+    const defaultStopTz = bundle?.trip?.homeTimezone || (looksIntl ? (isInJapan(coord) ? 'Asia/Tokyo' : '') : 'Asia/Shanghai');
+    const stopTzOptions = defaultStopTz ? IANA_TIMEZONE_OPTIONS : [['', '请选择点位 IANA 时区'], ...IANA_TIMEZONE_OPTIONS];
+
+    const initFields = hasExistingTrip
+      ? []
+      : [
+          { id: 'tr-init-title', label: '新方案标题', req: true, value: HL.topic?.title || '' },
+          {
+            id: 'tr-init-region',
+            label: '区域与常用地图',
+            value: looksIntl ? 'intl' : 'cn',
+            options: [
+              ['cn', '国内（默认高德地图）'],
+              ['intl', '海外（默认 Google Maps）'],
+              ['mixed', '跨境混合'],
+            ],
+          },
+          {
+            id: 'tr-init-provider',
+            label: '首选同步地图',
+            value: looksIntl ? 'google' : 'amap',
+            options: [
+              ['amap', '高德地图'],
+              ['google', 'Google Maps'],
+            ],
+          },
+          { id: 'tr-init-origin-name', label: '出发点名称（必填，如深圳北站 / 羽田机场）', req: true, value: '' },
+          { id: 'tr-init-origin-city', label: '出发城市（必填）', req: true, value: '' },
+          {
+            id: 'tr-init-origin-tz',
+            label: '出发地时区（IANA，必填）',
+            req: true,
+            value: 'Asia/Shanghai',
+            options: IANA_TIMEZONE_OPTIONS,
+          },
+        ];
 
     return {
-      title: opts.title || (poi ? '将搜索地点加入行程' : coord ? '在地图所选位置标记点位' : '新增行程点位'),
-      ok: '加入行程',
+      title: !hasExistingTrip
+        ? '首次建方案并加入该点位（请确认出发点与时区）'
+        : opts.title || (poi ? '将搜索地点加入行程' : coord ? '在地图所选位置标记点位' : '新增行程点位'),
+      ok: hasExistingTrip ? '加入行程' : '建方案并加入点位',
       fields: [
-        { id: 'tr-st-name', label: '点位名称', req: true, value: poi?.name || opts.name || '' },
+        ...initFields,
+        { id: 'tr-st-name', label: '目标点位名称', req: true, value: poi?.name || opts.name || '' },
         { id: 'tr-st-day', label: '归属第几天', value: String(defaultDay), options: dayOptions },
         { id: 'tr-st-kind', label: '点位分类', value: opts.kind || 'sight', options: STOP_KIND_OPTIONS },
+        { id: 'tr-st-tz', label: '点位时区（IANA）', req: true, value: defaultStopTz, options: stopTzOptions },
         { id: 'tr-st-start', label: '开始时间（可选，如 09:30）', value: '' },
         { id: 'tr-st-end', label: '结束时间（可选，如 11:30）', value: '' },
         { id: 'tr-st-city', label: '城市（可选）', value: poi?.city || '' },
@@ -251,41 +311,52 @@ export default function (ui) {
         const name = (val('tr-st-name') || '').trim();
         const dayIndex = Math.max(1, Number(val('tr-st-day') || 1));
         const kind = val('tr-st-kind') || 'sight';
+        const stopTz = (val('tr-st-tz') || '').trim();
         const startTime = (val('tr-st-start') || '').trim() || null;
         const endTime = (val('tr-st-end') || '').trim() || null;
         const city = (val('tr-st-city') || '').trim() || null;
         const notes = (val('tr-st-note') || '').trim() || null;
-        if (!name) throw new Error('请填写点位名称');
+        if (!name || !stopTz) throw new Error('请填写目标点位名称与显式 IANA 时区');
 
-        // If current topic has no trip yet, automatically initialize one so map search/pin works seamlessly from empty state!
-        let tripId = activeTripIdFor(topicId);
-        if (!tripId) {
+        let targetTripId = pinnedTripId;
+        if (!targetTripId) {
+          const initTitle = (val('tr-init-title') || '').trim();
+          const originName = (val('tr-init-origin-name') || '').trim();
+          const originCity = (val('tr-init-origin-city') || '').trim();
+          const originTz = (val('tr-init-origin-tz') || '').trim();
+          if (!initTitle || !originName || !originCity || !originTz) {
+            throw new Error('首次建方案请显式填写方案标题、出发点名称、出发城市与出发地 IANA 时区');
+          }
           const created = await postJson('trip', {
-            topicId,
-            title: HL.topic?.title || `${name} 行程方案`,
-            region: 'cn',
-            defaultProvider: 'amap',
+            topicId: targetTopicId,
+            createNew: true,
+            title: initTitle,
+            region: val('tr-init-region') || (looksIntl ? 'intl' : 'cn'),
+            defaultProvider: val('tr-init-provider') || (looksIntl ? 'google' : 'amap'),
             primaryMode: 'drive',
-            homeTimezone: 'Asia/Shanghai',
+            homeTimezone: originTz,
             origin: {
-              name,
-              city: city || name,
-              timezone: 'Asia/Shanghai',
-              ...(coord ? { coord } : {}),
-              ...(poi?.poiId ? { poiId: poi.poiId, provider: poi.provider || 'amap' } : {}),
+              name: originName,
+              city: originCity,
+              timezone: originTz,
             },
           });
-          tripId = created?.trip?.id || '';
-          if (tripId) st.tripId = tripId;
+          const createdTripId = created?.trip?.id || '';
+          if (!createdTripId) {
+            throw new Error('新建方案未返回有效的方案编号，已取消写入点位');
+          }
+          targetTripId = createdTripId;
+          st.tripId = createdTripId;
         }
 
         const res = await postJson('stop', {
-          topicId,
-          ...(tripId ? { tripId } : {}),
+          topicId: targetTopicId,
+          tripId: targetTripId,
           dayIndex,
           kind,
           name,
           city,
+          timezone: stopTz,
           startTime,
           endTime,
           notes,
@@ -317,7 +388,7 @@ export default function (ui) {
 
   async function addPrepItemImpl() {
     const topicId = currentTopicId();
-    const tripId = activeTripIdFor(topicId);
+    const tripId = visibleTripIdFor(topicId);
     if (!tripId) return;
     const textEl = document.getElementById('tr-prep-text');
     const catEl = document.getElementById('tr-prep-cat');
@@ -335,7 +406,65 @@ export default function (ui) {
     if (typeof toast === 'function') toast(`已添加到行前清单：${text}`);
   }
 
-  // CSP-safe Enter-to-add keyboard binding on prep input, auto-cleaned via ui.signal
+  async function handleMapMessage(msg, frameEl) {
+    if (!msg || typeof msg !== 'object') return;
+    const topicId = currentTopicId();
+    const st = stateFor(topicId);
+    if (msg.type === 'selectStop' && typeof msg.stopId === 'string') {
+      st.selectedStopId = msg.stopId;
+      render(true);
+    } else if (msg.type === 'openStopDetail' && typeof msg.stopId === 'string') {
+      st.selectedStopId = msg.stopId;
+      st.tab = 'swimlane';
+      render(true);
+    } else if (msg.type === 'searchPoi' && typeof msg.query === 'string') {
+      const bundle = st._board?.bundle;
+      const provider = bundle?.trip?.region === 'intl' ? 'google' : bundle?.trip?.region === 'cn' ? 'amap' : 'auto';
+      try {
+        const res = await ui.request('POST', api('search-poi'), {
+          query: msg.query,
+          limit: 8,
+          provider,
+        });
+        frameEl?.contentWindow?.postMessage(
+          {
+            type: 'travel-search-results',
+            query: msg.query,
+            results: res?.candidates || [],
+            error: (res?.candidates || []).length ? '' : '未搜到匹配地点，请换个关键词或直接点「标点」',
+          },
+          window.location.origin,
+        );
+      } catch (err) {
+        frameEl?.contentWindow?.postMessage(
+          {
+            type: 'travel-search-results',
+            query: msg.query,
+            results: [],
+            error: `搜索失败：${err?.message || String(err)}`,
+          },
+          window.location.origin,
+        );
+      }
+    } else if (msg.type === 'addSearchPoi' && msg.poi && typeof msg.poi === 'object') {
+      ui.dialog(buildAddStopDialog({ poi: msg.poi, coord: msg.poi.coord || null, frameEl }));
+    } else if (msg.type === 'pickCoord' && msg.coord && typeof msg.coord === 'object') {
+      ui.dialog(buildAddStopDialog({ coord: msg.coord, frameEl }));
+    } else if (msg.type === 'openUrl' && typeof msg.url === 'string') {
+      try {
+        const u = new URL(msg.url);
+        if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') {
+          window.open(u.href, '_blank', 'noopener,noreferrer');
+        }
+      } catch {
+        // reject malformed URL
+      }
+    }
+  }
+
+  // CSP-safe Enter-to-add keyboard binding on prep input & trusted same-origin bridge for travel map iframe
+  // (Hostlet's PDL `pdlFrameOf` reserves `on.message` for `pluginFrameMessage` / `hostlet-frame/v1`,
+  // so plugin-scoped `travel-map/v1` messages are handled here and auto-cleaned via `ui.signal`.)
   if (typeof document !== 'undefined' && ui?.signal) {
     document.addEventListener(
       'keydown',
@@ -344,6 +473,23 @@ export default function (ui) {
           e.preventDefault();
           addPrepItemImpl().catch(() => {});
         }
+      },
+      { signal: ui.signal },
+    );
+  }
+  if (typeof window !== 'undefined' && ui?.signal) {
+    window.addEventListener(
+      'message',
+      (e) => {
+        if (e.origin !== window.location.origin) return;
+        const msg = e.data;
+        if (!msg || typeof msg !== 'object' || msg.channel !== 'travel-map/v1') return;
+        if (typeof document === 'undefined') return;
+        const frameEl = Array.from(document.querySelectorAll('iframe[src*="/travel-ui/map.html"]')).find(
+          (f) => f.contentWindow === e.source && !f.closest('[inert]'),
+        );
+        if (!frameEl) return;
+        handleMapMessage(msg, frameEl).catch(() => {});
       },
       { signal: ui.signal },
     );
@@ -376,8 +522,8 @@ export default function (ui) {
         const scope = st.scope === 'all' ? 'all' : 'current';
         const topicPlans = board.topicPlans || [];
         const trips = board.trips || [];
-        const activeTripId = board.activeTripId || board.bundle?.trip?.id || '';
-        if (activeTripId && !st.tripId) st.tripId = activeTripId;
+        const activeTripId = board.hasTrip ? (board.bundle?.trip?.id || board.activeTripId || '') : '';
+        st.tripId = activeTripId;
 
         const planOptions = topicPlans.map((p, idx) => [
           p.id,
@@ -525,7 +671,8 @@ export default function (ui) {
     actions: {
       openTripDialog() {
         const topicId = currentTopicId();
-        const existing = stateFor(topicId)._board?.bundle?.trip || null;
+        const board = stateFor(topicId)._board;
+        const existing = board?.hasTrip ? (board.bundle?.trip || null) : null;
         ui.dialog(buildTripDialog(existing, false));
       },
       openNewTripDialog() {
@@ -536,7 +683,7 @@ export default function (ui) {
       },
       async deleteCurrentPlan() {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
         if (!tripId) return;
         await postJson('trip-delete', { topicId, tripId });
         const st = stateFor(topicId);
@@ -549,12 +696,13 @@ export default function (ui) {
       },
       async recompute() {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId) return;
         const st = stateFor(topicId);
         const dayNum = st.dayFilter && st.dayFilter !== 'all' ? Number(st.dayFilter) : undefined;
         await postJson('recompute', {
           topicId,
-          ...(tripId ? { tripId } : {}),
+          tripId,
           ...(dayNum ? { dayIndex: dayNum } : {}),
           refreshWeather: true,
         });
@@ -562,8 +710,9 @@ export default function (ui) {
       },
       async syncPhone() {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
-        const res = await postJson('sync-phone', { topicId, ...(tripId ? { tripId } : {}) });
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId) return;
+        const res = await postJson('sync-phone', { topicId, tripId });
         const st = stateFor(topicId);
         if (res?.discarded) {
           st.boardRev = (st.boardRev || 0) + 1;
@@ -613,10 +762,13 @@ export default function (ui) {
       },
       async toggleStopStatus({ stopId, nextStatus, dayIndex, kind, name }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const stops = stateFor(topicId)._board?.bundle?.stops || [];
+        const stop = stops.find((s) => s.id === stopId);
+        const tripId = stop?.tripId || visibleTripIdFor(topicId);
+        if (!tripId) return;
         await postJson('stop', {
           topicId,
-          ...(tripId ? { tripId } : {}),
+          tripId,
           id: stopId,
           dayIndex: Number(dayIndex),
           kind,
@@ -626,10 +778,11 @@ export default function (ui) {
       },
       async saveStopDetail({ stopId }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
         const bundle = stateFor(topicId)._board?.bundle;
         const stop = (bundle?.stops || []).find((s) => s.id === stopId);
         if (!stop) return;
+        const tripId = stop.tripId || visibleTripIdFor(topicId);
+        if (!tripId) return;
 
         const name = (document.getElementById('tr-det-name')?.value || '').trim();
         if (!name) {
@@ -653,7 +806,7 @@ export default function (ui) {
 
         await postJson('stop', {
           topicId,
-          ...(tripId ? { tripId } : {}),
+          tripId,
           id: stop.id,
           dayIndex,
           kind,
@@ -670,8 +823,11 @@ export default function (ui) {
       },
       async removeStop({ stopId }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
-        await postJson('stop-remove', { topicId, ...(tripId ? { tripId } : {}), stopId, recomputeAdjacent: true });
+        const stops = stateFor(topicId)._board?.bundle?.stops || [];
+        const stop = stops.find((s) => s.id === stopId);
+        const tripId = stop?.tripId || visibleTripIdFor(topicId);
+        if (!tripId) return;
+        await postJson('stop-remove', { topicId, tripId, stopId, recomputeAdjacent: true });
         if (stateFor(topicId).selectedStopId === stopId) stateFor(topicId).selectedStopId = '';
         if (typeof toast === 'function') toast('已删除点位并更新路段');
       },
@@ -680,17 +836,20 @@ export default function (ui) {
       },
       async togglePrepItem({ itemId, done }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const items = stateFor(topicId)._board?.bundle?.prepItems || [];
+        const item = items.find((p) => p.id === itemId);
+        const tripId = item?.tripId || visibleTripIdFor(topicId);
         if (!tripId || !itemId) return;
         const nextDone = done === true || done === 'true';
         await postJson('prep', { topicId, tripId, id: itemId, done: nextDone });
       },
       editPrepItem({ itemId }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
         const items = stateFor(topicId)._board?.bundle?.prepItems || [];
         const item = items.find((p) => p.id === itemId);
         if (!item) return;
+        const tripId = item.tripId || visibleTripIdFor(topicId);
+        if (!tripId) return;
         ui.dialog({
           title: '编辑行前准备事项',
           ok: '保存',
@@ -716,13 +875,15 @@ export default function (ui) {
       },
       async deletePrepItem({ itemId }) {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const items = stateFor(topicId)._board?.bundle?.prepItems || [];
+        const item = items.find((p) => p.id === itemId);
+        const tripId = item?.tripId || visibleTripIdFor(topicId);
         if (!tripId || !itemId) return;
         await postJson('prep-delete', { topicId, tripId, id: itemId });
       },
       async loadPrepTemplate() {
         const topicId = currentTopicId();
-        const tripId = activeTripIdFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
         if (!tripId) return;
         for (const row of STARTER_PREP_ITEMS) {
           await postJson('prep', { topicId, tripId, category: row.category, text: row.text, done: false });
@@ -730,59 +891,7 @@ export default function (ui) {
         if (typeof toast === 'function') toast('已载入常用行前准备清单，可直接勾选或增删');
       },
       async mapMessage(msg, frameEl) {
-        if (!msg || typeof msg !== 'object') return;
-        const topicId = currentTopicId();
-        const st = stateFor(topicId);
-        if (msg.type === 'selectStop' && typeof msg.stopId === 'string') {
-          st.selectedStopId = msg.stopId;
-          render(true);
-        } else if (msg.type === 'openStopDetail' && typeof msg.stopId === 'string') {
-          st.selectedStopId = msg.stopId;
-          st.tab = 'swimlane';
-          render(true);
-        } else if (msg.type === 'searchPoi' && typeof msg.query === 'string') {
-          const bundle = st._board?.bundle;
-          const provider = bundle?.trip?.region === 'intl' ? 'google' : bundle?.trip?.region === 'cn' ? 'amap' : 'auto';
-          try {
-            const res = await ui.request('POST', api('search-poi'), {
-              query: msg.query,
-              limit: 8,
-              provider,
-            });
-            frameEl?.contentWindow?.postMessage(
-              {
-                type: 'travel-search-results',
-                query: msg.query,
-                results: res?.candidates || [],
-                error: (res?.candidates || []).length ? '' : '未搜到匹配地点，请换个关键词或直接点「标点」',
-              },
-              window.location.origin,
-            );
-          } catch (err) {
-            frameEl?.contentWindow?.postMessage(
-              {
-                type: 'travel-search-results',
-                query: msg.query,
-                results: [],
-                error: `搜索失败：${err?.message || String(err)}`,
-              },
-              window.location.origin,
-            );
-          }
-        } else if (msg.type === 'addSearchPoi' && msg.poi && typeof msg.poi === 'object') {
-          ui.dialog(buildAddStopDialog({ poi: msg.poi, coord: msg.poi.coord || null, frameEl }));
-        } else if (msg.type === 'pickCoord' && msg.coord && typeof msg.coord === 'object') {
-          ui.dialog(buildAddStopDialog({ coord: msg.coord, frameEl }));
-        } else if (msg.type === 'openUrl' && typeof msg.url === 'string') {
-          try {
-            const u = new URL(msg.url);
-            if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') {
-              window.open(u.href, '_blank', 'noopener,noreferrer');
-            }
-          } catch {
-            // reject malformed URL
-          }
-        }
+        return handleMapMessage(msg, frameEl);
       },
     },
     changes: {

@@ -288,12 +288,13 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
 
     const synced = await h.ops.get('travel.sync_phone').run({}, caller);
     assert.equal(synced.sync.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=huashan2027');
-    assert.ok(existsSync(join(h.topic.dir, 'artifacts/itinerary.md')));
-    assert.ok(existsSync(join(h.topic.dir, 'artifacts/route.kml')));
-    assert.ok(existsSync(join(h.topic.dir, 'artifacts/route.gpx')));
-    assert.ok(existsSync(join(h.topic.dir, 'artifacts/amap-personal-map-qr.svg')));
+    assert.equal(synced.sync.kmlFile, `artifacts/plans/${synced.bundle.trip.id}/route.kml`);
+    assert.ok(existsSync(join(h.topic.dir, synced.sync.itineraryFile)));
+    assert.ok(existsSync(join(h.topic.dir, synced.sync.kmlFile)));
+    assert.ok(existsSync(join(h.topic.dir, synced.sync.gpxFile)));
+    assert.ok(existsSync(join(h.topic.dir, synced.sync.amapQrFile)));
 
-    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
+    const md = readFileSync(join(h.topic.dir, synced.sync.itineraryFile), 'utf8');
     assert.match(md, /amapuri:\/\/workInAmap\/createWithToken\?token=huashan2027/);
 
     // 4. Board endpoint exposes ONLY browser JS keys, NEVER server secret googleMapsKey or amapJsSecret
@@ -1379,7 +1380,7 @@ test('trip_list includes owning topicTitle and trip_delete cascades days/stops/l
   const h = createHarness({});
   const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
   try {
-    await h.ops.get('travel.trip_upsert').run(
+    const created = await h.ops.get('travel.trip_upsert').run(
       {
         title: '临时测试行程',
         region: 'cn',
@@ -1400,10 +1401,13 @@ test('trip_list includes owning topicTitle and trip_delete cascades days/stops/l
     assert.equal(listed.trips[0].topicId, h.topic.id);
     assert.equal(listed.trips[0].topicTitle, '元旦三天 · 华山');
 
-    const del1 = await h.ops.get('travel.trip_delete').run({}, caller);
+    // Deleting without explicit tripId must be rejected
+    assert.throws(() => h.ops.get('travel.trip_delete').run({}, caller), /tripId/);
+
+    const del1 = await h.ops.get('travel.trip_delete').run({ tripId: created.trip.id }, caller);
     assert.equal(del1.deleted, true);
 
-    const del2 = await h.ops.get('travel.trip_delete').run({}, caller);
+    const del2 = await h.ops.get('travel.trip_delete').run({ tripId: created.trip.id }, caller);
     assert.equal(del2.deleted, false);
 
     const afterGet = await h.ops.get('travel.trip_get').run({}, caller);
@@ -1455,7 +1459,7 @@ test('delayed sync_phone for a deleted trip is discarded and cannot overwrite a 
   const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
   try {
     // 1. Create old trip with Amap POI & kick off delayed sync_phone
-    await h.ops.get('travel.trip_upsert').run(
+    const oldCreated = await h.ops.get('travel.trip_upsert').run(
       {
         title: '旧行程',
         region: 'cn',
@@ -1487,7 +1491,7 @@ test('delayed sync_phone for a deleted trip is discarded and cannot overwrite a 
     await oldStarted;
 
     // 2. While old sync is in flight: delete old trip, create new trip, and sync new trip!
-    const del = await h.ops.get('travel.trip_delete').run({}, caller);
+    const del = await h.ops.get('travel.trip_delete').run({ tripId: oldCreated.trip.id }, caller);
     assert.equal(del.deleted, true);
 
     await h.ops.get('travel.trip_upsert').run(
@@ -1527,10 +1531,10 @@ test('delayed sync_phone for a deleted trip is discarded and cannot overwrite a 
     assert.equal(oldRes.sync?.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=NEW_FRESH_TOKEN');
     assert.equal(oldRes.bundle?.trip?.title, '新行程');
 
-    const kml = readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8');
-    const gpx = readFileSync(join(h.topic.dir, 'artifacts/route.gpx'), 'utf8');
-    const qr = readFileSync(join(h.topic.dir, 'artifacts/amap-personal-map-qr.svg'), 'utf8');
-    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
+    const kml = readFileSync(join(h.topic.dir, newSync.sync.kmlFile), 'utf8');
+    const gpx = readFileSync(join(h.topic.dir, newSync.sync.gpxFile), 'utf8');
+    const qr = readFileSync(join(h.topic.dir, newSync.sync.amapQrFile), 'utf8');
+    const md = readFileSync(join(h.topic.dir, newSync.sync.itineraryFile), 'utf8');
     assert.match(kml, /新行程/);
     assert.ok(!kml.includes('旧行程'), 'stale sync must not overwrite new KML');
     assert.match(gpx, /新行程/);
@@ -1603,23 +1607,24 @@ test('sync_phone export write failure preserves previous valid phoneSync, versio
     const beforeFail = await h.ops.get('travel.trip_get').run({}, caller);
     assert.equal(beforeFail.trip.phoneSync, undefined);
     const vBefore = beforeFail.trip.version;
+    const planDir = join(h.topic.dir, `artifacts/plans/${beforeFail.trip.id}`);
 
     // Case A: First file (route.kml) is a directory -> EISDIR before any prior sync
-    mkdirSync(join(h.topic.dir, 'artifacts/route.kml'), { recursive: true });
+    mkdirSync(join(planDir, 'route.kml'), { recursive: true });
     await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
 
     const afterFailA = await h.ops.get('travel.trip_get').run({}, caller);
     assert.equal(afterFailA.trip.phoneSync, undefined, 'failed export must NOT publish phoneSync');
     assert.equal(afterFailA.trip.version, vBefore, 'failed export must NOT advance trip version');
-    assert.equal(existsSync(join(h.topic.dir, 'artifacts/route.gpx')), false);
-    assert.equal(existsSync(join(h.topic.dir, 'artifacts/itinerary.md')), false);
+    assert.equal(existsSync(join(planDir, 'route.gpx')), false);
+    assert.equal(existsSync(join(planDir, 'itinerary.md')), false);
 
     // Case B: Remove broken dir -> run a valid sync -> then break the 2nd file (route.gpx) to verify rollback
-    rmSync(join(h.topic.dir, 'artifacts/route.kml'), { recursive: true, force: true });
+    rmSync(join(planDir, 'route.kml'), { recursive: true, force: true });
     const firstValid = await h.ops.get('travel.sync_phone').run({}, caller);
     assert.ok(firstValid.sync.syncedAt > 0);
     const validVersion = firstValid.bundle.trip.version;
-    const validKmlBefore = readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8');
+    const validKmlBefore = readFileSync(join(planDir, 'route.kml'), 'utf8');
 
     // Edit title so KML content would differ on the 2nd sync, then turn route.gpx into a directory
     const edited = await h.ops.get('travel.trip_upsert').run(
@@ -1631,8 +1636,8 @@ test('sync_phone export write failure preserves previous valid phoneSync, versio
     );
     const vBeforeFailB = edited.trip.version;
     assert.ok(vBeforeFailB > validVersion);
-    rmSync(join(h.topic.dir, 'artifacts/route.gpx'), { force: true });
-    mkdirSync(join(h.topic.dir, 'artifacts/route.gpx'), { recursive: true });
+    rmSync(join(planDir, 'route.gpx'), { force: true });
+    mkdirSync(join(planDir, 'route.gpx'), { recursive: true });
 
     await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
 
@@ -1640,15 +1645,15 @@ test('sync_phone export write failure preserves previous valid phoneSync, versio
     assert.deepEqual(afterFailB.trip.phoneSync, firstValid.bundle.trip.phoneSync, 'failed 2nd export must preserve previous valid phoneSync');
     assert.equal(afterFailB.trip.version, vBeforeFailB, 'failed 2nd export must not bump version');
     assert.equal(
-      readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8'),
+      readFileSync(join(planDir, 'route.kml'), 'utf8'),
       validKmlBefore,
       'already-overwritten route.kml must be rolled back when route.gpx fails',
     );
-    const leftoverAfterB = readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
+    const leftoverAfterB = readdirSync(planDir).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
     assert.deepEqual(leftoverAfterB, [], 'no temp/backup artifacts may remain after failure');
 
     // Case C: Existing route.kml is write-only/unreadable (chmod 0200) while route.gpx is a directory (EISDIR)
-    const kmlPath = join(h.topic.dir, 'artifacts/route.kml');
+    const kmlPath = join(planDir, 'route.kml');
     chmodSync(kmlPath, 0o200);
     try {
       await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
@@ -1658,7 +1663,7 @@ test('sync_phone export write failure preserves previous valid phoneSync, versio
       assert.equal(existsSync(kmlPath), true, 'unreadable 0200 route.kml must NOT be deleted on failure');
       chmodSync(kmlPath, 0o644);
       assert.equal(readFileSync(kmlPath, 'utf8'), validKmlBefore, 'unreadable 0200 route.kml original bytes must stay intact');
-      const leftoverAfterC = readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
+      const leftoverAfterC = readdirSync(planDir).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
       assert.deepEqual(leftoverAfterC, [], 'no temp/backup artifacts may remain after 0200 failure');
     } finally {
       try { chmodSync(kmlPath, 0o644); } catch {}
@@ -1718,8 +1723,9 @@ test('sync_phone partial write (ENOSPC) and mid-promote rename failure preserve 
     );
 
     const firstValid = await h.ops.get('travel.sync_phone').run({}, caller);
-    const kmlPath = join(h.topic.dir, 'artifacts/route.kml');
-    const gpxPath = join(h.topic.dir, 'artifacts/route.gpx');
+    const planDir = join(h.topic.dir, `artifacts/plans/${firstValid.bundle.trip.id}`);
+    const kmlPath = join(planDir, 'route.kml');
+    const gpxPath = join(planDir, 'route.gpx');
     const validKml = readFileSync(kmlPath, 'utf8');
     const validGpx = readFileSync(gpxPath, 'utf8');
 
@@ -1743,7 +1749,7 @@ test('sync_phone partial write (ENOSPC) and mid-promote rename failure preserve 
     assert.equal(readFileSync(kmlPath, 'utf8'), validKml, 'original KML must remain untouched on ENOSPC');
     assert.equal(readFileSync(gpxPath, 'utf8'), validGpx, 'original GPX must remain untouched on ENOSPC (no partial bytes)');
     assert.deepEqual(
-      readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
+      readdirSync(planDir).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
       [],
       'staged temp files must be cleaned up after ENOSPC',
     );
@@ -1763,7 +1769,7 @@ test('sync_phone partial write (ENOSPC) and mid-promote rename failure preserve 
       assert.equal(readFileSync(kmlPath, 'utf8'), validKml, '0200 KML original bytes must be restored intact');
       assert.equal(readFileSync(gpxPath, 'utf8'), validGpx, 'GPX original bytes must be restored intact');
       assert.deepEqual(
-        readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
+        readdirSync(planDir).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
         [],
         'all temp and backup files must be cleaned up after rollback',
       );
@@ -1840,7 +1846,15 @@ test('console view.mjs syncPhone shows discarded warning toast and bumps boardRe
   const prevToast = g.toast;
 
   const toasts: { msg: string; act: unknown; tone: unknown }[] = [];
-  g.S = { plug: {} };
+  g.S = {
+    plug: {
+      travel: {
+        top_ui_test: {
+          _board: { hasTrip: true, activeTripId: 'trip_ui_1', bundle: { trip: { id: 'trip_ui_1' } } },
+        },
+      },
+    },
+  };
   g.HL = { topic: { id: 'top_ui_test', title: 'UI 测试' } };
   g.render = () => {};
   g.toast = (msg: string, act?: unknown, tone?: unknown) => {
@@ -1874,7 +1888,7 @@ test('console view.mjs syncPhone shows discarded warning toast and bumps boardRe
   }
 });
 
-test('lossless 0.1.x -> 0.2.0 SQLite migration preserves trips/days/stops/legs and unlocks multi-plan & prep items', () => {
+test('offline 0.1.x -> 0.2.0 SQLite migration script fails fast on startup, converts losslessly, and supports rollback', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-travel-mig-'));
   const dbPath = join(dir, 'travel.db');
   try {
@@ -1985,7 +1999,31 @@ test('lossless 0.1.x -> 0.2.0 SQLite migration preserves trips/days/stops/legs a
       .run(now);
     legacy.close();
 
-    // 2. Open with 0.2.0 TravelStore -> lossless migration
+    // 2. Opening unmigrated 0.1.x DB directly at startup MUST fail fast (no silent runtime table rebuild)
+    assert.throws(() => new TravelStore(dbPath), /migrate-0\.1-to-0\.2\.mjs/);
+
+    // 3. Offline migration script: --check, --apply (with verified backup), idempotent re-run, and --rollback
+    const migPath = new URL('../scripts/migrate-0.1-to-0.2.mjs', import.meta.url).href;
+    const { checkTravelDb, migrateTravelDbToV2, rollbackTravelDb } = await import(migPath);
+
+    const beforeCheck = checkTravelDb(dbPath);
+    assert.equal(beforeCheck.schema, 'legacy-0.1');
+    assert.equal(beforeCheck.counts.trips, 1);
+    assert.equal(beforeCheck.integrityOk, true);
+
+    const migRes = migrateTravelDbToV2(dbPath);
+    assert.equal(migRes.migrated, true);
+    assert.equal(migRes.schema, 'v0.2');
+    assert.equal(migRes.fkViolations, 0);
+    assert.equal(migRes.integrityOk, true);
+    assert.ok(existsSync(migRes.backupPath));
+
+    // Re-running migration on already-v0.2 DB is a safe no-op
+    const rerun = migrateTravelDbToV2(dbPath);
+    assert.equal(rerun.migrated, false);
+    assert.equal(rerun.alreadyV2, true);
+
+    // 4. Open migrated DB with 0.2.0 TravelStore -> lossless data & multi-plan unlocked
     const store = new TravelStore(dbPath);
     try {
       const legacyBundle = store.getBundle('top_legacy');
@@ -2012,15 +2050,70 @@ test('lossless 0.1.x -> 0.2.0 SQLite migration preserves trips/days/stops/legs a
     } finally {
       store.close();
     }
+
+    // 5. Corrupt backup passed to rollback MUST be rejected BEFORE touching working v0.2 DB!
+    const corruptBak = join(dir, 'corrupt.bak');
+    writeFileSync(corruptBak, 'NOT A SQLITE DATABASE AT ALL', 'utf8');
+    assert.throws(() => rollbackTravelDb(dbPath, corruptBak), /not a database|failed|invalid/i);
+    // Working v0.2 DB and both plans + prep item MUST still be 100% intact!
+    const verifyIntact = new TravelStore(dbPath);
+    try {
+      assert.equal(verifyIntact.listTripsByTopic('top_legacy').length, 2);
+      assert.equal(verifyIntact.listPrepItems('trip_legacy_1').length, 1);
+    } finally {
+      verifyIntact.close();
+    }
+
+    // 6. Valid rollback cleanly restores original 0.1.x backup
+    const rb = rollbackTravelDb(dbPath, migRes.backupPath);
+    assert.equal(rb.restored, true);
+    assert.equal(rb.schema, 'legacy-0.1');
+    assert.equal(rb.counts.trips, 1);
+
+    // 7. Existing backup protection: refusing to overwrite an existing backup file
+    const protectedBak = join(dir, 'existing-protected.bak');
+    writeFileSync(protectedBak, 'KEEP_EXISTING_BACKUP', 'utf8');
+    assert.throws(
+      () => migrateTravelDbToV2(dbPath, { backupPath: protectedBak }),
+      /already exists/i,
+    );
+    assert.equal(readFileSync(protectedBak, 'utf8'), 'KEEP_EXISTING_BACKUP');
+
+    // 8. Incomplete WAL checkpoint while another reader/writer holds WAL lock MUST fail before backup/mutation
+    const holder = new DatabaseSync(dbPath);
+    try {
+      // Write a WAL frame in an open transaction or hold a read snapshot while WAL has uncheckpointed frames
+      const writer = new DatabaseSync(dbPath);
+      try {
+        holder.exec('BEGIN IMMEDIATE;');
+        holder.exec("UPDATE trips SET title = '锁中标题' WHERE id = 'trip_legacy_1';");
+        // With an active write transaction, wal_checkpoint(TRUNCATE) reports busy=1 -> must reject!
+        const blockedBak = join(dir, 'blocked.bak');
+        assert.throws(
+          () => migrateTravelDbToV2(dbPath, { backupPath: blockedBak }),
+          /WAL checkpoint incomplete|database is locked/i,
+        );
+        assert.equal(existsSync(blockedBak), false, 'blocked migration must not create a backup file');
+      } finally {
+        try { holder.exec('ROLLBACK;'); } catch {}
+        writer.close();
+      }
+    } finally {
+      holder.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('multi-plan per topic: createNew, trip_activate, isolated stops, selective trip_delete, and interactive prep checklist export', async () => {
+test('multi-plan per topic: isolated per-plan exports (no A/B overwrite), idempotent trip_delete retry, and interactive prep checklist', async () => {
   const h = createHarness({});
   const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
   try {
+    // Seed a legacy 0.1.x root artifact to verify 0.2.0 per-plan exports NEVER overwrite legacy root files
+    mkdirSync(join(h.topic.dir, 'artifacts'), { recursive: true });
+    writeFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), '# LEGACY_0_1_ITINERARY', 'utf8');
+
     // 1. Create Plan A + stop + prep items
     const planA = await h.ops.get('travel.trip_upsert').run(
       {
@@ -2043,7 +2136,12 @@ test('multi-plan per topic: createNew, trip_activate, isolated stops, selective 
     const p2 = await h.ops.get('travel.prep_upsert').run({ category: 'electronics', text: '充电宝', done: false }, caller);
     assert.equal(p2.bundle.prepItems.length, 2);
 
-    // 2. Create Plan B inside the SAME topic
+    // Sync Plan A -> per-plan artifacts/plans/<planA>/...
+    const syncA = await h.ops.get('travel.sync_phone').run({}, caller);
+    assert.equal(syncA.sync.itineraryFile, `artifacts/plans/${planA.trip.id}/itinerary.md`);
+    assert.equal(syncA.sync.kmlFile, `artifacts/plans/${planA.trip.id}/route.kml`);
+
+    // 2. Create Plan B inside the SAME topic & sync Plan B
     const planB = await h.ops.get('travel.trip_upsert').run(
       {
         createNew: true,
@@ -2058,7 +2156,27 @@ test('multi-plan per topic: createNew, trip_activate, isolated stops, selective 
       },
       caller,
     );
-    assert.notEqual(planA.trip.id, planB.trip.id);
+    await h.ops.get('travel.stop_upsert').run(
+      { dayIndex: 1, kind: 'sight', name: '玉泉院古道', coord: { lat: 34.525, lng: 110.086, crs: 'gcj02' } },
+      caller,
+    );
+    const syncB = await h.ops.get('travel.sync_phone').run({}, caller);
+    assert.equal(syncB.sync.itineraryFile, `artifacts/plans/${planB.trip.id}/itinerary.md`);
+    assert.notEqual(syncA.sync.itineraryFile, syncB.sync.itineraryFile);
+
+    // Verify Plan A's files AND legacy root file were NOT overwritten by Plan B!
+    const mdA = readFileSync(join(h.topic.dir, syncA.sync.itineraryFile), 'utf8');
+    const kmlA = readFileSync(join(h.topic.dir, syncA.sync.kmlFile), 'utf8');
+    const mdB = readFileSync(join(h.topic.dir, syncB.sync.itineraryFile), 'utf8');
+    assert.match(mdA, /方案 A · 西上北下/);
+    assert.match(mdA, /## 行前准备清单/);
+    assert.match(mdA, /- \[x\] 身份证（随身携带）/);
+    assert.match(mdA, /- \[ \] 充电宝/);
+    assert.ok(!mdA.includes('方案 B'), 'Plan B sync must NEVER overwrite Plan A itinerary.md');
+    assert.match(kmlA, /方案 A · 西上北下/);
+    assert.ok(!kmlA.includes('方案 B'), 'Plan B sync must NEVER overwrite Plan A route.kml');
+    assert.match(mdB, /方案 B · 古道登北峰/);
+    assert.equal(readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8'), '# LEGACY_0_1_ITINERARY');
 
     // Board returns BOTH plans in topicPlans and Plan B as active
     const boardB = h.routes.get('GET /api/plugins/travel/board')!({
@@ -2068,18 +2186,12 @@ test('multi-plan per topic: createNew, trip_activate, isolated stops, selective 
     assert.equal(boardB.activeTripId, planB.trip.id);
     assert.equal(boardB.bundle.stops.some((s: any) => s.name === '华山西峰'), false, 'Plan B stops must stay isolated from Plan A');
 
-    // Switch active plan back to Plan A
+    // Switch active plan back to Plan A -> Plan A's phoneSync still resolves cleanly to Plan A's files!
     const activatedA = await h.ops.get('travel.trip_activate').run({ tripId: planA.trip.id }, caller);
     assert.equal(activatedA.trip.id, planA.trip.id);
+    assert.equal(activatedA.trip.phoneSync?.itineraryFile, syncA.sync.itineraryFile);
     assert.equal(activatedA.stops.some((s: any) => s.name === '华山西峰'), true);
     assert.equal(activatedA.prepItems.length, 2);
-
-    // Export Plan A includes prep checklist in itinerary.md
-    await h.ops.get('travel.sync_phone').run({}, caller);
-    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
-    assert.match(md, /## 行前准备清单/);
-    assert.match(md, /- \[x\] 身份证（随身携带）/);
-    assert.match(md, /- \[ \] 充电宝/);
 
     // Delete prep item p2
     const afterDelPrep = await h.ops.get('travel.prep_delete').run({ id: p2.item.id }, caller);
@@ -2087,20 +2199,22 @@ test('multi-plan per topic: createNew, trip_activate, isolated stops, selective 
     assert.equal(afterDelPrep.bundle.prepItems.length, 1);
     assert.equal(afterDelPrep.bundle.prepItems[0].id, p1.item.id);
 
-    // Selectively delete ONLY Plan B -> Plan A remains intact!
-    const delB = await h.ops.get('travel.trip_delete').run({ tripId: planB.trip.id }, caller);
-    assert.equal(delB.deleted, true);
+    // Idempotent retry of trip_delete: identical delete for Plan B submitted TWICE deletes ONLY Plan B, NEVER Plan A!
+    const delB1 = await h.ops.get('travel.trip_delete').run({ tripId: planB.trip.id }, caller);
+    assert.equal(delB1.deleted, true);
+    const delB2 = await h.ops.get('travel.trip_delete').run({ tripId: planB.trip.id }, caller);
+    assert.equal(delB2.deleted, false, 'retrying identical trip_delete must be a safe no-op');
     const afterDelBoard = h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
-    assert.equal(afterDelBoard.topicPlans.length, 1);
+    assert.equal(afterDelBoard.topicPlans.length, 1, 'Plan A MUST remain intact after retried Plan B delete');
     assert.equal(afterDelBoard.activeTripId, planA.trip.id);
   } finally {
     h.cleanup();
   }
 });
 
-test('console view.mjs 0.2.0 handles plan switch, map POI search relay, and prep toggle cleanly', async () => {
+test('console view.mjs 0.2.0 bridges travel-map/v1 messages, requires explicit origin/tz on empty topic, and toggles prep', async () => {
   const viewPath = new URL('../console/view.mjs', import.meta.url).href;
   const viewMod = (await import(viewPath)).default;
   const g = globalThis as any;
@@ -2108,16 +2222,44 @@ test('console view.mjs 0.2.0 handles plan switch, map POI search relay, and prep
   const prevHL = g.HL;
   const prevRender = g.render;
   const prevToast = g.toast;
+  const prevWin = g.window;
+  const prevDoc = g.document;
 
   const calls: { method: string; path: string; body: any }[] = [];
   const postedToFrame: any[] = [];
+  const openedDialogs: any[] = [];
+  const winListeners = new Map<string, ((e: any) => void)[]>();
+  const fakeWin = {
+    location: { origin: 'http://127.0.0.1:4170' },
+    addEventListener: (type: string, fn: (e: any) => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
+  };
+  const fakeFrameWin = {
+    postMessage: (msg: any) => postedToFrame.push(msg),
+  };
+  const fakeFrameEl = {
+    contentWindow: fakeFrameWin,
+    closest: () => null,
+  };
+  const fakeDoc = {
+    addEventListener: () => {},
+    querySelectorAll: () => [fakeFrameEl],
+  };
+
   g.S = { plug: {} };
-  g.HL = { topic: { id: 'top_v2_ui', title: '0.2.0 测试' } };
+  g.HL = { topic: { id: 'top_v2_ui', title: '东京首建测试' } };
   g.render = () => {};
   g.toast = () => {};
+  g.window = fakeWin;
+  g.document = fakeDoc;
 
+  const ac = new AbortController();
   try {
     const bindings = viewMod({
+      signal: ac.signal,
       request: async (method: string, path: string, body: any) => {
         calls.push({ method, path, body });
         if (path.endsWith('/search-poi')) {
@@ -2129,39 +2271,219 @@ test('console view.mjs 0.2.0 handles plan switch, map POI search relay, and prep
         }
         return { ok: true };
       },
-      dialog: () => {},
+      dialog: (spec: any) => {
+        openedDialogs.push(spec);
+      },
     });
 
-    // 1. Plan dropdown change triggers trip-activate with Event.target.value
-    await bindings.changes.selectPlan({ target: { value: 'trip_plan_b' } });
-    assert.equal(calls[0]?.path, '/api/plugins/travel/trip-activate');
-    assert.deepEqual(calls[0]?.body, { topicId: 'top_v2_ui', tripId: 'trip_plan_b' });
-
-    // 2. Map iframe searchPoi relays real search results back to frameEl
-    const fakeFrame = {
-      contentWindow: {
-        postMessage: (msg: any) => postedToFrame.push(msg),
-      },
-    };
-    const prevWin = g.window;
-    g.window = { location: { origin: 'http://127.0.0.1:4170' } };
-    try {
-      await bindings.actions.mapMessage({ type: 'searchPoi', query: '华山北站' }, fakeFrame);
-    } finally {
-      g.window = prevWin;
-    }
+    // 1. Live window 'message' event (travel-map/v1) triggers POI search & relays results back to iframe
+    const onMessage = winListeners.get('message')?.[0];
+    assert.ok(onMessage, 'view.mjs must register window message bridge for travel-map/v1');
+    onMessage!({
+      origin: 'http://127.0.0.1:4170',
+      source: fakeFrameWin,
+      data: { channel: 'travel-map/v1', type: 'searchPoi', query: '华山北站' },
+    });
+    await new Promise((r) => setTimeout(r, 20));
     assert.equal(postedToFrame.length, 1);
     assert.equal(postedToFrame[0].type, 'travel-search-results');
     assert.equal(postedToFrame[0].results[0].name, '华山北站');
 
-    // 3. Prep item toggle hits /prep with boolean done
+    // 2. Picking a Tokyo coordinate on an EMPTY topic MUST prompt for explicit origin & timezone (never auto-assign origin!)
+    onMessage!({
+      origin: 'http://127.0.0.1:4170',
+      source: fakeFrameWin,
+      data: {
+        channel: 'travel-map/v1',
+        type: 'addSearchPoi',
+        poi: { provider: 'google', poiId: 'G_TOKYO', name: '浅草寺', city: '东京', coord: { lat: 35.7148, lng: 139.7967, crs: 'wgs84' } },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(openedDialogs.length, 1);
+    const dlg = openedDialogs[0]!;
+    const originField = dlg.fields.find((f: any) => f.id === 'tr-init-origin-name');
+    const originTzField = dlg.fields.find((f: any) => f.id === 'tr-init-origin-tz');
+    const stopTzField = dlg.fields.find((f: any) => f.id === 'tr-st-tz');
+    assert.ok(originField && originField.req === true && originField.value === '', 'empty topic must ask user for explicit origin, not copy sight');
+    assert.ok(originTzField && originTzField.req === true && originTzField.options.length > 400);
+    assert.equal(stopTzField?.value, 'Asia/Tokyo', 'Tokyo sight should default stop tz to Asia/Tokyo, not Asia/Shanghai');
+
+    // 3. Plan dropdown change triggers trip-activate with Event.target.value
+    await bindings.changes.selectPlan({ target: { value: 'trip_plan_b' } });
+    const actCall = calls.find((c) => c.path === '/api/plugins/travel/trip-activate');
+    assert.deepEqual(actCall?.body, { topicId: 'top_v2_ui', tripId: 'trip_plan_b' });
+
+    // 4. Prep item toggle hits /prep with boolean done
     await bindings.actions.togglePrepItem({ itemId: 'prep_1', done: 'true' });
     const prepCall = calls.find((c) => c.path === '/api/plugins/travel/prep');
     assert.deepEqual(prepCall?.body, { topicId: 'top_v2_ui', tripId: 'trip_plan_b', id: 'prep_1', done: true });
   } finally {
+    ac.abort();
     g.S = prevS;
     g.HL = prevHL;
     g.render = prevRender;
     g.toast = prevToast;
+    g.window = prevWin;
+    g.document = prevDoc;
+  }
+});
+
+test('console view.mjs binds writes to visible fallback plan, pins open dialogs, and binds empty-state creation with createNew', async () => {
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prevS = g.S;
+  const prevHL = g.HL;
+  const prevVM = g.VM;
+  const prevVal = g.val;
+  const prevRender = g.render;
+  const prevToast = g.toast;
+  const prevWin = g.window;
+  const prevDoc = g.document;
+
+  const calls: { method: string; path: string; body: any }[] = [];
+  const openedDialogs: any[] = [];
+  let currentBoard: any = null;
+  let formValues: Record<string, string> = {};
+
+  g.S = { plug: { travel: { top_shared: { tripId: 'plan-a' } } } };
+  g.HL = { topic: { id: 'top_shared', title: '共享编辑测试' } };
+  g.VM = { plugin: () => ({ board: currentBoard, load: false, pending: false }) };
+  g.val = (id: string) => formValues[id] ?? '';
+  g.render = () => {};
+  g.toast = () => {};
+  g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+  g.document = { addEventListener: () => {}, querySelectorAll: () => [] };
+
+  const ac = new AbortController();
+  try {
+    let createSeq = 0;
+    const bindings = viewMod({
+      signal: ac.signal,
+      request: async (method: string, path: string, body: any) => {
+        calls.push({ method, path, body });
+        if (path.endsWith('/trip')) {
+          createSeq++;
+          return { trip: { id: body.tripId || `plan_new_${createSeq}` } };
+        }
+        return { ok: true, stop: { id: 'stop_new_1' } };
+      },
+      dialog: (spec: any) => openedDialogs.push(spec),
+    });
+
+    // 1. Plan A was deleted elsewhere; board falls back to showing Plan B while st.tripId was stale 'plan-a'
+    currentBoard = {
+      hasTrip: true,
+      activeTripId: 'plan-b',
+      topicPlans: [{ id: 'plan-b', title: '方案 B' }],
+      trips: [],
+      mapConfig: {},
+      mapData: { tripId: 'plan-b', stops: [], legs: [] },
+      bundle: {
+        trip: { id: 'plan-b', title: '方案 B', region: 'cn', defaultProvider: 'amap', primaryMode: 'drive', homeTimezone: 'Asia/Shanghai', origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai' } },
+        days: [],
+        stops: [],
+        legs: [],
+        prepItems: [{ id: 'prep_b_1', tripId: 'plan-b', category: 'docs', text: '身份证', done: false }],
+        stats: {},
+      },
+    };
+    const model = bindings.models.workbench();
+    assert.equal(model.activeTripId, 'plan-b');
+
+    // Toggling prep item on visible Plan B MUST submit tripId: 'plan-b', NEVER stale 'plan-a'!
+    await bindings.actions.togglePrepItem({ itemId: 'prep_b_1', done: 'true' });
+    const prepWrite = calls.at(-1);
+    assert.equal(prepWrite?.body.tripId, 'plan-b');
+
+    // 2. Dialog opened while viewing Plan B MUST stay pinned to Plan B even if board switches to Plan C before save!
+    bindings.actions.openAddStopDialog({ dayIndex: 1 });
+    const addStopDlg = openedDialogs.at(-1);
+    assert.ok(addStopDlg);
+    // Simulate concurrent board switch to Plan C while dialog is open
+    currentBoard = {
+      ...currentBoard,
+      activeTripId: 'plan-c',
+      bundle: { ...currentBoard.bundle, trip: { ...currentBoard.bundle.trip, id: 'plan-c', title: '方案 C' } },
+    };
+    bindings.models.workbench();
+    formValues = {
+      'tr-st-name': '西峰索道',
+      'tr-st-day': '1',
+      'tr-st-kind': 'sight',
+      'tr-st-tz': 'Asia/Shanghai',
+    };
+    await addStopDlg.on();
+    const stopWrite = calls.at(-1);
+    assert.equal(stopWrite?.path, '/api/plugins/travel/stop');
+    assert.equal(stopWrite?.body.tripId, 'plan-b', 'open dialog must stay pinned to plan-b, not drift to plan-c');
+
+    // 3. Empty-state plan creation + stop creation MUST pass createNew: true and bind the created trip ID!
+    currentBoard = { hasTrip: false, topicPlans: [], trips: [], mapConfig: {} };
+    bindings.models.workbench();
+
+    // Open empty-state add-stop dialog
+    bindings.actions.openAddStopDialog({ dayIndex: 1 });
+    const emptyStopDlg = openedDialogs.at(-1);
+    // Simulate another client creating 'plan-concurrent' BEFORE we submit!
+    currentBoard = {
+      ...currentBoard,
+      hasTrip: true,
+      activeTripId: 'plan-concurrent',
+      bundle: {
+        trip: { id: 'plan-concurrent', title: '别人新建的方案', region: 'cn', defaultProvider: 'amap', primaryMode: 'drive', homeTimezone: 'Asia/Shanghai', origin: { name: '上海', city: '上海', timezone: 'Asia/Shanghai' } },
+        days: [], stops: [], legs: [], prepItems: [], stats: {},
+      },
+    };
+    bindings.models.workbench();
+    formValues = {
+      'tr-init-title': '我的新方案',
+      'tr-init-region': 'cn',
+      'tr-init-provider': 'amap',
+      'tr-init-origin-name': '深圳北站',
+      'tr-init-origin-city': '深圳',
+      'tr-init-origin-tz': 'Asia/Shanghai',
+      'tr-st-name': '华山北峰',
+      'tr-st-day': '1',
+      'tr-st-kind': 'sight',
+      'tr-st-tz': 'Asia/Shanghai',
+    };
+    await emptyStopDlg.on();
+    const tripCreateCall = calls.at(-2);
+    const stopBindCall = calls.at(-1);
+    assert.equal(tripCreateCall?.path, '/api/plugins/travel/trip');
+    assert.equal(tripCreateCall?.body.createNew, true, 'empty-state creation must set createNew: true to avoid overwriting concurrent plan');
+    assert.equal(stopBindCall?.path, '/api/plugins/travel/stop');
+    assert.equal(stopBindCall?.body.tripId, 'plan_new_1', 'stop must bind explicitly to newly created trip ID');
+
+    // Also test empty-state openTripDialog -> must pass createNew: true even if another client created a plan!
+    currentBoard = { hasTrip: false, topicPlans: [], trips: [], mapConfig: {} };
+    bindings.models.workbench();
+    bindings.actions.openTripDialog();
+    const emptyTripDlg = openedDialogs.at(-1);
+    formValues = {
+      'tr-title': '空态新建方案',
+      'tr-region': 'cn',
+      'tr-provider': 'amap',
+      'tr-mode': 'drive',
+      'tr-origin-name': '广州南站',
+      'tr-origin-city': '广州',
+      'tr-origin-tz': 'Asia/Shanghai',
+    };
+    await emptyTripDlg.on();
+    const emptyTripCreateCall = calls.at(-1);
+    assert.equal(emptyTripCreateCall?.body.createNew, true);
+    assert.equal(g.S.plug.travel.top_shared.tripId, 'plan_new_2');
+  } finally {
+    ac.abort();
+    g.S = prevS;
+    g.HL = prevHL;
+    g.VM = prevVM;
+    g.val = prevVal;
+    g.render = prevRender;
+    g.toast = prevToast;
+    g.window = prevWin;
+    g.document = prevDoc;
   }
 });

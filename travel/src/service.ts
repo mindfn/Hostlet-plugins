@@ -458,11 +458,14 @@ export class TravelService {
     return this.requireBundle(trip.topicId, trip.id);
   }
 
-  deleteTrip(topicId: string, tripId?: string): { deleted: boolean; topicId: string; tripId?: string } {
-    const target = this.store.getTripByTopic(topicId, tripId);
-    const deleted = this.store.deleteTripByTopic(topicId, tripId);
+  deleteTrip(topicId: string, tripId: string): { deleted: boolean; topicId: string; tripId: string } {
+    const cleanTripId = (tripId ?? '').trim();
+    if (!cleanTripId) {
+      throw new Error('删除方案必须显式指定 tripId，避免重复请求误删同主题下的其他方案');
+    }
+    const deleted = this.store.deleteTripByTopic(topicId, cleanTripId);
     if (deleted) this.onChanged?.(topicId);
-    return { deleted, topicId, tripId: target?.id ?? tripId };
+    return { deleted, topicId, tripId: cleanTripId };
   }
 
   upsertDay(topicId: string, input: Omit<UpsertDayInput, 'tripId'> & { tripId?: string }): TripBundle {
@@ -916,17 +919,23 @@ export class TravelService {
         bundle: activeTrip ? this.getBundle(topicId, activeTrip.id) : undefined,
       };
     }
-    const writeTopicRootArtifacts = !activeTrip || activeTrip.id === expectedTripId;
 
     if (!amapQrSvg && amapDayUrls[0]?.url) {
       amapQrSvg = renderQrSvg(amapDayUrls[0].url, { title: `${trip.title} · ${amapDayUrls[0].label}` });
     }
 
-    const topicDir = writeTopicRootArtifacts ? this.getTopicDir(topicId) : undefined;
-    const kmlFile = topicDir ? 'artifacts/route.kml' : undefined;
-    const gpxFile = topicDir ? 'artifacts/route.gpx' : undefined;
-    const itineraryFile = topicDir ? 'artifacts/itinerary.md' : undefined;
-    const amapQrFile = topicDir && amapQrSvg ? 'artifacts/amap-personal-map-qr.svg' : undefined;
+    if (!/^[A-Za-z0-9_-]+$/.test(expectedTripId)) {
+      throw new Error(`非法方案编号: ${expectedTripId}`);
+    }
+
+    const topicDir = this.getTopicDir(topicId);
+    // Isolate each plan's deliverables under `artifacts/plans/<tripId>/` so syncing Plan B
+    // NEVER overwrites Plan A's files or legacy 0.1.x root `artifacts/` references!
+    const planRelDir = `artifacts/plans/${expectedTripId}`;
+    const kmlFile = topicDir ? `${planRelDir}/route.kml` : undefined;
+    const gpxFile = topicDir ? `${planRelDir}/route.gpx` : undefined;
+    const itineraryFile = topicDir ? `${planRelDir}/itinerary.md` : undefined;
+    const amapQrFile = topicDir && amapQrSvg ? `${planRelDir}/amap-personal-map-qr.svg` : undefined;
 
     const draftSync: PhoneSyncSummary = {
       amapPersonalMapUrl,
@@ -956,7 +965,7 @@ export class TravelService {
     // and promote atomically BEFORE committing phoneSync; rollback cleanly if DB commit fails.
     let exportCommit: StagedCommitHandle | undefined;
     if (topicDir && kmlFile && gpxFile && itineraryFile) {
-      const filesDir = join(topicDir, 'artifacts');
+      const filesDir = join(topicDir, planRelDir);
       const targets: AtomicFileEntry[] = [
         { path: join(topicDir, kmlFile), content: buildKml(previewBundle) },
         { path: join(topicDir, gpxFile), content: buildGpx(previewBundle) },

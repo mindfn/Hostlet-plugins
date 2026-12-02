@@ -143,8 +143,17 @@ export class TravelStore {
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-    this.migrate();
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+      this.migrate();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close error on failed init
+      }
+      throw err;
+    }
   }
 
   close(): void {
@@ -152,6 +161,23 @@ export class TravelStore {
   }
 
   private migrate(): void {
+    // Fail fast BEFORE touching any table if opened against an unmigrated 0.1.x DB —
+    // never disable foreign keys or rebuild tables on plugin startup.
+    const existingTrips = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trips'")
+      .get() as { sql?: string } | undefined;
+    const existingSql = String(existingTrips?.sql ?? '');
+    if (existingSql) {
+      const isLegacyV1Schema =
+        /topic_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(existingSql) || !/\bis_active\b/i.test(existingSql);
+      if (isLegacyV1Schema) {
+        throw new Error(
+          '检测到旧版 travel 0.1.x 数据库 schema（trips.topic_id 带 UNIQUE 约束或缺少 is_active）。' +
+            '请先使用一次性离线脚本完成备份与转换：node travel/scripts/migrate-0.1-to-0.2.mjs --apply <travel.db>',
+        );
+      }
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS trips (
         id TEXT PRIMARY KEY,
@@ -266,61 +292,6 @@ export class TravelStore {
       );
     `);
 
-    // Lossless upgrade from 0.1.x schema where `trips.topic_id` had a UNIQUE constraint and no `is_active` column
-    const tableSqlRow = this.db
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trips'")
-      .get() as { sql?: string } | undefined;
-    const tripsSql = String(tableSqlRow?.sql ?? '');
-    const needsMultiPlanMigration = /topic_id\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(tripsSql) || !/\bis_active\b/i.test(tripsSql);
-    if (needsMultiPlanMigration) {
-      const cols = (this.db.prepare('PRAGMA table_info(trips)').all() as { name?: string }[]).map((c) => c.name);
-      const hasIsActive = cols.includes('is_active');
-      this.db.exec('PRAGMA foreign_keys = OFF;');
-      try {
-        this.db.exec(`
-          BEGIN;
-          CREATE TABLE trips_v2 (
-            id TEXT PRIMARY KEY,
-            topic_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            region TEXT NOT NULL DEFAULT 'cn',
-            default_provider TEXT NOT NULL DEFAULT 'amap',
-            primary_mode TEXT NOT NULL DEFAULT 'drive',
-            home_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-            origin_json TEXT NOT NULL,
-            return_point_json TEXT,
-            start_date TEXT,
-            end_date TEXT,
-            currency TEXT NOT NULL DEFAULT 'CNY',
-            budget_total REAL,
-            gear_and_safety_notes TEXT,
-            phone_sync_json TEXT,
-            is_active INTEGER NOT NULL DEFAULT 1,
-            version INTEGER NOT NULL DEFAULT 1,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-          );
-          INSERT INTO trips_v2 (
-            id, topic_id, title, region, default_provider, primary_mode, home_timezone,
-            origin_json, return_point_json, start_date, end_date, currency, budget_total,
-            gear_and_safety_notes, phone_sync_json, is_active, version, created_at, updated_at
-          )
-          SELECT
-            id, topic_id, title, region, default_provider, primary_mode, home_timezone,
-            origin_json, return_point_json, start_date, end_date, currency, budget_total,
-            gear_and_safety_notes, phone_sync_json, ${hasIsActive ? 'is_active' : '1'}, version, created_at, updated_at
-          FROM trips;
-          DROP TABLE trips;
-          ALTER TABLE trips_v2 RENAME TO trips;
-          COMMIT;
-        `);
-      } catch (err) {
-        try { this.db.exec('ROLLBACK;'); } catch {}
-        throw err;
-      } finally {
-        this.db.exec('PRAGMA foreign_keys = ON;');
-      }
-    }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_trips_topic_active ON trips(topic_id, is_active DESC, updated_at DESC);');
   }
 
@@ -574,8 +545,11 @@ export class TravelStore {
     return this.getTripById(tripId);
   }
 
-  deleteTripByTopic(topicId: string, tripId?: string): boolean {
-    const target = this.getTripByTopic(topicId, tripId);
+  deleteTripByTopic(topicId: string, tripId: string): boolean {
+    if (!tripId || !tripId.trim()) {
+      throw new Error('删除方案必须显式指定 tripId，避免重复请求误删同主题下的其他方案');
+    }
+    const target = this.getTripByTopic(topicId, tripId.trim());
     if (!target) return false;
     const res = this.db.prepare('DELETE FROM trips WHERE id = ? AND topic_id = ?').run(target.id, topicId);
     const deleted = Number(res.changes) > 0;

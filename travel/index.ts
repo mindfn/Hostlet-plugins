@@ -640,21 +640,26 @@ export default function travelPlugin(
         },
       });
 
-      // 6b. Delete a trip plan bound to a topic (cascades days, stops, legs, prep items)
+      // 6b. Delete a specific trip plan bound to a topic (cascades days, stops, legs, prep items; idempotent by explicit tripId)
       op({
         short: 'trip_delete',
-        about: '删除当前（或指定）方案的结构化行程数据（级联清理日程、点位、路段与行前清单，不删除主题聊天与已导出的 artifacts/ 文件）。',
+        about: '删除指定方案的结构化行程数据（必须显式传 tripId 以保证重试幂等、不误删同主题其他方案；级联清理日程、点位、路段与行前清单，不删除主题聊天与已导出的 artifacts/ 文件）。',
         http: ['POST', `${API}/trip-delete`],
         topic: 'topicId',
         reach: 'own',
         agent: true,
-        input: object({
-          topicId: describe(string, '主题编号（成员在当前主题可省略）'),
-          tripId: describe(string, '可选：要删除的方案编号；省略时删除当前激活方案'),
-        }),
-        run: (args: { topicId?: string; tripId?: string }, caller: Caller) => {
+        input: object(
+          {
+            topicId: describe(string, '主题编号（成员在当前主题可省略）'),
+            tripId: describe(string, '必填：要删除的方案编号，确保同一删除请求可安全重试'),
+          },
+          ['tripId'],
+        ),
+        run: (args: { topicId?: string; tripId: string }, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);
-          return service.deleteTrip(topicId, args.tripId);
+          const tripId = typeof args.tripId === 'string' ? args.tripId.trim() : '';
+          if (!tripId) throw new HttpError(400, '删除方案必须显式指定 tripId');
+          return service.deleteTrip(topicId, tripId);
         },
       });
 
@@ -851,7 +856,7 @@ export default function travelPlugin(
       // 13. Sync phone maps & topic deliverable files
       op({
         short: 'sync_phone',
-        about: '生成并刷新高德个人专属地图链接与 SVG 二维码、Google Maps 按天导航链接、KML/GPX 及主题 artifacts/itinerary.md。',
+        about: '生成并刷新高德个人专属地图链接与 SVG 二维码、Google Maps 按天导航链接，并按方案隔离落盘至主题 artifacts/plans/<tripId>/（route.kml、route.gpx、itinerary.md 与二维码），互不覆盖同主题其他方案或历史交付件。',
         http: ['POST', `${API}/sync-phone`],
         topic: 'topicId',
         reach: 'own',

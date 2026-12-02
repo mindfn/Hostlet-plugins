@@ -272,6 +272,7 @@
       const searchResultsEl = document.getElementById('search-results');
 
       const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      const emitParent = (payload) => parent.postMessage({ channel: 'travel-map/v1', ...payload }, window.location.origin);
       const safeNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
       const safeStr = (v) => (typeof v === 'string' ? v : '');
       const safePoint = (p) => {
@@ -484,7 +485,7 @@
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const poi = state.searchResults[Number(btn.dataset.addSidx)];
-            if (poi) parent.postMessage({ type: 'addSearchPoi', poi }, window.location.origin);
+            if (poi) emitParent({ type: 'addSearchPoi', poi });
           });
         });
         searchResultsEl.querySelectorAll('[data-sidx]').forEach((row) => {
@@ -557,7 +558,7 @@
           addBtn.className = 'hud-btn on';
           addBtn.textContent = '＋ 加入当前行程';
           addBtn.addEventListener('click', () => {
-            parent.postMessage({ type: 'addSearchPoi', poi }, window.location.origin);
+            emitParent({ type: 'addSearchPoi', poi });
           });
           acts.appendChild(addBtn);
           popupEl.appendChild(acts);
@@ -622,7 +623,7 @@
         editBtn.className = 'hud-btn';
         editBtn.textContent = '查看/编辑详情';
         editBtn.addEventListener('click', () => {
-          parent.postMessage({ type: 'openStopDetail', stopId: s.id }, window.location.origin);
+          emitParent({ type: 'openStopDetail', stopId: s.id });
         });
         acts.appendChild(editBtn);
 
@@ -632,7 +633,7 @@
           navBtn.className = 'hud-btn';
           navBtn.textContent = '在地图打开 ↗';
           navBtn.addEventListener('click', () => {
-            parent.postMessage({ type: 'openUrl', url: s.amapNavUrl }, window.location.origin);
+            emitParent({ type: 'openUrl', url: s.amapNavUrl });
           });
           acts.appendChild(navBtn);
         }
@@ -747,7 +748,7 @@
             state.selectedStopId = s.id;
             renderPopup();
             renderSlippy();
-            parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
+            emitParent({ type: 'selectStop', stopId: s.id });
           });
           markerLayer.appendChild(btn);
         });
@@ -829,7 +830,7 @@
               const lat = Number(ev.lnglat.getLat().toFixed(6));
               const lng = Number(ev.lnglat.getLng().toFixed(6));
               setPickMode(false);
-              parent.postMessage({ type: 'pickCoord', coord: { lat, lng, crs: 'gcj02' } }, window.location.origin);
+              emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'gcj02' } });
             });
           }
           state.amapInstance.remove(state.amapOverlays);
@@ -860,7 +861,7 @@
               state.selectedSearchIdx = -1;
               state.selectedStopId = s.id;
               renderPopup();
-              parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
+              emitParent({ type: 'selectStop', stopId: s.id });
             });
             state.amapOverlays.push(marker);
           });
@@ -928,7 +929,7 @@
               const lat = Number(ev.latLng.lat().toFixed(6));
               const lng = Number(ev.latLng.lng().toFixed(6));
               setPickMode(false);
-              parent.postMessage({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } }, window.location.origin);
+              emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } });
             });
           }
           for (const ov of state.googleOverlays) ov.setMap(null);
@@ -951,7 +952,7 @@
               state.selectedSearchIdx = -1;
               state.selectedStopId = s.id;
               renderPopup();
-              parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
+              emitParent({ type: 'selectStop', stopId: s.id });
             });
             state.googleOverlays.push(marker);
           });
@@ -1015,7 +1016,7 @@
         state.searching = true;
         state.searchError = '';
         renderSearchResults();
-        parent.postMessage({ type: 'searchPoi', query: q }, window.location.origin);
+        emitParent({ type: 'searchPoi', query: q });
       }
 
       btnSearch.addEventListener('click', triggerSearch);
@@ -1075,7 +1076,7 @@
           setPickMode(false);
           state.draftCoord = { lat, lng };
           renderSlippy();
-          parent.postMessage({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } }, window.location.origin);
+          emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } });
         }
       });
       slippyWrap.addEventListener('pointercancel', () => { drag = null; slippyWrap.classList.remove('dragging'); });

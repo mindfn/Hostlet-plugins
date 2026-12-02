@@ -141,8 +141,7 @@
               "src": "$.mapSrc",
               "title": "t:travel.mapTitle",
               "tall": true,
-              "message": "$.emptyMapPayload",
-              "on": { "message": "plugin:travel/mapMessage" }
+              "message": "$.emptyMapPayload"
             }
           ],
           "right": [
@@ -189,8 +188,7 @@
                   "src": "$.mapSrc",
                   "title": "t:travel.mapTitle",
                   "tall": true,
-                  "message": "$.mapPayload",
-                  "on": { "message": "plugin:travel/mapMessage" }
+                  "message": "$.mapPayload"
                 }
               ],
               "right": [

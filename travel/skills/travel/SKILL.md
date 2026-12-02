@@ -26,7 +26,7 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
    - 道路段调 `travel.recompute_routes({ refreshWeather: true })` 自动算路、拉取折线、刷新每日天气与海拔；
    - 跨城高铁/航班/索道段调 `travel.leg_upsert` 录入准确班次、显式出发与到达时区时刻及换乘缓冲；
    - 再调 `travel.trip_get` 检查返回的 `checklist`（8 维度核对）与 `stats`（单日超 6h 移动预警、换乘缓冲 <30m 预警、跨时区提示）。
-4. **同步手机地图与交付件**：每次定稿或路线调整后调 `travel.sync_phone`，自动刷新高德个人专属地图链接与 SVG 二维码（按天分区）、Google Maps 按天导航链接、主题 `artifacts/route.kml`、`artifacts/route.gpx` 与 `artifacts/itinerary.md`，并推送界面刷新。
+4. **同步手机地图与交付件**：每次定稿或路线调整后调 `travel.sync_phone`，自动刷新高德个人专属地图链接与 SVG 二维码（按天分区）、Google Maps 按天导航链接，并按方案隔离落盘至主题 `artifacts/plans/<tripId>/route.kml`、`route.gpx`、`itinerary.md` 与 `amap-personal-map-qr.svg`（互不覆盖），同时推送界面刷新。
 
 ## 响应用户调整路线
 
