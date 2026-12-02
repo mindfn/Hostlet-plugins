@@ -4,10 +4,10 @@ export default function (ui) {
   const topicApi = (topic, path) => api('topics/' + encodeURIComponent(topic) + '/' + path);
   const currentTopic = () => S.route === 'chat' ? HL.topic?.id || '' : '';
   const shown = () => ui.shown('voice');
+  const draftSupport = typeof ui.refreshDraftPreview === 'function' && typeof ui.addDraftAttachment === 'function';
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
   let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
-  let topic = currentTopic(), capture, attaching;
-  const recordings = new Map();
+  let topic = currentTopic(), capture;
   let playing, queue = [], seen = new Set();
 
   function updateState(next) {
@@ -226,10 +226,7 @@ export default function (ui) {
   }
   function event(data, appended = false) {
     const m = data?.message;
-    if (appended && m?.from?.kind === 'person') {
-      if (capture?.topic === m.topicId) capture.sent = true;
-      for (const [key, offer] of recordings) if (offer.topic === m.topicId) recordings.delete(key);
-    }
+    if (appended && m?.from?.kind === 'person' && capture?.topic === m.topicId) capture.sent = true;
     if (!m || m.topicId !== currentTopic()) return;
     if (!enabled.autoRead || !enabled.tts || document.hidden || !document.hasFocus() || !m.id || seen.has(m.id) ||
       m.from?.kind !== 'member' || m.status !== 'completed' || !(m.gist || '').trim() || m.gist.trim() === 'NO_REPLY' ||
@@ -259,15 +256,13 @@ export default function (ui) {
   function canWrite(r) {
     return samePosition(r) && !r.moved && !r.sent && !r.draft.draft?.sending && !!document.getElementById(r.field);
   }
-  function liveDraft() {
-    if (!capture?.partial || !canWrite(capture)) return {};
-    const text = capture.partial;
-    return { text: t('partial', text.length > 240 ? '…' + text.slice(-240) : text) };
+  function draftPreview(field) {
+    return capture?.field === field && canWrite(capture) ? capture.partial || '' : '';
   }
   function showPartial({ id, text }) {
     if (capture?.id !== id || !canWrite(capture)) return;
     capture.partial = text;
-    hlDrawSoon();
+    ui.refreshDraftPreview();
   }
   function release(r) {
     if (r.processor) { r.processor.onaudioprocess = null; r.processor.disconnect(); }
@@ -286,7 +281,7 @@ export default function (ui) {
     release(r);
     closeSession(r);
     mark();
-    if (!ui.signal.aborted) hlDrawSoon();
+    ui.refreshDraftPreview();
   }
   async function captureRequest(r, path, bytes, timeout) {
     const send = () => fetch(r.url + path, {
@@ -376,12 +371,20 @@ export default function (ui) {
       if (capture !== r) return;
       const { path, transcript: result, error } = await captureRequest(r, '/finish', null, 360_000);
       if (capture !== r) return;
+      let attachment, uploadError;
+      if (path && canWrite(r)) {
+        try { attachment = await ui.request('POST', topicApi(r.topic, 'recordings/' + r.id + '/attachment'), {}); }
+        catch (e) { uploadError = e; }
+      }
+      if (capture !== r) return;
       capture = undefined;
-      if (path && !r.sent) recordings.set(r.key, { key: r.key, draft: r.draft, topic: r.topic, id: r.id, field: r.field });
+      const write = canWrite(r);
+      if (attachment && write) ui.addDraftAttachment(r.field, attachment);
       if (r.uploadError || error) { ui.fail(r.uploadError || Error(error)); return; }
+      if (uploadError) ui.fail(uploadError);
       if (result?.warning) toast(result.warning);
       if (!result?.text.trim()) { toast(t('empty')); return; }
-      if (canWrite(r)) {
+      if (write) {
         A.insert({ into: r.field, text: result.text });
       } else {
         ui.dialog({ title: t('retain'), fields: [{ id: 'voice-kept-text', label: t('mic'), value: result.text, area: true }],
@@ -394,38 +397,20 @@ export default function (ui) {
       }
     } finally {
       if (capture === r) capture = undefined;
-      if (!ui.signal.aborted) hlDrawSoon();
-    }
-  }
-  function offeredRecording() {
-    const offer = recordings.get(position().key);
-    return offer && samePosition(offer) ? offer : undefined;
-  }
-  async function attachRecording() {
-    const offer = offeredRecording();
-    if (!offer || attaching || !canWrite(offer)) return;
-    const r = attaching = { ...offer };
-    try {
-      const item = await ui.request('POST', topicApi(r.topic, 'recordings/' + r.id + '/attachment'), {});
-      if (recordings.get(r.key) !== offer || !canWrite(r)) return;
-      recordings.delete(r.key);
-      r.draft.attach.push(item);
-      hlStageDraftAttachments(r.topic, [item], (hlDraftSlot(r.draft).revision ?? 0) + 1);
-      A.insert({ into: r.field, text: hlFileMark(item.name) + ' ' });
-    } finally {
-      attaching = undefined;
-      if (!ui.signal.aborted) hlDrawSoon();
+      ui.refreshDraftPreview();
     }
   }
   function visibility() { if (document.hidden) stopPlayback(); }
   document.addEventListener('visibilitychange', visibility);
   return {
-    models: { panel, liveDraft },
-    conditions: { asrOn: () => enabled.asr, ttsOn: () => enabled.tts,
-      hasPartial: () => !!liveDraft().text, hasRecording: () => !!offeredRecording() },
+    models: { panel },
+    conditions: { asrOn: () => enabled.asr, ttsOn: () => enabled.tts },
+    draftPreview,
     actions: {
-      mic({ field }) { (capture?.phase === 'recording' ? finish() : record(field)).catch(ui.fail); },
-      attachRecording: () => attachRecording().catch(ui.fail),
+      mic({ field }) {
+        if (!draftSupport) { toast(t('refreshConsole')); return; }
+        (capture?.phase === 'recording' ? finish() : record(field)).catch(ui.fail);
+      },
       readAloud({ mid }) { manual(mid); },
       tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
       refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
@@ -456,7 +441,7 @@ export default function (ui) {
     update() {
       const id = currentTopic(), visible = shown();
       if (id !== topic) { topic = id; stopPlayback(); seen = new Set(); }
-      for (const r of [capture, attaching]) if (r && !samePosition(r)) r.moved = true;
+      if (capture && !samePosition(capture)) capture.moved = true;
       if (capture?.draft.draft?.sending) capture.sent = true;
       if (visible && !wasShown) { wasShown = true; refresh(); }
       if (!visible) wasShown = false;
