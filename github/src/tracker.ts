@@ -156,6 +156,21 @@ export function diffSnapshot(baseline: TrackingBaseline, snapshot: SubjectSnapsh
     for (const review of snapshot.reviews) {
       const prevState = baseline.reviewStates[String(review.id)];
       if (prevState === review.state) continue;
+      if (review.state === 'COMMENTED') {
+        if (!review.body.trim()) continue;
+        deltas.push({
+          eventType: 'conversation_comment',
+          actor: review.author,
+          actorType: review.actorType,
+          summary: `${review.author} 提交了审查评论`,
+          body: review.body,
+          url: review.url || snapshot.url,
+          path: null,
+          line: null,
+          sourceRef: `review:${review.id}:COMMENTED`,
+        });
+        continue;
+      }
       if (!formalStates.has(review.state)) continue;
       if (prevState === undefined && review.state === 'DISMISSED') continue;
       const transition = prevState ? `${prevState} → ${review.state}` : review.state;
@@ -286,6 +301,18 @@ export function formatDigestNotification(
   return { content: lines.join('\n'), parts };
 }
 
+export function terminalTrackingError(input: {
+  kind: ItemKind;
+  repo: string;
+  number: number;
+  state: 'closed' | 'merged';
+}): Error {
+  const kindLabel = input.kind === 'pr' ? 'PR' : 'Issue';
+  const stateLabel = input.state === 'merged' ? '已合并（merged）' : '已关闭（closed）';
+  const hint = input.state === 'merged' ? '' : '；若后续重新打开可再登记';
+  return new Error(`${kindLabel} ${input.repo}#${input.number} ${stateLabel}，无法开启跟踪${hint}。`);
+}
+
 export class GitHubTracker {
   private readonly store: GitHubStore;
   private readonly api: GitHubApiClient;
@@ -352,6 +379,7 @@ export class GitHubTracker {
     mentionAccounts?: string[] | null;
     autoReply?: boolean;
     coalesceHeadWithCi?: boolean;
+    snapshot?: SubjectSnapshot;
     signal?: AbortSignal;
   }): Promise<{ binding: TrackingBinding; snapshot: SubjectSnapshot | null; created: boolean }> {
     const repo = normalizeRepo(input.repo);
@@ -369,20 +397,23 @@ export class GitHubTracker {
         mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : existing.mentionAccounts,
         autoReply: input.autoReply !== undefined ? input.autoReply : existing.autoReply,
         coalesceHeadWithCi: input.coalesceHeadWithCi ?? existing.coalesceHeadWithCi,
-        status: existing.status === 'completed' ? 'active' : existing.status,
         updatedAt: now,
       });
       this.delivery.onChanged?.();
       return { binding: updated, snapshot: null, created: false };
     }
 
-    const snapshot = await this.api.fetchSubjectSnapshot(repo, input.kind, input.number, {
+    const snapshot = input.snapshot ?? await this.api.fetchSubjectSnapshot(repo, input.kind, input.number, {
       tailOnly: true,
       signal: input.signal,
     });
     this.persistSnapshotToBoard(snapshot);
 
-    const terminal = snapshot.state !== 'open';
+    if (snapshot.state !== 'open') {
+      this.delivery.onChanged?.();
+      throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
+    }
+
     const binding: TrackingBinding = {
       subjectKey,
       repo,
@@ -394,7 +425,7 @@ export class GitHubTracker {
       onlyMentioned: input.onlyMentioned !== undefined ? input.onlyMentioned : null,
       mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : null,
       autoReply: input.autoReply ?? false,
-      status: terminal ? 'completed' : 'active',
+      status: 'active',
       coalesceHeadWithCi: input.coalesceHeadWithCi ?? true,
       baseline: baselineFromSnapshot(snapshot),
       nextPollAt: now,
@@ -437,7 +468,7 @@ export class GitHubTracker {
   }
 
   async pollOne(binding: TrackingBinding, signal?: AbortSignal): Promise<{
-    binding: TrackingBinding;
+    binding: TrackingBinding | null;
     delivered: number;
     queuedDigest: number;
     ignored: number;
@@ -534,16 +565,22 @@ export class GitHubTracker {
       }
 
       const terminal = snapshot.state !== 'open';
-      const updated = this.store.saveTracking({
-        ...binding,
-        status: terminal ? 'completed' : 'active',
-        baseline: nextBaseline,
-        consecutiveFailures: 0,
-        lastPolledAt: now,
-        lastError: null,
-        nextPollAt: now,
-        updatedAt: now,
-      });
+      let updated: TrackingBinding | null = null;
+      if (terminal) {
+        this.store.deleteTracking(binding.subjectKey);
+      } else {
+        updated = this.store.saveTracking({
+          ...binding,
+          status: 'active',
+          baseline: nextBaseline,
+          consecutiveFailures: 0,
+          lastPolledAt: now,
+          lastError: null,
+          nextPollAt: now,
+          updatedAt: now,
+        });
+      }
+      const deliveryBinding = updated ?? binding;
 
       let deliveredCount = 0;
       let queuedDigestCount = 0;
@@ -555,26 +592,26 @@ export class GitHubTracker {
             this.store.enqueueDigest({
               repo: snapshot.repo,
               kind: snapshot.kind,
-              topicId: updated.topicId,
-              memberId: updated.memberId,
+              topicId: deliveryBinding.topicId,
+              memberId: deliveryBinding.memberId,
               subjectKey: snapshot.subjectKey,
               title: `${snapshot.repo}#${snapshot.number} ${snapshot.title}`,
               url: ev.url ?? snapshot.url,
               summary: ev.summary,
               excerpt: ev.excerpt,
               actor: ev.actor,
-              autoReply: updated.autoReply,
+              autoReply: deliveryBinding.autoReply,
               createdAt: now,
             });
             queuedDigestCount++;
           }
         } else {
-          const message = formatTrackingNotification({ snapshot, binding: updated, events: recordedDelivered, terminal });
+          const message = formatTrackingNotification({ snapshot, binding: deliveryBinding, events: recordedDelivered, terminal });
           const noticeText = `${snapshot.repo}#${snapshot.number}：${recordedDelivered[0]!.summary}${recordedDelivered.length > 1 ? ` 等 ${recordedDelivered.length} 条动态` : ''}`;
           this.delivery.sendTopicMessage({
-            topicId: updated.topicId,
-            memberId: updated.memberId,
-            noticeKey: `github:${updated.subjectKey}`,
+            topicId: deliveryBinding.topicId,
+            memberId: deliveryBinding.memberId,
+            noticeKey: `github:${deliveryBinding.subjectKey}`,
             noticeText,
             ...message,
           });

@@ -168,7 +168,7 @@ export function itemState(item: Pick<TrackedItem, 'kind' | 'state' | 'draft'>): 
   return item.kind === 'pr' && item.state === 'open' && item.draft ? 'draft' : item.state;
 }
 
-export type TrackingStatus = 'active' | 'backing_off' | 'paused' | 'completed';
+export type TrackingStatus = 'active' | 'backing_off' | 'paused';
 
 export interface ReviewThreadSnapshot {
   resolved: boolean;

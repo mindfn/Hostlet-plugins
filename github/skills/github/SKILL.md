@@ -26,7 +26,7 @@ description: 在 Hostlet 查看或跟踪 GitHub PR 和 Issue，从项目目录�
 
 ## 日常排查、降噪和收尾
 
-用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 收尾。
+用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 手动收尾。PR / Issue 合并或关闭后，同步会发出最后一条终态通知并自动注销跟踪；已合并或已关闭条目不可开启跟踪，若后续重新打开再重新登记。
 
 ## 操作速查
 

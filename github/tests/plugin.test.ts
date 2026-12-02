@@ -101,7 +101,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         return {
           repo, kind, number, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
           title: `Item #${number}`, body: 'Body', url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
-          author: 'alice', state: 'open', draft: false, labels: [],
+          author: 'alice', state: repo === 'acme/paged' && number === 1 ? 'merged' : repo === 'acme/paged' && number === 2 ? 'closed' : 'open', draft: false, labels: [],
           headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'DIRTY' : null,
           ciStatus: kind === 'pr' ? 'pass' : 'unknown', ciBlockers: 0,
           ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
@@ -341,6 +341,20 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(merged.groups[0]?.state, 'merged');
     await update.run({ subjectKey: 'pr:acme/paged#42', tracking: true, topicId: 'top_1' }, caller);
     assert.deepEqual(await scopedKeys({ repo: 'acme/paged' }), ['pr:acme/paged#42']);
+
+    // 7. Reject tracking on merged/closed items without creating orphan topics or tracking rows.
+    const topicsBeforeReject = topicsMap.size;
+    await assert.rejects(
+      async () => update.run({ subjectKey: 'pr:acme/paged#1', tracking: true, createTopic: true }, caller),
+      /已合并（merged），无法开启跟踪/,
+    );
+    await assert.rejects(
+      async () => update.run({ subjectKey: 'pr:acme/paged#2', tracking: true, createTopic: true }, caller),
+      /已关闭（closed），无法开启跟踪/,
+    );
+    assert.equal(topicsMap.size, topicsBeforeReject);
+    const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
+    assert.equal(closedGet.item.tracking, null);
 
     for (const d of disposers) d();
   } finally {

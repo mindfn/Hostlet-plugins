@@ -24,7 +24,7 @@ import {
 import { defaultGlobalIgnoreRules, parseEventKinds } from './src/ignore.ts';
 import { GitHubApiClient } from './src/github-api.ts';
 import { GitHubStore } from './src/store.ts';
-import { GitHubTracker, type TrackerDelivery } from './src/tracker.ts';
+import { GitHubTracker, terminalTrackingError, type TrackerDelivery } from './src/tracker.ts';
 import { GitHubBoardService } from './src/board.ts';
 
 const API = '/api/plugins/github';
@@ -611,11 +611,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
                 ? { kind: args.kind, repo: normalizeRepo(args.repo), number: args.number }
                 : (() => { throw new Error('请提供 subjectKey、完整的 GitHub PR / Issue 链接，或同时提供 repo、kind 和 number'); })();
           const key = subjectKeyOf(parsed.kind, parsed.repo, parsed.number);
-          const item = store.getItem(key) ?? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
-
-          if (args.tracking === false) {
-            tracker.unbind(key);
-          } else if (
+          const wantsBind =
             args.tracking === true ||
             args.topicId !== undefined ||
             args.createTopic === true ||
@@ -623,9 +619,27 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             args.note !== undefined ||
             args.onlyMentioned !== undefined ||
             args.mentionAccounts !== undefined ||
-            args.autoReply !== undefined
-          ) {
-            const existing = store.getTracking(key);
+            args.autoReply !== undefined;
+          const existing = store.getTracking(key);
+          let freshSnapshot = null;
+          if (args.tracking !== false && wantsBind && !existing) {
+            freshSnapshot = await api.fetchSubjectSnapshot(parsed.repo, parsed.kind, parsed.number, { tailOnly: true });
+            tracker.persistSnapshotToBoard(freshSnapshot);
+            if (freshSnapshot.state !== 'open') {
+              publish();
+              throw terminalTrackingError({
+                kind: freshSnapshot.kind,
+                repo: freshSnapshot.repo,
+                number: freshSnapshot.number,
+                state: freshSnapshot.state,
+              });
+            }
+          }
+          const item = store.getItem(key) ?? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
+
+          if (args.tracking === false) {
+            tracker.unbind(key);
+          } else if (wantsBind) {
             const repoCfg = store.getRepo(item.repo);
             const defaultRuleTopic = item.kind === 'issue' ? repoCfg?.issueRule.topicId : repoCfg?.prRule.topicId;
             let targetTopicId = args.topicId?.trim() || existing?.topicId || defaultRuleTopic || caller.topicId || hubId;
@@ -660,6 +674,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
                 ? (args.mentionAccounts === null ? null : splitTokens(args.mentionAccounts))
                 : existing?.mentionAccounts,
               autoReply: args.autoReply !== undefined ? args.autoReply : existing?.autoReply,
+              ...(freshSnapshot ? { snapshot: freshSnapshot } : {}),
             });
           }
 

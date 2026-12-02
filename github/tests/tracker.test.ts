@@ -126,18 +126,141 @@ test('tracker: single canonical binding per subject, dual cursors, structured in
   assert.doesNotMatch(sent[0]!.content, /\u001b|\u202e|null check/);
   assert.deepEqual(sent[0]!.parts.map((part) => part.type), ['excerpt', 'excerpt']);
   assert.ok(sent[0]!.parts.some((part) => part.type === 'excerpt' && part.author === 'reviewer' && part.url?.endsWith('#discussion_r11') && part.text.includes('null check')));
+  assert.ok(pollRes.binding);
   assert.equal(pollRes.binding.baseline.conversationCommentCursor, 501);
   assert.equal(pollRes.binding.baseline.inlineCommentCursor, 11);
 
-  // 3. Review dismissed + PR merged -> auto-completes binding
+  // 3. Review dismissed + PR merged -> notifies once and auto-untracks binding
   current = baseSnapshot({
     state: 'merged',
     reviews: [{ id: 90, author: 'reviewer', actorType: 'User', state: 'DISMISSED', body: '', commitId: 'aaaa1111', url: '', submittedAt: 3000 }],
   });
-  const termRes = await tracker.pollOne(pollRes.binding);
-  assert.equal(termRes.binding.status, 'completed');
+  const termRes = await tracker.pollOne(pollRes.binding!);
+  assert.equal(termRes.binding, null);
+  assert.equal(store.getTracking('pr:acme/demo#42'), null);
+  assert.equal(store.listDueTracking(Date.now()).length, 0);
   assert.equal(sent.length, 2);
   assert.ok(sent[1]!.content.includes('已合并'));
+
+  store.close();
+});
+
+test('tracker: auto-untracks closed issues immediately (bypassing digest) and rejects binding closed/merged items', async () => {
+  const store = new GitHubStore(':memory:');
+  store.upsertRepo({
+    repo: 'acme/demo',
+    issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_repo', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 5 },
+  });
+  const sent: TopicNotification[] = [];
+  let issueState: 'open' | 'closed' = 'open';
+  const fakeApi = {
+    fetchSubjectSnapshot: async (_repo: string, kind: 'pr' | 'issue', number: number) => baseSnapshot({
+      kind,
+      number,
+      subjectKey: `${kind}:acme/demo#${number}`,
+      url: `https://github.com/acme/demo/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+      state: kind === 'pr' ? 'merged' : issueState,
+      headSha: kind === 'pr' ? 'aaaa1111' : null,
+      ciStatus: kind === 'pr' ? 'pass' : 'unknown',
+      ciFingerprint: kind === 'pr' ? 'aaaa1111:pass:0' : null,
+    }),
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
+  });
+
+  const { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 15, topicId: 'top_repo' });
+  issueState = 'closed';
+  const closedRes = await tracker.pollOne(binding);
+  assert.equal(closedRes.binding, null);
+  assert.equal(closedRes.delivered, 1);
+  assert.equal(closedRes.queuedDigest, 0);
+  assert.equal(store.getTracking('issue:acme/demo#15'), null);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.content.includes('已关闭'));
+
+  await assert.rejects(
+    () => tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 15, topicId: 'top_repo' }),
+    /已关闭（closed），无法开启跟踪/,
+  );
+  assert.equal(store.getTracking('issue:acme/demo#15'), null);
+
+  await assert.rejects(
+    () => tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 16, topicId: 'top_repo' }),
+    /已合并（merged），无法开启跟踪/,
+  );
+  assert.equal(store.getTracking('pr:acme/demo#16'), null);
+  assert.equal(store.getItem('pr:acme/demo#16')?.state, 'merged');
+
+  store.close();
+});
+
+test('tracker: notifies non-empty COMMENTED PR reviews once, skips empty bodies, and honors self/mention ignore rules', async () => {
+  const store = new GitHubStore(':memory:');
+  const sent: TopicNotification[] = [];
+  let reviews: SubjectSnapshot['reviews'] = [
+    { id: 100, author: 'alice', actorType: 'User', state: 'COMMENTED', body: 'Existing review before bind', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-100', submittedAt: 1000 },
+  ];
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => baseSnapshot({ reviews }),
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
+  });
+
+  let binding = (await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_pr' })).binding;
+
+  reviews = [
+    ...reviews,
+    { id: 101, author: 'alice', actorType: 'User', state: 'COMMENTED', body: '   ', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-101', submittedAt: 2000 },
+    { id: 102, author: 'mindfn', actorType: 'User', state: 'COMMENTED', body: 'My own review comment', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-102', submittedAt: 2001 },
+    { id: 103, author: 'bob', actorType: 'User', state: 'COMMENTED', body: 'Looks good overall, one minor note', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-103', submittedAt: 2002 },
+  ];
+  const r1 = await tracker.pollOne(binding);
+  binding = r1.binding!;
+  assert.equal(r1.delivered, 1);
+  assert.equal(r1.ignored, 1);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.content, /bob 提交了审查评论/);
+  assert.deepEqual(sent[0]!.parts, [{
+    type: 'excerpt',
+    title: 'bob 提交了审查评论',
+    author: 'bob',
+    text: 'Looks good overall, one minor note',
+    url: 'https://github.com/acme/demo/pull/42#pullrequestreview-103',
+  }]);
+
+  // Polling again with the same reviews must not duplicate notifications.
+  const r2 = await tracker.pollOne(binding);
+  binding = r2.binding!;
+  assert.equal(r2.delivered, 0);
+  assert.equal(r2.ignored, 0);
+  assert.equal(sent.length, 1);
+
+  // Per-item onlyMentioned applies to COMMENTED reviews as well.
+  binding = (await tracker.bind({
+    repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_pr', onlyMentioned: true, mentionAccounts: ['mindfn'],
+  })).binding;
+  reviews = [
+    ...reviews,
+    { id: 104, author: 'carol', actorType: 'User', state: 'COMMENTED', body: 'General remark without ping', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-104', submittedAt: 3000 },
+    { id: 105, author: 'dave', actorType: 'User', state: 'COMMENTED', body: 'cc @mindfn please check this part', commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/42#pullrequestreview-105', submittedAt: 3001 },
+  ];
+  const r3 = await tracker.pollOne(binding);
+  assert.equal(r3.delivered, 1);
+  assert.equal(r3.ignored, 1);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!.content, /dave 提交了审查评论/);
 
   store.close();
 });
@@ -179,7 +302,7 @@ test('tracker: delayed digest mode batches notifications until count OR time thr
     path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
   }];
   const r1 = await tracker.pollOne(binding);
-  binding = r1.binding;
+  binding = r1.binding!;
   assert.equal(r1.delivered, 0);
   assert.equal(r1.queuedDigest, 1);
   assert.equal(tracker.flushDigests({ now: Date.now() }).flushedEntries, 0);
@@ -240,7 +363,7 @@ test('tracker: per-item onlyMentioned override supersedes repo default and autoR
     path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
   }];
   const r1 = await tracker.pollOne(binding);
-  binding = r1.binding;
+  binding = r1.binding!;
   assert.equal(r1.delivered, 0);
   assert.equal(r1.ignored, 1);
   assert.equal(binding.baseline.conversationCommentCursor, 101);
@@ -291,16 +414,16 @@ test('tracker: transient failures enter backing_off; permanent 404 pauses after 
   let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_1' });
   mode = 'transient';
   for (let i = 0; i < 4; i++) {
-    binding = (await tracker.pollOne(binding)).binding;
+    binding = (await tracker.pollOne(binding)).binding!;
     assert.equal(binding.status, 'backing_off');
   }
   assert.equal(pausedCount, 0);
 
   mode = 'permanent';
   binding = tracker.retry('pr:acme/demo#42');
-  binding = (await tracker.pollOne(binding)).binding;
-  binding = (await tracker.pollOne(binding)).binding;
-  binding = (await tracker.pollOne(binding)).binding;
+  binding = (await tracker.pollOne(binding)).binding!;
+  binding = (await tracker.pollOne(binding)).binding!;
+  binding = (await tracker.pollOne(binding)).binding!;
   assert.equal(binding.status, 'paused');
   assert.equal(pausedCount, 1);
 
