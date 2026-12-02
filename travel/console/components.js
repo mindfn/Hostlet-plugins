@@ -138,38 +138,70 @@
     const cfg = props?.mapConfig || {};
     const statusChips = [
       cfg.hasAmapKey ? '<span class="tr-badge tr-badge-ok">高德 Web服务已就绪</span>' : '<span class="tr-badge">高德 Key 未配</span>',
-      cfg.hasAmapJsKey ? '<span class="tr-badge tr-badge-ok">高德交互底图已就绪</span>' : '<span class="tr-badge">开源交互底图模式</span>',
+      cfg.hasAmapJsKey ? '<span class="tr-badge tr-badge-ok">高德原生交互底图</span>' : '<span class="tr-badge">开源交互底图模式</span>',
       cfg.hasGoogleKey ? '<span class="tr-badge tr-badge-ok">Google 服务端已就绪</span>' : '<span class="tr-badge">Google 服务端未配</span>',
       cfg.hasGoogleJsKey ? '<span class="tr-badge tr-badge-ok">Google JS 底图已就绪</span>' : '',
     ].filter(Boolean).join(' ');
 
-    if (!trips.length) {
-      return `
-        <div class="tr-empty">
-          <div class="tr-chips">${statusChips}</div>
-          <p class="tr-empty-title">当前主题还没有结构化行程</p>
-          <p class="tr-empty-sub">点击右上角「初始化行程」，或在对话里直接告诉成员你的出发点、天数与目的地，插件会自动接入真实地图与天气数据并同步交互地图、总表和泳道图。</p>
-        </div>`;
-    }
-
-    const cards = trips
-      .map(
-        (t) => `
-      <div class="tr-trip-card" data-act="openTopic" data-id="${h(t.topicId)}">
-        <div class="tr-trip-card-title">${h(t.title)}</div>
-        <div class="tr-trip-card-sub">
-          出发: ${h(t.originName || t.originCity || '—')} · ${h(t.homeTimezone)} · ${t.totalDays} 天 · ${t.totalStops} 站 · ${h(fmtDist(t.totalDistanceMeters))}
+    const guideCard = `
+      <div class="tr-card">
+        <div class="tr-card-h">
+          <span>开始规划本主题行程</span>
+          <span class="tr-badge">待初始化</span>
         </div>
-      </div>`,
-      )
-      .join('');
-
-    return `
-      <div class="tr-index">
         <div class="tr-chips">${statusChips}</div>
-        <div class="tr-index-hint">当前主题暂无独立行程，以下为已建行程子主题（点击进入）：</div>
-        <div class="tr-trip-grid">${cards}</div>
+        <div class="tr-guide-steps">
+          <div class="tr-guide-step">
+            <span class="tr-step-num">1</span>
+            <div>
+              <div class="tr-guide-title">对话一键生成（推荐）</div>
+              <div class="tr-guide-desc">在右侧对话里直接告诉成员你的<b>出发地、日期与想去的地方</b>，成员会自动调用高德/天气接口查点算路，并把结果写入本面板。</div>
+            </div>
+          </div>
+          <div class="tr-guide-step">
+            <span class="tr-step-num">2</span>
+            <div>
+              <div class="tr-guide-title">或手动初始化元信息</div>
+              <div class="tr-guide-desc">先设置出发点、下拉选择 IANA 时区与日期范围，随后再逐步补充点位。</div>
+            </div>
+          </div>
+          <div class="tr-guide-step">
+            <span class="tr-step-num">3</span>
+            <div>
+              <div class="tr-guide-title">建好后自动解锁四视图与手机同步</div>
+              <div class="tr-guide-desc">左侧实时渲染<b>交互地图与路线折线</b>，顶部可切换<b>行程总表</b>、<b>5 泳道图</b>（吃/住/行/玩/补给）与<b>8 维度核对</b>，并一键生成高德扫码二维码与 KML/GPX。</div>
+            </div>
+          </div>
+        </div>
+        <div class="tr-actions">
+          <button type="button" class="tr-link-btn primary" data-act="plugin:travel/openTripDialog">＋ 初始化行程</button>
+        </div>
       </div>`;
+
+    const otherTripsCard = trips.length
+      ? `
+      <div class="tr-card">
+        <div class="tr-card-h">
+          <span>其他主题里的行程</span>
+          <span class="tr-muted">${trips.length} 个 · 点击切换</span>
+        </div>
+        <div class="tr-trip-list">
+          ${trips
+            .map(
+              (t) => `
+            <button type="button" class="tr-trip-card" data-act="openTopic" data-id="${h(t.topicId)}">
+              <div class="tr-trip-card-title">${h(t.title)}</div>
+              <div class="tr-trip-card-sub">
+                出发: ${h(t.originName || t.originCity || '—')} · ${h(t.homeTimezone)} · ${t.totalDays} 天 · ${t.totalStops} 站 · ${h(fmtDist(t.totalDistanceMeters))}
+              </div>
+            </button>`,
+            )
+            .join('')}
+        </div>
+      </div>`
+      : '';
+
+    return `<div class="tr-side-scroll">${guideCard}${otherTripsCard}</div>`;
   };
 
   PDL_COMPONENTS['plugin:travel/syncCard'] = (props) => {

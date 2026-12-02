@@ -72,15 +72,32 @@
             {
               "type": "toolbar",
               "items": [
-                { "type": "label", "text": "旅行与地图规划" },
+                { "type": "label", "text": "旅行与地图规划 · 尚未建行程" },
                 { "type": "grow" },
                 { "type": "button", "label": "t:travel.createTrip", "icon": "plus", "act": "plugin:travel/openTripDialog" }
               ]
             },
             {
-              "type": "component",
-              "use": "plugin:travel/tripIndex",
-              "props": "$.tripIndexProps"
+              "type": "split",
+              "variant": "aside",
+              "left": [
+                {
+                  "type": "frame",
+                  "key": "$.mapFrameKey",
+                  "src": "$.mapSrc",
+                  "title": "t:travel.mapTitle",
+                  "tall": true,
+                  "message": "$.emptyMapPayload",
+                  "on": { "message": "plugin:travel/mapMessage" }
+                }
+              ],
+              "right": [
+                {
+                  "type": "component",
+                  "use": "plugin:travel/tripIndex",
+                  "props": "$.tripIndexProps"
+                }
+              ]
             }
           ]
         },

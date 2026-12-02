@@ -27,9 +27,40 @@ export default function (ui) {
     }
   }
 
+  const IANA_TIMEZONE_OPTIONS = [
+    ['Asia/Shanghai', 'Asia/Shanghai · 北京 / 上海 (UTC+8)'],
+    ['Asia/Hong_Kong', 'Asia/Hong_Kong · 香港 (UTC+8)'],
+    ['Asia/Taipei', 'Asia/Taipei · 台北 (UTC+8)'],
+    ['Asia/Urumqi', 'Asia/Urumqi · 乌鲁木齐 (UTC+6)'],
+    ['Asia/Tokyo', 'Asia/Tokyo · 东京 (UTC+9)'],
+    ['Asia/Seoul', 'Asia/Seoul · 首尔 (UTC+9)'],
+    ['Asia/Singapore', 'Asia/Singapore · 新加坡 (UTC+8)'],
+    ['Asia/Bangkok', 'Asia/Bangkok · 曼谷 (UTC+7)'],
+    ['Asia/Kuala_Lumpur', 'Asia/Kuala_Lumpur · 吉隆坡 (UTC+8)'],
+    ['Asia/Dubai', 'Asia/Dubai · 迪拜 (UTC+4)'],
+    ['Europe/London', 'Europe/London · 伦敦 (UTC+0/+1)'],
+    ['Europe/Paris', 'Europe/Paris · 巴黎 (UTC+1/+2)'],
+    ['Europe/Berlin', 'Europe/Berlin · 柏林 (UTC+1/+2)'],
+    ['Europe/Zurich', 'Europe/Zurich · 苏黎世 (UTC+1/+2)'],
+    ['Europe/Rome', 'Europe/Rome · 罗马 (UTC+1/+2)'],
+    ['America/Los_Angeles', 'America/Los_Angeles · 洛杉矶 / 旧金山 (UTC-8/-7)'],
+    ['America/Vancouver', 'America/Vancouver · 温哥华 (UTC-8/-7)'],
+    ['America/Denver', 'America/Denver · 丹佛 (UTC-7/-6)'],
+    ['America/Chicago', 'America/Chicago · 芝加哥 (UTC-6/-5)'],
+    ['America/New_York', 'America/New_York · 纽约 (UTC-5/-4)'],
+    ['Australia/Sydney', 'Australia/Sydney · 悉尼 (UTC+10/+11)'],
+    ['Pacific/Auckland', 'Pacific/Auckland · 奥克兰 (UTC+12/+13)'],
+    ['UTC', 'UTC · 协调世界时 (UTC+0)'],
+  ];
+
   function buildTripDialog(existing) {
     const t = existing || {};
     const o = t.origin || {};
+    const currentTz = o.timezone || t.homeTimezone || 'Asia/Shanghai';
+    const tzOptions = IANA_TIMEZONE_OPTIONS.some((opt) => opt[0] === currentTz)
+      ? IANA_TIMEZONE_OPTIONS
+      : [[currentTz, `${currentTz}（当前行程）`], ...IANA_TIMEZONE_OPTIONS];
+
     return {
       title: existing ? '编辑行程元信息' : '初始化行程（需显式出发点与时区）',
       ok: '保存',
@@ -38,7 +69,6 @@ export default function (ui) {
         {
           id: 'tr-region',
           label: '区域',
-          type: 'select',
           value: t.region || 'cn',
           options: [
             ['cn', '国内（优先高德）'],
@@ -49,7 +79,6 @@ export default function (ui) {
         {
           id: 'tr-mode',
           label: '默认出行方式（每段可单独改）',
-          type: 'select',
           value: t.primaryMode || 'drive',
           options: [
             ['motorcycle', '摩旅骑行'],
@@ -61,9 +90,15 @@ export default function (ui) {
         },
         { id: 'tr-origin-name', label: '出发点名称（如上海虹桥站 / 北京市区）', req: true, value: o.name || '' },
         { id: 'tr-origin-city', label: '出发城市', req: true, value: o.city || '' },
-        { id: 'tr-origin-tz', label: '出发地 IANA 时区（如 Asia/Shanghai）', req: true, value: o.timezone || t.homeTimezone || 'Asia/Shanghai' },
-        { id: 'tr-start', label: '出发日期（YYYY-MM-DD，可选）', value: t.startDate || '' },
-        { id: 'tr-end', label: '返程日期（YYYY-MM-DD，可选）', value: t.endDate || '' },
+        {
+          id: 'tr-origin-tz',
+          label: '出发地时区（IANA）',
+          req: true,
+          value: currentTz,
+          options: tzOptions,
+        },
+        { id: 'tr-start', label: '出发日期（可选）', type: 'date', value: t.startDate || '' },
+        { id: 'tr-end', label: '返程日期（可选）', type: 'date', value: t.endDate || '' },
         { id: 'tr-safety', label: '装备、法规与应急总注（可选）', value: t.gearAndSafetyNotes || '' },
       ],
       on: async () => {
@@ -72,8 +107,13 @@ export default function (ui) {
         const originName = (val('tr-origin-name') || '').trim();
         const originCity = (val('tr-origin-city') || '').trim();
         const originTz = (val('tr-origin-tz') || '').trim();
+        const startDate = (val('tr-start') || '').trim() || null;
+        const endDate = (val('tr-end') || '').trim() || null;
         if (!title || !originName || !originCity || !originTz) {
           throw new Error('请填写行程标题、出发点名称、出发城市和显式 IANA 时区');
+        }
+        if (startDate && endDate && endDate < startDate) {
+          throw new Error('返程日期不能早于出发日期');
         }
         await postJson('trip', {
           topicId,
@@ -89,8 +129,8 @@ export default function (ui) {
             city: originCity,
             timezone: originTz,
           },
-          startDate: (val('tr-start') || '').trim() || null,
-          endDate: (val('tr-end') || '').trim() || null,
+          startDate,
+          endDate,
           gearAndSafetyNotes: (val('tr-safety') || '').trim() || null,
         });
         if (typeof toast === 'function') toast('行程元信息已保存');
@@ -125,8 +165,26 @@ export default function (ui) {
             hasTrip: false,
             showEmptyIndex: true,
             error: lastError,
+            mapFrameKey: `travel-map-${topicId}`,
+            mapSrc: '/travel-ui/map.html',
+            emptyMapPayload: {
+              type: 'travel-map-state',
+              topicId,
+              dayFilter: 'all',
+              selectedStopId: '',
+              mapConfig: board.mapConfig || {},
+              mapData: {
+                tripTitle: HL.topic?.title || '预览地图',
+                region: 'cn',
+                origin: null,
+                returnPoint: null,
+                stops: [],
+                legs: [],
+              },
+            },
             tripIndexProps: {
               topicId,
+              topicTitle: HL.topic?.title || '',
               trips: board.trips || [],
               mapConfig: board.mapConfig || {},
             },
