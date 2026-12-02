@@ -23,6 +23,27 @@
     return '';
   };
 
+  /** Shared canonical day order (identical to model.ts sortTripDaysCanonical). */
+  const sortDaysCanonical = (days) => {
+    const list = Array.isArray(days) ? days : [];
+    const dated = list
+      .filter((d) => typeof d?.date === 'string' && d.date.length > 0)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.dayIndex - b.dayIndex);
+    const undated = list
+      .filter((d) => !(typeof d?.date === 'string' && d.date.length > 0))
+      .sort((a, b) => a.dayIndex - b.dayIndex);
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < dated.length && j < undated.length) {
+      if (undated[j].dayIndex < dated[i].dayIndex) out.push(undated[j++]);
+      else out.push(dated[i++]);
+    }
+    while (i < dated.length) out.push(dated[i++]);
+    while (j < undated.length) out.push(undated[j++]);
+    return out;
+  };
+
   const MODE_LABELS = {
     motorcycle: '摩旅',
     drive: '自驾',
@@ -161,15 +182,7 @@
     const bundle = props?.bundle;
     if (!bundle) return '';
     const { stops = [], legs = [] } = bundle;
-    const visibleDays = (props?.visibleDays || bundle.days || [])
-      .filter((d) => d.dayIndex >= 1)
-      .slice()
-      .sort((a, b) => {
-        if (a.date && b.date) return a.date.localeCompare(b.date) || a.dayIndex - b.dayIndex;
-        if (a.date && !b.date) return -1;
-        if (!a.date && b.date) return 1;
-        return a.dayIndex - b.dayIndex;
-      });
+    const visibleDays = sortDaysCanonical((props?.visibleDays || bundle.days || []).filter((d) => d.dayIndex >= 1));
     const expandedStopId = props?.expandedStopId || '';
     const legByFrom = new Map();
     for (const l of legs) legByFrom.set(l.fromStopId, l);
@@ -253,14 +266,8 @@
     const selectedStopId = props?.selectedStopId || '';
     const detailStop = props?.detailStop || null;
 
-    // Sort visible days chronologically (dated days by date asc, undated by dayIndex asc)
-    const rawDays = (props?.visibleDays || bundle.days || []).slice();
-    rawDays.sort((a, b) => {
-      if (a.date && b.date) return a.date.localeCompare(b.date);
-      if (a.date && !b.date) return -1;
-      if (!a.date && b.date) return 1;
-      return a.dayIndex - b.dayIndex;
-    });
+    // Sort visible days using canonical shared ordering (dated chronological, undated preserving dayIndex slot)
+    const rawDays = sortDaysCanonical(props?.visibleDays || bundle.days || []);
 
     const hourTicks = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
     const rulerHtml = hourTicks
@@ -290,6 +297,7 @@
         }
       }
       if (day.date) prevDated = day.date;
+      else prevDated = null;
 
       // Split into timed (24h spans or instant point-in-time nodes) vs untimed chips
       const timed = [];

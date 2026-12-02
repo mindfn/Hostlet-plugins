@@ -3060,3 +3060,180 @@ test('travel 0.3.0 r3 regressions: prep on departure/return keeps anchors, real 
     h.cleanup();
   }
 });
+
+test('travel 0.3.0 r4 unified day rules: partially-dated plan keeps anchors/legs, phone exports & nav follow chronological order, and day_upsert merges same-date prep into single row', async () => {
+  const h = createHarness({});
+  try {
+    const caller = { topicId: h.topic.id };
+
+    // 1. Partially-dated plan: Day 1 (12-31), Day 2 (undated, mid-stop), Day 3 (01-02).
+    // Adding prep on 01-02 MUST keep return anchor on Day 3 and preserve BOTH legs (1->2 and 2->3)!
+    const t1 = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '部分日期留空保稳',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-31',
+        endDate: '2027-01-02',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.517, lng: 110.089, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip1Id = t1.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 1, date: '2026-12-31', title: '出发' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 2, title: '第二天无日期' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 3, date: '2027-01-02', title: '返程' }, caller);
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, dayIndex: 2, kind: 'sight', name: '第二天中途站', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    const rec1Before = await h.ops.get('travel.recompute_routes').run({ tripId: trip1Id, refreshWeather: false }, caller);
+    assert.equal(rec1Before.bundle.stops.find((s: any) => s.kind === 'return')?.dayIndex, 3);
+    assert.equal(rec1Before.bundle.legs.length, 2, 'must have origin->mid and mid->return');
+
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, date: '2027-01-02', kind: 'prep', name: '返程前打包', startTime: '08:00', endTime: '08:00' },
+      caller,
+    );
+    const rec1After = await h.ops.get('travel.recompute_routes').run({ tripId: trip1Id, refreshWeather: false }, caller);
+    assert.equal(rec1After.bundle.stops.find((s: any) => s.kind === 'origin')?.dayIndex, 1, 'origin must stay on Day 1');
+    assert.equal(rec1After.bundle.stops.find((s: any) => s.kind === 'return')?.dayIndex, 3, 'return must stay on Day 3 (not shift to undated Day 2)');
+    assert.equal(rec1After.bundle.legs.length, 2, 'must keep BOTH legs (1->2 and 2->3) after adding prep');
+    const stopById1 = new Map<string, any>(rec1After.bundle.stops.map((s: any) => [s.id, s]));
+    const legPairs1 = rec1After.bundle.legs.map((l: any) => [stopById1.get(l.fromStopId)?.dayIndex, stopById1.get(l.toStopId)?.dayIndex]);
+    assert.deepEqual(legPairs1, [[1, 2], [2, 3]]);
+
+    // 2. Inserted middle date with no dayIndex gap: Day 1 (12-31), Day 2 (01-02), inserted 01-01 -> Day 3.
+    // ALL phone nav links & exports (Amap, Google, KML, GPX, Markdown) MUST follow [1, 3, 2] (12-31 -> 01-01 -> 01-02)!
+    const t2 = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '插入中间日导出顺序统一',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-31',
+        endDate: '2027-01-02',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.517, lng: 110.089, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip2Id = t2.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 1, date: '2026-12-31', title: '出发' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 2, date: '2027-01-02', title: '返程' }, caller);
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, dayIndex: 1, kind: 'sight', name: '首日集合点', coord: { lat: 34.505, lng: 110.085, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, dayIndex: 2, kind: 'food', name: '末日返程前午餐', coord: { lat: 34.492, lng: 110.081, crs: 'gcj02' } },
+      caller,
+    );
+    const insertedMid = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, date: '2027-01-01', kind: 'sight', name: '插入日期游客中心', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    assert.equal(insertedMid.stop.dayIndex, 3);
+    await h.ops.get('travel.recompute_routes').run({ tripId: trip2Id, refreshWeather: false }, caller);
+    const synced2 = await h.ops.get('travel.sync_phone').run({ tripId: trip2Id }, caller);
+    const amapDayOrder = synced2.sync.amapDayUrls.map((u: any) => u.dayIndex);
+    const googleDayOrder = synced2.sync.googleDayUrls.map((u: any) => u.dayIndex);
+    assert.deepEqual(amapDayOrder, [1, 3, 2], 'Amap day nav links must follow date order [1, 3, 2]');
+    assert.deepEqual(googleDayOrder, [1, 3, 2], 'Google day nav links must follow date order [1, 3, 2]');
+
+    const kmlText = readFileSync(join(h.topic.dir, synced2.sync.kmlFile), 'utf8');
+    const kmlDays = [...kmlText.matchAll(/<Folder>\s*<name>Day (\d+)/g)].map((m) => Number(m[1]));
+    assert.deepEqual(kmlDays, [1, 3, 2], 'KML folders must follow date order [1, 3, 2]');
+
+    const gpxText = readFileSync(join(h.topic.dir, synced2.sync.gpxFile), 'utf8');
+    const gpxTrkDays = [...gpxText.matchAll(/<trk>\s*<name>Day (\d+)/g)].map((m) => Number(m[1]));
+    assert.deepEqual(gpxTrkDays, [1, 3, 2], 'GPX tracks must follow date order [1, 3, 2]');
+    const gpxWptDays = [...gpxText.matchAll(/<wpt[\s\S]*?<name>D(\d+) /g)].map((m) => Number(m[1]));
+    assert.deepEqual(Array.from(new Set(gpxWptDays)), [1, 3, 2], 'GPX waypoints must follow date order [1, 3, 2]');
+
+    const mdText = readFileSync(join(h.topic.dir, synced2.sync.itineraryFile), 'utf8');
+    const mdDates = [...mdText.matchAll(/^### Day \d+ \((\d{4}-\d{2}-\d{2})\)/gm)].map((m) => m[1]);
+    assert.deepEqual(mdDates, ['2026-12-31', '2027-01-01', '2027-01-02'], 'Markdown itinerary must follow chronological date order');
+
+    // 3. Prep first on 2027-01-01 -> day_upsert(Day 2, date=2027-01-01) -> stop_upsert(date=2027-01-01, kind=sight):
+    // MUST merge Day 0 prep into Day 2 and keep ONLY ONE 2027-01-01 row ([2]) across DB & schedule!
+    const t3 = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '同日筹备与补录合并',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-31',
+        endDate: '2027-01-02',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.517, lng: 110.089, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip3Id = t3.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 1, date: '2026-12-31', title: 'D1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 3, date: '2027-01-02', title: 'D3' }, caller);
+    const p3 = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip3Id, date: '2027-01-01', kind: 'prep', name: '抢元旦索道票', startTime: '07:00', endTime: '07:00' },
+      caller,
+    );
+    assert.equal(p3.stop.dayIndex, 0);
+
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 2, date: '2027-01-01', title: '华山登山' }, caller);
+    const s3 = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip3Id, date: '2027-01-01', kind: 'sight', name: '华山西峰', startTime: '09:30', endTime: '14:00', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    assert.equal(s3.stop.dayIndex, 2, 'dated sight after day_upsert(Day 2) must save into Day 2 (never create Day 3/4)');
+    const b3 = await h.ops.get('travel.trip_get').run({ tripId: trip3Id }, caller);
+    assert.deepEqual(
+      b3.days.filter((d: any) => d.date === '2027-01-01').map((d: any) => d.dayIndex),
+      [2],
+      'must keep exactly ONE row ([2]) for 2027-01-01',
+    );
+    assert.equal(
+      b3.stops.find((s: any) => s.id === p3.stop.id)?.dayIndex,
+      2,
+      'earlier prep stop must be merged into Day 2',
+    );
+
+    // Verify components.js renders partially-dated plan without spurious gap & renders 01-01 as a SINGLE row
+    const prevPDL = (globalThis as any).PDL_COMPONENTS;
+    const prevH = (globalThis as any).h;
+    (globalThis as any).PDL_COMPONENTS = {};
+    (globalThis as any).h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      new Function(compCode)();
+      const route1Html = (globalThis as any).PDL_COMPONENTS['plugin:travel/routePanel']({
+        bundle: rec1After.bundle,
+        visibleDays: rec1After.bundle.days,
+      });
+      const i1 = route1Html.indexOf('D1 · 12-31');
+      const i2 = route1Html.indexOf('Day 2');
+      const i3 = route1Html.indexOf('D3 · 01-02');
+      assert.ok(i1 >= 0 && i2 > i1 && i3 > i2, 'routePanel must preserve [D1, Day 2, D3] on partially-dated plan');
+
+      const tl1Html = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: rec1After.bundle,
+        visibleDays: rec1After.bundle.days,
+      });
+      assert.doesNotMatch(tl1Html, /tr-tl-gap/, 'undated Day 2 between 12-31 and 01-02 must NOT render a bogus gap collapse row');
+
+      const tl3Html = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: b3,
+        visibleDays: b3.days,
+      });
+      const jan1Matches = tl3Html.match(/<span class="tr-tl-day-date">01-01<\/span>/g) || [];
+      assert.equal(jan1Matches.length, 1, 'scheduleTimeline must render strictly 1 row for 01-01');
+      assert.match(tl3Html, /抢元旦索道票/);
+      assert.match(tl3Html, /华山西峰/);
+    } finally {
+      (globalThis as any).PDL_COMPONENTS = prevPDL;
+      (globalThis as any).h = prevH;
+    }
+  } finally {
+    h.cleanup();
+  }
+});

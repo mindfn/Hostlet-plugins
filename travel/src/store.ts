@@ -748,6 +748,27 @@ export class TravelStore {
     return updated;
   }
 
+  private mergePrepDayInto(tripId: string, sourcePrepDay: TripDay, targetDayIndex: number, now: number): void {
+    if (sourcePrepDay.dayIndex === targetDayIndex) return;
+    const existingTargetStops = this.listStops(tripId, targetDayIndex);
+    let nextOrder = existingTargetStops.length
+      ? Math.max(...existingTargetStops.map((s) => s.orderIndex)) + 1
+      : 0;
+    const sourceStops = this.listStops(tripId, sourcePrepDay.dayIndex);
+    const moveStopStmt = this.db.prepare(
+      'UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?',
+    );
+    for (const s of sourceStops) {
+      moveStopStmt.run(targetDayIndex, nextOrder++, now, s.id, tripId);
+    }
+    this.db
+      .prepare('UPDATE trip_legs SET day_index = ?, updated_at = ? WHERE trip_id = ? AND day_index = ?')
+      .run(targetDayIndex, now, tripId, sourcePrepDay.dayIndex);
+    this.db.prepare('DELETE FROM trip_days WHERE id = ? AND trip_id = ?').run(sourcePrepDay.id, tripId);
+    this.normalizeDayOrder(tripId, targetDayIndex);
+    this.bumpVersion(tripId, now);
+  }
+
   upsertDay(input: UpsertDayInput): TripDay {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
@@ -762,66 +783,91 @@ export class TravelStore {
     const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? trip.homeTimezone, 'day.timezone');
     const now = Date.now();
 
-    if (prev) {
-      const nextDate = date === undefined ? prev.date ?? null : date;
-      const dateOrTzChanged = nextDate !== (prev.date ?? null) || tz !== prev.timezone;
-      const nextWeatherJson =
-        input.weather !== undefined
-          ? (input.weather ? JSON.stringify(input.weather) : null)
-          : dateOrTzChanged
-            ? null
-            : (prev.weather ? JSON.stringify(prev.weather) : null);
+    const sp = `sp_day_${Date.now().toString(36)}_${randomBytes(2).toString('hex')}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      let targetId: string;
+      let resolvedDate: string | null;
 
-      this.db
-        .prepare(
-          `UPDATE trip_days SET
-            date = ?, timezone = ?, title = ?, cities_json = ?,
-            physical_load = ?, weather_json = ?, environment_notes = ?,
-            safety_notes = ?, updated_at = ?
-          WHERE id = ?`,
-        )
-        .run(
-          nextDate,
-          tz,
-          input.title.trim(),
-          JSON.stringify(input.cities ?? prev.cities),
-          input.physicalLoad === undefined ? prev.physicalLoad ?? null : input.physicalLoad,
-          nextWeatherJson,
-          input.environmentNotes === undefined ? prev.environmentNotes ?? null : input.environmentNotes,
-          input.safetyNotes === undefined ? prev.safetyNotes ?? null : input.safetyNotes,
-          now,
-          prev.id,
+      if (prev) {
+        resolvedDate = date === undefined ? prev.date ?? null : date;
+        const dateOrTzChanged = resolvedDate !== (prev.date ?? null) || tz !== prev.timezone;
+        const nextWeatherJson =
+          input.weather !== undefined
+            ? (input.weather ? JSON.stringify(input.weather) : null)
+            : dateOrTzChanged
+              ? null
+              : (prev.weather ? JSON.stringify(prev.weather) : null);
+
+        this.db
+          .prepare(
+            `UPDATE trip_days SET
+              date = ?, timezone = ?, title = ?, cities_json = ?,
+              physical_load = ?, weather_json = ?, environment_notes = ?,
+              safety_notes = ?, updated_at = ?
+            WHERE id = ?`,
+          )
+          .run(
+            resolvedDate,
+            tz,
+            input.title.trim(),
+            JSON.stringify(input.cities ?? prev.cities),
+            input.physicalLoad === undefined ? prev.physicalLoad ?? null : input.physicalLoad,
+            nextWeatherJson,
+            input.environmentNotes === undefined ? prev.environmentNotes ?? null : input.environmentNotes,
+            input.safetyNotes === undefined ? prev.safetyNotes ?? null : input.safetyNotes,
+            now,
+            prev.id,
+          );
+        targetId = prev.id;
+      } else {
+        resolvedDate = date ?? null;
+        targetId = genId('day');
+        this.db
+          .prepare(
+            `INSERT INTO trip_days (
+              id, trip_id, day_index, date, timezone, title, cities_json,
+              physical_load, weather_json, environment_notes, safety_notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            targetId,
+            input.tripId,
+            input.dayIndex,
+            resolvedDate,
+            tz,
+            input.title.trim(),
+            JSON.stringify(input.cities ?? []),
+            input.physicalLoad ?? null,
+            input.weather ? JSON.stringify(input.weather) : null,
+            input.environmentNotes ?? null,
+            input.safetyNotes ?? null,
+            now,
+          );
+      }
+
+      // If a formal travel day (dayIndex >= 1) is assigned an ISO date that already has schedule-only
+      // prep day row(s) (dayIndex <= 0), atomically merge those prep activities into this travel day
+      // so the trip never keeps duplicate rows for the same calendar date.
+      if (input.dayIndex >= 1 && resolvedDate) {
+        const dupPrepDays = this.listDays(input.tripId).filter(
+          (d) => d.dayIndex <= 0 && d.date === resolvedDate && d.id !== targetId,
         );
-      this.bumpVersion(input.tripId, now);
-      const updated = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(prev.id) as Record<string, unknown>;
-      return this.rowToDay(updated);
-    }
+        for (const prepDay of dupPrepDays) {
+          this.mergePrepDayInto(input.tripId, prepDay, input.dayIndex, now);
+        }
+      }
 
-    const id = genId('day');
-    this.db
-      .prepare(
-        `INSERT INTO trip_days (
-          id, trip_id, day_index, date, timezone, title, cities_json,
-          physical_load, weather_json, environment_notes, safety_notes, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.tripId,
-        input.dayIndex,
-        date ?? null,
-        tz,
-        input.title.trim(),
-        JSON.stringify(input.cities ?? []),
-        input.physicalLoad ?? null,
-        input.weather ? JSON.stringify(input.weather) : null,
-        input.environmentNotes ?? null,
-        input.safetyNotes ?? null,
-        now,
-      );
-    this.bumpVersion(input.tripId, now);
-    const created = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(id) as Record<string, unknown>;
-    return this.rowToDay(created);
+      this.bumpVersion(input.tripId, now);
+      const saved = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(targetId) as Record<string, unknown>;
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return this.rowToDay(saved);
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
+      } catch {}
+      throw err;
+    }
   }
 
   ensureDay(tripId: string, dayIndex: number): TripDay {
@@ -894,14 +940,32 @@ export class TravelStore {
   resolveOrCreateDayByDate(tripId: string, rawDate: string, isPrep = false): TripDay {
     const date = assertValidIsoDate(rawDate, 'stop.date');
     const days = this.listDays(tripId);
-    const matched = days.find((d) => d.date === date);
-    if (matched) {
-      // If a real travel stop (kind !== 'prep') lands on a date that previously only had a prep day (dayIndex <= 0),
-      // atomically promote that day (and its existing prep activities) into a positive travel day (dayIndex >= 1).
-      if (matched.dayIndex <= 0 && !isPrep) {
-        return this.promoteDayToTravel(tripId, matched);
+    const sameDateDays = days.filter((d) => d.date === date);
+    const travelMatch = sameDateDays.find((d) => d.dayIndex >= 1);
+    const prepMatches = sameDateDays.filter((d) => d.dayIndex <= 0);
+
+    if (travelMatch) {
+      // Prefer the formal travel day and fold any legacy duplicate same-date prep row(s) into it.
+      const now = Date.now();
+      for (const prepDay of prepMatches) {
+        this.mergePrepDayInto(tripId, prepDay, travelMatch.dayIndex, now);
       }
-      return matched;
+      return travelMatch;
+    }
+
+    if (prepMatches.length > 0) {
+      const primaryPrep = prepMatches[0]!;
+      // If a real travel stop (kind !== 'prep') lands on a date that previously only had a prep day (dayIndex <= 0),
+      // atomically promote that day (and fold any duplicate prep rows) into a positive travel day (dayIndex >= 1).
+      if (!isPrep) {
+        const promoted = this.promoteDayToTravel(tripId, primaryPrep);
+        const now = Date.now();
+        for (const extra of prepMatches.slice(1)) {
+          this.mergePrepDayInto(tripId, extra, promoted.dayIndex, now);
+        }
+        return promoted;
+      }
+      return primaryPrep;
     }
     const trip = this.getTripById(tripId);
     if (!trip) throw new Error(`行程不存在: ${tripId}`);

@@ -5,6 +5,8 @@ import {
   formatDurationZh,
   formatUtcOffset,
   modeLabelZh,
+  orderAllDayIndexes,
+  orderTravelDayIndexes,
   referenceDateFromLocal,
   stopKindLabelZh,
   type NavLinkEntry,
@@ -102,10 +104,13 @@ export function buildKml(bundle: TripBundle): string {
     folders.push(`  <Folder>\n    <name>出发与返程点</name>\n${anchors.join('\n')}\n  </Folder>`);
   }
 
-  const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
+  const dayIndexes = orderTravelDayIndexes(
+    days,
+    stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+  );
   for (const dayIndex of dayIndexes) {
     const day = days.find((d) => d.dayIndex === dayIndex);
-    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped');
+    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.kind !== 'prep' && s.status !== 'skipped');
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
     const items: string[] = [];
 
@@ -169,20 +174,25 @@ export function buildKml(bundle: TripBundle): string {
 /** Generate standard GPX 1.1 file (WGS-84) with waypoints and per-day tracks. */
 export function buildGpx(bundle: TripBundle): string {
   const { trip, days, stops, legs } = bundle;
+  const dayIndexes = orderTravelDayIndexes(days, [
+    ...stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+    ...legs.map((l) => l.dayIndex),
+  ]);
   const wpts: string[] = [];
-  for (const s of stops) {
-    if (!s.coord || s.status === 'skipped') continue;
-    const w = convertPoint(s.coord, 'wgs84');
-    wpts.push(`  <wpt lat="${w.lat}" lon="${w.lng}">
+  for (const dayIndex of dayIndexes) {
+    for (const s of stops) {
+      if (s.dayIndex !== dayIndex || s.kind === 'prep' || !s.coord || s.status === 'skipped') continue;
+      const w = convertPoint(s.coord, 'wgs84');
+      wpts.push(`  <wpt lat="${w.lat}" lon="${w.lng}">
     ${s.elevationM != null ? `<ele>${s.elevationM}</ele>` : ''}
     <name>${escapeXml(`D${s.dayIndex} ${s.name}`)}</name>
     <desc>${escapeXml(stopDescriptionLines(s).join(' | '))}</desc>
     <type>${escapeXml(s.kind)}</type>
   </wpt>`);
+    }
   }
 
   const trks: string[] = [];
-  const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...legs.map((l) => l.dayIndex)])).sort((a, b) => a - b);
   for (const dayIndex of dayIndexes) {
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
     const segs: string[] = [];
@@ -232,13 +242,16 @@ export function buildDayNavLinks(bundle: TripBundle): {
   const { trip, days, stops, legs } = bundle;
   const stopMap = new Map(stops.map((s) => [s.id, s]));
   const legByPair = new Map(legs.map((l) => [`${l.fromStopId}->${l.toStopId}`, l]));
-  const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
+  const dayIndexes = orderTravelDayIndexes(
+    days,
+    stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+  );
 
   const googleDayUrls: NavLinkEntry[] = [];
   const amapDayUrls: NavLinkEntry[] = [];
 
   for (const dayIndex of dayIndexes) {
-    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped' && s.coord);
+    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.kind !== 'prep' && s.status !== 'skipped' && s.coord);
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
 
     // Build ordered edge sequence for this day (including any inter-day opening leg targeting dayStops[0])
@@ -418,13 +431,16 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
 
   lines.push('## 每日行程总表');
   lines.push('');
-  const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
+  const dayIndexes = orderAllDayIndexes(
+    days,
+    stops.map((s) => s.dayIndex),
+  );
   for (const dayIndex of dayIndexes) {
     const day = days.find((d) => d.dayIndex === dayIndex);
     const dayStops = stops.filter((s) => s.dayIndex === dayIndex);
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
     const heading = [
-      `### Day ${dayIndex}`,
+      dayIndex >= 1 ? `### Day ${dayIndex}` : '### 行前筹备',
       day?.date ? `(${day.date})` : '',
       day?.title ? `· ${day.title}` : '',
     ]

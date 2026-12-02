@@ -50,6 +50,26 @@ export default function (ui) {
     return new Date(y, m - 1, d, 12, 0, 0, 0);
   }
 
+  function sortDaysCanonical(days) {
+    const list = Array.isArray(days) ? days : [];
+    const dated = list
+      .filter((d) => typeof d?.date === 'string' && d.date.length > 0)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.dayIndex - b.dayIndex);
+    const undated = list
+      .filter((d) => !(typeof d?.date === 'string' && d.date.length > 0))
+      .sort((a, b) => a.dayIndex - b.dayIndex);
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < dated.length && j < undated.length) {
+      if (undated[j].dayIndex < dated[i].dayIndex) out.push(undated[j++]);
+      else out.push(dated[i++]);
+    }
+    while (i < dated.length) out.push(dated[i++]);
+    while (j < undated.length) out.push(undated[j++]);
+    return out;
+  }
+
   function buildRangeCalendarProps(bundle, st) {
     const days = bundle?.days || [];
     const stops = bundle?.stops || [];
@@ -112,9 +132,7 @@ export default function (ui) {
 
     const dayFallbackOptions = [
       ['all', '全部'],
-      ...days
-        .slice()
-        .sort((a, b) => a.dayIndex - b.dayIndex)
+      ...sortDaysCanonical(days)
         .map((d) => [String(d.dayIndex), d.date ? `${d.date.slice(5)}` : d.dayIndex >= 1 ? `Day ${d.dayIndex}` : '筹备']),
     ];
 

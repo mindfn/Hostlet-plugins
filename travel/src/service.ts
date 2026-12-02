@@ -11,13 +11,13 @@ import {
 } from './exporters.ts';
 import {
   describeTimezoneShift,
+  orderTravelDayIndexes,
   type MapProviderId,
   type PhoneSyncSummary,
   type PrepItem,
   type TransportMode,
   type Trip,
   type TripBundle,
-  type TripDay,
   type TripLeg,
   type TripStop,
 } from './model.ts';
@@ -236,24 +236,15 @@ export class TravelService {
     return b;
   }
 
-  /** Return travel day indexes (dayIndex >= 1) in chronological order: dated days by ISO date asc, undated by dayIndex asc. */
+  /** Return formal travel day indexes (dayIndex >= 1) in canonical shared order. */
   private getOrderedTravelDayIndexes(tripId: string): number[] {
-    const dayByIdx = new Map<number, TripDay>();
-    for (const d of this.store.listDays(tripId)) {
-      if (d.dayIndex >= 1) dayByIdx.set(d.dayIndex, d);
-    }
-    const idxSet = new Set<number>(dayByIdx.keys());
-    for (const s of this.store.listStops(tripId)) {
-      if (s.dayIndex >= 1 && s.kind !== 'prep') idxSet.add(s.dayIndex);
-    }
-    return Array.from(idxSet).sort((a, b) => {
-      const da = dayByIdx.get(a)?.date;
-      const db = dayByIdx.get(b)?.date;
-      if (da && db) return da.localeCompare(db) || a - b;
-      if (da && !db) return -1;
-      if (!da && db) return 1;
-      return a - b;
-    });
+    return orderTravelDayIndexes(
+      this.store.listDays(tripId),
+      this.store
+        .listStops(tripId)
+        .filter((s) => s.kind !== 'prep')
+        .map((s) => s.dayIndex),
+    );
   }
 
   /**
@@ -896,12 +887,15 @@ export class TravelService {
     let amapQrSvg: string | undefined;
     let amapNote: string | undefined;
 
-    const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
+    const dayIndexes = orderTravelDayIndexes(
+      days,
+      stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+    );
     const lines: AmapPersonalMapLine[] = [];
     for (const dayIndex of dayIndexes) {
       const day = days.find((d) => d.dayIndex === dayIndex);
       const pts = stops
-        .filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped' && s.coord && s.poi?.provider === 'amap' && s.poi.poiId)
+        .filter((s) => s.dayIndex === dayIndex && s.kind !== 'prep' && s.status !== 'skipped' && s.coord && s.poi?.provider === 'amap' && s.poi.poiId)
         .map((s) => {
           const g = convertPoint(s.coord!, 'gcj02');
           return { name: s.name, lon: g.lng, lat: g.lat, poiId: s.poi!.poiId! };

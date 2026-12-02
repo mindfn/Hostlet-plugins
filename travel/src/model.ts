@@ -543,6 +543,66 @@ export function stopKindLabelZh(kind: StopKind): string {
   }
 }
 
+/**
+ * Canonical day ordering shared by anchors, routing, analytics, web UI, and phone exports:
+ * - Dated days are ordered chronologically by ISO date ASC (tie-broken by dayIndex ASC).
+ * - Undated days are ordered by dayIndex ASC and preserve their relative dayIndex slot
+ *   among dated days (so partially dated plans like Day 1=12-31, Day 2=undated, Day 3=01-02
+ *   stay [1, 2, 3], while inserted out-of-order dates like Day 1=12-31, Day 2=01-02, Day 3=01-01
+ *   order chronologically as [1, 3, 2]).
+ */
+export function sortTripDaysCanonical<T extends { dayIndex: number; date?: string }>(days: readonly T[]): T[] {
+  const dated = days
+    .filter((d) => typeof d.date === 'string' && d.date.length > 0)
+    .sort((a, b) => a.date!.localeCompare(b.date!) || a.dayIndex - b.dayIndex);
+  const undated = days
+    .filter((d) => !(typeof d.date === 'string' && d.date.length > 0))
+    .sort((a, b) => a.dayIndex - b.dayIndex);
+  const out: T[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < dated.length && j < undated.length) {
+    if (undated[j]!.dayIndex < dated[i]!.dayIndex) {
+      out.push(undated[j++]!);
+    } else {
+      out.push(dated[i++]!);
+    }
+  }
+  while (i < dated.length) out.push(dated[i++]!);
+  while (j < undated.length) out.push(undated[j++]!);
+  return out;
+}
+
+/** Canonical ordering for formal travel days (dayIndex >= 1). */
+export function orderTravelDayIndexes(
+  days: readonly { dayIndex: number; date?: string }[],
+  extraDayIndexes: readonly number[] = [],
+): number[] {
+  const dayByIdx = new Map<number, { dayIndex: number; date?: string }>();
+  for (const d of days) {
+    if (d.dayIndex >= 1) dayByIdx.set(d.dayIndex, d);
+  }
+  for (const idx of extraDayIndexes) {
+    if (idx >= 1 && !dayByIdx.has(idx)) dayByIdx.set(idx, { dayIndex: idx });
+  }
+  return sortTripDaysCanonical(Array.from(dayByIdx.values())).map((d) => d.dayIndex);
+}
+
+/** Canonical ordering for all days including schedule-only prep days (dayIndex <= 0). */
+export function orderAllDayIndexes(
+  days: readonly { dayIndex: number; date?: string }[],
+  extraDayIndexes: readonly number[] = [],
+): number[] {
+  const dayByIdx = new Map<number, { dayIndex: number; date?: string }>();
+  for (const d of days) {
+    dayByIdx.set(d.dayIndex, d);
+  }
+  for (const idx of extraDayIndexes) {
+    if (!dayByIdx.has(idx)) dayByIdx.set(idx, { dayIndex: idx });
+  }
+  return sortTripDaysCanonical(Array.from(dayByIdx.values())).map((d) => d.dayIndex);
+}
+
 export function analyzeTrip(
   trip: Trip,
   days: TripDay[],
@@ -561,9 +621,10 @@ export function analyzeTrip(
     if (l.arrivalTimezone) tzSet.add(l.arrivalTimezone);
   }
 
-  const dayIndexes = Array.from(
-    new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex), ...legs.map((l) => l.dayIndex)]),
-  ).sort((a, b) => a - b);
+  const dayIndexes = orderAllDayIndexes(days, [
+    ...stops.map((s) => s.dayIndex),
+    ...legs.map((l) => l.dayIndex),
+  ]);
 
   let totalDistanceMeters = 0;
   let totalDurationSeconds = 0;
