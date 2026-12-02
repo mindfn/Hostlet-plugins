@@ -2475,6 +2475,34 @@ test('console view.mjs binds writes to visible fallback plan, pins open dialogs,
     const emptyTripCreateCall = calls.at(-1);
     assert.equal(emptyTripCreateCall?.body.createNew, true);
     assert.equal(g.S.plug.travel.top_shared.tripId, 'plan_new_2');
+
+    // 4. PDL board query must follow server active plan (never pass client state.tripId that could bounce A -> B back to A)
+    const pdlRaw = JSON.parse(readFileSync(new URL('../console/pdl.json', import.meta.url), 'utf8'));
+    assert.equal(pdlRaw.requests.board.query.tripId, undefined, 'board query must not pass stale client state.tripId');
+
+    // Simulate A -> B switch where render(true) runs synchronously mid-flight with old board A
+    currentBoard = {
+      hasTrip: true,
+      activeTripId: 'plan-a',
+      topicPlans: [{ id: 'plan-a', title: '方案 A' }, { id: 'plan-b', title: '方案 B' }],
+      trips: [],
+      mapConfig: {},
+      mapData: { tripId: 'plan-a', stops: [], legs: [] },
+      bundle: {
+        trip: { id: 'plan-a', title: '方案 A', region: 'cn', defaultProvider: 'amap', primaryMode: 'drive', homeTimezone: 'Asia/Shanghai', origin: { name: '深圳', city: '深圳', timezone: 'Asia/Shanghai' } },
+        days: [], stops: [], legs: [], prepItems: [], stats: {},
+      },
+    };
+    bindings.models.workbench();
+    const revBeforeSwitch = g.S.plug.travel.top_shared.boardRev || 0;
+    g.render = () => {
+      // Simulate Hostlet re-running workbench() synchronously with old board A before trip-activate completes
+      bindings.models.workbench();
+    };
+    await bindings.changes.selectPlan({ target: { value: 'plan-b' } });
+    assert.equal(g.S.plug.travel.top_shared.boardRev, revBeforeSwitch + 1, 'selectPlan must bump boardRev after trip-activate resolves');
+    assert.equal(calls.at(-1)?.path, '/api/plugins/travel/trip-activate');
+    assert.equal(calls.at(-1)?.body.tripId, 'plan-b');
   } finally {
     ac.abort();
     g.S = prevS;

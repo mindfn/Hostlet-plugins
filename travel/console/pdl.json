@@ -46,7 +46,6 @@
       "invalidateOn": ["travel.changed", "travel.trips.changed", "topic.updated", "topic.purged"],
       "query": {
         "topicId": "host:currentTopic.id",
-        "tripId": "state.tripId",
         "scope": "state.scope",
         "rev": "state.boardRev"
       }

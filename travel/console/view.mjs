@@ -899,12 +899,12 @@ export default function (ui) {
         const topicId = currentTopicId();
         const nextTripId = (e?.target?.value ?? e?.value ?? '').trim();
         if (!nextTripId) return;
+        await postJson('trip-activate', { topicId, tripId: nextTripId });
         const st = stateFor(topicId);
         st.tripId = nextTripId;
         st.selectedStopId = '';
         st.dayFilter = 'all';
         st.syncMapProvider = '';
-        await postJson('trip-activate', { topicId, tripId: nextTripId });
         st.boardRev = (st.boardRev || 0) + 1;
         render(true);
       },
