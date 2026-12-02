@@ -166,6 +166,8 @@
       "id": "mic",
       "anchor": "hlAttach",
       "at": "after",
+      "depth": 0,
+      "fallback": { "anchor": "composer.bar", "at": "inside", "after": null },
       "node": {
         "type": "button",
         "iconOnly": true,
@@ -252,17 +254,19 @@
           ]
         },
         {
-          "type": "tabs",
-          "label": "t:voice.panel",
-          "from": "$.tabs",
-          "act": "plugin:voice/tab",
-          "args": {
-            "tab": "@id"
-          },
-          "selected": "@selected",
-          "parts": [
+          "type": "toolbar",
+          "key": "voice.sections",
+          "items": [
             {
-              "text": "@label"
+              "type": "seg",
+              "label": "t:voice.panel",
+              "value": "$.tab",
+              "act": "plugin:voice/tab",
+              "options": [
+                { "v": "services", "label": "t:voice.services" },
+                { "v": "members", "label": "t:voice.members" },
+                { "v": "terms", "label": "t:voice.terms" }
+              ]
             }
           ]
         },
