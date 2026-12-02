@@ -544,25 +544,15 @@ export class GitHubTracker {
 
       const terminal = snapshot.state !== 'open';
       if (terminal) {
-        const pendingForSubject = this.store.listPendingDigestsBySubject(current.subjectKey);
-        const notifyEvents = [
-          ...pendingForSubject.map((e) => ({
-            summary: e.summary,
-            excerpt: e.excerpt,
-            actor: e.actor,
-            url: e.url,
-            path: null,
-            line: null,
-          })),
-          ...deliverable.map((d) => ({
-            summary: d.summary,
-            excerpt: d.body,
-            actor: d.actor,
-            url: d.url,
-            path: d.path,
-            line: d.line,
-          })),
-        ];
+        this.flushDigests({ force: true, subjectKey: current.subjectKey });
+        const notifyEvents = deliverable.map((d) => ({
+          summary: d.summary,
+          excerpt: d.body,
+          actor: d.actor,
+          url: d.url,
+          path: d.path,
+          line: d.line,
+        }));
 
         if (notifyEvents.length > 0) {
           const message = formatTrackingNotification({ snapshot, binding: current, events: notifyEvents, terminal: true });
@@ -614,9 +604,6 @@ export class GitHubTracker {
             ignoredReason: reason,
             createdAt: now,
           });
-        }
-        if (pendingForSubject.length > 0) {
-          this.store.deletePendingDigests(pendingForSubject.map((e) => e.id));
         }
         this.store.deleteTracking(current.subjectKey, current.createdAt);
         this.delivery.onChanged?.();
@@ -779,9 +766,11 @@ export class GitHubTracker {
     }
   }
 
-  flushDigests(opts: { force?: boolean; now?: number } = {}): { flushedGroups: number; flushedEntries: number } {
+  flushDigests(opts: { force?: boolean; now?: number; subjectKey?: string } = {}): { flushedGroups: number; flushedEntries: number } {
     const now = opts.now ?? Date.now();
-    const pending = this.store.listPendingDigests();
+    const pending = opts.subjectKey
+      ? this.store.listPendingDigestsBySubject(opts.subjectKey)
+      : this.store.listPendingDigests();
     if (!pending.length) return { flushedGroups: 0, flushedEntries: 0 };
 
     const groups = new Map<string, PendingDigestEntry[]>();

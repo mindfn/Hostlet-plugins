@@ -168,7 +168,13 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
     const ext = {
       id: 'github', dir,
-      config: { get: () => undefined, all: () => ({}), set: () => {} },
+      config: {
+        get: () => undefined,
+        all: () => ({}),
+        set: () => {},
+        declare: () => () => {},
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:github' }),
+      },
       secrets: { get: () => undefined },
       topic: () => {
         const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github' && topic.deletedAt === null);

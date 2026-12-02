@@ -254,28 +254,29 @@ test('tracker: stale poll after unbind/rebind does not delete new binding, overw
   store.close();
 });
 
-test('tracker: terminal poll flushes subject pending digests into final notice and only unbinds after delivery succeeds', async () => {
+test('tracker: terminal poll flushes subject digests to original route, sends terminal notice to current route, leaves sibling digests intact, and unbinds only after delivery succeeds', async () => {
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
-    issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_repo', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 5 },
+    issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_a', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 5 },
   });
   const sent: TopicNotification[] = [];
   let failDelivery = false;
-  let issueState: 'open' | 'closed' = 'open';
-  let comments: SubjectSnapshot['conversationComments'] = [];
+  let issue18State: 'open' | 'closed' = 'open';
+  let issue18Comments: SubjectSnapshot['conversationComments'] = [];
+  let issue19Comments: SubjectSnapshot['conversationComments'] = [];
 
   const fakeApi = {
-    fetchSubjectSnapshot: async () => baseSnapshot({
+    fetchSubjectSnapshot: async (_repo: string, _kind: 'pr' | 'issue', number: number) => baseSnapshot({
       kind: 'issue',
-      number: 18,
-      subjectKey: 'issue:acme/demo#18',
-      url: 'https://github.com/acme/demo/issues/18',
-      state: issueState,
+      number,
+      subjectKey: `issue:acme/demo#${number}`,
+      url: `https://github.com/acme/demo/issues/${number}`,
+      state: number === 18 ? issue18State : 'open',
       headSha: null,
       ciStatus: 'unknown',
       ciFingerprint: null,
-      conversationComments: comments,
+      conversationComments: number === 18 ? issue18Comments : issue19Comments,
     }),
     getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
   } as unknown as GitHubApiClient;
@@ -293,46 +294,69 @@ test('tracker: terminal poll flushes subject pending digests into final notice a
     },
   });
 
-  let binding = (await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 18, topicId: 'top_repo' })).binding;
+  let b18 = (await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 18, topicId: 'top_a', memberId: '@mem_a' })).binding;
+  const b19 = (await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 19, topicId: 'top_a', memberId: '@mem_a' })).binding;
 
-  // Queue one comment in digest mode
-  comments = [{
+  // Queue one comment each for #18 and #19 under (top_a, @mem_a)
+  issue18Comments = [{
     id: 301, subjectKey: 'issue:acme/demo#18', repo: 'acme/demo', kind: 'issue', number: 18,
-    surface: 'conversation', author: 'alice', actorType: 'User', body: 'queued digest comment',
+    surface: 'conversation', author: 'alice', actorType: 'User', body: 'queued digest comment for #18',
     url: 'https://github.com/acme/demo/issues/18#issuecomment-301',
     path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
     createdAt: 1000, updatedAt: 1000,
   }];
-  const queuedRes = await tracker.pollOne(binding);
-  binding = queuedRes.binding!;
-  assert.equal(queuedRes.queuedDigest, 1);
-  assert.equal(store.listPendingDigests().length, 1);
+  issue19Comments = [{
+    id: 401, subjectKey: 'issue:acme/demo#19', repo: 'acme/demo', kind: 'issue', number: 19,
+    surface: 'conversation', author: 'bob', actorType: 'User', body: 'sibling digest comment for #19',
+    url: 'https://github.com/acme/demo/issues/19#issuecomment-401',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
+    createdAt: 1100, updatedAt: 1100,
+  }];
+  b18 = (await tracker.pollOne(b18)).binding!;
+  await tracker.pollOne(b19);
+  assert.equal(store.listPendingDigests().length, 2);
   assert.equal(sent.length, 0);
 
-  // Close issue, but fail delivery first -> binding and pending digest must remain intact
-  issueState = 'closed';
+  // Reassign #18 to (top_b, @mem_b)
+  b18 = (await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 18, topicId: 'top_b', memberId: '@mem_b' })).binding;
+
+  // Close #18, fail delivery first -> binding and both pending digests must remain intact
+  issue18State = 'closed';
   failDelivery = true;
-  const failedRes = await tracker.pollOne(binding);
+  const failedRes = await tracker.pollOne(b18);
   assert.equal(failedRes.binding?.status, 'backing_off');
   assert.ok(store.getTracking('issue:acme/demo#18'));
-  assert.equal(store.listPendingDigests().length, 1);
+  assert.equal(store.listPendingDigests().length, 2);
   assert.equal(sent.length, 0);
 
-  // Retry succeeds -> delivers queued comment + terminal notice together, clears digest and unbinds
+  // Retry succeeds -> (top_a, @mem_a) gets #18's old digest, (top_b, @mem_b) gets #18's terminal notice, #19 stays queued
   failDelivery = false;
   const retryRes = await tracker.pollOne(tracker.retry('issue:acme/demo#18'));
   assert.equal(retryRes.binding, null);
-  assert.equal(retryRes.delivered, 2);
+  assert.equal(retryRes.delivered, 1);
   assert.equal(store.getTracking('issue:acme/demo#18'), null);
-  assert.equal(store.listPendingDigests().length, 0);
-  assert.equal(sent.length, 1);
-  assert.ok(sent[0]!.content.includes('已关闭'));
-  assert.ok(sent[0]!.content.includes('alice 发表了新评论'));
-  assert.ok(sent[0]!.parts.some((p) => p.type === 'excerpt' && p.text.includes('queued digest comment')));
+  assert.equal(sent.length, 2);
 
-  // Subsequent digest flush must emit nothing for the closed issue
-  assert.deepEqual(tracker.flushDigests({ force: true }), { flushedGroups: 0, flushedEntries: 0 });
-  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.topicId, 'top_a');
+  assert.equal(sent[0]!.memberId, '@mem_a');
+  assert.ok(sent[0]!.content.includes('聚合动态'));
+  assert.ok(sent[0]!.content.includes('acme/demo#18'));
+  assert.ok(!sent[0]!.content.includes('acme/demo#19'));
+  assert.ok(sent[0]!.parts.some((p) => p.type === 'excerpt' && p.text.includes('queued digest comment for #18')));
+
+  assert.equal(sent[1]!.topicId, 'top_b');
+  assert.equal(sent[1]!.memberId, '@mem_b');
+  assert.ok(sent[1]!.content.includes('已关闭'));
+  assert.ok(!sent[1]!.parts.some((p) => p.type === 'excerpt' && p.text.includes('queued digest comment for #18')));
+
+  // Only #19 remains in pending digests and flushes normally to (top_a, @mem_a)
+  assert.deepEqual(store.listPendingDigests().map((d) => d.subjectKey), ['issue:acme/demo#19']);
+  assert.deepEqual(tracker.flushDigests({ force: true }), { flushedGroups: 1, flushedEntries: 1 });
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2]!.topicId, 'top_a');
+  assert.equal(sent[2]!.memberId, '@mem_a');
+  assert.ok(sent[2]!.content.includes('acme/demo#19'));
+  assert.ok(!sent[2]!.content.includes('acme/demo#18'));
 
   store.close();
 });
