@@ -1,12 +1,7 @@
-import type { ConfigSaveResult, ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
+import type { ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
 import type { Bridge } from './bridge.ts';
 import { record } from './feishu.ts';
 
-const savedResult = (result: ConfigSaveResult) => ({
-  reloadError: result.reloadError,
-  runtimeState: result.state,
-  ...(result.reloadError ? { label: `配置已保存，但运行态未生效：${result.reloadError}` } : {}),
-});
 
 export function registerRouteSettings(ctx: Ctx, ext: ExternalPluginContext, bridge?: Bridge) {
   const entry = ctx.get('entry');
@@ -52,7 +47,7 @@ export function registerRouteSettings(ctx: Ctx, ext: ExternalPluginContext, brid
         savingTable = true;
         try {
           const saved = await ext.config.applyOperation('feishu_current_topic', { bindings: JSON.stringify(bindings) });
-          return { state: 'done', label: binding.name + ' · ' + topic.title, saved: true, ...savedResult(saved) };
+          return { state: 'done', label: binding.name + ' · ' + topic.title, saved: true,  };
         } finally {
           savingTable = false;
         }

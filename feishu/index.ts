@@ -14,6 +14,9 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
     needs: ['a2a', 'members', 'messages', 'topics', 'entry', 'config'],
     async start(ctx) {
       const entry = ctx.get('entry');
+      ctx.on('config.changed', ({ scope }: { scope?: string }) => {
+        if (scope === `plugin:${ext.id}`) ext.reload?.();
+      });
       const config = ext.config.all();
       const bindings = bindingsFrom(config.bindings ?? []);
       const scanned = readScannedApp(ext.secrets.get('registeredApp'));

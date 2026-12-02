@@ -101,6 +101,10 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   const memory = ctx.get('memory');
   const push = ctx.get('push');
   ctx.effect(ctx.get('i18n').register('memoryEmbed', noticeText));
+  let writingModel = false;
+  ctx.on('config.changed', ({ scope, key }: { scope?: string; key?: string }) => {
+    if (scope === `plugin:${ext.id}` && key === 'model' && !writingModel) ext.reload?.();
+  });
   const dir = home.path('data', ext.id);
   const marker = join(dir, 'installed.json');
   const models = join(dir, 'models');
@@ -549,7 +553,12 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
           const selected = requested.trim();
           checkModel(selected, device);
           if (model() !== selected) {
-            ext.config.set('model', selected);
+            writingModel = true;
+            try {
+              ext.config.set('model', selected);
+            } finally {
+              writingModel = false;
+            }
             dim = 0;
             lines = [];
             set(installed() ? 'stopped' : 'missing');
