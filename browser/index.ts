@@ -14,6 +14,9 @@ export default function browser(home: Home, ext: ExternalPluginContext): Plugin 
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
+      ctx.on('config.changed', ({ scope }: { scope?: string }) => {
+        if (scope === `plugin:${ext.id}`) ext.reload?.();
+      });
       const config = ext.config.all();
       const settings: BrowserSettings = {
         headless: config.headless as boolean,

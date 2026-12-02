@@ -1,6 +1,6 @@
 // Feishu app registration follows the device flow used by Clowder AI's MIT connector.
 import QRCode from 'qrcode';
-import type { ConfigSaveResult, ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
+import type { ConfigurationOperationResult, Ctx, ExternalPluginContext } from 'hostlet/sdk';
 import { record, type Region } from './feishu.ts';
 
 const registration = {
@@ -10,11 +10,6 @@ const registration = {
 const path = '/api/plugins/feishu/qr';
 const field = 'feishu_qr_login';
 const timeout = 600_000;
-const savedResult = (result: ConfigSaveResult) => ({
-  reloadError: result.reloadError,
-  runtimeState: result.state,
-  ...(result.reloadError ? { label: `配置已保存，但运行态未生效：${result.reloadError}` } : {}),
-});
 
 interface RegistrationReply {
   supported_auth_methods?: unknown;
@@ -181,7 +176,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
           challenge.saving = true;
           const saved = await save({ registeredApp: JSON.stringify(registered), appSecret: reply.client_secret,
             region: registered.region, mode: 'websocket' });
-          return { state: 'done', label: '已授权并绑定扫码人的单聊', render: 'status', saved: true, ...savedResult(saved) };
+          return { state: 'done', label: '已授权并绑定扫码人的单聊', render: 'status', saved: true,  };
         }
         if (reply.error === 'slow_down') challenge.interval += 5000;
         else if (reply.error === 'expired_token' || reply.error === 'invalid_grant') { cancel(); return expired; }
@@ -206,7 +201,7 @@ export function registerLogin(ctx: Ctx, ext: ExternalPluginContext, configured: 
       if (attempt?.challenge?.saving) return { state: 'error', label: '正在保存，请稍候' };
       cancel();
       const saved = configured ? await save({ appId: null, appSecret: null, registeredApp: null }) : undefined;
-      return { state: 'done', label: '已断开', render: 'status', saved: true, ...(saved ? savedResult(saved) : {}) };
+      return { state: 'done', label: '已断开', render: 'status', saved: true,  };
     },
   }));
 }

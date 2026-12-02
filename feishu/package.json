@@ -1,12 +1,21 @@
 {
   "name": "hostlet-plugin-feishu",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Bridge Feishu and Lark conversations to Hostlet topics",
   "type": "module",
   "private": true,
   "license": "MIT",
-  "engines": { "node": ">=24" },
-  "files": ["dist", "plugin.yaml", "skills", "icon.svg", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist",
+    "plugin.yaml",
+    "skills",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
