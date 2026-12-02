@@ -618,32 +618,10 @@
       </div>`;
   };
 
-  /**
-   * Tab 3: Compact 8-Dimension Health Strip + Interactive Line-by-Line Prep Todo Checklist
-   */
   PDL_COMPONENTS['plugin:travel/prepWorkspace'] = (props) => {
     const bundle = props?.bundle;
     if (!bundle) return '';
-    const { trip, checklist = [], prepItems = [] } = bundle;
-    const expandedDimId = props?.expandedDimId || '';
-
-    const dimPills = checklist
-      .map((item) => {
-        const icon = item.status === 'ok' ? '✓' : item.status === 'warn' ? '!' : '×';
-        const cls = item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : 'danger';
-        const active = expandedDimId === item.id;
-        return `<button type="button" class="tr-dim-pill tr-badge-${cls} ${active ? 'active' : ''}" data-act="plugin:travel/toggleCheckDim" data-dim-id="${h(item.id)}" title="${h(item.summary)}">${icon} ${h(item.label)}</button>`;
-      })
-      .join('');
-
-    const expandedDim = checklist.find((c) => c.id === expandedDimId);
-    const expandedBox = expandedDim
-      ? `
-        <div class="tr-dim-detail">
-          <div class="tr-dim-detail-head"><b>${h(expandedDim.label)}</b> · ${h(expandedDim.summary)}</div>
-          ${expandedDim.issues.length ? `<ul class="tr-chk-issues">${expandedDim.issues.map((x) => `<li>${h(x)}</li>`).join('')}</ul>` : '<div class="tr-muted">该维度无异常项。</div>'}
-        </div>`
-      : '';
+    const { trip, prepItems = [] } = bundle;
 
     const doneCount = prepItems.filter((p) => p.done).length;
     const catOpts = Object.entries(PREP_CAT_META)
@@ -677,16 +655,6 @@
 
     return `
       <div class="tr-scroll-body">
-        <div class="tr-card tr-dim-card">
-          <div class="tr-card-h">
-            <span>8 维度自动核对（点任意项看详情）</span>
-            <span class="tr-muted">${checklist.filter((c) => c.status === 'ok').length} / ${checklist.length} 项通过</span>
-          </div>
-          <div class="tr-dim-strip">${dimPills}</div>
-          ${expandedBox}
-          ${trip.gearAndSafetyNotes ? `<div class="tr-note-sm"><b>装备与安全总注：</b>${h(trip.gearAndSafetyNotes)}</div>` : ''}
-        </div>
-
         <div class="tr-card">
           <div class="tr-card-h">
             <span>行前准备清单（人与成员共享保存）</span>
@@ -704,6 +672,7 @@
           </div>
 
           <div class="tr-prep-list">${rowsHtml}</div>
+          ${trip.gearAndSafetyNotes ? `<div class="tr-note-sm"><b>装备与安全总注</b> ${h(trip.gearAndSafetyNotes)}</div>` : ''}
         </div>
       </div>`;
   };

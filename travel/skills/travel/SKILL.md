@@ -15,17 +15,29 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 4. **数据必须真实可验证**：景点、餐饮、住宿、补给、枢纽先调 `travel.search_poi` 查实 `coord` 与 `poiId`；驾车/摩旅/公交/步行/骑行里程耗时调 `travel.plan_route`；天气与海拔调 `travel.weather`。查不到真实数据的班次余票、临时禁限摩、索道实时停运风险须明确标注「需现场核验」，不要编造。
 5. **全场景多模态覆盖**：摩旅、汽车自驾、单城探索、跨省多景点（高铁 + 城际公交 + 索道 + 步行）均通过每段 `leg` 的独立 `mode` 表达；高铁、航班、索道、摆渡车等非道路段用 `travel.leg_upsert` 录入班次、跨时区出发/到达当地时间与换乘缓冲（`transferBufferMinutes`）。
 
+## 按行程核对出游条件
+
+从下面的考虑项里挑与本次出行有关的内容，并补充会影响决定的条件。
+
+- 确认出行日期和当地时区，核对目的地开放时间、预约要求和停留时间。
+- 查路况、海拔和天气，为容易受下雨或大风影响的活动准备备选。
+- 核对各段交通、换乘缓冲、体能负荷、返程与应急安排。
+- 按同行者的饮食需求、补给间隔和住宿位置排布每天的行程。
+- 根据场景补充入境、通信、停车、充电或无障碍需求。
+
+用 `travel.prep_upsert` 将需要动手的准备工作写成待办，例如下载离线地图、核对预约或备齐证件。
+
 ## 标准规划与迭代流程
 
 1. **初始化行程**：调 `travel.trip_upsert` 写入标题、区域（`cn`/`intl`/`mixed`）、`origin`（含坐标与时区）、可选 `returnPoint`、`homeTimezone`、默认 `primaryMode` 与装备安全总注。建议同步用 `topic_update({ view: { main: "travel.plan", panel: "chat" } })` 开启行程主视图（或在侧栏工作台打开「行程规划」）。
-2. **查真实点位并落盘**：围绕 8 项维度（时间与时区、地点与 POI、路况海拔环境、天气与备选、交通方式与衔接、安全与体能负荷、饮食补给、住宿落脚点）：
+2. **查真实点位并落盘**。按这次出行涉及的条件核对实际安排。
    - 调 `travel.search_poi` 确认每个点位的真实坐标与高德/Google `poiId`；
    - 调 `travel.day_upsert` 写入每日标题、显式时区、途经多城（`cities`）、体能负荷（`physicalLoad`）、环境与安全提示；
    - 调 `travel.stop_upsert` 按顺序写入每天的出发/枢纽/景点/吃/住/补给/途经点（含营业时间、预约停车备注、风险提示及雨天备选点）。
 3. **算路、查天气与校验衔接**：
    - 道路段调 `travel.recompute_routes({ refreshWeather: true })` 自动算路、拉取折线、刷新每日天气与海拔；
    - 跨城高铁/航班/索道段调 `travel.leg_upsert` 录入准确班次、显式出发与到达时区时刻及换乘缓冲；
-   - 再调 `travel.trip_get` 检查返回的 `checklist`（8 维度核对）与 `stats`（单日超 6h 移动预警、换乘缓冲 <30m 预警、跨时区提示）。
+   - 再调 `travel.trip_get`，参考 `checklist` 和 `stats` 的移动时长、换乘和跨时区提醒，补充本次行程仍需核实的事项。
 4. **同步手机地图与交付件**：每次定稿或路线调整后调 `travel.sync_phone`，自动刷新高德个人专属地图链接与 SVG 二维码（按天分区）、Google Maps 按天导航链接，并按方案隔离落盘至主题 `artifacts/plans/<tripId>/route.kml`、`route.gpx`、`itinerary.md` 与 `amap-personal-map-qr.svg`（互不覆盖），同时推送界面刷新。
 
 ## 响应用户调整路线
@@ -42,7 +54,7 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 | `travel.search_poi` | 查真实 POI、坐标与 `poiId` |
 | `travel.plan_route` | 算真实多模态里程、耗时、折线与导航链接 |
 | `travel.weather` | 查 16 天天气预报与海拔（Open-Meteo / 高德） |
-| `travel.trip_list` / `travel.trip_get` | 查全部行程或读取当前方案真源、`plans` 候选列表、8 维度核对与行前清单 |
+| `travel.trip_list` / `travel.trip_get` | 查全部行程或读取当前方案真源、`plans` 候选列表、核对提示与行前清单 |
 | `travel.trip_upsert` / `trip_activate` / `trip_delete` | 创建/修改方案（`createNew: true` 增备选方案）、切换激活方案、删除指定方案 |
 | `travel.day_upsert` | 维护每日时区、多城、体能负荷、天气与环境安全提示 |
 | `travel.stop_upsert` / `stop_remove` / `stop_reorder` | 增量增删改与调序点位 |

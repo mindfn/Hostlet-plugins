@@ -793,41 +793,7 @@
   color: var(--danger, #ef4444);
 }
 
-/* Tab 3: Compact 8D Strip + Interactive Prep Todo Checklist */
-.tr-dim-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.tr-dim-pill {
-  font-family: inherit;
-  font-size: var(--fs-xs, 11px);
-  padding: 3px 9px;
-  border-radius: var(--r-full, 999px);
-  border: 1px solid var(--line);
-  cursor: pointer;
-}
-.tr-dim-pill.active {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
-}
-.tr-dim-detail {
-  padding: 8px 10px;
-  border-radius: var(--r-s, 6px);
-  background: var(--bg-field);
-  border: 1px solid var(--line);
-  font-size: var(--fs-s, 12px);
-}
-.tr-dim-detail-head {
-  color: var(--fg-strong);
-  margin-bottom: 4px;
-}
-.tr-chk-issues {
-  margin: 4px 0 0;
-  padding-left: 16px;
-  font-size: var(--fs-xs, 11px);
-  color: var(--fg-muted);
-}
-
+/* 行前清单 */
 .tr-prep-add-bar {
   display: grid;
   grid-template-columns: 108px minmax(0, 1.6fr) minmax(0, 1fr) auto;

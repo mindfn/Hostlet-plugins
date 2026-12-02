@@ -660,11 +660,7 @@ export default function (ui) {
             selectedStopId: detailStop?.id || '',
             detailStop,
           },
-          checklistProps: {
-            topicId,
-            bundle,
-            expandedDimId: st.expandedDimId || '',
-          },
+          checklistProps: { bundle },
         };
       },
     },
@@ -752,12 +748,6 @@ export default function (ui) {
         const topicId = currentTopicId();
         const st = stateFor(topicId);
         st.syncOpen = !st.syncOpen;
-        render(true);
-      },
-      toggleCheckDim({ dimId }) {
-        const topicId = currentTopicId();
-        const st = stateFor(topicId);
-        st.expandedDimId = st.expandedDimId === dimId ? '' : (dimId || '');
         render(true);
       },
       async toggleStopStatus({ stopId, nextStatus, dayIndex, kind, name }) {
