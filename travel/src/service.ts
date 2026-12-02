@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertPoint, haversineMeters, type GeoPoint } from './geo.ts';
 import {
@@ -24,6 +24,155 @@ import type { AmapPersonalMapLine } from './providers/amap.ts';
 import type { MapRouter } from './providers/index.ts';
 import type { TravelStore, UpsertDayInput, UpsertLegInput, UpsertStopInput, UpsertTripInput } from './store.ts';
 
+export interface AtomicFileEntry {
+  path: string;
+  content: string;
+}
+
+export interface AtomicFsOps {
+  lstatSync: typeof lstatSync;
+  mkdirSync: typeof mkdirSync;
+  writeFileSync: typeof writeFileSync;
+  renameSync: typeof renameSync;
+  rmSync: typeof rmSync;
+}
+
+const DEFAULT_ATOMIC_FS: AtomicFsOps = {
+  lstatSync,
+  mkdirSync,
+  writeFileSync,
+  renameSync,
+  rmSync,
+};
+
+export interface StagedCommitHandle {
+  finalize: () => void;
+  rollback: () => void;
+}
+
+/**
+ * Atomically replace a batch of files in the same directory:
+ * 0. Pre-flight lstat every target (reject directories / stat errors before touching disk).
+ * 1. Write full content of all targets to same-directory `.tmp.<batchId>` files (ENOSPC/partial writes clean up temp files without touching live files).
+ * 2. Move existing targets to same-directory `.bak.<batchId>` via renameSync (works on write-only 0200 files without reading them).
+ * 3. Promote all staged temp files into place via renameSync; on any error, atomically restore backups and clean temp files.
+ */
+export function stageAndPromoteFiles(
+  dir: string,
+  entries: AtomicFileEntry[],
+  fsOps: AtomicFsOps = DEFAULT_ATOMIC_FS,
+): StagedCommitHandle {
+  fsOps.mkdirSync(dir, { recursive: true });
+  const batchId = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  const inspected: { targetPath: string; content: string; stagedPath: string; backupPath: string; exists: boolean }[] = [];
+  for (const entry of entries) {
+    let exists = false;
+    try {
+      const st = fsOps.lstatSync(entry.path);
+      if (st.isDirectory()) {
+        throw Object.assign(new Error(`EISDIR: illegal operation on a directory, open '${entry.path}'`), {
+          code: 'EISDIR',
+        });
+      }
+      exists = true;
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    inspected.push({
+      targetPath: entry.path,
+      content: entry.content,
+      stagedPath: `${entry.path}.tmp.${batchId}`,
+      backupPath: `${entry.path}.bak.${batchId}`,
+      exists,
+    });
+  }
+
+  const stagedToClean: string[] = [];
+  try {
+    for (const item of inspected) {
+      stagedToClean.push(item.stagedPath);
+      fsOps.writeFileSync(item.stagedPath, item.content, 'utf8');
+    }
+  } catch (err) {
+    for (const tmpPath of stagedToClean) {
+      try {
+        fsOps.rmSync(tmpPath, { force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+    throw err;
+  }
+
+  const backedUp: { targetPath: string; backupPath: string }[] = [];
+  const promoted: string[] = [];
+
+  const rollback = () => {
+    const restoredTargets = new Set<string>();
+    for (let i = backedUp.length - 1; i >= 0; i--) {
+      const b = backedUp[i]!;
+      try {
+        fsOps.renameSync(b.backupPath, b.targetPath);
+        restoredTargets.add(b.targetPath);
+      } catch {
+        // best-effort restore
+      }
+    }
+    for (let i = promoted.length - 1; i >= 0; i--) {
+      const p = promoted[i]!;
+      if (restoredTargets.has(p)) continue;
+      try {
+        fsOps.rmSync(p, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    for (const tmpPath of stagedToClean) {
+      try {
+        fsOps.rmSync(tmpPath, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  };
+
+  try {
+    for (const item of inspected) {
+      if (!item.exists) continue;
+      const st = fsOps.lstatSync(item.targetPath);
+      if (st.isDirectory()) {
+        throw Object.assign(new Error(`EISDIR: illegal operation on a directory, open '${item.targetPath}'`), {
+          code: 'EISDIR',
+        });
+      }
+      fsOps.renameSync(item.targetPath, item.backupPath);
+      backedUp.push({ targetPath: item.targetPath, backupPath: item.backupPath });
+    }
+
+    for (const item of inspected) {
+      fsOps.renameSync(item.stagedPath, item.targetPath);
+      promoted.push(item.targetPath);
+    }
+  } catch (err) {
+    rollback();
+    throw err;
+  }
+
+  return {
+    finalize: () => {
+      for (const b of backedUp) {
+        try {
+          fsOps.rmSync(b.backupPath, { force: true });
+        } catch {
+          // best-effort backup cleanup
+        }
+      }
+    },
+    rollback,
+  };
+}
+
 export interface TravelServiceOptions {
   store: TravelStore;
   router: MapRouter;
@@ -40,6 +189,7 @@ export interface TravelServiceOptions {
     hasGoogleJsKey: boolean;
   };
   onChanged?: (topicId: string) => void;
+  fsOps?: AtomicFsOps;
 }
 
 const originAnchorId = (tripId: string) => `anchor_origin_${tripId}`;
@@ -60,6 +210,7 @@ export class TravelService {
   private readonly getDailyMoveHoursWarn: () => number;
   private readonly getMapClientConfig: TravelServiceOptions['getMapClientConfig'];
   private readonly onChanged?: (topicId: string) => void;
+  private readonly fsOps: AtomicFsOps;
 
   constructor(opts: TravelServiceOptions) {
     this.store = opts.store;
@@ -70,6 +221,7 @@ export class TravelService {
     this.getDailyMoveHoursWarn = opts.getDailyMoveHoursWarn;
     this.getMapClientConfig = opts.getMapClientConfig;
     this.onChanged = opts.onChanged;
+    this.fsOps = opts.fsOps ?? DEFAULT_ATOMIC_FS;
   }
 
   getBundle(topicId: string): TripBundle | undefined {
@@ -756,64 +908,29 @@ export class TravelService {
       },
     };
 
-    const backups: { path: string; existed: boolean; data?: Buffer }[] = [];
-    const rollbackExports = () => {
-      for (let i = backups.length - 1; i >= 0; i--) {
-        const b = backups[i]!;
-        try {
-          if (b.existed && b.data !== undefined) {
-            writeFileSync(b.path, b.data);
-          } else {
-            rmSync(b.path, { force: true });
-          }
-        } catch {
-          // best-effort rollback
-        }
-      }
-    };
-
-    // Write exports synchronously BEFORE persisting phoneSync, with full rollback on failure,
-    // so a write error (e.g. EISDIR/EACCES) never publishes broken artifact paths or advances trip version.
+    // Stage full exports into same-directory temp files, backup existing targets via renameSync,
+    // and promote atomically BEFORE committing phoneSync; rollback cleanly if DB commit fails.
+    let exportCommit: StagedCommitHandle | undefined;
     if (topicDir && kmlFile && gpxFile && itineraryFile) {
       const filesDir = join(topicDir, 'artifacts');
-      mkdirSync(filesDir, { recursive: true });
-      const targets: { path: string; content: string }[] = [
+      const targets: AtomicFileEntry[] = [
         { path: join(topicDir, kmlFile), content: buildKml(previewBundle) },
         { path: join(topicDir, gpxFile), content: buildGpx(previewBundle) },
         ...(amapQrSvg && amapQrFile ? [{ path: join(topicDir, amapQrFile), content: amapQrSvg }] : []),
         { path: join(topicDir, itineraryFile), content: buildItineraryMarkdown(previewBundle) },
       ];
-      try {
-        for (const target of targets) {
-          let existed = false;
-          let data: Buffer | undefined;
-          try {
-            const st = lstatSync(target.path);
-            if (st.isFile()) {
-              existed = true;
-              data = readFileSync(target.path);
-            }
-          } catch {
-            // file does not exist yet
-          }
-          writeFileSync(target.path, target.content, 'utf8');
-          backups.push({ path: target.path, existed, data });
-        }
-      } catch (err) {
-        rollbackExports();
-        throw err;
-      }
+      exportCommit = stageAndPromoteFiles(filesDir, targets, this.fsOps);
     }
 
     let savedTrip: Trip | undefined;
     try {
       savedTrip = this.store.savePhoneSync(expectedTripId, draftSync, expectedVersion);
     } catch (err) {
-      rollbackExports();
+      exportCommit?.rollback();
       throw err;
     }
     if (!savedTrip) {
-      rollbackExports();
+      exportCommit?.rollback();
       const currentAfter = this.store.getTripByTopic(topicId);
       return {
         discarded: true,
@@ -822,6 +939,7 @@ export class TravelService {
       };
     }
 
+    exportCommit?.finalize();
     const updatedBundle = this.requireBundle(topicId);
     this.onChanged?.(topicId);
     return { sync: draftSync, bundle: updatedBundle };

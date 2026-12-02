@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import travelPlugin from '../index.ts';
 import { buildDayNavLinks } from '../src/exporters.ts';
+import type { AtomicFsOps } from '../src/service.ts';
 
 function createHarness(opts: {
   config?: Record<string, unknown>;
@@ -12,6 +13,7 @@ function createHarness(opts: {
   fetchImpl?: typeof fetch;
   proxyMaxBytes?: number;
   proxyTimeoutMs?: number;
+  fsOps?: AtomicFsOps;
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-travel-plugin-'));
   const topic = { id: 'top_huashan', title: '元旦三天 · 华山', dir: join(dir, 'topics/top_huashan'), deletedAt: null } as any;
@@ -74,6 +76,7 @@ function createHarness(opts: {
     amapMinIntervalMs: 0,
     proxyMaxBytes: opts.proxyMaxBytes,
     proxyTimeoutMs: opts.proxyTimeoutMs,
+    fsOps: opts.fsOps,
   });
   (plugin.start as any)(ctx);
 
@@ -1639,6 +1642,133 @@ test('sync_phone export write failure preserves previous valid phoneSync, versio
       validKmlBefore,
       'already-overwritten route.kml must be rolled back when route.gpx fails',
     );
+    const leftoverAfterB = readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
+    assert.deepEqual(leftoverAfterB, [], 'no temp/backup artifacts may remain after failure');
+
+    // Case C: Existing route.kml is write-only/unreadable (chmod 0200) while route.gpx is a directory (EISDIR)
+    const kmlPath = join(h.topic.dir, 'artifacts/route.kml');
+    chmodSync(kmlPath, 0o200);
+    try {
+      await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
+      const afterFailC = await h.ops.get('travel.trip_get').run({}, caller);
+      assert.deepEqual(afterFailC.trip.phoneSync, firstValid.bundle.trip.phoneSync, '0200 kml failure must retain previous phoneSync');
+      assert.equal(afterFailC.trip.version, vBeforeFailB, '0200 kml failure must not bump version');
+      assert.equal(existsSync(kmlPath), true, 'unreadable 0200 route.kml must NOT be deleted on failure');
+      chmodSync(kmlPath, 0o644);
+      assert.equal(readFileSync(kmlPath, 'utf8'), validKmlBefore, 'unreadable 0200 route.kml original bytes must stay intact');
+      const leftoverAfterC = readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
+      assert.deepEqual(leftoverAfterC, [], 'no temp/backup artifacts may remain after 0200 failure');
+    } finally {
+      try { chmodSync(kmlPath, 0o644); } catch {}
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('sync_phone partial write (ENOSPC) and mid-promote rename failure preserve original KML/GPX (including 0200 unreadable KML) with zero temp leftovers', async () => {
+  let injectEnospc = false;
+  let injectPromoteFail = false;
+
+  const customFs: AtomicFsOps = {
+    lstatSync,
+    mkdirSync,
+    rmSync,
+    writeFileSync: ((path: any, data: any, options?: any) => {
+      const p = String(path);
+      if (injectEnospc && p.includes('route.gpx.tmp.')) {
+        writeFileSync(p, '<gpx>partial', 'utf8');
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      return writeFileSync(path, data, options);
+    }) as typeof writeFileSync,
+    renameSync: ((oldPath: any, newPath: any) => {
+      const src = String(oldPath);
+      const dst = String(newPath);
+      if (injectPromoteFail && src.includes('route.gpx.tmp.') && dst.endsWith('route.gpx')) {
+        throw Object.assign(new Error('EIO: injected rename failure during promote'), { code: 'EIO' });
+      }
+      return renameSync(oldPath, newPath);
+    }) as typeof renameSync,
+  };
+
+  const h = createHarness({ fsOps: customFs });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '分段写盘原子性实测',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      {
+        dayIndex: 1,
+        kind: 'sight',
+        name: '华山游客中心',
+        coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' },
+      },
+      caller,
+    );
+
+    const firstValid = await h.ops.get('travel.sync_phone').run({}, caller);
+    const kmlPath = join(h.topic.dir, 'artifacts/route.kml');
+    const gpxPath = join(h.topic.dir, 'artifacts/route.gpx');
+    const validKml = readFileSync(kmlPath, 'utf8');
+    const validGpx = readFileSync(gpxPath, 'utf8');
+
+    const edited = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '分段写盘原子性实测-改名后',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const vBefore = edited.trip.version;
+
+    // 1. Simulate ENOSPC partial write halfway through staging GPX
+    injectEnospc = true;
+    await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /ENOSPC/);
+    injectEnospc = false;
+
+    const afterEnospc = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.deepEqual(afterEnospc.trip.phoneSync, firstValid.bundle.trip.phoneSync);
+    assert.equal(afterEnospc.trip.version, vBefore);
+    assert.equal(readFileSync(kmlPath, 'utf8'), validKml, 'original KML must remain untouched on ENOSPC');
+    assert.equal(readFileSync(gpxPath, 'utf8'), validGpx, 'original GPX must remain untouched on ENOSPC (no partial bytes)');
+    assert.deepEqual(
+      readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
+      [],
+      'staged temp files must be cleaned up after ENOSPC',
+    );
+
+    // 2. Make existing KML unreadable (0200) + fail mid-promote rename on GPX AFTER KML was backed up & promoted
+    chmodSync(kmlPath, 0o200);
+    injectPromoteFail = true;
+    try {
+      await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EIO/);
+      injectPromoteFail = false;
+
+      const afterPromoteFail = await h.ops.get('travel.trip_get').run({}, caller);
+      assert.deepEqual(afterPromoteFail.trip.phoneSync, firstValid.bundle.trip.phoneSync);
+      assert.equal(afterPromoteFail.trip.version, vBefore);
+      assert.equal(existsSync(kmlPath), true, '0200 KML must be restored after mid-promote failure');
+      chmodSync(kmlPath, 0o644);
+      assert.equal(readFileSync(kmlPath, 'utf8'), validKml, '0200 KML original bytes must be restored intact');
+      assert.equal(readFileSync(gpxPath, 'utf8'), validGpx, 'GPX original bytes must be restored intact');
+      assert.deepEqual(
+        readdirSync(join(h.topic.dir, 'artifacts')).filter((f) => f.includes('.tmp.') || f.includes('.bak.')),
+        [],
+        'all temp and backup files must be cleaned up after rollback',
+      );
+    } finally {
+      injectPromoteFail = false;
+      try { chmodSync(kmlPath, 0o644); } catch {}
+    }
   } finally {
     h.cleanup();
   }

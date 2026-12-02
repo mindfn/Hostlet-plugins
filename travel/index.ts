@@ -31,7 +31,7 @@ import {
   type TripRegion,
 } from './src/model.ts';
 import { MapRouter, type MapRouterOptions } from './src/providers/index.ts';
-import { TravelService } from './src/service.ts';
+import { TravelService, type AtomicFsOps } from './src/service.ts';
 import { TravelStore } from './src/store.ts';
 
 const API = '/api/plugins/travel';
@@ -130,6 +130,7 @@ export interface TravelPluginTestOptions {
   amapMinIntervalMs?: number;
   proxyTimeoutMs?: number;
   proxyMaxBytes?: number;
+  fsOps?: AtomicFsOps;
 }
 
 export default function travelPlugin(
@@ -236,6 +237,7 @@ export default function travelPlugin(
           };
         },
         onChanged: publishChanged,
+        fsOps: testOpts.fsOps,
       });
 
       // Expose bundled travel planning skill
