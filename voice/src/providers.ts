@@ -13,6 +13,11 @@ export interface Audio {
   /** MIME type such as `audio/webm`, `audio/mp4`, `audio/wav`. */
   mime: string;
 }
+export interface LiveTranscription {
+  write(bytes: Buffer): void;
+  finish(): Promise<string>;
+  cancel(): void;
+}
 
 export interface TranscribeRequest {
   audio: Audio;
@@ -110,14 +115,114 @@ async function openaiTranscribe(req: TranscribeRequest, opts: AsrOptions, env: P
   requireProtocol(key, ['openai', 'openai-responses'], '云端转写');
   const form = new FormData();
   form.set('file', new Blob([new Uint8Array(req.audio.bytes)], { type: req.audio.mime }), `speech.${audioExt(req.audio.mime)}`);
-  form.set('model', opts.model || 'gpt-4o-mini-transcribe');
-  form.set('response_format', 'json');
-  if (req.language) form.set('language', req.language);
-  if (req.hints.length) form.set('prompt', `可能出现的词：${req.hints.join('、')}`);
+  const model = opts.model || 'gpt-4o-mini-transcribe';
+  form.set('model', model);
+  if (model === 'gpt-transcribe') {
+    for (const language of openaiLanguages(req.language)) form.append('languages[]', language);
+    for (const word of openaiKeywords(req.hints)) form.append('keywords[]', word);
+  } else {
+    form.set('response_format', 'json');
+    if (req.language) form.set('language', req.language);
+    if (req.hints.length) form.set('prompt', `可能出现的词：${req.hints.join('、')}`);
+  }
   const res = await env.fetch(`${openaiBase(key)}/audio/transcriptions`, { method: 'POST', headers: { authorization: `Bearer ${key.apiKey}` }, body: form });
   if (!res.ok) await failed(res, '云端转写');
   const body = await res.json() as { text?: string };
   return (body.text ?? '').trim();
+}
+
+function openaiLanguages(language?: string) {
+  const code = language?.toLowerCase().replace('_', '-') || '';
+  if (/^zh-(cn|tw|hk)$/.test(code)) return [code];
+  const languageCode = code.split('-')[0]!;
+  return /^[a-z]{2,3}$/.test(languageCode) ? [languageCode] : [];
+}
+function openaiKeywords(hints: string[]) {
+  return hints.filter(word => !/[<>\r\n]/.test(word));
+}
+
+export const OPENAI_LIVE_RATE = 24000;
+type OpenAITranscriptionEvent = {
+  type: string;
+  delta?: unknown;
+  transcript?: unknown;
+  error?: { message?: string };
+};
+export async function openaiLive(language: string, hints: string[], env: ProviderEnv,
+  update: (text: string) => void): Promise<LiveTranscription> {
+  const key = await env.key();
+  requireProtocol(key, ['openai', 'openai-responses'], 'OpenAI 实时转写');
+  const url = new URL(openaiBase(key) + '/realtime');
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('intent', 'transcription');
+  // Node's bundled Undici supports handshake headers in addition to the DOM signature.
+  const Socket = WebSocket as unknown as new (url: URL, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new Socket(url, { headers: { authorization: 'Bearer ' + key.apiKey } });
+  const ready = Promise.withResolvers<void>(), final = Promise.withResolvers<string>();
+  void final.promise.catch(() => {});
+  let text = '', committing = false;
+  const opened = () => socket.readyState === WebSocket.OPEN;
+  const send = (message: object) => socket.send(JSON.stringify(message));
+  function fail(message: string) {
+    const error = new Error(message);
+    ready.reject(error);
+    final.reject(error);
+    socket.close();
+  }
+  socket.addEventListener('error', () => fail('OpenAI 实时转写连接失败'));
+  socket.addEventListener('close', () => fail('OpenAI 实时转写连接已关闭'));
+  socket.binaryType = 'arraybuffer';
+  socket.addEventListener('open', () => {
+    const languages = openaiLanguages(language), keywords = openaiKeywords(hints);
+    send({
+      type: 'session.update',
+      session: { type: 'transcription', audio: { input: {
+        format: { type: 'audio/pcm', rate: OPENAI_LIVE_RATE },
+        transcription: {
+          model: 'gpt-live-transcribe',
+          ...(languages.length && { languages }),
+          ...(keywords.length && { keywords }),
+        },
+        turn_detection: null,
+      } } },
+    });
+  });
+  socket.addEventListener('message', ({ data }) => {
+    try {
+      const event = JSON.parse(typeof data === 'string' ? data : Buffer.from(data as ArrayBuffer).toString()) as OpenAITranscriptionEvent;
+      switch (event.type) {
+        case 'session.updated': ready.resolve(); break;
+        case 'conversation.item.input_audio_transcription.delta':
+          if (typeof event.delta === 'string') { text += event.delta; update(text); }
+          break;
+        case 'conversation.item.input_audio_transcription.completed':
+          if (committing && typeof event.transcript === 'string') final.resolve(event.transcript.trim());
+          break;
+        case 'error':
+        case 'conversation.item.input_audio_transcription.failed':
+          fail(event.error?.message || 'OpenAI 实时转写失败');
+          break;
+      }
+    } catch { fail('OpenAI 实时转写返回了无效结果'); }
+  });
+  const connecting = setTimeout(() => fail('OpenAI 实时转写连接超时'), 10_000);
+  try { await ready.promise; }
+  finally { clearTimeout(connecting); }
+  return {
+    write(bytes) {
+      if (!opened()) return;
+      if (socket.bufferedAmount > 1_048_576) { fail('OpenAI 实时转写连接积压'); return; }
+      send({ type: 'input_audio_buffer.append', audio: bytes.toString('base64') });
+    },
+    async finish() {
+      committing = true;
+      if (opened()) send({ type: 'input_audio_buffer.commit' });
+      const timer = setTimeout(() => fail('OpenAI 实时转写定稿超时'), 30_000);
+      try { return await final.promise; }
+      finally { clearTimeout(timer); socket.close(); }
+    },
+    cancel() { socket.close(); },
+  };
 }
 
 async function geminiTranscribe(req: TranscribeRequest, opts: AsrOptions, env: ProviderEnv): Promise<string> {

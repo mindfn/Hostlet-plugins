@@ -10,6 +10,8 @@
       "mic": "语音输入",
       "read": "朗读",
       "recording": "正在录音，再点一次麦克风结束",
+      "partial": "待定 · {0}",
+      "attachRecording": "附上原声",
       "transcribing": "正在转写…",
       "empty": "没有听清，没写进草稿",
       "noTopic": "先打开一个主题再录音",
@@ -87,6 +89,8 @@
       "mic": "Dictate",
       "read": "Read aloud",
       "recording": "Recording. Click the mic again to stop",
+      "partial": "Draft transcription · {0}",
+      "attachRecording": "Attach original audio",
       "transcribing": "Transcribing…",
       "empty": "Nothing recognised; the draft is unchanged",
       "noTopic": "Open a topic before recording",
@@ -182,6 +186,28 @@
       }
     },
     {
+      "id": "liveDraft",
+      "anchor": "composer.bar",
+      "at": "before",
+      "node": {
+        "type": "view",
+        "id": "plugin:voice/liveDraft",
+        "when": "plugin:voice/hasPartial"
+      }
+    },
+    {
+      "id": "attachRecording",
+      "anchor": "plugin:voice/mic",
+      "at": "after",
+      "node": {
+        "type": "button",
+        "label": "t:voice.attachRecording",
+        "act": "plugin:voice/attachRecording",
+        "disabled": "$.input.sending",
+        "when": "plugin:voice/hasRecording"
+      }
+    },
+    {
       "id": "read",
       "anchor": "chat.msg",
       "at": "inside",
@@ -215,6 +241,18 @@
     }
   ],
   "views": {
+    "plugin:voice/liveDraft": {
+      "vm": "plugin:voice/liveDraft",
+      "bare": true,
+      "blocks": [
+        {
+          "type": "toolbar",
+          "items": [
+            { "type": "text", "variant": "meta", "id": "voice-live-transcript", "text": "$.text" }
+          ]
+        }
+      ]
+    },
     "page.voice": {
       "route": "voice",
       "space": "settings",
