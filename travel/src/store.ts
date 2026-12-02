@@ -1,0 +1,815 @@
+import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { GeoPoint } from './geo.ts';
+import {
+  analyzeTrip,
+  assertValidTimezone,
+  type AnchorPlace,
+  type MapProviderId,
+  type PhoneSyncSummary,
+  type PhysicalLoad,
+  type PoiMetadata,
+  type StopAlternative,
+  type StopKind,
+  type StopStatus,
+  type TimeSlot,
+  type TransitDetails,
+  type TransportMode,
+  type Trip,
+  type TripBundle,
+  type TripDay,
+  type TripLeg,
+  type TripRegion,
+  type TripStop,
+  type WeatherSnapshot,
+} from './model.ts';
+
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+}
+
+function parseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface UpsertTripInput {
+  topicId: string;
+  title: string;
+  region?: TripRegion;
+  defaultProvider?: MapProviderId;
+  primaryMode?: TransportMode;
+  homeTimezone?: string;
+  origin: AnchorPlace;
+  returnPoint?: AnchorPlace | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  currency?: string;
+  budgetTotal?: number | null;
+  gearAndSafetyNotes?: string | null;
+  baseVersion?: number;
+}
+
+export interface UpsertDayInput {
+  tripId: string;
+  dayIndex: number;
+  date?: string | null;
+  timezone?: string;
+  title: string;
+  cities?: string[];
+  physicalLoad?: PhysicalLoad | null;
+  weather?: WeatherSnapshot | null;
+  environmentNotes?: string | null;
+  safetyNotes?: string | null;
+}
+
+export interface UpsertStopInput {
+  id?: string;
+  tripId: string;
+  dayIndex: number;
+  orderIndex?: number;
+  kind: StopKind;
+  name: string;
+  city?: string | null;
+  timezone?: string;
+  timeSlot?: TimeSlot | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  stayMinutes?: number | null;
+  coord?: GeoPoint | null;
+  elevationM?: number | null;
+  poi?: PoiMetadata | null;
+  costEstimate?: number | null;
+  bookingNote?: string | null;
+  riskNote?: string | null;
+  notes?: string | null;
+  alternatives?: StopAlternative[];
+  status?: StopStatus;
+}
+
+export interface UpsertLegInput {
+  id?: string;
+  tripId: string;
+  dayIndex: number;
+  fromStopId: string;
+  toStopId: string;
+  mode: TransportMode;
+  provider?: MapProviderId;
+  avoidHighways?: boolean;
+  departureLocalTime?: string | null;
+  departureTimezone?: string | null;
+  arrivalLocalTime?: string | null;
+  arrivalTimezone?: string | null;
+  distanceMeters?: number | null;
+  durationSeconds?: number | null;
+  tollYuan?: number | null;
+  transferBufferMinutes?: number | null;
+  transitDetails?: TransitDetails | null;
+  routeSummary?: string | null;
+  polyline?: string | null;
+  polylineCrs?: 'gcj02' | 'wgs84' | null;
+  warnings?: string[];
+  navUrl?: string | null;
+  manualOverride?: boolean;
+}
+
+export class TravelStore {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS trips (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        region TEXT NOT NULL DEFAULT 'cn',
+        default_provider TEXT NOT NULL DEFAULT 'amap',
+        primary_mode TEXT NOT NULL DEFAULT 'drive',
+        home_timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        origin_json TEXT NOT NULL,
+        return_point_json TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        currency TEXT NOT NULL DEFAULT 'CNY',
+        budget_total REAL,
+        gear_and_safety_notes TEXT,
+        phone_sync_json TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS trip_days (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        date TEXT,
+        timezone TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cities_json TEXT NOT NULL DEFAULT '[]',
+        physical_load TEXT,
+        weather_json TEXT,
+        environment_notes TEXT,
+        safety_notes TEXT,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(trip_id, day_index)
+      );
+
+      CREATE TABLE IF NOT EXISTS trip_stops (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        order_index INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        city TEXT,
+        timezone TEXT NOT NULL,
+        time_slot TEXT,
+        start_time TEXT,
+        end_time TEXT,
+        stay_minutes INTEGER,
+        coord_json TEXT,
+        elevation_m REAL,
+        poi_json TEXT,
+        cost_estimate REAL,
+        booking_note TEXT,
+        risk_note TEXT,
+        notes TEXT,
+        alternatives_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'planned',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_trip_stops_order ON trip_stops(trip_id, day_index, order_index);
+
+      CREATE TABLE IF NOT EXISTS trip_legs (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        day_index INTEGER NOT NULL,
+        from_stop_id TEXT NOT NULL,
+        to_stop_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'manual',
+        avoid_highways INTEGER NOT NULL DEFAULT 0,
+        departure_local_time TEXT,
+        departure_timezone TEXT,
+        arrival_local_time TEXT,
+        arrival_timezone TEXT,
+        distance_meters REAL,
+        duration_seconds REAL,
+        toll_yuan REAL,
+        transfer_buffer_minutes INTEGER,
+        transit_details_json TEXT,
+        route_summary TEXT,
+        polyline TEXT,
+        polyline_crs TEXT,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        nav_url TEXT,
+        manual_override INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(trip_id, from_stop_id, to_stop_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_trip_legs_day ON trip_legs(trip_id, day_index);
+
+      CREATE TABLE IF NOT EXISTS api_cache (
+        cache_key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private bumpVersion(tripId: string, now = Date.now()): void {
+    this.db.prepare('UPDATE trips SET version = version + 1, updated_at = ? WHERE id = ?').run(now, tripId);
+  }
+
+  private rowToTrip(row: Record<string, unknown>): Trip {
+    return {
+      id: String(row.id),
+      topicId: String(row.topic_id),
+      title: String(row.title),
+      region: row.region as TripRegion,
+      defaultProvider: row.default_provider as MapProviderId,
+      primaryMode: row.primary_mode as TransportMode,
+      homeTimezone: String(row.home_timezone),
+      origin: parseJson<AnchorPlace>(row.origin_json, { name: '', city: '', timezone: 'Asia/Shanghai' }),
+      returnPoint: row.return_point_json ? parseJson<AnchorPlace | undefined>(row.return_point_json, undefined) : undefined,
+      startDate: typeof row.start_date === 'string' ? row.start_date : undefined,
+      endDate: typeof row.end_date === 'string' ? row.end_date : undefined,
+      currency: String(row.currency || 'CNY'),
+      budgetTotal: typeof row.budget_total === 'number' ? row.budget_total : undefined,
+      gearAndSafetyNotes: typeof row.gear_and_safety_notes === 'string' ? row.gear_and_safety_notes : undefined,
+      phoneSync: row.phone_sync_json ? parseJson<PhoneSyncSummary | undefined>(row.phone_sync_json, undefined) : undefined,
+      version: Number(row.version ?? 1),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private rowToDay(row: Record<string, unknown>): TripDay {
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      dayIndex: Number(row.day_index),
+      date: typeof row.date === 'string' ? row.date : undefined,
+      timezone: String(row.timezone),
+      title: String(row.title),
+      cities: parseJson<string[]>(row.cities_json, []),
+      physicalLoad: typeof row.physical_load === 'string' ? (row.physical_load as PhysicalLoad) : undefined,
+      weather: row.weather_json ? parseJson<WeatherSnapshot | undefined>(row.weather_json, undefined) : undefined,
+      environmentNotes: typeof row.environment_notes === 'string' ? row.environment_notes : undefined,
+      safetyNotes: typeof row.safety_notes === 'string' ? row.safety_notes : undefined,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private rowToStop(row: Record<string, unknown>): TripStop {
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      dayIndex: Number(row.day_index),
+      orderIndex: Number(row.order_index),
+      kind: row.kind as StopKind,
+      name: String(row.name),
+      city: typeof row.city === 'string' ? row.city : undefined,
+      timezone: String(row.timezone),
+      timeSlot: typeof row.time_slot === 'string' ? (row.time_slot as TimeSlot) : undefined,
+      startTime: typeof row.start_time === 'string' ? row.start_time : undefined,
+      endTime: typeof row.end_time === 'string' ? row.end_time : undefined,
+      stayMinutes: typeof row.stay_minutes === 'number' ? row.stay_minutes : undefined,
+      coord: row.coord_json ? parseJson<GeoPoint | undefined>(row.coord_json, undefined) : undefined,
+      elevationM: typeof row.elevation_m === 'number' ? row.elevation_m : undefined,
+      poi: row.poi_json ? parseJson<PoiMetadata | undefined>(row.poi_json, undefined) : undefined,
+      costEstimate: typeof row.cost_estimate === 'number' ? row.cost_estimate : undefined,
+      bookingNote: typeof row.booking_note === 'string' ? row.booking_note : undefined,
+      riskNote: typeof row.risk_note === 'string' ? row.risk_note : undefined,
+      notes: typeof row.notes === 'string' ? row.notes : undefined,
+      alternatives: parseJson<StopAlternative[]>(row.alternatives_json, []),
+      status: (row.status as StopStatus) || 'planned',
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private rowToLeg(row: Record<string, unknown>): TripLeg {
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      dayIndex: Number(row.day_index),
+      fromStopId: String(row.from_stop_id),
+      toStopId: String(row.to_stop_id),
+      mode: row.mode as TransportMode,
+      provider: row.provider as MapProviderId,
+      avoidHighways: Number(row.avoid_highways) === 1,
+      departureLocalTime: typeof row.departure_local_time === 'string' ? row.departure_local_time : undefined,
+      departureTimezone: typeof row.departure_timezone === 'string' ? row.departure_timezone : undefined,
+      arrivalLocalTime: typeof row.arrival_local_time === 'string' ? row.arrival_local_time : undefined,
+      arrivalTimezone: typeof row.arrival_timezone === 'string' ? row.arrival_timezone : undefined,
+      distanceMeters: typeof row.distance_meters === 'number' ? row.distance_meters : undefined,
+      durationSeconds: typeof row.duration_seconds === 'number' ? row.duration_seconds : undefined,
+      tollYuan: typeof row.toll_yuan === 'number' ? row.toll_yuan : undefined,
+      transferBufferMinutes: typeof row.transfer_buffer_minutes === 'number' ? row.transfer_buffer_minutes : undefined,
+      transitDetails: row.transit_details_json ? parseJson<TransitDetails | undefined>(row.transit_details_json, undefined) : undefined,
+      routeSummary: typeof row.route_summary === 'string' ? row.route_summary : undefined,
+      polyline: typeof row.polyline === 'string' ? row.polyline : undefined,
+      polylineCrs: typeof row.polyline_crs === 'string' ? (row.polyline_crs as 'gcj02' | 'wgs84') : undefined,
+      warnings: parseJson<string[]>(row.warnings_json, []),
+      navUrl: typeof row.nav_url === 'string' ? row.nav_url : undefined,
+      manualOverride: Number(row.manual_override) === 1,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listTrips(): Trip[] {
+    const rows = this.db.prepare('SELECT * FROM trips ORDER BY updated_at DESC').all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTrip(r));
+  }
+
+  getTripByTopic(topicId: string): Trip | undefined {
+    const row = this.db.prepare('SELECT * FROM trips WHERE topic_id = ?').get(topicId) as Record<string, unknown> | undefined;
+    return row ? this.rowToTrip(row) : undefined;
+  }
+
+  getTripById(tripId: string): Trip | undefined {
+    const row = this.db.prepare('SELECT * FROM trips WHERE id = ?').get(tripId) as Record<string, unknown> | undefined;
+    return row ? this.rowToTrip(row) : undefined;
+  }
+
+  upsertTrip(input: UpsertTripInput): Trip {
+    const originTz = assertValidTimezone(input.origin.timezone, 'origin.timezone');
+    const homeTz = assertValidTimezone(input.homeTimezone ?? originTz, 'homeTimezone');
+    const origin: AnchorPlace = { ...input.origin, timezone: originTz };
+    let returnPoint: AnchorPlace | undefined;
+    if (input.returnPoint) {
+      returnPoint = { ...input.returnPoint, timezone: assertValidTimezone(input.returnPoint.timezone, 'returnPoint.timezone') };
+    }
+
+    const existing = this.getTripByTopic(input.topicId);
+    const now = Date.now();
+    if (existing) {
+      if (input.baseVersion != null && input.baseVersion !== existing.version) {
+        throw new Error(`行程版本冲突：期望 v${input.baseVersion}，当前为 v${existing.version}，请先刷新再修改`);
+      }
+      const nextReturn = input.returnPoint === null ? null : (returnPoint ?? existing.returnPoint);
+      this.db
+        .prepare(
+          `UPDATE trips SET
+            title = ?, region = ?, default_provider = ?, primary_mode = ?,
+            home_timezone = ?, origin_json = ?, return_point_json = ?,
+            start_date = ?, end_date = ?, currency = ?, budget_total = ?,
+            gear_and_safety_notes = ?, version = version + 1, updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          input.title.trim(),
+          input.region ?? existing.region,
+          input.defaultProvider ?? existing.defaultProvider,
+          input.primaryMode ?? existing.primaryMode,
+          homeTz,
+          JSON.stringify(origin),
+          nextReturn ? JSON.stringify(nextReturn) : null,
+          input.startDate === undefined ? existing.startDate ?? null : input.startDate,
+          input.endDate === undefined ? existing.endDate ?? null : input.endDate,
+          input.currency ?? existing.currency,
+          input.budgetTotal === undefined ? existing.budgetTotal ?? null : input.budgetTotal,
+          input.gearAndSafetyNotes === undefined ? existing.gearAndSafetyNotes ?? null : input.gearAndSafetyNotes,
+          now,
+          existing.id,
+        );
+      return this.getTripById(existing.id)!;
+    }
+
+    const id = genId('trip');
+    this.db
+      .prepare(
+        `INSERT INTO trips (
+          id, topic_id, title, region, default_provider, primary_mode, home_timezone,
+          origin_json, return_point_json, start_date, end_date, currency, budget_total,
+          gear_and_safety_notes, version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        id,
+        input.topicId,
+        input.title.trim(),
+        input.region ?? 'cn',
+        input.defaultProvider ?? (input.region === 'intl' ? 'google' : 'amap'),
+        input.primaryMode ?? 'drive',
+        homeTz,
+        JSON.stringify(origin),
+        returnPoint ? JSON.stringify(returnPoint) : null,
+        input.startDate ?? null,
+        input.endDate ?? null,
+        input.currency ?? 'CNY',
+        input.budgetTotal ?? null,
+        input.gearAndSafetyNotes ?? null,
+        now,
+        now,
+      );
+    return this.getTripById(id)!;
+  }
+
+  savePhoneSync(tripId: string, summary: PhoneSyncSummary): Trip {
+    const now = Date.now();
+    this.db
+      .prepare('UPDATE trips SET phone_sync_json = ?, version = version + 1, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(summary), now, tripId);
+    return this.getTripById(tripId)!;
+  }
+
+  listDays(tripId: string): TripDay[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trip_days WHERE trip_id = ? ORDER BY day_index ASC')
+      .all(tripId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToDay(r));
+  }
+
+  upsertDay(input: UpsertDayInput): TripDay {
+    const trip = this.getTripById(input.tripId);
+    if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    if (!Number.isInteger(input.dayIndex) || input.dayIndex < 1) {
+      throw new Error('dayIndex 必须为正整数（从 1 开始）');
+    }
+    const existing = this.db
+      .prepare('SELECT * FROM trip_days WHERE trip_id = ? AND day_index = ?')
+      .get(input.tripId, input.dayIndex) as Record<string, unknown> | undefined;
+    const prev = existing ? this.rowToDay(existing) : undefined;
+    const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? trip.homeTimezone, 'day.timezone');
+    const now = Date.now();
+
+    if (prev) {
+      this.db
+        .prepare(
+          `UPDATE trip_days SET
+            date = ?, timezone = ?, title = ?, cities_json = ?,
+            physical_load = ?, weather_json = ?, environment_notes = ?,
+            safety_notes = ?, updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          input.date === undefined ? prev.date ?? null : input.date,
+          tz,
+          input.title.trim(),
+          JSON.stringify(input.cities ?? prev.cities),
+          input.physicalLoad === undefined ? prev.physicalLoad ?? null : input.physicalLoad,
+          input.weather === undefined ? (prev.weather ? JSON.stringify(prev.weather) : null) : (input.weather ? JSON.stringify(input.weather) : null),
+          input.environmentNotes === undefined ? prev.environmentNotes ?? null : input.environmentNotes,
+          input.safetyNotes === undefined ? prev.safetyNotes ?? null : input.safetyNotes,
+          now,
+          prev.id,
+        );
+      this.bumpVersion(input.tripId, now);
+      const updated = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(prev.id) as Record<string, unknown>;
+      return this.rowToDay(updated);
+    }
+
+    const id = genId('day');
+    this.db
+      .prepare(
+        `INSERT INTO trip_days (
+          id, trip_id, day_index, date, timezone, title, cities_json,
+          physical_load, weather_json, environment_notes, safety_notes, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        input.dayIndex,
+        input.date ?? null,
+        tz,
+        input.title.trim(),
+        JSON.stringify(input.cities ?? []),
+        input.physicalLoad ?? null,
+        input.weather ? JSON.stringify(input.weather) : null,
+        input.environmentNotes ?? null,
+        input.safetyNotes ?? null,
+        now,
+      );
+    this.bumpVersion(input.tripId, now);
+    const created = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(id) as Record<string, unknown>;
+    return this.rowToDay(created);
+  }
+
+  ensureDay(tripId: string, dayIndex: number): TripDay {
+    const existing = this.db
+      .prepare('SELECT * FROM trip_days WHERE trip_id = ? AND day_index = ?')
+      .get(tripId, dayIndex) as Record<string, unknown> | undefined;
+    if (existing) return this.rowToDay(existing);
+    const trip = this.getTripById(tripId);
+    if (!trip) throw new Error(`行程不存在: ${tripId}`);
+    return this.upsertDay({
+      tripId,
+      dayIndex,
+      timezone: trip.homeTimezone,
+      title: `Day ${dayIndex}`,
+      cities: [],
+    });
+  }
+
+  listStops(tripId: string, dayIndex?: number): TripStop[] {
+    const rows = (
+      dayIndex != null
+        ? this.db
+            .prepare('SELECT * FROM trip_stops WHERE trip_id = ? AND day_index = ? ORDER BY order_index ASC, updated_at ASC')
+            .all(tripId, dayIndex)
+        : this.db
+            .prepare('SELECT * FROM trip_stops WHERE trip_id = ? ORDER BY day_index ASC, order_index ASC, updated_at ASC')
+            .all(tripId)
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToStop(r));
+  }
+
+  getStop(stopId: string): TripStop | undefined {
+    const row = this.db.prepare('SELECT * FROM trip_stops WHERE id = ?').get(stopId) as Record<string, unknown> | undefined;
+    return row ? this.rowToStop(row) : undefined;
+  }
+
+  upsertStop(input: UpsertStopInput): TripStop {
+    const trip = this.getTripById(input.tripId);
+    if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    const day = this.ensureDay(input.tripId, input.dayIndex);
+    const prev = input.id ? this.getStop(input.id) : undefined;
+    if (input.id && prev && prev.tripId !== input.tripId) {
+      throw new Error(`点位 ${input.id} 不属于当前行程`);
+    }
+    const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? day.timezone ?? trip.homeTimezone, 'stop.timezone');
+    const now = Date.now();
+
+    if (prev) {
+      const nextOrder = input.orderIndex ?? prev.orderIndex;
+      this.db
+        .prepare(
+          `UPDATE trip_stops SET
+            day_index = ?, order_index = ?, kind = ?, name = ?, city = ?, timezone = ?,
+            time_slot = ?, start_time = ?, end_time = ?, stay_minutes = ?,
+            coord_json = ?, elevation_m = ?, poi_json = ?, cost_estimate = ?,
+            booking_note = ?, risk_note = ?, notes = ?, alternatives_json = ?,
+            status = ?, updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          input.dayIndex,
+          nextOrder,
+          input.kind,
+          input.name.trim(),
+          input.city === undefined ? prev.city ?? null : input.city,
+          tz,
+          input.timeSlot === undefined ? prev.timeSlot ?? null : input.timeSlot,
+          input.startTime === undefined ? prev.startTime ?? null : input.startTime,
+          input.endTime === undefined ? prev.endTime ?? null : input.endTime,
+          input.stayMinutes === undefined ? prev.stayMinutes ?? null : input.stayMinutes,
+          input.coord === undefined ? (prev.coord ? JSON.stringify(prev.coord) : null) : (input.coord ? JSON.stringify(input.coord) : null),
+          input.elevationM === undefined ? prev.elevationM ?? null : input.elevationM,
+          input.poi === undefined ? (prev.poi ? JSON.stringify(prev.poi) : null) : (input.poi ? JSON.stringify(input.poi) : null),
+          input.costEstimate === undefined ? prev.costEstimate ?? null : input.costEstimate,
+          input.bookingNote === undefined ? prev.bookingNote ?? null : input.bookingNote,
+          input.riskNote === undefined ? prev.riskNote ?? null : input.riskNote,
+          input.notes === undefined ? prev.notes ?? null : input.notes,
+          JSON.stringify(input.alternatives ?? prev.alternatives),
+          input.status ?? prev.status,
+          now,
+          prev.id,
+        );
+      this.normalizeDayOrder(input.tripId, input.dayIndex);
+      if (prev.dayIndex !== input.dayIndex) this.normalizeDayOrder(input.tripId, prev.dayIndex);
+      this.bumpVersion(input.tripId, now);
+      return this.getStop(prev.id)!;
+    }
+
+    const dayStops = this.listStops(input.tripId, input.dayIndex);
+    const nextOrder = input.orderIndex ?? dayStops.length;
+    const id = input.id?.trim() || genId('stop');
+    this.db
+      .prepare(
+        `INSERT INTO trip_stops (
+          id, trip_id, day_index, order_index, kind, name, city, timezone,
+          time_slot, start_time, end_time, stay_minutes, coord_json, elevation_m,
+          poi_json, cost_estimate, booking_note, risk_note, notes, alternatives_json,
+          status, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        input.dayIndex,
+        nextOrder,
+        input.kind,
+        input.name.trim(),
+        input.city ?? null,
+        tz,
+        input.timeSlot ?? null,
+        input.startTime ?? null,
+        input.endTime ?? null,
+        input.stayMinutes ?? null,
+        input.coord ? JSON.stringify(input.coord) : null,
+        input.elevationM ?? null,
+        input.poi ? JSON.stringify(input.poi) : null,
+        input.costEstimate ?? null,
+        input.bookingNote ?? null,
+        input.riskNote ?? null,
+        input.notes ?? null,
+        JSON.stringify(input.alternatives ?? []),
+        input.status ?? 'planned',
+        now,
+      );
+    this.normalizeDayOrder(input.tripId, input.dayIndex);
+    this.bumpVersion(input.tripId, now);
+    return this.getStop(id)!;
+  }
+
+  removeStop(tripId: string, stopId: string): boolean {
+    const existing = this.getStop(stopId);
+    if (!existing || existing.tripId !== tripId) return false;
+    this.db.prepare('DELETE FROM trip_legs WHERE trip_id = ? AND (from_stop_id = ? OR to_stop_id = ?)').run(tripId, stopId, stopId);
+    this.db.prepare('DELETE FROM trip_stops WHERE id = ? AND trip_id = ?').run(stopId, tripId);
+    this.normalizeDayOrder(tripId, existing.dayIndex);
+    this.bumpVersion(tripId);
+    return true;
+  }
+
+  reorderStops(tripId: string, items: { stopId: string; dayIndex: number; orderIndex: number }[]): TripStop[] {
+    const now = Date.now();
+    const touchedDays = new Set<number>();
+    const update = this.db.prepare('UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?');
+    for (const item of items) {
+      const prev = this.getStop(item.stopId);
+      if (!prev || prev.tripId !== tripId) throw new Error(`点位不存在: ${item.stopId}`);
+      this.ensureDay(tripId, item.dayIndex);
+      touchedDays.add(prev.dayIndex);
+      touchedDays.add(item.dayIndex);
+      update.run(item.dayIndex, item.orderIndex, now, item.stopId, tripId);
+    }
+    for (const d of touchedDays) this.normalizeDayOrder(tripId, d);
+    this.bumpVersion(tripId, now);
+    return this.listStops(tripId);
+  }
+
+  private normalizeDayOrder(tripId: string, dayIndex: number): void {
+    const stops = this.listStops(tripId, dayIndex);
+    const stmt = this.db.prepare('UPDATE trip_stops SET order_index = ? WHERE id = ?');
+    stops.forEach((s, idx) => {
+      if (s.orderIndex !== idx) stmt.run(idx, s.id);
+    });
+  }
+
+  listLegs(tripId: string, dayIndex?: number): TripLeg[] {
+    const rows = (
+      dayIndex != null
+        ? this.db.prepare('SELECT * FROM trip_legs WHERE trip_id = ? AND day_index = ? ORDER BY updated_at ASC').all(tripId, dayIndex)
+        : this.db.prepare('SELECT * FROM trip_legs WHERE trip_id = ? ORDER BY day_index ASC, updated_at ASC').all(tripId)
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToLeg(r));
+  }
+
+  getLegBetween(tripId: string, fromStopId: string, toStopId: string): TripLeg | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM trip_legs WHERE trip_id = ? AND from_stop_id = ? AND to_stop_id = ?')
+      .get(tripId, fromStopId, toStopId) as Record<string, unknown> | undefined;
+    return row ? this.rowToLeg(row) : undefined;
+  }
+
+  upsertLeg(input: UpsertLegInput): TripLeg {
+    if (input.departureTimezone) assertValidTimezone(input.departureTimezone, 'departureTimezone');
+    if (input.arrivalTimezone) assertValidTimezone(input.arrivalTimezone, 'arrivalTimezone');
+    const existing =
+      (input.id
+        ? (this.db.prepare('SELECT * FROM trip_legs WHERE id = ? AND trip_id = ?').get(input.id, input.tripId) as Record<string, unknown> | undefined)
+        : undefined) ??
+      (this.db
+        .prepare('SELECT * FROM trip_legs WHERE trip_id = ? AND from_stop_id = ? AND to_stop_id = ?')
+        .get(input.tripId, input.fromStopId, input.toStopId) as Record<string, unknown> | undefined);
+    const prev = existing ? this.rowToLeg(existing) : undefined;
+    const now = Date.now();
+
+    if (prev) {
+      this.db
+        .prepare(
+          `UPDATE trip_legs SET
+            day_index = ?, from_stop_id = ?, to_stop_id = ?, mode = ?, provider = ?,
+            avoid_highways = ?, departure_local_time = ?, departure_timezone = ?,
+            arrival_local_time = ?, arrival_timezone = ?, distance_meters = ?,
+            duration_seconds = ?, toll_yuan = ?, transfer_buffer_minutes = ?,
+            transit_details_json = ?, route_summary = ?, polyline = ?, polyline_crs = ?,
+            warnings_json = ?, nav_url = ?, manual_override = ?, updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          input.dayIndex,
+          input.fromStopId,
+          input.toStopId,
+          input.mode,
+          input.provider ?? prev.provider,
+          (input.avoidHighways ?? prev.avoidHighways) ? 1 : 0,
+          input.departureLocalTime === undefined ? prev.departureLocalTime ?? null : input.departureLocalTime,
+          input.departureTimezone === undefined ? prev.departureTimezone ?? null : input.departureTimezone,
+          input.arrivalLocalTime === undefined ? prev.arrivalLocalTime ?? null : input.arrivalLocalTime,
+          input.arrivalTimezone === undefined ? prev.arrivalTimezone ?? null : input.arrivalTimezone,
+          input.distanceMeters === undefined ? prev.distanceMeters ?? null : input.distanceMeters,
+          input.durationSeconds === undefined ? prev.durationSeconds ?? null : input.durationSeconds,
+          input.tollYuan === undefined ? prev.tollYuan ?? null : input.tollYuan,
+          input.transferBufferMinutes === undefined ? prev.transferBufferMinutes ?? null : input.transferBufferMinutes,
+          input.transitDetails === undefined
+            ? prev.transitDetails ? JSON.stringify(prev.transitDetails) : null
+            : input.transitDetails ? JSON.stringify(input.transitDetails) : null,
+          input.routeSummary === undefined ? prev.routeSummary ?? null : input.routeSummary,
+          input.polyline === undefined ? prev.polyline ?? null : input.polyline,
+          input.polylineCrs === undefined ? prev.polylineCrs ?? null : input.polylineCrs,
+          JSON.stringify(input.warnings ?? prev.warnings),
+          input.navUrl === undefined ? prev.navUrl ?? null : input.navUrl,
+          (input.manualOverride ?? prev.manualOverride) ? 1 : 0,
+          now,
+          prev.id,
+        );
+      this.bumpVersion(input.tripId, now);
+      return this.rowToLeg(this.db.prepare('SELECT * FROM trip_legs WHERE id = ?').get(prev.id) as Record<string, unknown>);
+    }
+
+    const id = input.id?.trim() || genId('leg');
+    this.db
+      .prepare(
+        `INSERT INTO trip_legs (
+          id, trip_id, day_index, from_stop_id, to_stop_id, mode, provider,
+          avoid_highways, departure_local_time, departure_timezone, arrival_local_time,
+          arrival_timezone, distance_meters, duration_seconds, toll_yuan,
+          transfer_buffer_minutes, transit_details_json, route_summary, polyline,
+          polyline_crs, warnings_json, nav_url, manual_override, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        input.dayIndex,
+        input.fromStopId,
+        input.toStopId,
+        input.mode,
+        input.provider ?? 'manual',
+        input.avoidHighways ? 1 : 0,
+        input.departureLocalTime ?? null,
+        input.departureTimezone ?? null,
+        input.arrivalLocalTime ?? null,
+        input.arrivalTimezone ?? null,
+        input.distanceMeters ?? null,
+        input.durationSeconds ?? null,
+        input.tollYuan ?? null,
+        input.transferBufferMinutes ?? null,
+        input.transitDetails ? JSON.stringify(input.transitDetails) : null,
+        input.routeSummary ?? null,
+        input.polyline ?? null,
+        input.polylineCrs ?? null,
+        JSON.stringify(input.warnings ?? []),
+        input.navUrl ?? null,
+        input.manualOverride ? 1 : 0,
+        now,
+      );
+    this.bumpVersion(input.tripId, now);
+    return this.rowToLeg(this.db.prepare('SELECT * FROM trip_legs WHERE id = ?').get(id) as Record<string, unknown>);
+  }
+
+  deleteAutoLegsForDay(tripId: string, dayIndex: number): void {
+    this.db.prepare('DELETE FROM trip_legs WHERE trip_id = ? AND day_index = ? AND manual_override = 0').run(tripId, dayIndex);
+  }
+
+  getBundle(topicId: string, dailyMoveHoursWarn = 6): TripBundle | undefined {
+    const trip = this.getTripByTopic(topicId);
+    if (!trip) return undefined;
+    const days = this.listDays(trip.id);
+    const stops = this.listStops(trip.id);
+    const legs = this.listLegs(trip.id);
+    const { stats, checklist } = analyzeTrip(trip, days, stops, legs, dailyMoveHoursWarn);
+    return { trip, days, stops, legs, stats, checklist };
+  }
+
+  // Generic TTL API cache
+  getCache<T>(key: string): T | undefined {
+    const row = this.db
+      .prepare('SELECT value_json, expires_at FROM api_cache WHERE cache_key = ?')
+      .get(key) as { value_json?: string; expires_at?: number } | undefined;
+    if (!row || !row.value_json) return undefined;
+    if (Number(row.expires_at ?? 0) < Date.now()) {
+      this.db.prepare('DELETE FROM api_cache WHERE cache_key = ?').run(key);
+      return undefined;
+    }
+    return parseJson<T | undefined>(row.value_json, undefined);
+  }
+
+  setCache(key: string, value: unknown, ttlMs: number): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO api_cache (cache_key, value_json, expires_at) VALUES (?, ?, ?)')
+      .run(key, JSON.stringify(value), Date.now() + ttlMs);
+  }
+}

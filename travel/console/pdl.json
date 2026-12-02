@@ -1,0 +1,188 @@
+{
+  "ns": "travel",
+  "icons": {
+    "travel": "<path d=\"M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 1 1 13 0c0 5.4-6.5 11-6.5 11Z\"/><circle cx=\"12\" cy=\"10\" r=\"2.4\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "title": "行程规划",
+      "tabMap": "交互地图与同步",
+      "tabTable": "行程总表",
+      "tabSwimlane": "泳道图",
+      "tabChecklist": "8 维度核对",
+      "allDays": "全部天数",
+      "recompute": "重算路线与天气",
+      "syncPhone": "刷新手机同步",
+      "createTrip": "初始化行程",
+      "editTrip": "编辑行程信息",
+      "mapTitle": "行程交互地图"
+    },
+    "en": {
+      "title": "Travel Plan",
+      "tabMap": "Map & Sync",
+      "tabTable": "Itinerary Table",
+      "tabSwimlane": "Swimlane",
+      "tabChecklist": "8D Checklist",
+      "allDays": "All days",
+      "recompute": "Recompute routes",
+      "syncPhone": "Sync mobile maps",
+      "createTrip": "Initialize trip",
+      "editTrip": "Edit trip",
+      "mapTitle": "Interactive trip map"
+    }
+  },
+  "topicViews": [
+    {
+      "id": "travel.plan",
+      "title": "t:travel.title",
+      "icon": "travel",
+      "places": ["main", "panel"],
+      "defaultPanel": "chat"
+    }
+  ],
+  "requests": {
+    "board": {
+      "path": "board",
+      "invalidateOn": ["travel.changed", "topic.updated"],
+      "query": {
+        "topicId": "host:currentTopic.id"
+      }
+    }
+  },
+  "views": {
+    "travel.plan": {
+      "vm": "plugin:travel/workbench",
+      "blocks": [
+        {
+          "type": "notice",
+          "tone": "danger",
+          "text": "$.error",
+          "when": "$.error"
+        },
+        {
+          "type": "text",
+          "variant": "meta",
+          "text": "正在加载行程数据…",
+          "when": "$.loading"
+        },
+        {
+          "type": "box",
+          "when": "$.showEmptyIndex",
+          "blocks": [
+            {
+              "type": "toolbar",
+              "items": [
+                { "type": "label", "text": "旅行与地图规划" },
+                { "type": "grow" },
+                { "type": "button", "label": "t:travel.createTrip", "icon": "plus", "act": "plugin:travel/openTripDialog" }
+              ]
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/tripIndex",
+              "props": "$.tripIndexProps"
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "when": "$.hasTrip",
+          "blocks": [
+            {
+              "type": "component",
+              "use": "plugin:travel/header",
+              "props": "$.headerProps"
+            },
+            {
+              "type": "toolbar",
+              "items": [
+                {
+                  "type": "seg",
+                  "value": "$.tab",
+                  "act": "plugSet",
+                  "args": { "k": "tab" },
+                  "options": [
+                    { "v": "map", "label": "t:travel.tabMap" },
+                    { "v": "table", "label": "t:travel.tabTable" },
+                    { "v": "swimlane", "label": "t:travel.tabSwimlane" },
+                    { "v": "checklist", "label": "t:travel.tabChecklist" }
+                  ]
+                },
+                {
+                  "type": "select",
+                  "id": "travel-day-filter",
+                  "label": "天数",
+                  "value": "$.dayFilter",
+                  "options": "$.dayOptions",
+                  "change": "plugin:travel/filterDay"
+                },
+                { "type": "grow" },
+                {
+                  "type": "button",
+                  "label": "t:travel.recompute",
+                  "icon": "refresh",
+                  "act": "plugin:travel/recompute",
+                  "disabled": "$.busy"
+                },
+                {
+                  "type": "button",
+                  "label": "t:travel.syncPhone",
+                  "icon": "link",
+                  "act": "plugin:travel/syncPhone",
+                  "disabled": "$.busy"
+                },
+                {
+                  "type": "button",
+                  "label": "t:travel.editTrip",
+                  "icon": "pen",
+                  "act": "plugin:travel/openTripDialog"
+                }
+              ]
+            },
+            {
+              "type": "split",
+              "variant": "aside",
+              "when": "$.isMapTab",
+              "left": [
+                {
+                  "type": "frame",
+                  "key": "$.mapFrameKey",
+                  "src": "$.mapSrc",
+                  "title": "t:travel.mapTitle",
+                  "tall": true,
+                  "message": "$.mapPayload",
+                  "on": { "message": "plugin:travel/mapMessage" }
+                }
+              ],
+              "right": [
+                {
+                  "type": "component",
+                  "use": "plugin:travel/syncCard",
+                  "props": "$.syncProps"
+                }
+              ]
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/itineraryTable",
+              "props": "$.tableProps",
+              "when": "$.isTableTab"
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/swimlaneBoard",
+              "props": "$.swimlaneProps",
+              "when": "$.isSwimlaneTab"
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/checklistBoard",
+              "props": "$.checklistProps",
+              "when": "$.isChecklistTab"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

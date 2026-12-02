@@ -1,0 +1,654 @@
+import { mkdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  HANDLED,
+  HttpError,
+  type Caller,
+  type ConsoleFragment,
+  type Disposer,
+  type ExternalPluginContext,
+  type Home,
+  type Op,
+  type Plugin,
+  type Schema,
+  type Services,
+} from 'hostlet/sdk';
+import { buildGpx, buildKml } from './src/exporters.ts';
+import {
+  MAP_PROVIDERS,
+  PHYSICAL_LOADS,
+  REGIONS,
+  STOP_KINDS,
+  STOP_STATUSES,
+  TIME_SLOTS,
+  TRANSPORT_MODES,
+  type MapProviderId,
+  type PhysicalLoad,
+  type StopKind,
+  type StopStatus,
+  type TimeSlot,
+  type TransportMode,
+  type TripRegion,
+} from './src/model.ts';
+import { MapRouter, type MapRouterOptions } from './src/providers/index.ts';
+import { TravelService } from './src/service.ts';
+import { TravelStore } from './src/store.ts';
+
+const API = '/api/plugins/travel';
+
+const string = { type: 'string' } as const;
+const nullableString = { type: ['string', 'null'] } as const;
+const number = { type: 'number' } as const;
+const nullableNumber = { type: ['number', 'null'] } as const;
+const integer = { type: 'integer' } as const;
+const nullableInteger = { type: ['integer', 'null'] } as const;
+const boolean = { type: 'boolean' } as const;
+const strings = { type: 'array', items: string } as const;
+const enumeration = (values: readonly string[]): Schema => ({ type: 'string', enum: [...values] });
+const describe = (schema: Schema, description: string): Schema => ({ ...schema, description });
+const object = (properties: Record<string, Schema>, required: string[] = []): Schema => ({
+  type: 'object',
+  properties,
+  required,
+  additionalProperties: false,
+});
+
+const geoPointSchema: Schema = object(
+  {
+    lat: describe(number, '纬度'),
+    lng: describe(number, '经度'),
+    crs: describe(enumeration(['gcj02', 'wgs84']), '坐标系：高德用 gcj02，Google/GPS 用 wgs84'),
+  },
+  ['lat', 'lng', 'crs'],
+);
+
+const anchorPlaceSchema: Schema = object(
+  {
+    name: describe(string, '出发点或返程点名称，如「上海虹桥站」「成都市武侯区」'),
+    city: describe(string, '所在城市'),
+    timezone: describe(string, '必填 IANA 时区，如 Asia/Shanghai、Asia/Tokyo'),
+    coord: geoPointSchema,
+    poiId: string,
+    provider: enumeration(MAP_PROVIDERS),
+  },
+  ['name', 'city', 'timezone'],
+);
+
+const weatherSchema: Schema = object(
+  {
+    source: enumeration(['amap', 'open-meteo', 'manual']),
+    summary: string,
+    tempMinC: number,
+    tempMaxC: number,
+    precipProb: number,
+    windMaxKmh: number,
+    fetchedAt: integer,
+  },
+  ['source', 'summary'],
+);
+
+const poiSchema: Schema = object(
+  {
+    provider: enumeration(MAP_PROVIDERS),
+    poiId: string,
+    address: string,
+    openingHours: string,
+    rating: number,
+    phone: string,
+    url: string,
+  },
+  ['provider'],
+);
+
+const alternativeSchema: Schema = object(
+  {
+    name: string,
+    reason: string,
+    poiId: string,
+    coord: geoPointSchema,
+  },
+  ['name', 'reason'],
+);
+
+const transitDetailsSchema: Schema = object({
+  lineOrNumber: describe(string, '高铁车次、航班号、公交线路或索道名'),
+  departStation: string,
+  arriveStation: string,
+  lastServiceTime: describe(string, '末班车/索道停运当地时间'),
+});
+
+export interface TravelPluginTestOptions {
+  dbPath?: string;
+  fetchImpl?: MapRouterOptions['fetchImpl'];
+  amapBaseUrl?: string;
+  amapMcpUrl?: string;
+  googlePlacesBaseUrl?: string;
+  googleRoutesBaseUrl?: string;
+  openMeteoBaseUrl?: string;
+  amapMinIntervalMs?: number;
+}
+
+export default function travelPlugin(
+  home: Home,
+  ext?: ExternalPluginContext,
+  testOpts: TravelPluginTestOptions = {},
+): Plugin {
+  return {
+    name: 'travel',
+    title: '旅行与地图规划',
+    about: '接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源、交互地图、行程总表、5 泳道图与手机地图同步包。',
+    group: '主题页',
+    needs: ['entry', 'topics', 'push'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      const topics = ctx.get('topics');
+      const push = ctx.get('push');
+
+      const dataDir = home.path('data', ext?.id ?? 'travel');
+      mkdirSync(dataDir, { recursive: true });
+      const store = new TravelStore(testOpts.dbPath ?? home.path('data', ext?.id ?? 'travel', 'travel.db'));
+      ctx.effect(() => store.close());
+
+      const readConfig = <T = unknown>(key: string): T | undefined => ext?.config?.get?.(key) as T | undefined;
+      const readSecret = (key: string): string | undefined => {
+        const s = ext?.secrets?.get?.(key);
+        return typeof s === 'string' && s.trim() ? s.trim() : undefined;
+      };
+      const getDailyWarnHours = () => {
+        const raw = Number(readConfig('defaultDailyMoveHoursWarn'));
+        return Number.isFinite(raw) && raw > 0 ? raw : 6;
+      };
+
+      const router = new MapRouter({
+        store,
+        getDefaultProvider: () => {
+          const v = readConfig<string>('defaultProvider');
+          return v === 'google' || v === 'auto' ? v : 'amap';
+        },
+        getAmapKey: () => readSecret('amapKey'),
+        getAmapSecuritySecret: () => readSecret('amapSecuritySecret'),
+        getGoogleKey: () => readSecret('googleMapsKey'),
+        fetchImpl: testOpts.fetchImpl,
+        amapBaseUrl: testOpts.amapBaseUrl,
+        amapMcpUrl: testOpts.amapMcpUrl,
+        googlePlacesBaseUrl: testOpts.googlePlacesBaseUrl,
+        googleRoutesBaseUrl: testOpts.googleRoutesBaseUrl,
+        openMeteoBaseUrl: testOpts.openMeteoBaseUrl,
+        amapMinIntervalMs: testOpts.amapMinIntervalMs,
+      });
+
+      const publishChanged = (topicId: string) => push.send('travel.changed', { topicId });
+
+      const service = new TravelService({
+        store,
+        router,
+        getTopicDir: (topicId) => {
+          const t = topics.get(topicId);
+          return t && t.deletedAt === null ? t.dir : undefined;
+        },
+        getDailyMoveHoursWarn: getDailyWarnHours,
+        getMapClientConfig: () => ({
+          amapJsKey: typeof readConfig('amapJsKey') === 'string' && String(readConfig('amapJsKey')).trim()
+            ? String(readConfig('amapJsKey')).trim()
+            : undefined,
+          hasAmapProxy: !!readSecret('amapJsSecret'),
+          googleMapsKey: readSecret('googleMapsKey'),
+          hasAmapKey: !!readSecret('amapKey'),
+          hasGoogleKey: !!readSecret('googleMapsKey'),
+        }),
+        onChanged: publishChanged,
+      });
+
+      // Expose bundled travel planning skill
+      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+
+      // Serve interactive map island page
+      ctx.effect(entry.files('/travel-ui/', fileURLToPath(new URL('./web', import.meta.url))));
+
+      // Register console PDL fragment + custom components
+      const fragment = JSON.parse(
+        readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8'),
+      ) as ConsoleFragment;
+      fragment.components = {
+        module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8'),
+        js: [readFileSync(new URL('./console/components.js', import.meta.url), 'utf8')],
+        css: [readFileSync(new URL('./console/components.css', import.meta.url), 'utf8')],
+      };
+
+      let consoleSvc: Services['console'] | undefined;
+      let unregisterConsole: Disposer | undefined;
+      const registerConsole = () => {
+        const registry = ctx.runtime.has('console') ? ctx.get('console') : undefined;
+        if (registry === consoleSvc) return;
+        unregisterConsole?.();
+        consoleSvc = registry;
+        unregisterConsole = registry?.register(ctx.name, fragment);
+      };
+      ctx.on('console.ready', registerConsole);
+      ctx.on('plugin.changed', registerConsole);
+      registerConsole();
+      ctx.effect(() => unregisterConsole?.());
+
+      // Amap JS API 2.0 security proxy: injects `jscode` server-side so `amapJsSecret` never reaches browser
+      const amapProxyHandler = async (req: { params: Record<string, string>; query: URLSearchParams; res: import('node:http').ServerResponse }) => {
+        const secret = readSecret('amapJsSecret');
+        if (!secret) throw new HttpError(404, '未配置高德 Web端安全密钥（amapJsSecret）');
+        const segs = [req.params.p1, req.params.p2, req.params.p3, req.params.p4].filter(Boolean) as string[];
+        if (segs.length < 2 || segs.some((s) => s.includes('..') || s.includes('/'))) {
+          throw new HttpError(400, '非法代理路径');
+        }
+        const allowedPrefix = new Set(['v3', 'v4', 'v5']);
+        if (!allowedPrefix.has(segs[0]!)) throw new HttpError(403, '仅允许转发高德 v3/v4/v5 服务路径');
+
+        const qs = new URLSearchParams(req.query);
+        qs.set('jscode', secret);
+        const upstreamBase = (testOpts.amapBaseUrl ?? 'https://restapi.amap.com').replace(/\/$/, '');
+        const upstreamUrl = `${upstreamBase}/${segs.join('/')}?${qs.toString()}`;
+        const fetchFn = testOpts.fetchImpl ?? fetch;
+        const upstreamRes = await fetchFn(upstreamUrl);
+        const bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
+        req.res.writeHead(upstreamRes.status, {
+          'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        });
+        req.res.end(bodyBuf);
+        return HANDLED;
+      };
+      ctx.effect(entry.route('GET', `${API}/amap-proxy/_AMapService/:p1/:p2`, amapProxyHandler));
+      ctx.effect(entry.route('GET', `${API}/amap-proxy/_AMapService/:p1/:p2/:p3`, amapProxyHandler));
+      ctx.effect(entry.route('GET', `${API}/amap-proxy/_AMapService/:p1/:p2/:p3/:p4`, amapProxyHandler));
+
+      // Console board & file downloads
+      ctx.effect(
+        entry.route('GET', `${API}/board`, ({ query }) => {
+          const topicId = query.get('topicId')?.trim() || '';
+          return service.buildBoardPayload(topicId);
+        }),
+      );
+
+      ctx.effect(
+        entry.route('GET', `${API}/export.kml`, ({ query, res }) => {
+          const topicId = query.get('topicId')?.trim() || '';
+          const bundle = service.requireBundle(topicId);
+          const xml = buildKml(bundle);
+          res.writeHead(200, {
+            'content-type': 'application/vnd.google-earth.kml+xml; charset=utf-8',
+            'content-disposition': `attachment; filename="route-${topicId}.kml"`,
+          });
+          res.end(xml);
+          return HANDLED;
+        }),
+      );
+
+      ctx.effect(
+        entry.route('GET', `${API}/export.gpx`, ({ query, res }) => {
+          const topicId = query.get('topicId')?.trim() || '';
+          const bundle = service.requireBundle(topicId);
+          const xml = buildGpx(bundle);
+          res.writeHead(200, {
+            'content-type': 'application/gpx+xml; charset=utf-8',
+            'content-disposition': `attachment; filename="route-${topicId}.gpx"`,
+          });
+          res.end(xml);
+          return HANDLED;
+        }),
+      );
+
+      // Register travel operation group & 13 agent-accessible operations
+      ctx.effect(entry.group('travel', '旅行与地图规划：POI 检索、多模态算路、天气海拔、结构化行程真源与手机地图同步'));
+
+      const resolveTopicId = (args: { topicId?: string }, caller: Caller): string => {
+        const id = (args.topicId || caller.topicId || '').trim();
+        if (!id) throw new HttpError(400, '缺少 topicId');
+        const t = topics.get(id);
+        if (!t || t.deletedAt !== null) throw new HttpError(404, `主题不存在: ${id}`);
+        return id;
+      };
+
+      const op = (decl: Omit<Op, 'name'> & { short: string }) => {
+        const { short, ...rest } = decl;
+        ctx.effect(entry.op({ name: `travel.${short}`, ...rest }));
+      };
+
+      // 1. POI search
+      op({
+        short: 'search_poi',
+        about: '按高德或 Google Maps 检索真实 POI，返回 poiId、坐标系经纬度、地址、营业时间与评分。',
+        http: ['POST', `${API}/search-poi`],
+        agent: true,
+        input: object(
+          {
+            query: describe(string, '地点关键词，如「华山北站」「故宫」「四姑娘山双桥沟」'),
+            city: describe(string, '限定城市名，如「渭南」「东京」'),
+            near: describe(geoPointSchema, '周边检索中心点（可选）'),
+            radiusMeters: describe(integer, '周边检索半径（米），默认 5000'),
+            limit: describe(integer, '返回数量上限（1-20），默认 8'),
+            provider: describe(enumeration(['auto', 'amap', 'google']), '指定服务商，默认 auto'),
+          },
+          ['query'],
+        ),
+        run: (args: {
+          query: string;
+          city?: string;
+          near?: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' };
+          radiusMeters?: number;
+          limit?: number;
+          provider?: 'auto' | 'amap' | 'google';
+        }) => router.searchPoi(args),
+      });
+
+      // 2. Route planning
+      op({
+        short: 'plan_route',
+        about: '计算两地或多途经点的真实里程、耗时、过路费与折线，支持摩旅/自驾/公交高铁/步行/骑行并生成手机一键导航链接。',
+        http: ['POST', `${API}/plan-route`],
+        agent: true,
+        input: object(
+          {
+            origin: describe(geoPointSchema, '起点坐标'),
+            destination: describe(geoPointSchema, '终点坐标'),
+            waypoints: describe({ type: 'array', items: geoPointSchema }, '可选途经点列表'),
+            mode: describe(enumeration(TRANSPORT_MODES), '交通方式：motorcycle/drive/transit/walk/bike/flight/ferry/cablecar'),
+            avoidHighways: describe(boolean, '是否避开高速（摩旅/国道观景常用）'),
+            provider: describe(enumeration(['auto', 'amap', 'google']), '指定服务商，默认 auto'),
+            originName: describe(string, '起点名称（用于生成手机导航链接）'),
+            destinationName: describe(string, '终点名称（用于生成手机导航链接）'),
+          },
+          ['origin', 'destination', 'mode'],
+        ),
+        run: (args: {
+          origin: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' };
+          destination: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' };
+          waypoints?: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' }[];
+          mode: TransportMode;
+          avoidHighways?: boolean;
+          provider?: 'auto' | 'amap' | 'google';
+          originName?: string;
+          destinationName?: string;
+        }) => router.planRoute(args),
+      });
+
+      // 3. Weather & elevation
+      op({
+        short: 'weather',
+        about: '查询坐标或城市的天气预报与海拔高度（全球 16 天预报 + 海拔走 Open-Meteo，国内可兜底高德天气）。',
+        http: ['POST', `${API}/weather`],
+        agent: true,
+        input: object({
+          coord: describe(geoPointSchema, '查询点经纬度（推荐，同时返回海拔）'),
+          adcode: describe(string, '国内行政区划码 adcode（可选，用于高德天气兜底）'),
+          timezone: describe(string, '显式 IANA 时区，如 Asia/Shanghai'),
+          days: describe(integer, '预报天数（1-16），默认 7'),
+        }),
+        run: (args: {
+          coord?: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' };
+          adcode?: string;
+          timezone?: string;
+          days?: number;
+        }) => router.getWeather(args),
+      });
+
+      // 4. List all trips
+      op({
+        short: 'trip_list',
+        about: '列出 Hostlet 中所有已建行程摘要与所属主题。',
+        http: ['GET', `${API}/trips`],
+        agent: true,
+        input: object({}),
+        run: () => ({ trips: service.listTripsSummary() }),
+      });
+
+      // 5. Get trip bundle
+      op({
+        short: 'trip_get',
+        about: '读取当前（或指定）主题的完整结构化行程、统计指标、显式时区汇总与 8 维度核对报告。',
+        http: ['GET', `${API}/trip`],
+        agent: true,
+        input: object({
+          topicId: describe(string, '主题编号，省略时读取当前主题'),
+        }),
+        run: (args: { topicId?: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          const bundle = service.getBundle(topicId);
+          return bundle ? { exists: true, ...bundle } : { exists: false, topicId };
+        },
+      });
+
+      // 6. Upsert trip metadata (requires explicit origin & timezone)
+      op({
+        short: 'trip_upsert',
+        about: '创建或更新当前主题的行程元信息；必须显式提供出发点（origin）与 IANA 时区。',
+        http: ['POST', `${API}/trip`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: describe(string, '主题编号（成员在当前主题可省略）'),
+            title: describe(string, '行程标题，如「元旦三天 · 华山」'),
+            region: describe(enumeration(REGIONS), '区域：cn 国内 / intl 海外 / mixed 跨境混合'),
+            defaultProvider: describe(enumeration(MAP_PROVIDERS), '默认地图服务商'),
+            primaryMode: describe(enumeration(TRANSPORT_MODES), '默认出行方式（单段可单独覆盖）'),
+            homeTimezone: describe(string, '主 IANA 时区，默认随 origin.timezone'),
+            origin: describe(anchorPlaceSchema, '必填：显式出发点（首程大交通起算点）'),
+            returnPoint: describe({ anyOf: [anchorPlaceSchema, { type: 'null' }] }, '可选：异地返程点，传 null 清除并恢复同出发点'),
+            startDate: describe(nullableString, '出发日期 YYYY-MM-DD'),
+            endDate: describe(nullableString, '返程日期 YYYY-MM-DD'),
+            currency: describe(string, '币种，默认 CNY'),
+            budgetTotal: describe(nullableNumber, '预算上限'),
+            gearAndSafetyNotes: describe(nullableString, '行程级装备、法规与应急总注'),
+            baseVersion: describe(integer, '乐观锁版本号（可选）'),
+          },
+          ['title', 'origin'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertTrip({ ...args, topicId });
+        },
+      });
+
+      // 7. Upsert day
+      op({
+        short: 'day_upsert',
+        about: '新增或更新某天的基础信息（日期、显式 IANA 时区、途经多城、体能负荷、天气快照与环境安全提示）。',
+        http: ['POST', `${API}/day`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            dayIndex: describe(integer, '第几天（从 1 开始）'),
+            title: describe(string, '当日标题'),
+            date: nullableString,
+            timezone: describe(string, '当日显式 IANA 时区'),
+            cities: describe(strings, '当日途经城市列表（支持跨省多城）'),
+            physicalLoad: describe({ anyOf: [enumeration(PHYSICAL_LOADS), { type: 'null' }] }, '体能负荷：light / moderate / heavy'),
+            weather: { anyOf: [weatherSchema, { type: 'null' }] },
+            environmentNotes: describe(nullableString, '路况、海拔、爬升、拥堵与停车环境说明'),
+            safetyNotes: describe(nullableString, '禁限摩、夜路、补给间隔、失温防风与绕行预案'),
+          },
+          ['dayIndex', 'title'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertDay(topicId, args);
+        },
+      });
+
+      // 8. Upsert stop
+      op({
+        short: 'stop_upsert',
+        about: '增量新增或修改行程点位（出发/返程/景点/吃/住/补给/枢纽/途经点），可选自动重算当日相邻路段。',
+        http: ['POST', `${API}/stop`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            id: describe(string, '已有 stopId；省略则新增'),
+            dayIndex: describe(integer, '所属第几天（从 1 开始）'),
+            orderIndex: describe(integer, '当日顺序（从 0 开始，省略追加到末尾）'),
+            kind: describe(enumeration(STOP_KINDS), '点位分类'),
+            name: describe(string, '点位名称'),
+            city: nullableString,
+            timezone: describe(string, '显式 IANA 时区，默认继承当日时区'),
+            timeSlot: { anyOf: [enumeration(TIME_SLOTS), { type: 'null' }] },
+            startTime: describe(nullableString, '当地时间 HH:mm'),
+            endTime: describe(nullableString, '当地时间 HH:mm'),
+            stayMinutes: nullableInteger,
+            coord: { anyOf: [geoPointSchema, { type: 'null' }] },
+            elevationM: nullableNumber,
+            poi: { anyOf: [poiSchema, { type: 'null' }] },
+            costEstimate: nullableNumber,
+            bookingNote: describe(nullableString, '预约、门票、排队或摩托车停车备注'),
+            riskNote: describe(nullableString, '单点安全/天气敏感/体能风险提示'),
+            notes: nullableString,
+            alternatives: { type: 'array', items: alternativeSchema },
+            status: enumeration(STOP_STATUSES),
+            recomputeAdjacent: describe(boolean, '保存后是否自动重算当日非手工路段'),
+          },
+          ['dayIndex', 'kind', 'name'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertStop(topicId, args as any);
+        },
+      });
+
+      // 9. Remove stop
+      op({
+        short: 'stop_remove',
+        about: '删除指定点位，并可选重算当日剩余点位的衔接路段。',
+        http: ['POST', `${API}/stop-remove`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            stopId: describe(string, '要删除的点位编号'),
+            recomputeAdjacent: boolean,
+          },
+          ['stopId'],
+        ),
+        run: (args: { topicId?: string; stopId: string; recomputeAdjacent?: boolean }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.removeStop(topicId, args.stopId, !!args.recomputeAdjacent);
+        },
+      });
+
+      // 10. Reorder stops
+      op({
+        short: 'stop_reorder',
+        about: '批量调整点位所属天数与先后顺序，支持自动重算受影响天数的路段。',
+        http: ['POST', `${API}/stop-reorder`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            items: {
+              type: 'array',
+              items: object({ stopId: string, dayIndex: integer, orderIndex: integer }, ['stopId', 'dayIndex', 'orderIndex']),
+            },
+            recompute: boolean,
+          },
+          ['items'],
+        ),
+        run: (args: { topicId?: string; items: { stopId: string; dayIndex: number; orderIndex: number }[]; recompute?: boolean }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.reorderStops(topicId, args.items, !!args.recompute);
+        },
+      });
+
+      // 11. Upsert leg (manual transit/flight/cablecar or custom leg override)
+      op({
+        short: 'leg_upsert',
+        about: '录入或覆盖两站间的交通段（高铁/航班/索道/摆渡车或自定义策略），支持跨时区出发/到达当地时间与换乘缓冲。',
+        http: ['POST', `${API}/leg`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            id: string,
+            dayIndex: integer,
+            fromStopId: string,
+            toStopId: string,
+            mode: enumeration(TRANSPORT_MODES),
+            provider: enumeration(MAP_PROVIDERS),
+            avoidHighways: boolean,
+            departureLocalTime: describe(nullableString, '出发当地时间，如 2027-01-01T07:20'),
+            departureTimezone: describe(nullableString, '出发地 IANA 时区'),
+            arrivalLocalTime: describe(nullableString, '到达当地时间，如 2027-01-01T14:05'),
+            arrivalTimezone: describe(nullableString, '到达地 IANA 时区（跨时区时可与出发时区不同）'),
+            distanceMeters: nullableNumber,
+            durationSeconds: nullableNumber,
+            tollYuan: nullableNumber,
+            transferBufferMinutes: describe(nullableInteger, '换乘/检票/索道末班衔接缓冲（分钟）'),
+            transitDetails: { anyOf: [transitDetailsSchema, { type: 'null' }] },
+            routeSummary: nullableString,
+            polyline: nullableString,
+            polylineCrs: { anyOf: [enumeration(['gcj02', 'wgs84']), { type: 'null' }] },
+            warnings: strings,
+            navUrl: nullableString,
+            manualOverride: describe(boolean, '为 true 时在自动重算中保留本段不被覆盖，默认 true'),
+          },
+          ['dayIndex', 'fromStopId', 'toStopId', 'mode'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertLeg(topicId, args);
+        },
+      });
+
+      // 12. Recompute routes & weather
+      op({
+        short: 'recompute_routes',
+        about: '批量调用地图 API 重算指定天或整趟行程的非手工锁定路段，并可选同步刷新天气与海拔。',
+        http: ['POST', `${API}/recompute`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object({
+          topicId: string,
+          dayIndex: describe(integer, '仅重算指定天；省略则重算全部天'),
+          refreshWeather: describe(boolean, '是否同时刷新每日天气与海拔，默认 true'),
+          forceOverwriteManual: describe(boolean, '是否强制覆盖手工录入段，默认 false'),
+        }),
+        run: (args: { topicId?: string; dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.recomputeRoutes(topicId, {
+            dayIndex: args.dayIndex,
+            refreshWeather: args.refreshWeather ?? true,
+            forceOverwriteManual: !!args.forceOverwriteManual,
+          });
+        },
+      });
+
+      // 13. Sync phone maps & topic deliverable files
+      op({
+        short: 'sync_phone',
+        about: '生成并刷新高德个人专属地图链接与 SVG 二维码、Google Maps 按天导航链接、KML/GPX 及主题 files/itinerary.md。',
+        http: ['POST', `${API}/sync-phone`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object({
+          topicId: string,
+        }),
+        run: (args: { topicId?: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.syncPhoneAndExports(topicId);
+        },
+      });
+
+      // Ensure unused enum imports stay type-checked
+      void (null as unknown as PhysicalLoad | StopKind | StopStatus | TimeSlot | TripRegion | MapProviderId);
+    },
+  };
+}

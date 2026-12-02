@@ -1,0 +1,55 @@
+pluginId: travel
+version: 0.1.0
+name: 旅行与地图规划
+description:
+  default: 接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源，在主题内直出交互地图、行程总表、5 泳道图与手机地图同步包。
+  translations:
+    zh: 接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源，在主题内直出交互地图、行程总表、5 泳道图与手机地图同步包。
+    en: Travel itinerary planner with Amap, Google Maps, Open-Meteo, interactive map, table/swimlane views, and mobile map sync.
+steps:
+  - text: 国内行程建议在高德开放平台（lbs.amap.com）申请免费个人「Web服务」Key 填入下方「高德 Web服务 Key」；同一把 Key 即可查真实 POI、算路、查天气并生成高德个人专属地图二维码。
+  - text: 如需在控制台直接渲染原生高德交互底图，可在同一应用下再建一个免费「Web端 (JS API)」Key 与安全密钥填入下方（安全密钥仅后端代理使用）；不填也会自动用开源交互底图渲染。
+  - text: 海外行程填入 Google Cloud API Key（勾选 Places API New、Routes API、Maps JavaScript API）；不填时高德与免 Key 的 Open-Meteo 天气/海拔、行程表与泳道图照常可用。
+configuration:
+  - key: defaultProvider
+    label: 默认主力地图服务
+    kind: select
+    default: amap
+    options:
+      - { value: amap, label: 高德地图（国内主力） }
+      - { value: google, label: Google Maps（海外主力） }
+      - { value: auto, label: 按行程区域自动选择 }
+    description: 行程未单独指定服务商时采用。
+  - key: amapKey
+    label: 高德 Web服务 Key
+    kind: secret
+    required: false
+    description: 驱动国内 POI 检索、路径规划、4 天天气与高德官方 MCP 个人专属地图链接。
+  - key: amapSecuritySecret
+    label: 高德 Web服务数字签名私钥（可选）
+    kind: secret
+    required: false
+    description: 仅在你的高德 Web服务 Key 开启了数字签名校验时填写。
+  - key: amapJsKey
+    label: 高德 Web端 (JS API) Key（可选）
+    kind: string
+    required: false
+    description: 填写后控制台地图区直接渲染原生高德 JS API 2.0 交互底图；留空则自动用开源交互底图。
+  - key: amapJsSecret
+    label: 高德 Web端安全密钥（可选）
+    kind: secret
+    required: false
+    description: 与高德 JS API Key 配套的安全密钥（jscode），仅由插件后端代理转发，不暴露给浏览器。
+  - key: googleMapsKey
+    label: Google Maps Platform API Key（可选）
+    kind: secret
+    required: false
+    description: 需在 GCP 开启 Places API (New)、Routes API 及可选 Maps JavaScript API；留空不影响国内行程使用。
+  - key: defaultDailyMoveHoursWarn
+    label: 单日移动时长预警阈值（小时）
+    kind: number
+    required: false
+    default: 6
+    description: 单日累计交通/骑行时长超过该值时，在泳道图与 8 维度核对中高亮提示。
+runtime:
+  entrypoint: index.ts

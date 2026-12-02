@@ -1,0 +1,465 @@
+(() => {
+  'use strict';
+
+  const KIND_META = {
+    origin: { label: '出发', cls: 'origin', lane: 'transport' },
+    return: { label: '返程', cls: 'return', lane: 'transport' },
+    transit_hub: { label: '枢纽', cls: 'hub', lane: 'transport' },
+    sight: { label: '玩', cls: 'sight', lane: 'sight' },
+    waypoint: { label: '途经', cls: 'waypoint', lane: 'sight' },
+    food: { label: '吃', cls: 'food', lane: 'food' },
+    lodging: { label: '住', cls: 'lodging', lane: 'lodging' },
+    supply: { label: '补给', cls: 'supply', lane: 'supply' },
+  };
+
+  const MODE_LABEL = {
+    motorcycle: '摩旅',
+    drive: '自驾',
+    transit: '高铁/公交',
+    flight: '航班',
+    walk: '步行',
+    bike: '骑行',
+    ferry: '轮渡',
+    cablecar: '索道',
+    other: '交通',
+  };
+
+  const LOAD_LABEL = {
+    light: { label: '体能·轻', cls: 'ok' },
+    moderate: { label: '体能·中', cls: 'warn' },
+    heavy: { label: '体能·高负荷', cls: 'danger' },
+  };
+
+  const fmtDist = (m) => {
+    if (!m || m <= 0) return '—';
+    return m < 1000 ? Math.round(m) + 'm' : (m / 1000).toFixed(m >= 100000 ? 0 : 1) + ' km';
+  };
+  const fmtDur = (sec) => {
+    if (!sec || sec <= 0) return '—';
+    const mins = Math.round(sec / 60);
+    const hr = Math.floor(mins / 60);
+    const mm = mins % 60;
+    return hr === 0 ? mm + '分' : mm === 0 ? hr + 'h' : hr + 'h ' + mm + 'm';
+  };
+
+  PDL_COMPONENTS['plugin:travel/header'] = (props) => {
+    const trip = props?.trip;
+    const stats = props?.stats;
+    if (!trip || !stats) return '';
+    const originText = trip.origin ? `${trip.origin.name} (${trip.origin.timezone})` : '未设出发点';
+    const returnText = trip.returnPoint ? ` → 返程 ${trip.returnPoint.name}` : '';
+    const dateRange = trip.startDate ? `${trip.startDate}${trip.endDate ? ' ~ ' + trip.endDate : ''}` : `共 ${stats.totalDays} 天`;
+    const tzBadge = stats.hasCrossTimezone
+      ? `<span class="tr-badge tr-badge-warn">跨时区: ${h(stats.timezones.join(' / '))}</span>`
+      : `<span class="tr-badge">时区: ${h(trip.homeTimezone)}</span>`;
+    return `
+      <div class="tr-header">
+        <div class="tr-header-main">
+          <div class="tr-title">${h(trip.title)}</div>
+          <div class="tr-meta">
+            <span>出发: ${h(originText + returnText)}</span>
+            <span>·</span>
+            <span>${h(dateRange)}</span>
+            <span>·</span>
+            <span>${h(MODE_LABEL[trip.primaryMode] || trip.primaryMode)}</span>
+          </div>
+        </div>
+        <div class="tr-header-kpis">
+          ${tzBadge}
+          <span class="tr-kpi"><b>${stats.totalDays}</b> 天</span>
+          <span class="tr-kpi"><b>${stats.totalStops}</b> 站</span>
+          <span class="tr-kpi"><b>${h(fmtDist(stats.totalDistanceMeters))}</b></span>
+          <span class="tr-kpi"><b>${h(fmtDur(stats.totalDurationSeconds))}</b></span>
+          ${stats.estimatedCost > 0 ? `<span class="tr-kpi"><b>${h(trip.currency)} ${Math.round(stats.estimatedCost)}</b></span>` : ''}
+        </div>
+      </div>`;
+  };
+
+  PDL_COMPONENTS['plugin:travel/tripIndex'] = (props) => {
+    const trips = props?.trips || [];
+    const cfg = props?.mapConfig || {};
+    const statusChips = [
+      cfg.hasAmapKey ? '<span class="tr-badge tr-badge-ok">高德 Web服务已就绪</span>' : '<span class="tr-badge">高德 Key 未配</span>',
+      cfg.amapJsKey ? '<span class="tr-badge tr-badge-ok">高德交互底图已就绪</span>' : '<span class="tr-badge">开源交互底图模式</span>',
+      cfg.hasGoogleKey ? '<span class="tr-badge tr-badge-ok">Google Maps 已就绪</span>' : '<span class="tr-badge">Google Key 未配</span>',
+    ].join(' ');
+
+    if (!trips.length) {
+      return `
+        <div class="tr-empty">
+          <div class="tr-chips">${statusChips}</div>
+          <p class="tr-empty-title">当前主题还没有结构化行程</p>
+          <p class="tr-empty-sub">点击右上角「初始化行程」，或在对话里直接告诉成员你的出发点、天数与目的地，插件会自动接入真实地图与天气数据并同步交互地图、总表和泳道图。</p>
+        </div>`;
+    }
+
+    const cards = trips
+      .map(
+        (t) => `
+      <div class="tr-trip-card" data-act="openTopic" data-id="${h(t.topicId)}">
+        <div class="tr-trip-card-title">${h(t.title)}</div>
+        <div class="tr-trip-card-sub">
+          出发: ${h(t.originName || t.originCity || '—')} · ${h(t.homeTimezone)} · ${t.totalDays} 天 · ${t.totalStops} 站 · ${h(fmtDist(t.totalDistanceMeters))}
+        </div>
+      </div>`,
+      )
+      .join('');
+
+    return `
+      <div class="tr-index">
+        <div class="tr-chips">${statusChips}</div>
+        <div class="tr-index-hint">当前主题暂无独立行程，以下为已建行程子主题（点击进入）：</div>
+        <div class="tr-trip-grid">${cards}</div>
+      </div>`;
+  };
+
+  PDL_COMPONENTS['plugin:travel/syncCard'] = (props) => {
+    const trip = props?.trip;
+    const topicId = props?.topicId || '';
+    const sync = trip?.phoneSync;
+    const stop = props?.selectedStop;
+    const cfg = props?.mapConfig || {};
+
+    const stopCard = stop
+      ? `
+      <div class="tr-card tr-card-focus">
+        <div class="tr-card-h">
+          <span>已选点位 · D${stop.dayIndex}</span>
+          <span class="tr-tag tr-tag-${(KIND_META[stop.kind] || {}).cls || 'sight'}">${h((KIND_META[stop.kind] || {}).label || stop.kind)}</span>
+        </div>
+        <div class="tr-stop-focus-name">${h(stop.name)}</div>
+        <div class="tr-kv-mini">
+          ${stop.city ? `<div><span>城市</span><b>${h(stop.city)}</b></div>` : ''}
+          <div><span>时区</span><b>${h(stop.timezone)}</b></div>
+          ${stop.startTime || stop.endTime ? `<div><span>当地时段</span><b>${h([stop.startTime, stop.endTime].filter(Boolean).join('–'))}</b></div>` : ''}
+          ${stop.elevationM != null ? `<div><span>海拔</span><b>${stop.elevationM} m</b></div>` : ''}
+          ${stop.poi?.address ? `<div><span>地址</span><b>${h(stop.poi.address)}</b></div>` : ''}
+          ${stop.poi?.openingHours ? `<div><span>营业</span><b>${h(stop.poi.openingHours)}</b></div>` : ''}
+          ${stop.bookingNote ? `<div><span>预约/停车</span><b>${h(stop.bookingNote)}</b></div>` : ''}
+          ${stop.riskNote ? `<div class="tr-warn-line"><span>⚠️ 风险</span><b>${h(stop.riskNote)}</b></div>` : ''}
+        </div>
+        ${stop.poi?.url ? `<div class="tr-actions"><a class="tr-link-btn" href="${h(stop.poi.url)}" target="_blank" rel="noopener">在高德/地图打开</a></div>` : ''}
+      </div>`
+      : '';
+
+    const amapSection = `
+      <div class="tr-card">
+        <div class="tr-card-h">
+          <span>高德地图（国内同步）</span>
+          <span class="tr-badge ${cfg.hasAmapKey ? 'tr-badge-ok' : ''}">${cfg.hasAmapKey ? 'Key 已配' : '未配 Key'}</span>
+        </div>
+        ${sync?.amapQrSvg ? `<div class="tr-qr-wrap">${sync.amapQrSvg}<div class="tr-qr-cap">${sync.amapPersonalMapUrl ? '手机高德扫码打开个人专属地图' : '手机扫码打开 Day 1 高德导航'}</div></div>` : '<div class="tr-muted">点击顶部「刷新手机同步」生成高德专属地图二维码与导航链接。</div>'}
+        ${
+          sync?.amapPersonalMapUrl
+            ? `<div class="tr-actions">
+                <a class="tr-link-btn primary" href="${h(sync.amapPersonalMapUrl)}" target="_blank" rel="noopener">打开高德专属地图</a>
+                <button type="button" class="tr-btn-sm" data-act="copy" data-text="${h(sync.amapPersonalMapUrl)}">复制链接</button>
+              </div>`
+            : ''
+        }
+        ${sync?.amapNote ? `<div class="tr-note-sm">${h(sync.amapNote)}</div>` : ''}
+        ${
+          (sync?.amapDayUrls || []).length
+            ? `<div class="tr-link-list">${sync.amapDayUrls
+                .map((u) => `<a class="tr-day-link" href="${h(u.url)}" target="_blank" rel="noopener">🧭 ${h(u.label)}</a>`)
+                .join('')}</div>`
+            : ''
+        }
+      </div>`;
+
+    const googleSection = `
+      <div class="tr-card">
+        <div class="tr-card-h">
+          <span>Google Maps & 离线轨迹</span>
+          <span class="tr-badge ${cfg.hasGoogleKey ? 'tr-badge-ok' : ''}">${cfg.hasGoogleKey ? 'Key 已配' : '无 Key 仍可导出'}</span>
+        </div>
+        <div class="tr-actions">
+          <a class="tr-link-btn" href="/api/plugins/travel/export.kml?topicId=${encodeURIComponent(topicId)}" download>下载 KML（导入 My Maps）</a>
+          <a class="tr-link-btn" href="/api/plugins/travel/export.gpx?topicId=${encodeURIComponent(topicId)}" download>下载 GPX</a>
+        </div>
+        <div class="tr-note-sm">海外同步：打开 mymaps.google.com → 新建地图 → 导入 KML，登录后在手机 Google Maps「已保存 → 地图」即可查看。</div>
+        ${
+          (sync?.googleDayUrls || []).length
+            ? `<div class="tr-link-list">${sync.googleDayUrls
+                .map((u) => `<a class="tr-day-link" href="${h(u.url)}" target="_blank" rel="noopener">📍 Google ${h(u.label)}</a>`)
+                .join('')}</div>`
+            : ''
+        }
+      </div>`;
+
+    return `<div class="tr-side-scroll">${stopCard}${amapSection}${googleSection}</div>`;
+  };
+
+  PDL_COMPONENTS['plugin:travel/itineraryTable'] = (props) => {
+    const bundle = props?.bundle;
+    if (!bundle) return '';
+    const { trip, days, stops, legs, stats } = bundle;
+    const dayFilter = props.dayFilter || 'all';
+    const kindFilter = props.kindFilter || 'all';
+    const selectedStopId = props.selectedStopId || '';
+
+    const kinds = [
+      ['all', '全部'],
+      ['sight', '玩'],
+      ['food', '吃'],
+      ['lodging', '住'],
+      ['supply', '补给'],
+      ['transit_hub', '枢纽'],
+    ];
+    const filterBar = `<div class="tr-filter-pills">${kinds
+      .map(
+        ([k, lbl]) =>
+          `<button type="button" class="tr-pill ${kindFilter === k ? 'on' : ''}" data-act="plugin:travel/setKindFilter" data-kind="${k}">${lbl}</button>`,
+      )
+      .join('')}</div>`;
+
+    const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)]))
+      .sort((a, b) => a - b)
+      .filter((d) => dayFilter === 'all' || String(d) === String(dayFilter));
+
+    const sections = dayIndexes
+      .map((dayIndex) => {
+        const day = days.find((d) => d.dayIndex === dayIndex);
+        const stat = stats.dayStats.find((s) => s.dayIndex === dayIndex);
+        const dayStops = stops
+          .filter((s) => s.dayIndex === dayIndex)
+          .filter((s) => kindFilter === 'all' || s.kind === kindFilter);
+        const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+
+        const loadBadge = day?.physicalLoad && LOAD_LABEL[day.physicalLoad]
+          ? `<span class="tr-badge tr-badge-${LOAD_LABEL[day.physicalLoad].cls}">${LOAD_LABEL[day.physicalLoad].label}</span>`
+          : '';
+        const moveBadge = stat?.moveHoursWarn
+          ? `<span class="tr-badge tr-badge-danger">⚠️ 移动 ${h(fmtDur(stat.durationSeconds))}</span>`
+          : stat?.durationSeconds
+            ? `<span class="tr-badge">${h(fmtDist(stat.distanceMeters))} · ${h(fmtDur(stat.durationSeconds))}</span>`
+            : '';
+
+        const rows = dayStops
+          .map((s, idx) => {
+            const km = KIND_META[s.kind] || { label: s.kind, cls: 'sight' };
+            const timeStr = [s.startTime, s.endTime].filter(Boolean).join('–') || s.timeSlot || '—';
+            const tzNote = s.timezone !== trip.homeTimezone ? `<div class="tr-tz-tag">${h(s.timezone)}</div>` : '';
+            const nextLeg = dayLegs.find((l) => l.fromStopId === s.id);
+            const isSel = s.id === selectedStopId;
+            const nextStatus = s.status === 'done' ? 'planned' : 'done';
+
+            const legRow = nextLeg
+              ? `<tr class="tr-leg-row">
+                  <td colspan="6">
+                    <div class="tr-leg-bar">
+                      <span class="tr-leg-mode">${h(MODE_LABEL[nextLeg.mode] || nextLeg.mode)}</span>
+                      <span>${h(fmtDist(nextLeg.distanceMeters))} · ${h(fmtDur(nextLeg.durationSeconds))}</span>
+                      ${nextLeg.transitDetails?.lineOrNumber ? `<span>班次: <b>${h(nextLeg.transitDetails.lineOrNumber)}</b></span>` : ''}
+                      ${nextLeg.departureLocalTime ? `<span>${h(nextLeg.departureLocalTime)}${nextLeg.departureTimezone ? ' (' + h(nextLeg.departureTimezone) + ')' : ''} → ${h(nextLeg.arrivalLocalTime || '')}${nextLeg.arrivalTimezone && nextLeg.arrivalTimezone !== nextLeg.departureTimezone ? ' (' + h(nextLeg.arrivalTimezone) + ')' : ''}</span>` : ''}
+                      ${nextLeg.transferBufferMinutes != null ? `<span class="${nextLeg.transferBufferMinutes < 30 ? 'tr-txt-danger' : ''}">换乘缓冲 ${nextLeg.transferBufferMinutes}分</span>` : ''}
+                      ${nextLeg.routeSummary ? `<span class="tr-muted">${h(nextLeg.routeSummary)}</span>` : ''}
+                      ${nextLeg.navUrl ? `<a class="tr-mini-nav" href="${h(nextLeg.navUrl)}" target="_blank" rel="noopener">一键导航 ↗</a>` : ''}
+                    </div>
+                    ${(nextLeg.warnings || []).map((w) => `<div class="tr-leg-warn">⚠️ ${h(w)}</div>`).join('')}
+                  </td>
+                </tr>`
+              : '';
+
+            return `
+              <tr class="tr-stop-row ${isSel ? 'sel' : ''} ${s.status === 'done' ? 'done' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                <td class="tr-col-idx">${idx + 1}</td>
+                <td class="tr-col-time"><div>${h(timeStr)}</div>${tzNote}</td>
+                <td class="tr-col-name">
+                  <div class="tr-name-line">
+                    <span class="tr-tag tr-tag-${km.cls}">${h(km.label)}</span>
+                    <b>${h(s.name)}</b>
+                    ${s.city ? `<span class="tr-muted">${h(s.city)}</span>` : ''}
+                  </div>
+                  ${s.poi?.address ? `<div class="tr-sub-line">${h(s.poi.address)}</div>` : ''}
+                  ${s.poi?.openingHours ? `<div class="tr-sub-line">营业: ${h(s.poi.openingHours)}</div>` : ''}
+                </td>
+                <td class="tr-col-meta">
+                  ${s.elevationM != null ? `<div>⛰️ ${s.elevationM}m</div>` : ''}
+                  ${s.costEstimate != null ? `<div>${h(trip.currency)} ${s.costEstimate}</div>` : ''}
+                </td>
+                <td class="tr-col-notes">
+                  ${s.bookingNote ? `<div>🎫 ${h(s.bookingNote)}</div>` : ''}
+                  ${s.riskNote ? `<div class="tr-txt-danger">⚠️ ${h(s.riskNote)}</div>` : ''}
+                  ${s.notes ? `<div class="tr-muted">${h(s.notes)}</div>` : ''}
+                  ${(s.alternatives || []).length ? `<div class="tr-alt-line">备选: ${h(s.alternatives.map((a) => `${a.name}(${a.reason})`).join('；'))}</div>` : ''}
+                </td>
+                <td class="tr-col-acts">
+                  <button type="button" class="tr-btn-xs" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}" data-switch-to-map="1">地图</button>
+                  <button type="button" class="tr-btn-xs" data-act="plugin:travel/toggleStopStatus" data-stop-id="${h(s.id)}" data-next-status="${nextStatus}" data-day-index="${s.dayIndex}" data-kind="${h(s.kind)}" data-name="${h(s.name)}">${s.status === 'done' ? '恢复' : '完成'}</button>
+                  <button type="button" class="tr-btn-xs danger" data-act="plugin:travel/removeStop" data-stop-id="${h(s.id)}">删</button>
+                </td>
+              </tr>
+              ${legRow}`;
+          })
+          .join('');
+
+        return `
+          <div class="tr-day-block">
+            <div class="tr-day-head">
+              <div>
+                <b>Day ${dayIndex}</b>
+                ${day?.date ? `<span class="tr-muted">${h(day.date)}</span>` : ''}
+                ${day?.title ? `<span>· ${h(day.title)}</span>` : ''}
+                ${day?.cities?.length ? `<span class="tr-badge">${h(day.cities.join(' → '))}</span>` : ''}
+              </div>
+              <div class="tr-day-badges">
+                ${day?.weather ? `<span class="tr-badge">🌤 ${h(day.weather.summary)}</span>` : ''}
+                ${loadBadge}
+                ${moveBadge}
+              </div>
+            </div>
+            ${day?.environmentNotes || day?.safetyNotes ? `<div class="tr-day-notes">${day.environmentNotes ? `<div><b>环境/路况：</b>${h(day.environmentNotes)}</div>` : ''}${day.safetyNotes ? `<div><b>安全/应急：</b>${h(day.safetyNotes)}</div>` : ''}</div>` : ''}
+            <div class="tr-table-wrap">
+              <table class="tr-table">
+                <thead>
+                  <tr><th>#</th><th>当地时间</th><th>点位与地址</th><th>海拔/预算</th><th>预约、风险与备选</th><th>操作</th></tr>
+                </thead>
+                <tbody>${rows || '<tr><td colspan="6" class="tr-muted">当前筛选下无点位</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    return `<div class="tr-scroll-body">${filterBar}${sections}</div>`;
+  };
+
+  PDL_COMPONENTS['plugin:travel/swimlaneBoard'] = (props) => {
+    const bundle = props?.bundle;
+    if (!bundle) return '';
+    const { trip, days, stops, legs, stats } = bundle;
+    const dayFilter = props.dayFilter || 'all';
+    const selectedStopId = props.selectedStopId || '';
+    const stopMap = new Map(stops.map((s) => [s.id, s]));
+
+    const lanes = [
+      { id: 'transport', label: '交通 / 骑行与大交通' },
+      { id: 'sight', label: '景点 / 玩与途经' },
+      { id: 'food', label: '饮食 / 餐饮' },
+      { id: 'lodging', label: '住宿 / 落脚点' },
+      { id: 'supply', label: '补给与安全预警' },
+    ];
+
+    const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)]))
+      .sort((a, b) => a - b)
+      .filter((d) => dayFilter === 'all' || String(d) === String(dayFilter));
+
+    const html = dayIndexes
+      .map((dayIndex) => {
+        const day = days.find((d) => d.dayIndex === dayIndex);
+        const stat = stats.dayStats.find((s) => s.dayIndex === dayIndex);
+        const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped');
+        const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+
+        const laneRows = lanes
+          .map((lane) => {
+            const cards = [];
+            if (lane.id === 'transport') {
+              for (const s of dayStops.filter((x) => (KIND_META[x.kind] || {}).lane === 'transport')) {
+                cards.push(`
+                  <div class="tr-lane-card transport ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                    <div class="tr-lc-time">${h(s.startTime || s.timeSlot || '—')} · ${h((KIND_META[s.kind] || {}).label || s.kind)}</div>
+                    <div class="tr-lc-title">${h(s.name)}</div>
+                    ${s.timezone !== trip.homeTimezone ? `<div class="tr-lc-sub">${h(s.timezone)}</div>` : ''}
+                  </div>`);
+              }
+              for (const l of dayLegs) {
+                const fromName = stopMap.get(l.fromStopId)?.name || '起点';
+                const toName = stopMap.get(l.toStopId)?.name || '终点';
+                cards.push(`
+                  <div class="tr-lane-card leg ${l.warnings?.length ? 'has-warn' : ''}">
+                    <div class="tr-lc-time">${h(MODE_LABEL[l.mode] || l.mode)} · ${h(fmtDist(l.distanceMeters))} · ${h(fmtDur(l.durationSeconds))}</div>
+                    <div class="tr-lc-title">${h(fromName)} → ${h(toName)}</div>
+                    ${l.transitDetails?.lineOrNumber ? `<div class="tr-lc-sub">班次: ${h(l.transitDetails.lineOrNumber)}</div>` : ''}
+                    ${l.warnings?.length ? `<div class="tr-lc-warn">⚠️ ${h(l.warnings[0])}</div>` : ''}
+                  </div>`);
+              }
+            } else if (lane.id === 'supply') {
+              for (const s of dayStops.filter((x) => x.kind === 'supply')) {
+                cards.push(`
+                  <div class="tr-lane-card supply ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                    <div class="tr-lc-time">${h(s.startTime || s.timeSlot || '补给')}</div>
+                    <div class="tr-lc-title">${h(s.name)}</div>
+                    ${s.notes ? `<div class="tr-lc-sub">${h(s.notes)}</div>` : ''}
+                  </div>`);
+              }
+              for (const s of dayStops.filter((x) => x.riskNote)) {
+                cards.push(`
+                  <div class="tr-lane-card warn">
+                    <div class="tr-lc-time">⚠️ 点位风险 · ${h(s.name)}</div>
+                    <div class="tr-lc-title">${h(s.riskNote)}</div>
+                  </div>`);
+              }
+              if (day?.safetyNotes) {
+                cards.push(`
+                  <div class="tr-lane-card warn">
+                    <div class="tr-lc-time">🛡️ 当日安全与应急</div>
+                    <div class="tr-lc-title">${h(day.safetyNotes)}</div>
+                  </div>`);
+              }
+              if (stat?.moveHoursWarn) {
+                cards.push(`
+                  <div class="tr-lane-card danger">
+                    <div class="tr-lc-time">⏱ 疲劳预警</div>
+                    <div class="tr-lc-title">当日移动 ${h(fmtDur(stat.durationSeconds))}，建议拆分或增加休整点</div>
+                  </div>`);
+              }
+            } else {
+              for (const s of dayStops.filter((x) => (KIND_META[x.kind] || {}).lane === lane.id)) {
+                cards.push(`
+                  <div class="tr-lane-card ${lane.id} ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                    <div class="tr-lc-time">${h([s.startTime, s.endTime].filter(Boolean).join('–') || s.timeSlot || '—')}${s.elevationM != null ? ` · ⛰️${s.elevationM}m` : ''}</div>
+                    <div class="tr-lc-title">${h(s.name)}</div>
+                    ${s.bookingNote ? `<div class="tr-lc-sub">🎫 ${h(s.bookingNote)}</div>` : ''}
+                    ${s.alternatives?.length ? `<div class="tr-lc-sub">备选: ${h(s.alternatives[0].name)}</div>` : ''}
+                  </div>`);
+              }
+            }
+            return `
+              <div class="tr-lane-row">
+                <div class="tr-lane-label">${h(lane.label)}</div>
+                <div class="tr-lane-track">${cards.join('') || '<span class="tr-lane-empty">—</span>'}</div>
+              </div>`;
+          })
+          .join('');
+
+        return `
+          <div class="tr-day-block">
+            <div class="tr-day-head">
+              <div>
+                <b>Day ${dayIndex}</b>
+                ${day?.date ? `<span class="tr-muted">${h(day.date)}</span>` : ''}
+                ${day?.title ? `<span>· ${h(day.title)}</span>` : ''}
+                <span class="tr-badge">${h(day?.timezone || trip.homeTimezone)}</span>
+              </div>
+              <div class="tr-day-badges">
+                ${day?.weather ? `<span class="tr-badge">🌤 ${h(day.weather.summary)}</span>` : ''}
+                ${day?.physicalLoad && LOAD_LABEL[day.physicalLoad] ? `<span class="tr-badge tr-badge-${LOAD_LABEL[day.physicalLoad].cls}">${LOAD_LABEL[day.physicalLoad].label}</span>` : ''}
+                ${stat?.timezoneChanges?.length ? `<span class="tr-badge tr-badge-warn">${h(stat.timezoneChanges[0])}</span>` : ''}
+              </div>
+            </div>
+            <div class="tr-swimlane">${laneRows}</div>
+          </div>`;
+      })
+      .join('');
+
+    return `<div class="tr-scroll-body">${html}</div>`;
+  };
+
+  PDL_COMPONENTS['plugin:travel/checklistBoard'] = (props) => {
+    const checklist = props?.bundle?.checklist || [];
+    const cards = checklist
+      .map((item) => {
+        const icon = item.status === 'ok' ? '✅' : item.status === 'warn' ? '⚠️' : '❌';
+        return `
+          <div class="tr-check-card status-${item.status}">
+            <div class="tr-check-h"><span>${icon} <b>${h(item.label)}</b></span><span class="tr-badge tr-badge-${item.status === 'ok' ? 'ok' : item.status === 'warn' ? 'warn' : 'danger'}">${item.status === 'ok' ? '已闭环' : item.status === 'warn' ? '待补充' : '缺失'}</span></div>
+            <div class="tr-check-sum">${h(item.summary)}</div>
+            ${item.issues.length > 1 ? `<ul class="tr-check-list">${item.issues.map((i) => `<li>${h(i)}</li>`).join('')}</ul>` : ''}
+          </div>`;
+      })
+      .join('');
+    return `<div class="tr-scroll-body"><div class="tr-check-grid">${cards}</div></div>`;
+  };
+})();

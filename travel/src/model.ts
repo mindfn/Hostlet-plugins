@@ -1,0 +1,606 @@
+import type { CoordinateSystem, GeoPoint } from './geo.ts';
+
+export const TRANSPORT_MODES = [
+  'motorcycle',
+  'drive',
+  'transit',
+  'flight',
+  'walk',
+  'bike',
+  'ferry',
+  'cablecar',
+  'other',
+] as const;
+export type TransportMode = (typeof TRANSPORT_MODES)[number];
+
+export const STOP_KINDS = [
+  'origin',
+  'return',
+  'sight',
+  'food',
+  'lodging',
+  'supply',
+  'transit_hub',
+  'waypoint',
+] as const;
+export type StopKind = (typeof STOP_KINDS)[number];
+
+export const MAP_PROVIDERS = ['amap', 'google', 'baidu', 'manual'] as const;
+export type MapProviderId = (typeof MAP_PROVIDERS)[number];
+
+export const REGIONS = ['cn', 'intl', 'mixed'] as const;
+export type TripRegion = (typeof REGIONS)[number];
+
+export const PHYSICAL_LOADS = ['light', 'moderate', 'heavy'] as const;
+export type PhysicalLoad = (typeof PHYSICAL_LOADS)[number];
+
+export const TIME_SLOTS = ['morning', 'noon', 'afternoon', 'evening', 'night'] as const;
+export type TimeSlot = (typeof TIME_SLOTS)[number];
+
+export const STOP_STATUSES = ['planned', 'optional', 'done', 'skipped'] as const;
+export type StopStatus = (typeof STOP_STATUSES)[number];
+
+export interface AnchorPlace {
+  name: string;
+  city: string;
+  timezone: string;
+  coord?: GeoPoint;
+  poiId?: string;
+  provider?: MapProviderId;
+}
+
+export interface PhoneSyncSummary {
+  amapPersonalMapUrl?: string;
+  amapPersonalMapAt?: number;
+  amapQrSvg?: string;
+  amapQrFile?: string;
+  amapNote?: string;
+  googleDayUrls?: { dayIndex: number; label: string; url: string }[];
+  amapDayUrls?: { dayIndex: number; label: string; url: string }[];
+  kmlFile?: string;
+  gpxFile?: string;
+  itineraryFile?: string;
+  syncedAt: number;
+}
+
+export interface Trip {
+  id: string;
+  topicId: string;
+  title: string;
+  region: TripRegion;
+  defaultProvider: MapProviderId;
+  primaryMode: TransportMode;
+  homeTimezone: string;
+  origin: AnchorPlace;
+  returnPoint?: AnchorPlace;
+  startDate?: string;
+  endDate?: string;
+  currency: string;
+  budgetTotal?: number;
+  gearAndSafetyNotes?: string;
+  phoneSync?: PhoneSyncSummary;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WeatherSnapshot {
+  source: 'amap' | 'open-meteo' | 'manual';
+  summary: string;
+  tempMinC?: number;
+  tempMaxC?: number;
+  precipProb?: number;
+  windMaxKmh?: number;
+  fetchedAt: number;
+}
+
+export interface TripDay {
+  id: string;
+  tripId: string;
+  dayIndex: number;
+  date?: string;
+  timezone: string;
+  title: string;
+  cities: string[];
+  physicalLoad?: PhysicalLoad;
+  weather?: WeatherSnapshot;
+  environmentNotes?: string;
+  safetyNotes?: string;
+  updatedAt: number;
+}
+
+export interface PoiMetadata {
+  provider: MapProviderId;
+  poiId?: string;
+  address?: string;
+  openingHours?: string;
+  rating?: number;
+  phone?: string;
+  url?: string;
+}
+
+export interface StopAlternative {
+  name: string;
+  reason: string;
+  poiId?: string;
+  coord?: GeoPoint;
+}
+
+export interface TripStop {
+  id: string;
+  tripId: string;
+  dayIndex: number;
+  orderIndex: number;
+  kind: StopKind;
+  name: string;
+  city?: string;
+  timezone: string;
+  timeSlot?: TimeSlot;
+  startTime?: string;
+  endTime?: string;
+  stayMinutes?: number;
+  coord?: GeoPoint;
+  elevationM?: number;
+  poi?: PoiMetadata;
+  costEstimate?: number;
+  bookingNote?: string;
+  riskNote?: string;
+  notes?: string;
+  alternatives: StopAlternative[];
+  status: StopStatus;
+  updatedAt: number;
+}
+
+export interface TransitDetails {
+  lineOrNumber?: string;
+  departStation?: string;
+  arriveStation?: string;
+  lastServiceTime?: string;
+}
+
+export interface TripLeg {
+  id: string;
+  tripId: string;
+  dayIndex: number;
+  fromStopId: string;
+  toStopId: string;
+  mode: TransportMode;
+  provider: MapProviderId;
+  avoidHighways?: boolean;
+  departureLocalTime?: string;
+  departureTimezone?: string;
+  arrivalLocalTime?: string;
+  arrivalTimezone?: string;
+  distanceMeters?: number;
+  durationSeconds?: number;
+  tollYuan?: number;
+  transferBufferMinutes?: number;
+  transitDetails?: TransitDetails;
+  routeSummary?: string;
+  polyline?: string;
+  polylineCrs?: CoordinateSystem;
+  warnings: string[];
+  navUrl?: string;
+  manualOverride?: boolean;
+  updatedAt: number;
+}
+
+export interface TripBundle {
+  trip: Trip;
+  days: TripDay[];
+  stops: TripStop[];
+  legs: TripLeg[];
+  stats: TripStats;
+  checklist: ChecklistItem[];
+}
+
+export interface DayStat {
+  dayIndex: number;
+  stopCount: number;
+  distanceMeters: number;
+  durationSeconds: number;
+  estimatedCost: number;
+  moveHoursWarn: boolean;
+  timezoneChanges: string[];
+}
+
+export interface TripStats {
+  totalDays: number;
+  totalStops: number;
+  totalLegs: number;
+  totalDistanceMeters: number;
+  totalDurationSeconds: number;
+  estimatedCost: number;
+  timezones: string[];
+  hasCrossTimezone: boolean;
+  dayStats: DayStat[];
+}
+
+export interface ChecklistItem {
+  id: 'time' | 'location' | 'environment' | 'weather' | 'transport' | 'safety' | 'food' | 'lodging';
+  label: string;
+  status: 'ok' | 'warn' | 'missing';
+  summary: string;
+  issues: string[];
+}
+
+export interface PoiCandidate {
+  provider: MapProviderId;
+  poiId: string;
+  name: string;
+  city?: string;
+  address?: string;
+  coord: GeoPoint;
+  category?: string;
+  openingHours?: string;
+  rating?: number;
+  phone?: string;
+  url?: string;
+  adcode?: string;
+}
+
+export interface RoutePlanResult {
+  provider: MapProviderId;
+  mode: TransportMode;
+  distanceMeters: number;
+  durationSeconds: number;
+  tollYuan?: number;
+  routeSummary: string;
+  polyline?: string;
+  polylineCrs?: CoordinateSystem;
+  navUrl?: string;
+  warnings: string[];
+  degraded?: boolean;
+}
+
+export interface WeatherForecastDay {
+  date: string;
+  summary: string;
+  tempMinC?: number;
+  tempMaxC?: number;
+  precipProb?: number;
+  windMaxKmh?: number;
+}
+
+export interface WeatherQueryResult {
+  source: 'amap' | 'open-meteo';
+  timezone: string;
+  elevationM?: number;
+  current?: {
+    summary: string;
+    tempC?: number;
+    windKmh?: number;
+  };
+  forecast: WeatherForecastDay[];
+}
+
+/** Validate that a string is a valid IANA timezone identifier (e.g. Asia/Shanghai). */
+export function assertValidTimezone(tz: string, field = 'timezone'): string {
+  const trimmed = tz.trim();
+  if (!trimmed) throw new Error(`${field} 不能为空，请填写显式 IANA 时区（如 Asia/Shanghai）`);
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    throw new Error(`无效的 IANA 时区 (${field}): ${tz}`);
+  }
+}
+
+export function isValidTimezone(tz: string | undefined): boolean {
+  if (!tz || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Compute UTC offset in minutes for an IANA timezone at a given reference instant. */
+export function timezoneOffsetMinutes(tz: string, refDate = new Date()): number {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = Object.fromEntries(dtf.formatToParts(refDate).map((p) => [p.type, p.value]));
+  const asUtc = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second),
+  );
+  return Math.round((asUtc - refDate.getTime()) / 60000);
+}
+
+export function formatUtcOffset(tz: string, refDate = new Date()): string {
+  const mins = timezoneOffsetMinutes(tz, refDate);
+  const sign = mins >= 0 ? '+' : '-';
+  const abs = Math.abs(mins);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return mm === '00' ? `UTC${sign}${Math.floor(abs / 60)}` : `UTC${sign}${hh}:${mm}`;
+}
+
+export function describeTimezoneShift(fromTz?: string, toTz?: string, refDate = new Date()): string | undefined {
+  if (!fromTz || !toTz || fromTz === toTz) return undefined;
+  if (!isValidTimezone(fromTz) || !isValidTimezone(toTz)) return `${fromTz} → ${toTz}`;
+  const diffMins = timezoneOffsetMinutes(toTz, refDate) - timezoneOffsetMinutes(fromTz, refDate);
+  const sign = diffMins >= 0 ? '+' : '-';
+  const abs = Math.abs(diffMins);
+  const hours = abs / 60;
+  const label = Number.isInteger(hours) ? `${sign}${hours}h` : `${sign}${hours.toFixed(1)}h`;
+  return `跨时区 ${fromTz} → ${toTz}（${label}）`;
+}
+
+export function formatDurationZh(seconds?: number): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '—';
+  const totalMins = Math.round(seconds / 60);
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  if (h === 0) return `${m} 分钟`;
+  if (m === 0) return `${h} 小时`;
+  return `${h} 小时 ${m} 分`;
+}
+
+export function formatDistanceKm(meters?: number): string {
+  if (meters == null || !Number.isFinite(meters) || meters <= 0) return '—';
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  return `${(meters / 1000).toFixed(meters >= 100_000 ? 0 : 1)} km`;
+}
+
+export function modeLabelZh(mode: TransportMode): string {
+  switch (mode) {
+    case 'motorcycle': return '摩旅骑行';
+    case 'drive': return '汽车自驾';
+    case 'transit': return '高铁/公交';
+    case 'flight': return '航班';
+    case 'walk': return '步行';
+    case 'bike': return '自行车';
+    case 'ferry': return '轮渡';
+    case 'cablecar': return '索道/接驳';
+    default: return '其他交通';
+  }
+}
+
+export function stopKindLabelZh(kind: StopKind): string {
+  switch (kind) {
+    case 'origin': return '出发点';
+    case 'return': return '返程点';
+    case 'sight': return '景点/玩';
+    case 'food': return '餐饮/吃';
+    case 'lodging': return '住宿/住';
+    case 'supply': return '补给/休整';
+    case 'transit_hub': return '交通枢纽';
+    case 'waypoint': return '途经/观景';
+  }
+}
+
+export function analyzeTrip(
+  trip: Trip,
+  days: TripDay[],
+  stops: TripStop[],
+  legs: TripLeg[],
+  dailyMoveHoursWarn = 6,
+): { stats: TripStats; checklist: ChecklistItem[] } {
+  const tzSet = new Set<string>();
+  if (trip.homeTimezone) tzSet.add(trip.homeTimezone);
+  if (trip.origin?.timezone) tzSet.add(trip.origin.timezone);
+  if (trip.returnPoint?.timezone) tzSet.add(trip.returnPoint.timezone);
+  for (const d of days) if (d.timezone) tzSet.add(d.timezone);
+  for (const s of stops) if (s.timezone) tzSet.add(s.timezone);
+  for (const l of legs) {
+    if (l.departureTimezone) tzSet.add(l.departureTimezone);
+    if (l.arrivalTimezone) tzSet.add(l.arrivalTimezone);
+  }
+
+  const dayIndexes = Array.from(
+    new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex), ...legs.map((l) => l.dayIndex)]),
+  ).sort((a, b) => a - b);
+
+  let totalDistanceMeters = 0;
+  let totalDurationSeconds = 0;
+  let estimatedCost = 0;
+  const dayStats: DayStat[] = [];
+
+  for (const dayIndex of dayIndexes) {
+    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped');
+    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+    const dist = dayLegs.reduce((sum, l) => sum + (l.distanceMeters ?? 0), 0);
+    const dur = dayLegs.reduce((sum, l) => sum + (l.durationSeconds ?? 0), 0);
+    const cost =
+      dayStops.reduce((sum, s) => sum + (s.costEstimate ?? 0), 0) +
+      dayLegs.reduce((sum, l) => sum + (l.tollYuan ?? 0), 0);
+    const shifts: string[] = [];
+    for (const l of dayLegs) {
+      const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone);
+      if (shift) shifts.push(shift);
+    }
+    totalDistanceMeters += dist;
+    totalDurationSeconds += dur;
+    estimatedCost += cost;
+    dayStats.push({
+      dayIndex,
+      stopCount: dayStops.length,
+      distanceMeters: dist,
+      durationSeconds: dur,
+      estimatedCost: cost,
+      moveHoursWarn: dur > dailyMoveHoursWarn * 3600,
+      timezoneChanges: shifts,
+    });
+  }
+
+  const stats: TripStats = {
+    totalDays: Math.max(days.length, dayIndexes.length),
+    totalStops: stops.filter((s) => s.status !== 'skipped').length,
+    totalLegs: legs.length,
+    totalDistanceMeters,
+    totalDurationSeconds,
+    estimatedCost,
+    timezones: [...tzSet],
+    hasCrossTimezone: tzSet.size > 1,
+    dayStats,
+  };
+
+  // Build 8-dimension checklist
+  const activeStops = stops.filter((s) => s.status !== 'skipped');
+  const timeIssues: string[] = [];
+  if (!trip.origin?.name) timeIssues.push('未设置显式出发点（origin）');
+  if (!isValidTimezone(trip.homeTimezone)) timeIssues.push('行程主时区无效或缺失');
+  if (!trip.startDate) timeIssues.push('尚未确定出发日期（当前按 Day 1..N 排布）');
+  const unscheduled = activeStops.filter((s) => s.kind !== 'origin' && s.kind !== 'return' && !s.startTime && !s.timeSlot);
+  if (unscheduled.length > 0) timeIssues.push(`${unscheduled.length} 个点位未标明当地时段或起止时刻`);
+
+  const locIssues: string[] = [];
+  if (!trip.origin?.coord) locIssues.push('出发点尚无精确经纬度坐标');
+  const missingCoord = activeStops.filter((s) => !s.coord);
+  if (missingCoord.length > 0) locIssues.push(`${missingCoord.length} 个点位未绑定真实坐标（影响地图渲染与算路）`);
+  const missingPoi = activeStops.filter((s) => s.kind !== 'origin' && s.kind !== 'return' && !s.poi?.poiId);
+  if (missingPoi.length > 0 && trip.region === 'cn') {
+    locIssues.push(`${missingPoi.length} 个国内点位缺少高德 poiId（影响高德个人专属地图完整打包）`);
+  }
+
+  const envIssues: string[] = [];
+  const daysWithoutEnv = days.filter((d) => !d.environmentNotes?.trim());
+  if (days.length === 0) envIssues.push('尚未创建日程安排');
+  else if (daysWithoutEnv.length > 0) {
+    envIssues.push(`Day ${daysWithoutEnv.map((d) => d.dayIndex).join(', ')} 缺少路况/海拔/地形/停车环境说明`);
+  }
+
+  const weatherIssues: string[] = [];
+  const daysWithoutWeather = days.filter((d) => !d.weather);
+  if (days.length === 0) weatherIssues.push('尚未查询天气');
+  else if (daysWithoutWeather.length > 0) {
+    weatherIssues.push(`Day ${daysWithoutWeather.map((d) => d.dayIndex).join(', ')} 尚未刷新天气快照`);
+  }
+  const rainyNoAlt = days.filter((d) => (d.weather?.precipProb ?? 0) >= 60).filter((d) => {
+    const ds = activeStops.filter((s) => s.dayIndex === d.dayIndex && s.kind === 'sight');
+    return ds.length > 0 && ds.every((s) => s.alternatives.length === 0);
+  });
+  if (rainyNoAlt.length > 0) {
+    weatherIssues.push(`Day ${rainyNoAlt.map((d) => d.dayIndex).join(', ')} 降水概率 ≥60% 且景点未设备选方案`);
+  }
+
+  const transportIssues: string[] = [];
+  if (activeStops.length >= 2 && legs.length === 0) {
+    transportIssues.push('尚未计算点间交通路段（可调用重算路线或录入大交通）');
+  }
+  const tightTransfers = legs.filter((l) => l.transferBufferMinutes != null && l.transferBufferMinutes < 30);
+  if (tightTransfers.length > 0) {
+    transportIssues.push(`${tightTransfers.length} 段换乘缓冲低于 30 分钟，存在赶不上车/船/航班风险`);
+  }
+  const longDays = dayStats.filter((d) => d.moveHoursWarn);
+  if (longDays.length > 0) {
+    transportIssues.push(`Day ${longDays.map((d) => d.dayIndex).join(', ')} 累计移动时长超过 ${dailyMoveHoursWarn} 小时预警阈值`);
+  }
+
+  const safetyIssues: string[] = [];
+  if (!trip.gearAndSafetyNotes?.trim()) safetyIssues.push('行程级装备、法规与应急总注未填写');
+  const heavyDaysNoSafety = days.filter((d) => d.physicalLoad === 'heavy' && !d.safetyNotes?.trim());
+  if (heavyDaysNoSafety.length > 0) {
+    safetyIssues.push(`Day ${heavyDaysNoSafety.map((d) => d.dayIndex).join(', ')} 标为高体能负荷但未写安全/折返预案`);
+  }
+  const motoLongLegs = legs.filter((l) => l.mode === 'motorcycle' && (l.distanceMeters ?? 0) > 180_000);
+  if (motoLongLegs.length > 0) {
+    safetyIssues.push(`${motoLongLegs.length} 段摩旅单段超 180 km，请核对沿途加油/休整补给点`);
+  }
+
+  const foodIssues: string[] = [];
+  for (const d of days) {
+    const hasFood = activeStops.some((s) => s.dayIndex === d.dayIndex && s.kind === 'food');
+    if (!hasFood) foodIssues.push(`Day ${d.dayIndex} 尚未安排餐饮/特色饮食点`);
+  }
+
+  const lodgingIssues: string[] = [];
+  const multiDay = days.length > 1;
+  if (multiDay) {
+    for (const d of days.slice(0, -1)) {
+      const hasLodging = activeStops.some((s) => s.dayIndex === d.dayIndex && s.kind === 'lodging');
+      if (!hasLodging) lodgingIssues.push(`Day ${d.dayIndex} 夜间尚未安排住宿落脚点`);
+    }
+  } else if (days.length === 0) {
+    lodgingIssues.push('尚未安排日程与住宿');
+  }
+
+  const makeItem = (
+    id: ChecklistItem['id'],
+    label: string,
+    issues: string[],
+    okText: string,
+    missingCondition = false,
+  ): ChecklistItem => ({
+    id,
+    label,
+    status: issues.length === 0 ? 'ok' : missingCondition ? 'missing' : 'warn',
+    summary: issues.length === 0 ? okText : issues[0]!,
+    issues,
+  });
+
+  const checklist: ChecklistItem[] = [
+    makeItem(
+      'time',
+      '时间、出发点与时区',
+      timeIssues,
+      `已绑定出发点「${trip.origin.name}」与显式时区（${stats.timezones.join(' / ')}）`,
+      !trip.origin?.name,
+    ),
+    makeItem(
+      'location',
+      '地点与真实 POI',
+      locIssues,
+      `${activeStops.length} 个点位均已绑定真实坐标`,
+      activeStops.length === 0,
+    ),
+    makeItem(
+      'environment',
+      '地理与路况环境',
+      envIssues,
+      `全部 ${days.length} 天已记录路况、海拔与停车环境`,
+      days.length === 0 || daysWithoutEnv.length === days.length,
+    ),
+    makeItem(
+      'weather',
+      '天气与备选预案',
+      weatherIssues,
+      `全部 ${days.length} 天已刷新天气并核对备选点`,
+      days.length === 0 || daysWithoutWeather.length === days.length,
+    ),
+    makeItem(
+      'transport',
+      '交通方式与衔接',
+      transportIssues,
+      `${legs.length} 段交通已算路（总计 ${formatDistanceKm(totalDistanceMeters)} / ${formatDurationZh(totalDurationSeconds)}）`,
+      legs.length === 0 && activeStops.length >= 2,
+    ),
+    makeItem(
+      'safety',
+      '安全、体能与应急',
+      safetyIssues,
+      '已登记装备法规、体能负荷与应急预案',
+      !trip.gearAndSafetyNotes?.trim() && days.every((d) => !d.safetyNotes?.trim()),
+    ),
+    makeItem(
+      'food',
+      '饮食与沿途补给',
+      foodIssues,
+      '每日均已规划餐饮/补给点',
+      activeStops.every((s) => s.kind !== 'food'),
+    ),
+    makeItem(
+      'lodging',
+      '住宿与落脚点',
+      lodgingIssues,
+      multiDay ? '各过夜日均已落实住宿点' : '单日往返行程无需过夜住宿',
+      multiDay && activeStops.every((s) => s.kind !== 'lodging'),
+    ),
+  ];
+
+  return { stats, checklist };
+}
