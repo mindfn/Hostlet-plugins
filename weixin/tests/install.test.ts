@@ -24,6 +24,21 @@ async function until(check: () => unknown | Promise<unknown>, label: string) {
   assert.fail('Timed out: ' + label);
 }
 
+// Saving weixin's configuration no longer restarts it in the host: the plugin asks for its own reload,
+// which finishes asynchronously after the saving call returns. Arm this before the write and await it after.
+function nextReload(host: { runtime: unknown }, name: string): Promise<void> {
+  return new Promise((resolve) => {
+    const runtime = host.runtime as { _listen(key: string, fn: (payload: unknown) => unknown): () => void };
+    const off = runtime._listen('plugin.changed', (event) => {
+      const change = event as { name?: string; kind?: string };
+      if (change.name === name && change.kind === 'reloaded') {
+        off();
+        resolve();
+      }
+    });
+  });
+}
+
 test('an installed archive scans, bridges both Hostlet paths, scopes delivery and recovers the send queue', async (t) => {
   assert.equal(providerOrigin('https://api.weixin.qq.com'), 'https://api.weixin.qq.com');
   assert.throws(() => providerOrigin('http://127.0.0.1:4492'), /无法使用的服务地址/);
@@ -95,13 +110,17 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       assert.equal((await qr('state')).step, 'verify-code');
       await call('/api/plugins/weixin/reload', {});
       assert.equal((await qr('state')).step, 'verify-code');
+      const verifying = nextReload(host!, 'weixin');
       assert.equal((await qr('verify', { pin })).saved, true);
+      await verifying;
       assert.equal((await qr('state')).step, 'disconnect');
       if (!legacyQrTopic) {
         assert.equal((await status()).topicId, undefined);
         const selected = await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select', { topicId: target.id });
         assert.equal(selected.state, 'done');
+        const pushing = nextReload(host!, 'weixin');
         await enablePush();
+        await pushing;
       }
     }
     const linked = await status();
@@ -301,7 +320,9 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),
       { kind: 'expired', message: 'iLink getupdates 返回错误 -14' },
     );
+    const disconnecting = nextReload(host!, 'weixin');
     assert.equal((await qr('disconnect')).saved, true);
+    await disconnecting;
     assert.equal((await qr('state')).step, 'qr-generate');
     assert.equal((await status()).state, 'idle');
     assert.equal(members().canReceive(weixin.id), false);
@@ -371,7 +392,9 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.match(readFileSync(join(home, 'plugins/weixin/skills/weixin/SKILL.md'), 'utf8'), /\/members/);
     assert.equal((await qr('generate')).state, 'done');
     for (const step of ['qr-status', 'qr-status', 'verify-code']) assert.equal((await qr('status')).step, step);
+    const verified = nextReload(host, 'weixin');
     assert.equal((await qr('verify', { pin })).saved, true);
+    await verified;
     assert.equal((await status()).state, 'topic_unavailable');
     assert.equal((await status()).topicId, undefined);
     const member = rt().get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
@@ -451,11 +474,15 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await until(() => sent(/^已切到「接入前的主题」，「独立的新主题」中未送达的 0 条回信已丢弃$/), 'console selection announces its switch in WeChat');
     assert.equal((await status()).topicId, before.id);
     assert.equal(sentWork(waiting), false);
+    const enabling = nextReload(host, 'weixin');
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
+    await enabling;
     assert.equal(rt().get('members').get(member.id)?.suggest, false);
     const pushed = await sendTo(before.id, '开启后的主动推送');
     await until(() => sentWork(pushed), 'direct dispatch works after the owner enables push');
+    const disabling = nextReload(host, 'weixin');
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'false' } }, 'PUT');
+    await disabling;
     assert.equal(rt().get('members').get(member.id)?.suggest, false);
     assert.equal([...messages(before.id), ...messages(after.id), ...messages(created.id)]
       .some((message) => /^\/(use |where$|topics$|new |help$|members$)/.test(message.content)), false);
@@ -463,57 +490,6 @@ test('an account without an initial topic can choose and switch routes in WeChat
   } finally {
     await host.stop();
     await provider.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('weixin disconnect propagates applyOperation reloadError to the operation form', async () => {
-  const { readPlugin } = await import(pathToFileURL(join(hostRepo, 'src/core/plugins/index.ts')).href);
-  const ops = new Map<string, { run: (input: any) => Promise<any> | any }>();
-  const savedAccount = JSON.stringify({
-    token: 'tok', baseUrl: 'https://ilink.example', botId: 'bot@im.bot', userId: 'u@im.wechat', sessionId: 's1',
-  });
-  const root = mkdtempSync(join(tmpdir(), 'weixin-reload-err-'));
-  try {
-    const ext: any = {
-      id: 'weixin', dir: repo,
-      config: {
-        get: () => undefined, all: () => ({}), set: () => {}, declare: () => () => {},
-        applyOperation: async () => ({ saved: true, scope: 'plugin:weixin', state: 'failed', reloadError: 'weixin start failed' }),
-      },
-      secrets: { get: (key: string) => key === 'account' ? savedAccount : undefined },
-      topic: () => { throw new Error('unused'); },
-    };
-    const plugin = await readPlugin(join(repo, 'dist/weixin/index.ts'), {
-      path: (...p: string[]) => join(root, ...p),
-      storage: { cacheFile: (parts: string | string[]) => ({
-        path: join(root, ...(Array.isArray(parts) ? parts : [parts])),
-        read: () => undefined,
-        refresh: async (fn: () => Promise<unknown>) => fn(),
-        discard: () => {},
-      }) },
-    }, ext);
-    await plugin.start({
-      effect: () => {},
-      get: (name: string) => {
-        if (name === 'entry') return { group: () => () => {}, op: (decl: any) => { ops.set(decl.name, decl); return () => {}; } };
-        if (name === 'topics') return { all: () => [], get: () => undefined };
-        if (name === 'members') return { register: () => ({ id: 'weixin:bot', send: () => {}, reply: () => {} }) };
-        if (name === 'a2a') return {};
-        if (name === 'messages') return {};
-        if (name === 'store') return { db: { exec: () => {}, prepare: () => ({ get: () => undefined, all: () => [], run: () => {} }) } };
-        return {};
-      },
-      on: () => {},
-      hook: () => {},
-    } as any);
-    const result = await ops.get('weixin.disconnect')!.run({});
-    assert.equal(result.saved, true);
-    assert.equal(result.reloadError, 'weixin start failed');
-    assert.equal(result.runtimeState, 'failed');
-    assert.match(result.label, /配置已保存，但运行态未生效：weixin start failed/);
-    await plugin.stop?.({ force: true });
-  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -549,9 +525,13 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     for (const step of ['qr-status', 'qr-status', 'verify-code']) {
       assert.equal((await call<ConfigurationOperationResult>('/api/plugins/weixin/qr/status', {})).step, step);
     }
+    const verifying = nextReload(host, 'weixin');
     assert.equal((await call<ConfigurationOperationResult>('/api/plugins/weixin/qr/verify', { pin })).saved, true);
+    await verifying;
     assert.equal((await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select', { topicId: topic.id })).state, 'done');
+    const pushing = nextReload(host, 'weixin');
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
+    await pushing;
     const member = host.runtime.get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
 
     // 1. Encrypted inbound image (image_item.aeskey overrides media.aes_key), plaintext image & file from WeChat CDN
