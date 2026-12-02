@@ -638,8 +638,11 @@ export class GitHubStore {
     return this.getTracking(key)!;
   }
 
-  deleteTracking(subjectKey: string): boolean {
-    const res = this.db.prepare('DELETE FROM tracking WHERE subject_key = ?').run(subjectKey.toLowerCase());
+  deleteTracking(subjectKey: string, expectedCreatedAt?: number): boolean {
+    const key = subjectKey.toLowerCase();
+    const res = expectedCreatedAt !== undefined
+      ? this.db.prepare('DELETE FROM tracking WHERE subject_key = ? AND created_at = ?').run(key, expectedCreatedAt)
+      : this.db.prepare('DELETE FROM tracking WHERE subject_key = ?').run(key);
     return Number(res.changes) > 0;
   }
 
@@ -710,6 +713,12 @@ export class GitHubStore {
 
   listPendingDigests(): PendingDigestEntry[] {
     const rows = this.db.prepare('SELECT * FROM pending_digests ORDER BY created_at ASC, id ASC').all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapDigest(r));
+  }
+
+  listPendingDigestsBySubject(subjectKey: string): PendingDigestEntry[] {
+    const rows = this.db.prepare('SELECT * FROM pending_digests WHERE subject_key = ? ORDER BY created_at ASC, id ASC')
+      .all(subjectKey.toLowerCase()) as Record<string, unknown>[];
     return rows.map((r) => this.mapDigest(r));
   }
 

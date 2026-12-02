@@ -200,6 +200,143 @@ test('tracker: auto-untracks closed issues immediately (bypassing digest) and re
   store.close();
 });
 
+test('tracker: stale poll after unbind/rebind does not delete new binding, overwrite open state, or notify old topic; concurrent polls send terminal notice once', async () => {
+  const store = new GitHubStore(':memory:');
+  const sent: TopicNotification[] = [];
+  let resolveStale!: (snap: SubjectSnapshot) => void;
+  let callIndex = 0;
+
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => {
+      callIndex++;
+      if (callIndex === 1) return baseSnapshot({ state: 'open' });
+      if (callIndex === 2) {
+        return new Promise<SubjectSnapshot>((resolve) => { resolveStale = resolve; });
+      }
+      if (callIndex === 3) return baseSnapshot({ state: 'open' });
+      return baseSnapshot({ state: 'merged' });
+    },
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
+  });
+
+  // 1. Bind to top_old, start a poll that will resolve with stale 'closed' snapshot
+  const oldBinding = (await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_old' })).binding;
+  const stalePollPromise = tracker.pollOne(oldBinding);
+
+  // While stale poll is in-flight, unbind and rebind reopened PR to top_new
+  assert.equal(tracker.unbind('pr:acme/demo#42'), true);
+  const newBinding = (await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 42, topicId: 'top_new' })).binding;
+  assert.ok(newBinding.createdAt > oldBinding.createdAt);
+
+  // Stale poll completes with closed snapshot -> must be discarded completely
+  resolveStale(baseSnapshot({ state: 'closed' }));
+  const staleRes = await stalePollPromise;
+  assert.equal(staleRes.delivered, 0);
+  assert.equal(staleRes.binding?.topicId, 'top_new');
+  assert.equal(store.getTracking('pr:acme/demo#42')?.topicId, 'top_new');
+  assert.equal(store.getItem('pr:acme/demo#42')?.state, 'open');
+  assert.equal(sent.length, 0);
+
+  // 2. Concurrent polls on the same active binding reaching terminal state must emit only one notification
+  const [c1, c2] = await Promise.all([tracker.pollOne(newBinding), tracker.pollOne(newBinding)]);
+  assert.equal(c1.delivered + c2.delivered, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.topicId, 'top_new');
+  assert.equal(store.getTracking('pr:acme/demo#42'), null);
+
+  store.close();
+});
+
+test('tracker: terminal poll flushes subject pending digests into final notice and only unbinds after delivery succeeds', async () => {
+  const store = new GitHubStore(':memory:');
+  store.upsertRepo({
+    repo: 'acme/demo',
+    issueRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_repo', notifyMode: 'digest', digestMinutes: 30, digestMaxItems: 5 },
+  });
+  const sent: TopicNotification[] = [];
+  let failDelivery = false;
+  let issueState: 'open' | 'closed' = 'open';
+  let comments: SubjectSnapshot['conversationComments'] = [];
+
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => baseSnapshot({
+      kind: 'issue',
+      number: 18,
+      subjectKey: 'issue:acme/demo#18',
+      url: 'https://github.com/acme/demo/issues/18',
+      state: issueState,
+      headSha: null,
+      ciStatus: 'unknown',
+      ciFingerprint: null,
+      conversationComments: comments,
+    }),
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: {
+      sendTopicMessage(input) {
+        if (failDelivery) throw new Error('delivery failed');
+        sent.push(input);
+      },
+      notifyPaused() {},
+    },
+  });
+
+  let binding = (await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 18, topicId: 'top_repo' })).binding;
+
+  // Queue one comment in digest mode
+  comments = [{
+    id: 301, subjectKey: 'issue:acme/demo#18', repo: 'acme/demo', kind: 'issue', number: 18,
+    surface: 'conversation', author: 'alice', actorType: 'User', body: 'queued digest comment',
+    url: 'https://github.com/acme/demo/issues/18#issuecomment-301',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
+    createdAt: 1000, updatedAt: 1000,
+  }];
+  const queuedRes = await tracker.pollOne(binding);
+  binding = queuedRes.binding!;
+  assert.equal(queuedRes.queuedDigest, 1);
+  assert.equal(store.listPendingDigests().length, 1);
+  assert.equal(sent.length, 0);
+
+  // Close issue, but fail delivery first -> binding and pending digest must remain intact
+  issueState = 'closed';
+  failDelivery = true;
+  const failedRes = await tracker.pollOne(binding);
+  assert.equal(failedRes.binding?.status, 'backing_off');
+  assert.ok(store.getTracking('issue:acme/demo#18'));
+  assert.equal(store.listPendingDigests().length, 1);
+  assert.equal(sent.length, 0);
+
+  // Retry succeeds -> delivers queued comment + terminal notice together, clears digest and unbinds
+  failDelivery = false;
+  const retryRes = await tracker.pollOne(tracker.retry('issue:acme/demo#18'));
+  assert.equal(retryRes.binding, null);
+  assert.equal(retryRes.delivered, 2);
+  assert.equal(store.getTracking('issue:acme/demo#18'), null);
+  assert.equal(store.listPendingDigests().length, 0);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.content.includes('已关闭'));
+  assert.ok(sent[0]!.content.includes('alice 发表了新评论'));
+  assert.ok(sent[0]!.parts.some((p) => p.type === 'excerpt' && p.text.includes('queued digest comment')));
+
+  // Subsequent digest flush must emit nothing for the closed issue
+  assert.deepEqual(tracker.flushDigests({ force: true }), { flushedGroups: 0, flushedEntries: 0 });
+  assert.equal(sent.length, 1);
+
+  store.close();
+});
+
 test('tracker: notifies non-empty COMMENTED PR reviews once, skips empty bodies, and honors self/mention ignore rules', async () => {
   const store = new GitHubStore(':memory:');
   const sent: TopicNotification[] = [];

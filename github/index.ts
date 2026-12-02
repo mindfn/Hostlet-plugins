@@ -24,7 +24,7 @@ import {
 import { defaultGlobalIgnoreRules, parseEventKinds } from './src/ignore.ts';
 import { GitHubApiClient } from './src/github-api.ts';
 import { GitHubStore } from './src/store.ts';
-import { GitHubTracker, terminalTrackingError, type TrackerDelivery } from './src/tracker.ts';
+import { GitHubTracker, type TrackerDelivery } from './src/tracker.ts';
 import { GitHubBoardService } from './src/board.ts';
 
 const API = '/api/plugins/github';
@@ -621,20 +621,9 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             args.mentionAccounts !== undefined ||
             args.autoReply !== undefined;
           const existing = store.getTracking(key);
-          let freshSnapshot = null;
-          if (args.tracking !== false && wantsBind && !existing) {
-            freshSnapshot = await api.fetchSubjectSnapshot(parsed.repo, parsed.kind, parsed.number, { tailOnly: true });
-            tracker.persistSnapshotToBoard(freshSnapshot);
-            if (freshSnapshot.state !== 'open') {
-              publish();
-              throw terminalTrackingError({
-                kind: freshSnapshot.kind,
-                repo: freshSnapshot.repo,
-                number: freshSnapshot.number,
-                state: freshSnapshot.state,
-              });
-            }
-          }
+          const freshSnapshot = args.tracking !== false && wantsBind && !existing
+            ? await tracker.prepareOpenSnapshot(parsed.repo, parsed.kind, parsed.number)
+            : null;
           const item = store.getItem(key) ?? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
 
           if (args.tracking === false) {

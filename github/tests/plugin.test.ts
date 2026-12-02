@@ -83,6 +83,13 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
             author: 'dave', state: 'open', draft: false, labels: [],
             commentCount: 0, createdAt: 6200, updatedAt: 6200,
           });
+          // Newly arrived Issue whose board list says open, but detail snapshot is already closed -> must NOT create an orphan topic
+          base.push({
+            repo: 'acme/demo', kind: 'issue', number: 23, subjectKey: 'issue:acme/demo#23',
+            title: 'Already closed before detail fetch', body: 'Stale open summary', url: 'https://github.com/acme/demo/issues/23',
+            author: 'eve', state: 'open', draft: false, labels: [],
+            commentCount: 0, createdAt: 6300, updatedAt: 6300,
+          });
         }
         return { items: base, notModified: false };
       },
@@ -101,7 +108,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         return {
           repo, kind, number, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
           title: `Item #${number}`, body: 'Body', url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
-          author: 'alice', state: repo === 'acme/paged' && number === 1 ? 'merged' : repo === 'acme/paged' && number === 2 ? 'closed' : 'open', draft: false, labels: [],
+          author: 'alice', state: repo === 'acme/paged' && number === 1 ? 'merged' : (repo === 'acme/paged' && number === 2) || (repo === 'acme/demo' && number === 23) ? 'closed' : 'open', draft: false, labels: [],
           headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'DIRTY' : null,
           ciStatus: kind === 'pr' ? 'pass' : 'unknown', ciBlockers: 0,
           ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
@@ -220,13 +227,21 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     // Initial sync establishes lastIssueNumber / lastPrNumber cursors -> no flood notifications
     assert.equal(sentMessages.length, 0);
 
-    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in linked topic top_1)
+    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in linked topic top_1),
+    // and Issue #23 (list says open, detail says closed -> must NOT create an orphan topic or tracking row).
+    const topicsBeforeSync = topicsMap.size;
     await ops.get('github.sync')!.run({}, caller);
+    assert.equal(topicsMap.size, topicsBeforeSync + 1); // Only Issue #20 created a new topic
     const q = await ops.get('github.items_query')!.run({ tracked: 'tracked' }, caller) as {
       items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null; autoReply: boolean } | null }>;
     };
     const trackedKeys = q.items.map((i) => i.subjectKey).sort();
     assert.deepEqual(trackedKeys, ['issue:acme/demo#20', 'pr:acme/demo#22']);
+    const issue23 = await ops.get('github.item_get')!.run({ subjectKey: 'issue:acme/demo#23' }, caller) as {
+      item: { state: string; tracking: unknown };
+    };
+    assert.equal(issue23.item.state, 'closed');
+    assert.equal(issue23.item.tracking, null);
     const issue20 = q.items.find((i) => i.subjectKey === 'issue:acme/demo#20')!;
     const pr22 = q.items.find((i) => i.subjectKey === 'pr:acme/demo#22')!;
     assert.notEqual(issue20.tracking!.topicId, 'top_1'); // Created dedicated new topic!
@@ -250,11 +265,11 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.deepEqual(await scopedKeys({ repo: 'acme/demo' }), ['pr:acme/demo#12', 'pr:acme/demo#21', 'pr:acme/demo#22']);
     assert.deepEqual(await scopedKeys({ repo: 'acme/demo', topicId: issue20.tracking!.topicId }), ['issue:acme/demo#20']);
 
-    // Verify repo cursors advanced to #20 (issue) and #22 (pr)
+    // Verify repo cursors advanced to #23 (issue) and #22 (pr)
     const reposList = await ops.get('github.repos_list')!.run({}, caller) as {
       repos: Array<{ repo: string; lastIssueNumber: number; lastPrNumber: number }>;
     };
-    assert.equal(reposList.repos[0]!.lastIssueNumber, 20);
+    assert.equal(reposList.repos[0]!.lastIssueNumber, 23);
     assert.equal(reposList.repos[0]!.lastPrNumber, 22);
 
     // 3. A pasted URL resolves the kind, repository and defaults used by the shared editor.

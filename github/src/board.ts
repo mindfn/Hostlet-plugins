@@ -67,6 +67,9 @@ export class GitHubBoardService {
       }
     }
 
+    const snapshot = await this.tracker.prepareOpenSnapshot(config.repo, summary.kind, summary.number, signal);
+    if (this.store.getTracking(summary.subjectKey)) return false;
+
     const topicId = rule.topicMode === 'new_topic'
       ? this.callbacks.createTopicForItem({
           repo: config,
@@ -83,6 +86,7 @@ export class GitHubBoardService {
       topicId,
       memberId: rule.defaultMember,
       autoReply: rule.autoReply,
+      snapshot,
       signal,
     });
 

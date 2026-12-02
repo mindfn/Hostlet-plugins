@@ -245,7 +245,7 @@ export function diffSnapshot(baseline: TrackingBaseline, snapshot: SubjectSnapsh
 export function formatTrackingNotification(input: {
   snapshot: SubjectSnapshot;
   binding: TrackingBinding;
-  events: readonly ObservationEvent[];
+  events: readonly Pick<ObservationEvent, 'summary' | 'excerpt' | 'actor' | 'url' | 'path' | 'line'>[];
   terminal: boolean;
 }): NotificationBody {
   const { snapshot, binding, events, terminal } = input;
@@ -319,6 +319,8 @@ export class GitHubTracker {
   private readonly getDefaultIgnore: () => EffectiveIgnoreRules;
   private readonly delivery: TrackerDelivery;
   private pollingInFlight = false;
+  private readonly pollingBindings = new Set<string>();
+  private lastBindCreatedAt = 0;
 
   constructor(opts: {
     store: GitHubStore;
@@ -368,6 +370,25 @@ export class GitHubTracker {
     });
   }
 
+  async prepareOpenSnapshot(
+    repo: string,
+    kind: ItemKind,
+    number: number,
+    signal?: AbortSignal,
+  ): Promise<SubjectSnapshot> {
+    const canonical = normalizeRepo(repo);
+    const snapshot = await this.api.fetchSubjectSnapshot(canonical, kind, number, {
+      tailOnly: true,
+      signal,
+    });
+    this.persistSnapshotToBoard(snapshot);
+    if (snapshot.state !== 'open') {
+      this.delivery.onChanged?.();
+      throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
+    }
+    return snapshot;
+  }
+
   async bind(input: {
     repo: string;
     kind: ItemKind;
@@ -403,17 +424,17 @@ export class GitHubTracker {
       return { binding: updated, snapshot: null, created: false };
     }
 
-    const snapshot = input.snapshot ?? await this.api.fetchSubjectSnapshot(repo, input.kind, input.number, {
-      tailOnly: true,
-      signal: input.signal,
-    });
-    this.persistSnapshotToBoard(snapshot);
-
-    if (snapshot.state !== 'open') {
-      this.delivery.onChanged?.();
-      throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
+    const snapshot = input.snapshot ?? await this.prepareOpenSnapshot(repo, input.kind, input.number, input.signal);
+    if (input.snapshot) {
+      this.persistSnapshotToBoard(snapshot);
+      if (snapshot.state !== 'open') {
+        this.delivery.onChanged?.();
+        throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
+      }
     }
 
+    const createdAt = Math.max(now, this.lastBindCreatedAt + 1);
+    this.lastBindCreatedAt = createdAt;
     const binding: TrackingBinding = {
       subjectKey,
       repo,
@@ -432,7 +453,7 @@ export class GitHubTracker {
       consecutiveFailures: 0,
       lastPolledAt: now,
       lastError: null,
-      createdAt: now,
+      createdAt,
       updatedAt: now,
     };
     const saved = this.store.saveTracking(binding);
@@ -473,6 +494,11 @@ export class GitHubTracker {
     queuedDigest: number;
     ignored: number;
   }> {
+    const bindingKey = `${binding.subjectKey.toLowerCase()}@${binding.createdAt}`;
+    if (this.pollingBindings.has(bindingKey)) {
+      return { binding: this.store.getTracking(binding.subjectKey), delivered: 0, queuedDigest: 0, ignored: 0 };
+    }
+    this.pollingBindings.add(bindingKey);
     const now = Date.now();
     try {
       const snapshot = await this.api.fetchSubjectSnapshot(binding.repo, binding.kind, binding.number, {
@@ -483,17 +509,23 @@ export class GitHubTracker {
         signal,
       });
       const selfLogin = await this.api.getSelfLogin(signal).then((r) => r.login).catch(() => null);
-      const repoCfg = this.store.getRepo(binding.repo);
-      const itemOverride = binding.onlyMentioned !== null || binding.mentionAccounts !== null
+
+      const current = this.store.getTracking(binding.subjectKey);
+      if (!current || current.createdAt !== binding.createdAt) {
+        return { binding: current, delivered: 0, queuedDigest: 0, ignored: 0 };
+      }
+
+      const repoCfg = this.store.getRepo(current.repo);
+      const itemOverride = current.onlyMentioned !== null || current.mentionAccounts !== null
         ? {
-            ...(binding.onlyMentioned !== null ? { onlyMentioned: binding.onlyMentioned } : {}),
-            ...(binding.mentionAccounts !== null ? { mentionAccounts: binding.mentionAccounts } : {}),
+            ...(current.onlyMentioned !== null ? { onlyMentioned: current.onlyMentioned } : {}),
+            ...(current.mentionAccounts !== null ? { mentionAccounts: current.mentionAccounts } : {}),
           }
         : undefined;
       const effectiveRules = mergeIgnoreRules(this.getDefaultIgnore(), repoCfg?.ignore, itemOverride);
-      const kindRule = this.repoRuleFor(binding);
+      const kindRule = this.repoRuleFor(current);
 
-      const deltas = diffSnapshot(binding.baseline, snapshot);
+      const deltas = diffSnapshot(current.baseline, snapshot);
       const deliverable: DetectedDelta[] = [];
       const ignoredDeltas: Array<{ delta: DetectedDelta; reason: string }> = [];
 
@@ -510,8 +542,89 @@ export class GitHubTracker {
         deliverable.push(delta);
       }
 
+      const terminal = snapshot.state !== 'open';
+      if (terminal) {
+        const pendingForSubject = this.store.listPendingDigestsBySubject(current.subjectKey);
+        const notifyEvents = [
+          ...pendingForSubject.map((e) => ({
+            summary: e.summary,
+            excerpt: e.excerpt,
+            actor: e.actor,
+            url: e.url,
+            path: null,
+            line: null,
+          })),
+          ...deliverable.map((d) => ({
+            summary: d.summary,
+            excerpt: d.body,
+            actor: d.actor,
+            url: d.url,
+            path: d.path,
+            line: d.line,
+          })),
+        ];
+
+        if (notifyEvents.length > 0) {
+          const message = formatTrackingNotification({ snapshot, binding: current, events: notifyEvents, terminal: true });
+          const noticeText = `${snapshot.repo}#${snapshot.number}：${notifyEvents[0]!.summary}${notifyEvents.length > 1 ? ` 等 ${notifyEvents.length} 条动态` : ''}`;
+          this.delivery.sendTopicMessage({
+            topicId: current.topicId,
+            memberId: current.memberId,
+            noticeKey: `github:${current.subjectKey}`,
+            noticeText,
+            ...message,
+          });
+        }
+
+        this.persistSnapshotToBoard(snapshot);
+        for (const d of deliverable) {
+          this.store.recordEvent({
+            subjectKey: snapshot.subjectKey,
+            repo: snapshot.repo,
+            kind: snapshot.kind,
+            number: snapshot.number,
+            eventType: d.eventType,
+            actor: d.actor,
+            summary: d.summary,
+            excerpt: d.body,
+            url: d.url,
+            path: d.path,
+            line: d.line,
+            sourceRef: d.sourceRef,
+            delivered: true,
+            ignoredReason: null,
+            createdAt: now,
+          });
+        }
+        for (const { delta: d, reason } of ignoredDeltas) {
+          this.store.recordEvent({
+            subjectKey: snapshot.subjectKey,
+            repo: snapshot.repo,
+            kind: snapshot.kind,
+            number: snapshot.number,
+            eventType: d.eventType,
+            actor: d.actor,
+            summary: d.summary,
+            excerpt: d.body,
+            url: d.url,
+            path: d.path,
+            line: d.line,
+            sourceRef: d.sourceRef,
+            delivered: false,
+            ignoredReason: reason,
+            createdAt: now,
+          });
+        }
+        if (pendingForSubject.length > 0) {
+          this.store.deletePendingDigests(pendingForSubject.map((e) => e.id));
+        }
+        this.store.deleteTracking(current.subjectKey, current.createdAt);
+        this.delivery.onChanged?.();
+        return { binding: null, delivered: notifyEvents.length, queuedDigest: 0, ignored: ignoredDeltas.length };
+      }
+
       const shouldDeferHeadOnly =
-        binding.coalesceHeadWithCi &&
+        current.coalesceHeadWithCi &&
         snapshot.kind === 'pr' &&
         snapshot.state === 'open' &&
         snapshot.ciStatus === 'pending' &&
@@ -519,8 +632,8 @@ export class GitHubTracker {
         deliverable[0]!.eventType === 'head_changed';
 
       this.persistSnapshotToBoard(snapshot);
-      const nextBaseline = baselineFromSnapshot(snapshot, binding.baseline);
-      if (shouldDeferHeadOnly) nextBaseline.headSha = binding.baseline.headSha;
+      const nextBaseline = baselineFromSnapshot(snapshot, current.baseline);
+      if (shouldDeferHeadOnly) nextBaseline.headSha = current.baseline.headSha;
 
       const recordedDelivered: ObservationEvent[] = [];
       if (!shouldDeferHeadOnly) {
@@ -564,54 +677,47 @@ export class GitHubTracker {
         });
       }
 
-      const terminal = snapshot.state !== 'open';
-      let updated: TrackingBinding | null = null;
-      if (terminal) {
-        this.store.deleteTracking(binding.subjectKey);
-      } else {
-        updated = this.store.saveTracking({
-          ...binding,
-          status: 'active',
-          baseline: nextBaseline,
-          consecutiveFailures: 0,
-          lastPolledAt: now,
-          lastError: null,
-          nextPollAt: now,
-          updatedAt: now,
-        });
-      }
-      const deliveryBinding = updated ?? binding;
+      const updated = this.store.saveTracking({
+        ...current,
+        status: 'active',
+        baseline: nextBaseline,
+        consecutiveFailures: 0,
+        lastPolledAt: now,
+        lastError: null,
+        nextPollAt: now,
+        updatedAt: now,
+      });
 
       let deliveredCount = 0;
       let queuedDigestCount = 0;
 
       if (recordedDelivered.length > 0) {
-        const useDigest = kindRule?.notifyMode === 'digest' && !terminal;
+        const useDigest = kindRule?.notifyMode === 'digest';
         if (useDigest) {
           for (const ev of recordedDelivered) {
             this.store.enqueueDigest({
               repo: snapshot.repo,
               kind: snapshot.kind,
-              topicId: deliveryBinding.topicId,
-              memberId: deliveryBinding.memberId,
+              topicId: updated.topicId,
+              memberId: updated.memberId,
               subjectKey: snapshot.subjectKey,
               title: `${snapshot.repo}#${snapshot.number} ${snapshot.title}`,
               url: ev.url ?? snapshot.url,
               summary: ev.summary,
               excerpt: ev.excerpt,
               actor: ev.actor,
-              autoReply: deliveryBinding.autoReply,
+              autoReply: updated.autoReply,
               createdAt: now,
             });
             queuedDigestCount++;
           }
         } else {
-          const message = formatTrackingNotification({ snapshot, binding: deliveryBinding, events: recordedDelivered, terminal });
+          const message = formatTrackingNotification({ snapshot, binding: updated, events: recordedDelivered, terminal: false });
           const noticeText = `${snapshot.repo}#${snapshot.number}：${recordedDelivered[0]!.summary}${recordedDelivered.length > 1 ? ` 等 ${recordedDelivered.length} 条动态` : ''}`;
           this.delivery.sendTopicMessage({
-            topicId: deliveryBinding.topicId,
-            memberId: deliveryBinding.memberId,
-            noticeKey: `github:${deliveryBinding.subjectKey}`,
+            topicId: updated.topicId,
+            memberId: updated.memberId,
+            noticeKey: `github:${updated.subjectKey}`,
             noticeText,
             ...message,
           });
@@ -622,6 +728,10 @@ export class GitHubTracker {
       this.delivery.onChanged?.();
       return { binding: updated, delivered: deliveredCount, queuedDigest: queuedDigestCount, ignored: ignoredDeltas.length };
     } catch (error) {
+      const current = this.store.getTracking(binding.subjectKey);
+      if (!current || current.createdAt !== binding.createdAt) {
+        return { binding: current, delivered: 0, queuedDigest: 0, ignored: 0 };
+      }
       const apiErr = error instanceof GitHubApiError
         ? error
         : new GitHubApiError({ status: null, kind: 'transient', code: 'unexpected_error', message: redactErrorMessage(error) });
@@ -633,12 +743,12 @@ export class GitHubTracker {
         at: now,
       };
       if (apiErr.kind === 'transient') {
-        const streak = binding.consecutiveFailures + 1;
+        const streak = current.consecutiveFailures + 1;
         const backoffMs = apiErr.retryAfterSec
           ? Math.min(MAX_BACKOFF_MS, apiErr.retryAfterSec * 1000)
           : Math.min(MAX_BACKOFF_MS, 60_000 * 2 ** Math.min(4, streak - 1));
         const updated = this.store.saveTracking({
-          ...binding,
+          ...current,
           status: 'backing_off',
           consecutiveFailures: streak,
           lastPolledAt: now,
@@ -650,10 +760,10 @@ export class GitHubTracker {
         return { binding: updated, delivered: 0, queuedDigest: 0, ignored: 0 };
       }
 
-      const streak = binding.consecutiveFailures + 1;
+      const streak = current.consecutiveFailures + 1;
       const pause = streak >= PERMANENT_PAUSE_THRESHOLD;
       const updated = this.store.saveTracking({
-        ...binding,
+        ...current,
         status: pause ? 'paused' : 'active',
         consecutiveFailures: streak,
         lastPolledAt: now,
@@ -664,6 +774,8 @@ export class GitHubTracker {
       if (pause) this.delivery.notifyPaused({ binding: updated, error: errRecord });
       this.delivery.onChanged?.();
       return { binding: updated, delivered: 0, queuedDigest: 0, ignored: 0 };
+    } finally {
+      this.pollingBindings.delete(bindingKey);
     }
   }
 
