@@ -166,6 +166,8 @@
       "id": "mic",
       "anchor": "hlAttach",
       "at": "after",
+      "depth": 0,
+      "fallback": { "anchor": "composer.bar", "at": "inside", "after": null },
       "node": {
         "type": "button",
         "iconOnly": true,
