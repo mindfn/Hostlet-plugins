@@ -57,8 +57,7 @@ export default function (ui) {
   const service = name => board?.services.find(s => s.service === name);
   const preference = (member, provider) => board?.profiles.find(p => p.member === member && p.provider === provider)?.voice || '';
   function panel() {
-    const tabs = ['services', 'members', 'terms'].map(id => ({ id, label: t(id), selected: id === tab }));
-    const vm = { tabs, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
+    const vm = { tab, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
       membersTab: !!board && tab === 'members', termsTab: !!board && tab === 'terms', device: board?.device || '' };
     if (!board) return vm;
     vm.capabilities = board.services.map(s => {
@@ -327,7 +326,7 @@ export default function (ui) {
     actions: {
       mic({ field }) { (recording ? finish() : record(field)).catch(ui.fail); },
       readAloud({ mid }) { manual(mid); },
-      tab({ tab: id }) { tab = id; render(true); },
+      tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
       refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
       toggle({ service: id }) {
         const s = service(id);
