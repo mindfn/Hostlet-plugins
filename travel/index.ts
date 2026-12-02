@@ -194,6 +194,10 @@ export default function travelPlugin(
           const t = topics.get(topicId);
           return t && t.deletedAt === null ? t.title : undefined;
         },
+        isTopicOpenable: (topicId) => {
+          const t = topics.get(topicId);
+          return !!t && t.deletedAt === null;
+        },
         getDailyMoveHoursWarn: getDailyWarnHours,
         getMapClientConfig: () => {
           const amapJsKey = typeof readConfig('amapJsKey') === 'string' && String(readConfig('amapJsKey')).trim()

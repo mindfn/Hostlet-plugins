@@ -27,7 +27,7 @@ export default function (ui) {
     }
   }
 
-  const IANA_TIMEZONE_OPTIONS = [
+  const CURATED_IANA_TIMEZONES = [
     ['Asia/Shanghai', 'Asia/Shanghai · 北京 / 上海 (UTC+8)'],
     ['Asia/Hong_Kong', 'Asia/Hong_Kong · 香港 (UTC+8)'],
     ['Asia/Taipei', 'Asia/Taipei · 台北 (UTC+8)'],
@@ -37,6 +37,8 @@ export default function (ui) {
     ['Asia/Singapore', 'Asia/Singapore · 新加坡 (UTC+8)'],
     ['Asia/Bangkok', 'Asia/Bangkok · 曼谷 (UTC+7)'],
     ['Asia/Kuala_Lumpur', 'Asia/Kuala_Lumpur · 吉隆坡 (UTC+8)'],
+    ['Asia/Kolkata', 'Asia/Kolkata · 新德里 / 孟买 (UTC+5:30)'],
+    ['Asia/Kathmandu', 'Asia/Kathmandu · 加德满都 (UTC+5:45)'],
     ['Asia/Dubai', 'Asia/Dubai · 迪拜 (UTC+4)'],
     ['Europe/London', 'Europe/London · 伦敦 (UTC+0/+1)'],
     ['Europe/Paris', 'Europe/Paris · 巴黎 (UTC+1/+2)'],
@@ -52,6 +54,35 @@ export default function (ui) {
     ['Pacific/Auckland', 'Pacific/Auckland · 奥克兰 (UTC+12/+13)'],
     ['UTC', 'UTC · 协调世界时 (UTC+0)'],
   ];
+
+  function buildFullIanaTimezoneOptions() {
+    const out = CURATED_IANA_TIMEZONES.slice();
+    const seen = new Set(out.map((opt) => opt[0]));
+    if (typeof Intl !== 'undefined' && typeof Intl.supportedValuesOf === 'function') {
+      try {
+        const now = new Date();
+        for (const tz of Intl.supportedValuesOf('timeZone')) {
+          if (!tz || seen.has(tz)) continue;
+          if (tz !== 'UTC' && !tz.includes('/')) continue;
+          seen.add(tz);
+          let offsetTag = '';
+          try {
+            const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }).formatToParts(now);
+            const name = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+            offsetTag = name.replace(/^GMT/, 'UTC');
+          } catch {
+            // fallback without offset label
+          }
+          out.push([tz, offsetTag ? `${tz} (${offsetTag})` : tz]);
+        }
+      } catch {
+        // fallback to curated list
+      }
+    }
+    return out;
+  }
+
+  const IANA_TIMEZONE_OPTIONS = buildFullIanaTimezoneOptions();
 
   function buildTripDialog(existing) {
     const t = existing || {};

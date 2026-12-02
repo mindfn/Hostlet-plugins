@@ -1401,3 +1401,160 @@ test('trip_list includes owning topicTitle and trip_delete cascades days/stops/l
     h.cleanup();
   }
 });
+
+test('delayed sync_phone for a deleted trip is discarded and cannot overwrite a newly created trip exports or phoneSync', async () => {
+  let markOldStarted!: () => void;
+  let releaseOld!: () => void;
+  const oldStarted = new Promise<void>((r) => { markOldStarted = r; });
+  const oldReleased = new Promise<void>((r) => { releaseOld = r; });
+
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('mcp.amap.com/mcp')) {
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      if (bodyStr.includes('旧行程')) {
+        markOldStarted();
+        await oldReleased;
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            content: [{ type: 'text', text: '{"uri":"amapuri://workInAmap/createWithToken?token=OLD_STALE_TOKEN"}' }],
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          content: [{ type: 'text', text: '{"uri":"amapuri://workInAmap/createWithToken?token=NEW_FRESH_TOKEN"}' }],
+        },
+      });
+    }
+    return new Response('unexpected ' + url, { status: 404 });
+  }) as typeof fetch;
+
+  const h = createHarness({ secrets: { amapKey: 'test-amap-key' }, fetchImpl: fakeFetch });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    // 1. Create old trip with Amap POI & kick off delayed sync_phone
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '旧行程',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: {
+          name: '旧出发站',
+          city: '西安',
+          timezone: 'Asia/Shanghai',
+          coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' },
+          poiId: 'B0OLD_ORIGIN',
+          provider: 'amap',
+        },
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      {
+        dayIndex: 1,
+        kind: 'sight',
+        name: '旧景点',
+        coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' },
+        poi: { provider: 'amap', poiId: 'B0OLD_SIGHT' },
+      },
+      caller,
+    );
+
+    const oldSyncPending = h.ops.get('travel.sync_phone').run({}, caller);
+    await oldStarted;
+
+    // 2. While old sync is in flight: delete old trip, create new trip, and sync new trip!
+    const del = await h.ops.get('travel.trip_delete').run({}, caller);
+    assert.equal(del.deleted, true);
+
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '新行程',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: {
+          name: '新出发站',
+          city: '成都',
+          timezone: 'Asia/Shanghai',
+          coord: { lat: 30.6586, lng: 104.0648, crs: 'gcj02' },
+          poiId: 'B0NEW_ORIGIN',
+          provider: 'amap',
+        },
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      {
+        dayIndex: 1,
+        kind: 'sight',
+        name: '新景点',
+        coord: { lat: 30.90, lng: 103.62, crs: 'gcj02' },
+        poi: { provider: 'amap', poiId: 'B0NEW_SIGHT' },
+      },
+      caller,
+    );
+    const newSync = await h.ops.get('travel.sync_phone').run({}, caller);
+    assert.equal(newSync.sync.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=NEW_FRESH_TOKEN');
+
+    // 3. Release old delayed Amap response -> MUST be discarded without touching new files or returning old URL!
+    releaseOld();
+    const oldRes = await oldSyncPending;
+    assert.equal(oldRes.discarded, true, 'delayed sync for deleted trip must be marked discarded');
+    assert.equal(oldRes.sync?.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=NEW_FRESH_TOKEN');
+    assert.equal(oldRes.bundle?.trip?.title, '新行程');
+
+    const kml = readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8');
+    const gpx = readFileSync(join(h.topic.dir, 'artifacts/route.gpx'), 'utf8');
+    const qr = readFileSync(join(h.topic.dir, 'artifacts/amap-personal-map-qr.svg'), 'utf8');
+    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
+    assert.match(kml, /新行程/);
+    assert.ok(!kml.includes('旧行程'), 'stale sync must not overwrite new KML');
+    assert.match(gpx, /新行程/);
+    assert.ok(!gpx.includes('旧行程'), 'stale sync must not overwrite new GPX');
+    assert.match(qr, /新行程/);
+    assert.ok(!qr.includes('旧行程'), 'stale sync must not overwrite new QR SVG');
+    assert.match(md, /NEW_FRESH_TOKEN/);
+    assert.ok(!md.includes('OLD_STALE_TOKEN'), 'stale sync must not overwrite new itinerary.md');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('trip_list and board trips exclude topics moved to trash (deletedAt !== null)', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '待移入垃圾桶的行程',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const beforeList = await h.ops.get('travel.trip_list').run({}, caller);
+    assert.equal(beforeList.trips.length, 1);
+
+    // Simulate moving topic to trash
+    h.topic.deletedAt = Date.now();
+
+    const afterList = await h.ops.get('travel.trip_list').run({}, { topicId: h.emptyTopic.id, member: { id: 'mem_pollux' } });
+    assert.equal(afterList.trips.length, 0, 'trashed topic must be excluded from trip_list');
+
+    const emptyBoard = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.emptyTopic.id }),
+    }) as any;
+    assert.equal(emptyBoard.trips.length, 0, 'trashed topic must be excluded from board All Trips list');
+  } finally {
+    h.cleanup();
+  }
+});

@@ -431,12 +431,18 @@ export class TravelStore {
     return this.getTripById(id)!;
   }
 
-  savePhoneSync(tripId: string, summary: PhoneSyncSummary): Trip {
+  savePhoneSync(tripId: string, summary: PhoneSyncSummary, expectedVersion?: number): Trip | undefined {
     const now = Date.now();
-    this.db
-      .prepare('UPDATE trips SET phone_sync_json = ?, version = version + 1, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(summary), now, tripId);
-    return this.getTripById(tripId)!;
+    const res =
+      expectedVersion != null
+        ? this.db
+            .prepare('UPDATE trips SET phone_sync_json = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?')
+            .run(JSON.stringify(summary), now, tripId, expectedVersion)
+        : this.db
+            .prepare('UPDATE trips SET phone_sync_json = ?, version = version + 1, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(summary), now, tripId);
+    if (Number(res.changes) === 0) return undefined;
+    return this.getTripById(tripId);
   }
 
   deleteTripByTopic(topicId: string): boolean {

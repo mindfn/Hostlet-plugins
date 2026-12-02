@@ -29,6 +29,7 @@ export interface TravelServiceOptions {
   router: MapRouter;
   getTopicDir: (topicId: string) => string | undefined;
   getTopicTitle?: (topicId: string) => string | undefined;
+  isTopicOpenable?: (topicId: string) => boolean;
   getDailyMoveHoursWarn: () => number;
   getMapClientConfig: () => {
     amapJsKey?: string;
@@ -55,6 +56,7 @@ export class TravelService {
   readonly router: MapRouter;
   private readonly getTopicDir: (topicId: string) => string | undefined;
   private readonly getTopicTitle?: (topicId: string) => string | undefined;
+  private readonly isTopicOpenable?: (topicId: string) => boolean;
   private readonly getDailyMoveHoursWarn: () => number;
   private readonly getMapClientConfig: TravelServiceOptions['getMapClientConfig'];
   private readonly onChanged?: (topicId: string) => void;
@@ -64,6 +66,7 @@ export class TravelService {
     this.router = opts.router;
     this.getTopicDir = opts.getTopicDir;
     this.getTopicTitle = opts.getTopicTitle;
+    this.isTopicOpenable = opts.isTopicOpenable;
     this.getDailyMoveHoursWarn = opts.getDailyMoveHoursWarn;
     this.getMapClientConfig = opts.getMapClientConfig;
     this.onChanged = opts.onChanged;
@@ -210,28 +213,31 @@ export class TravelService {
 
   listTripsSummary() {
     const warnHours = this.getDailyMoveHoursWarn();
-    return this.store.listTrips().map((t) => {
-      const b = this.store.getBundle(t.topicId, warnHours)!;
-      return {
-        id: t.id,
-        topicId: t.topicId,
-        topicTitle: this.getTopicTitle?.(t.topicId) ?? '',
-        title: t.title,
-        region: t.region,
-        primaryMode: t.primaryMode,
-        homeTimezone: t.homeTimezone,
-        originName: t.origin.name,
-        originCity: t.origin.city,
-        startDate: t.startDate,
-        endDate: t.endDate,
-        totalDays: b.stats.totalDays,
-        totalStops: b.stats.totalStops,
-        totalDistanceMeters: b.stats.totalDistanceMeters,
-        totalDurationSeconds: b.stats.totalDurationSeconds,
-        hasCrossTimezone: b.stats.hasCrossTimezone,
-        updatedAt: t.updatedAt,
-      };
-    });
+    return this.store
+      .listTrips()
+      .filter((t) => (this.isTopicOpenable ? this.isTopicOpenable(t.topicId) : this.getTopicDir(t.topicId) !== undefined))
+      .map((t) => {
+        const b = this.store.getBundle(t.topicId, warnHours)!;
+        return {
+          id: t.id,
+          topicId: t.topicId,
+          topicTitle: this.getTopicTitle?.(t.topicId) ?? '',
+          title: t.title,
+          region: t.region,
+          primaryMode: t.primaryMode,
+          homeTimezone: t.homeTimezone,
+          originName: t.origin.name,
+          originCity: t.origin.city,
+          startDate: t.startDate,
+          endDate: t.endDate,
+          totalDays: b.stats.totalDays,
+          totalStops: b.stats.totalStops,
+          totalDistanceMeters: b.stats.totalDistanceMeters,
+          totalDurationSeconds: b.stats.totalDurationSeconds,
+          hasCrossTimezone: b.stats.hasCrossTimezone,
+          updatedAt: t.updatedAt,
+        };
+      });
   }
 
   upsertTrip(input: UpsertTripInput): TripBundle {
@@ -387,7 +393,7 @@ export class TravelService {
   async recomputeRoutes(
     topicId: string,
     opts: { dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean } = {},
-  ): Promise<{ recomputedLegs: number; updatedWeatherDays: number; weatherWarnings: string[]; bundle: TripBundle }> {
+  ): Promise<{ recomputedLegs: number; updatedWeatherDays: number; weatherWarnings: string[]; bundle?: TripBundle; discarded?: boolean }> {
     const initial = this.requireBundle(topicId);
     const { trip } = initial;
     this.syncAnchorStops(trip);
@@ -608,6 +614,17 @@ export class TravelService {
       }
     }
 
+    const latestTrip = this.store.getTripByTopic(topicId);
+    if (!latestTrip || latestTrip.id !== trip.id) {
+      return {
+        recomputedLegs,
+        updatedWeatherDays,
+        weatherWarnings,
+        discarded: true,
+        bundle: latestTrip ? this.getBundle(topicId) : undefined,
+      };
+    }
+
     this.onChanged?.(topicId);
     return { recomputedLegs, updatedWeatherDays, weatherWarnings, bundle: this.requireBundle(topicId) };
   }
@@ -616,11 +633,15 @@ export class TravelService {
    * Generate phone sync deliverables (Amap personal map + QR SVG, Google Maps multi-mode links,
    * Amap complete chained segment links, KML/GPX, itinerary.md) and persist them into topic `artifacts/`.
    */
-  async syncPhoneAndExports(topicId: string): Promise<{ sync: PhoneSyncSummary; bundle: TripBundle }> {
+  async syncPhoneAndExports(
+    topicId: string,
+  ): Promise<{ sync?: PhoneSyncSummary; bundle?: TripBundle; discarded?: boolean }> {
     const initial = this.requireBundle(topicId);
     this.syncAnchorStops(initial.trip);
     const bundle = this.requireBundle(topicId);
     const { trip, days, stops } = bundle;
+    const expectedTripId = trip.id;
+    const expectedVersion = trip.version;
     const { googleDayUrls, amapDayUrls } = buildDayNavLinks(bundle);
 
     let amapPersonalMapUrl: string | undefined;
@@ -658,15 +679,26 @@ export class TravelService {
       }
     }
 
+    // Re-verify the trip still exists with the same ID & version BEFORE persisting DB or writing artifacts/
+    // so a delayed sync from a deleted/replaced/edited trip can NEVER overwrite a newer trip's exports or phoneSync.
+    const latestTrip = this.store.getTripByTopic(topicId);
+    if (!latestTrip || latestTrip.id !== expectedTripId || latestTrip.version !== expectedVersion) {
+      return {
+        discarded: true,
+        sync: latestTrip?.phoneSync,
+        bundle: latestTrip ? this.getBundle(topicId) : undefined,
+      };
+    }
+
     if (!amapQrSvg && amapDayUrls[0]?.url) {
       amapQrSvg = renderQrSvg(amapDayUrls[0].url, { title: `${trip.title} · ${amapDayUrls[0].label}` });
     }
 
     const topicDir = this.getTopicDir(topicId);
-    let kmlFile: string | undefined;
-    let gpxFile: string | undefined;
-    let itineraryFile: string | undefined;
-    let amapQrFile: string | undefined;
+    const kmlFile = topicDir ? 'artifacts/route.kml' : undefined;
+    const gpxFile = topicDir ? 'artifacts/route.gpx' : undefined;
+    const itineraryFile = topicDir ? 'artifacts/itinerary.md' : undefined;
+    const amapQrFile = topicDir && amapQrSvg ? 'artifacts/amap-personal-map-qr.svg' : undefined;
 
     const draftSync: PhoneSyncSummary = {
       amapPersonalMapUrl,
@@ -675,31 +707,33 @@ export class TravelService {
       amapNote,
       googleDayUrls,
       amapDayUrls,
+      kmlFile,
+      gpxFile,
+      itineraryFile,
+      amapQrFile,
       syncedAt: Date.now(),
     };
 
-    if (topicDir) {
-      const filesDir = join(topicDir, 'artifacts');
-      mkdirSync(filesDir, { recursive: true });
-      kmlFile = 'artifacts/route.kml';
-      gpxFile = 'artifacts/route.gpx';
-      itineraryFile = 'artifacts/itinerary.md';
-      writeFileSync(join(topicDir, kmlFile), buildKml(bundle), 'utf8');
-      writeFileSync(join(topicDir, gpxFile), buildGpx(bundle), 'utf8');
-      if (amapQrSvg) {
-        amapQrFile = 'artifacts/amap-personal-map-qr.svg';
-        writeFileSync(join(topicDir, amapQrFile), amapQrSvg, 'utf8');
-      }
-      draftSync.kmlFile = kmlFile;
-      draftSync.gpxFile = gpxFile;
-      draftSync.itineraryFile = itineraryFile;
-      draftSync.amapQrFile = amapQrFile;
+    const savedTrip = this.store.savePhoneSync(expectedTripId, draftSync, expectedVersion);
+    if (!savedTrip) {
+      const currentAfter = this.store.getTripByTopic(topicId);
+      return {
+        discarded: true,
+        sync: currentAfter?.phoneSync,
+        bundle: currentAfter ? this.getBundle(topicId) : undefined,
+      };
     }
 
-    this.store.savePhoneSync(trip.id, draftSync);
     const updatedBundle = this.requireBundle(topicId);
 
-    if (topicDir && itineraryFile) {
+    if (topicDir && kmlFile && gpxFile && itineraryFile) {
+      const filesDir = join(topicDir, 'artifacts');
+      mkdirSync(filesDir, { recursive: true });
+      writeFileSync(join(topicDir, kmlFile), buildKml(updatedBundle), 'utf8');
+      writeFileSync(join(topicDir, gpxFile), buildGpx(updatedBundle), 'utf8');
+      if (amapQrSvg && amapQrFile) {
+        writeFileSync(join(topicDir, amapQrFile), amapQrSvg, 'utf8');
+      }
       writeFileSync(join(topicDir, itineraryFile), buildItineraryMarkdown(updatedBundle), 'utf8');
     }
 
