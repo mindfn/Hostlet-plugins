@@ -401,8 +401,8 @@ export default function (ui) {
         { id: 'tr-st-day', label: '归属第几天', value: String(defaultDay), options: dayOptions },
         { id: 'tr-st-kind', label: '分类', value: opts.kind || 'sight', options: STOP_KIND_OPTIONS },
         { id: 'tr-st-tz', label: '点位时区（IANA）', req: true, value: defaultStopTz, options: stopTzOptions },
-        { id: 'tr-st-start', label: '开始时间（可选，如 09:30）', value: '' },
-        { id: 'tr-st-end', label: '结束时间（可选，如 11:30）', value: '' },
+        { id: 'tr-st-start', label: '开始时间（可选）', type: 'time', value: '' },
+        { id: 'tr-st-end', label: '结束时间（可选）', type: 'time', value: '' },
         { id: 'tr-st-city', label: '城市（可选）', value: poi?.city || '' },
         { id: 'tr-st-note', label: '说明 / 备注（可选）', value: [poi?.address, coordLabel ? `坐标 ${coordLabel}` : ''].filter(Boolean).join(' · ') },
       ],
@@ -492,22 +492,35 @@ export default function (ui) {
     const bundle = st._board?.hasTrip ? st._board.bundle : null;
     if (!pinnedTripId || !bundle) return null;
     const days = bundle.days || [];
+    const hasPinnedDay = opts.dayIndex !== undefined && opts.dayIndex !== '' && opts.dayIndex !== null && Number.isFinite(Number(opts.dayIndex));
+    const pinnedDayIndex = hasPinnedDay ? Number(opts.dayIndex) : null;
+    const pinnedDay = pinnedDayIndex != null ? days.find((d) => d.dayIndex === pinnedDayIndex) : null;
     const defaultDate =
       opts.date ||
-      st.rangeStart ||
-      days.find((d) => d.date)?.date ||
-      bundle.trip?.startDate ||
-      '';
+      (pinnedDayIndex != null
+        ? pinnedDay?.date || ''
+        : st.rangeStart || days.find((d) => d.dayIndex >= 1 && d.date)?.date || bundle.trip?.startDate || '');
     const defaultTz = bundle.trip?.homeTimezone || 'Asia/Shanghai';
+    const dlgTitle =
+      pinnedDayIndex != null
+        ? defaultDate
+          ? `在 ${defaultDate} 添加活动`
+          : `在 Day ${pinnedDayIndex} 添加活动`
+        : '添加日程活动';
 
     return {
-      title: '添加日程活动',
+      title: dlgTitle,
       ok: '保存',
       fields: [
         { id: 'tr-act-name', label: '活动标题（如 爬山 / 抢票 / 买装备 / 住宿）', req: true, value: '' },
-        { id: 'tr-act-date', label: '日期（支持行前筹备日，如出发前买票）', type: 'date', value: defaultDate },
-        { id: 'tr-act-start', label: '开始时间（如 09:00）', value: opts.startTime || '09:00' },
-        { id: 'tr-act-end', label: '结束时间（如 10:30）', value: opts.endTime || '10:30' },
+        {
+          id: 'tr-act-date',
+          label: pinnedDayIndex != null && !defaultDate ? `日期（可选；留空保存在 Day ${pinnedDayIndex}）` : '日期（支持行前筹备日，如出发前买票）',
+          type: 'date',
+          value: defaultDate,
+        },
+        { id: 'tr-act-start', label: '开始时间', type: 'time', value: opts.startTime || '09:00' },
+        { id: 'tr-act-end', label: '结束时间（与开始相同表示时间节点）', type: 'time', value: opts.endTime || '10:30' },
         { id: 'tr-act-kind', label: '类型', value: opts.kind || 'sight', options: STOP_KIND_OPTIONS },
         { id: 'tr-act-notes', label: '安排要点 / 说明（可选，支持多行）', value: '' },
         { id: 'tr-act-ref-title', label: '参考链接名称（可选）', value: '' },
@@ -524,10 +537,13 @@ export default function (ui) {
         const refTitle = (val('tr-act-ref-title') || '').trim();
         if (!name) throw new Error('请填写活动标题');
         const references = refUrl ? [{ title: refTitle || refUrl, url: refUrl }] : undefined;
+        const targetDayPayload = date
+          ? { date }
+          : { dayIndex: pinnedDayIndex != null ? pinnedDayIndex : 1 };
         const res = await postJson('stop', {
           topicId: targetTopicId,
           tripId: pinnedTripId,
-          ...(date ? { date } : { dayIndex: 1 }),
+          ...targetDayPayload,
           kind,
           name,
           timezone: defaultTz,
@@ -849,8 +865,8 @@ export default function (ui) {
       openAddStopDialog({ dayIndex } = {}) {
         ui.dialog(buildAddStopDialog({ dayIndex: dayIndex ? Number(dayIndex) : undefined }));
       },
-      openAddActivityDialog({ date, startTime, endTime, kind } = {}) {
-        const dlg = buildActivityDialog({ date, startTime, endTime, kind });
+      openAddActivityDialog({ date, dayIndex, startTime, endTime, kind } = {}) {
+        const dlg = buildActivityDialog({ date, dayIndex, startTime, endTime, kind });
         if (dlg) ui.dialog(dlg);
       },
       openSyncModal() {
@@ -922,23 +938,45 @@ export default function (ui) {
         st.rangeOpen = false;
         render(true);
       },
-      async deleteCurrentPlan() {
-        const topicId = currentTopicId();
-        const tripId = visibleTripIdFor(topicId);
-        if (!tripId) return;
-        await postJson('trip-delete', { topicId, tripId });
-        const st = stateFor(topicId);
-        st.tripId = '';
-        st.selectedStopId = '';
-        st.expandedRouteStopId = '';
-        st.scheduleStopId = '';
-        st.syncModalOpen = false;
-        st.rangeStart = '';
-        st.rangeEnd = '';
-        st.dayFilter = 'all';
-        st.boardRev = (st.boardRev || 0) + 1;
-        render(true);
-        if (typeof toast === 'function') toast('已删除当前方案');
+      confirmDeleteCurrentPlan() {
+        const targetTopicId = currentTopicId();
+        const st = stateFor(targetTopicId);
+        const targetTrip = st._board?.hasTrip ? st._board.bundle?.trip || null : null;
+        const targetTripId = targetTrip?.id || visibleTripIdFor(targetTopicId);
+        if (!targetTripId) return;
+        const targetTitle = targetTrip?.title || targetTripId;
+        ui.dialog({
+          title: `确认删除方案「${targetTitle}」？`,
+          ok: '确认删除',
+          danger: true,
+          fields: [
+            {
+              kv: [
+                ['目标方案', targetTitle],
+                ['方案编号', targetTripId],
+                ['影响范围', '删除该方案的日程、点位、路段与准备清单；保留主题对话和已导出文件'],
+              ],
+            },
+          ],
+          on: async () => {
+            await postJson('trip-delete', { topicId: targetTopicId, tripId: targetTripId });
+            const cur = stateFor(targetTopicId);
+            cur.tripId = '';
+            cur.selectedStopId = '';
+            cur.expandedRouteStopId = '';
+            cur.scheduleStopId = '';
+            cur.syncModalOpen = false;
+            cur.rangeStart = '';
+            cur.rangeEnd = '';
+            cur.dayFilter = 'all';
+            cur.boardRev = (cur.boardRev || 0) + 1;
+            render(true);
+            if (typeof toast === 'function') toast(`已删除方案「${targetTitle}」`);
+          },
+        });
+      },
+      deleteCurrentPlan() {
+        this.confirmDeleteCurrentPlan();
       },
       async recompute() {
         const topicId = currentTopicId();

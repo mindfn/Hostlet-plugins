@@ -240,9 +240,21 @@ export class TravelService {
    * so routing, total distance, map rendering, and KML/GPX export share one source of truth.
    */
   private syncAnchorStops(trip: Trip): void {
-    const days = this.store.listDays(trip.id).filter((d) => d.dayIndex >= 1);
     const allStops = this.store.listStops(trip.id);
-    const travelStops = allStops.filter((s) => s.dayIndex >= 1 && s.kind !== 'prep');
+    const oId = originAnchorId(trip.id);
+    const rId = returnAnchorId(trip.id);
+    const stopsByDay = new Map<number, TripStop[]>();
+    for (const s of allStops) {
+      const list = stopsByDay.get(s.dayIndex) ?? [];
+      list.push(s);
+      stopsByDay.set(s.dayIndex, list);
+    }
+    const isPrepOnlyDay = (dayIndex: number): boolean => {
+      const ds = (stopsByDay.get(dayIndex) ?? []).filter((s) => s.id !== oId && s.id !== rId);
+      return ds.length > 0 && ds.every((s) => s.kind === 'prep');
+    };
+    const days = this.store.listDays(trip.id).filter((d) => d.dayIndex >= 1 && !isPrepOnlyDay(d.dayIndex));
+    const travelStops = allStops.filter((s) => s.dayIndex >= 1 && s.kind !== 'prep' && s.id !== oId && s.id !== rId);
     const firstDay = days[0]?.dayIndex ?? 1;
     const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...travelStops.map((s) => s.dayIndex));
 
@@ -252,7 +264,6 @@ export class TravelService {
     ) => (!a && !b) || (!!a && !!b && a.provider === b.provider && a.poiId === b.poiId);
 
     // Origin anchor: sync if trip.origin has coord and user has not added a custom origin stop
-    const oId = originAnchorId(trip.id);
     const customOrigin = allStops.find((s) => s.kind === 'origin' && s.id !== oId);
     if (customOrigin || !trip.origin.coord) {
       if (allStops.some((s) => s.id === oId)) this.store.removeStop(trip.id, oId);
@@ -299,7 +310,6 @@ export class TravelService {
     }
 
     // Return anchor: defaults to trip.origin (round-trip) when returnPoint is null/omitted once itinerary has >=1 destination stop
-    const rId = returnAnchorId(trip.id);
     const freshStops = this.store.listStops(trip.id);
     const customReturn = freshStops.find((s) => s.kind === 'return' && s.id !== rId);
     const hasNonAnchorStops = freshStops.some(

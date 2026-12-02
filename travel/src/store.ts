@@ -840,7 +840,7 @@ export class TravelStore {
     });
   }
 
-  resolveOrCreateDayByDate(tripId: string, rawDate: string): TripDay {
+  resolveOrCreateDayByDate(tripId: string, rawDate: string, isPrep = false): TripDay {
     const date = assertValidIsoDate(rawDate, 'stop.date');
     const days = this.listDays(tripId);
     const matched = days.find((d) => d.date === date);
@@ -851,9 +851,11 @@ export class TravelStore {
       .filter((d) => d.dayIndex >= 1 && d.date)
       .sort((a, b) => a.dayIndex - b.dayIndex)[0];
     const tripStart = trip.startDate ?? firstDatedTripDay?.date;
-    const isPreTrip = Boolean(tripStart && date < tripStart);
+    // Prep activities without an existing matching travel day ALWAYS live on schedule-only non-positive dayIndex (<= 0)
+    // so they never shift travel days or pull origin/return anchors!
+    const useScheduleOnlyDay = isPrep || Boolean(tripStart && date < tripStart);
     let nextIdx: number;
-    if (isPreTrip) {
+    if (useScheduleOnlyDay) {
       const existingPre = days.map((d) => d.dayIndex).filter((n) => n <= 0);
       nextIdx = existingPre.length ? Math.min(...existingPre) - 1 : 0;
     } else {
@@ -865,7 +867,7 @@ export class TravelStore {
       dayIndex: nextIdx,
       date,
       timezone: trip.homeTimezone,
-      title: isPreTrip ? `筹备 · ${date}` : `Day ${nextIdx}`,
+      title: useScheduleOnlyDay ? `筹备 · ${date}` : `Day ${nextIdx}`,
       cities: [],
     });
   }
@@ -891,6 +893,8 @@ export class TravelStore {
   upsertStop(input: UpsertStopInput): TripStop {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    const trimmedName = (input.name ?? '').trim();
+    if (!trimmedName) throw new Error('点位或活动名称不能为空');
     const startTime = input.startTime ? assertValidLocalTime(input.startTime, 'stop.startTime') : input.startTime;
     const endTime = input.endTime ? assertValidLocalTime(input.endTime, 'stop.endTime') : input.endTime;
     if (input.poi?.url) assertSafeNavUrl(input.poi.url, 'stop.poi.url');
@@ -900,104 +904,124 @@ export class TravelStore {
       throw new Error(`点位 ${input.id} 不属于当前行程`);
     }
 
-    let day: TripDay;
-    if (typeof input.date === 'string' && input.date.trim()) {
-      day = this.resolveOrCreateDayByDate(input.tripId, input.date.trim());
-    } else {
+    const rawDate = typeof input.date === 'string' && input.date.trim() ? assertValidIsoDate(input.date.trim(), 'stop.date') : null;
+    if (!rawDate) {
       const targetDayIndex = input.dayIndex ?? prev?.dayIndex ?? 1;
       if (!Number.isInteger(targetDayIndex)) {
         throw new Error('dayIndex 必须为整数');
       }
-      day = this.ensureDay(input.tripId, targetDayIndex);
     }
-    const resolvedDayIndex = day.dayIndex;
-    const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? day.timezone ?? trip.homeTimezone, 'stop.timezone');
-    const now = Date.now();
 
-    if (prev) {
-      const nextOrder = input.orderIndex ?? prev.orderIndex;
-      const nextPoi = input.poi === undefined ? prev.poi ?? null : input.poi;
-      const nextRefs = input.references === undefined ? prev.references ?? null : input.references;
-      const encodedPoiJson = encodeStopPoiAndRefs(nextPoi, nextRefs);
+    // Validate references & POI encoding BEFORE touching trip_days so validation failure never leaves a ghost day!
+    const nextPoi = prev ? (input.poi === undefined ? prev.poi ?? null : input.poi) : (input.poi ?? null);
+    const nextRefs = prev ? (input.references === undefined ? prev.references ?? null : input.references) : (input.references ?? null);
+    const encodedPoiJson = encodeStopPoiAndRefs(nextPoi, nextRefs);
+    if (input.timezone) assertValidTimezone(input.timezone, 'stop.timezone');
+
+    const sp = `sp_stop_${Date.now().toString(36)}_${randomBytes(2).toString('hex')}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      let day: TripDay;
+      if (rawDate) {
+        day = this.resolveOrCreateDayByDate(input.tripId, rawDate, input.kind === 'prep');
+      } else {
+        const targetDayIndex = input.dayIndex ?? prev?.dayIndex ?? 1;
+        day = this.ensureDay(input.tripId, targetDayIndex);
+      }
+      const resolvedDayIndex = day.dayIndex;
+      const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? day.timezone ?? trip.homeTimezone, 'stop.timezone');
+      const now = Date.now();
+
+      if (prev) {
+        const nextOrder = input.orderIndex ?? prev.orderIndex;
+        this.db
+          .prepare(
+            `UPDATE trip_stops SET
+              day_index = ?, order_index = ?, kind = ?, name = ?, city = ?, timezone = ?,
+              time_slot = ?, start_time = ?, end_time = ?, stay_minutes = ?,
+              coord_json = ?, elevation_m = ?, poi_json = ?, cost_estimate = ?,
+              booking_note = ?, risk_note = ?, notes = ?, alternatives_json = ?,
+              status = ?, updated_at = ?
+            WHERE id = ?`,
+          )
+          .run(
+            resolvedDayIndex,
+            nextOrder,
+            input.kind,
+            trimmedName,
+            input.city === undefined ? prev.city ?? null : input.city,
+            tz,
+            input.timeSlot === undefined ? prev.timeSlot ?? null : input.timeSlot,
+            startTime === undefined ? prev.startTime ?? null : startTime,
+            endTime === undefined ? prev.endTime ?? null : endTime,
+            input.stayMinutes === undefined ? prev.stayMinutes ?? null : input.stayMinutes,
+            input.coord === undefined ? (prev.coord ? JSON.stringify(prev.coord) : null) : (input.coord ? JSON.stringify(input.coord) : null),
+            input.elevationM === undefined ? prev.elevationM ?? null : input.elevationM,
+            encodedPoiJson,
+            input.costEstimate === undefined ? prev.costEstimate ?? null : input.costEstimate,
+            input.bookingNote === undefined ? prev.bookingNote ?? null : input.bookingNote,
+            input.riskNote === undefined ? prev.riskNote ?? null : input.riskNote,
+            input.notes === undefined ? prev.notes ?? null : input.notes,
+            JSON.stringify(input.alternatives ?? prev.alternatives),
+            input.status ?? prev.status,
+            now,
+            prev.id,
+          );
+        this.normalizeDayOrder(input.tripId, resolvedDayIndex);
+        if (prev.dayIndex !== resolvedDayIndex) this.normalizeDayOrder(input.tripId, prev.dayIndex);
+        this.bumpVersion(input.tripId, now);
+        const saved = this.getStop(prev.id)!;
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return saved;
+      }
+
+      const dayStops = this.listStops(input.tripId, resolvedDayIndex);
+      const nextOrder = input.orderIndex ?? dayStops.length;
+      const id = input.id?.trim() || genId('stop');
       this.db
         .prepare(
-          `UPDATE trip_stops SET
-            day_index = ?, order_index = ?, kind = ?, name = ?, city = ?, timezone = ?,
-            time_slot = ?, start_time = ?, end_time = ?, stay_minutes = ?,
-            coord_json = ?, elevation_m = ?, poi_json = ?, cost_estimate = ?,
-            booking_note = ?, risk_note = ?, notes = ?, alternatives_json = ?,
-            status = ?, updated_at = ?
-          WHERE id = ?`,
+          `INSERT INTO trip_stops (
+            id, trip_id, day_index, order_index, kind, name, city, timezone,
+            time_slot, start_time, end_time, stay_minutes, coord_json, elevation_m,
+            poi_json, cost_estimate, booking_note, risk_note, notes, alternatives_json,
+            status, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
+          id,
+          input.tripId,
           resolvedDayIndex,
           nextOrder,
           input.kind,
-          input.name.trim(),
-          input.city === undefined ? prev.city ?? null : input.city,
+          trimmedName,
+          input.city ?? null,
           tz,
-          input.timeSlot === undefined ? prev.timeSlot ?? null : input.timeSlot,
-          startTime === undefined ? prev.startTime ?? null : startTime,
-          endTime === undefined ? prev.endTime ?? null : endTime,
-          input.stayMinutes === undefined ? prev.stayMinutes ?? null : input.stayMinutes,
-          input.coord === undefined ? (prev.coord ? JSON.stringify(prev.coord) : null) : (input.coord ? JSON.stringify(input.coord) : null),
-          input.elevationM === undefined ? prev.elevationM ?? null : input.elevationM,
+          input.timeSlot ?? null,
+          startTime ?? null,
+          endTime ?? null,
+          input.stayMinutes ?? null,
+          input.coord ? JSON.stringify(input.coord) : null,
+          input.elevationM ?? null,
           encodedPoiJson,
-          input.costEstimate === undefined ? prev.costEstimate ?? null : input.costEstimate,
-          input.bookingNote === undefined ? prev.bookingNote ?? null : input.bookingNote,
-          input.riskNote === undefined ? prev.riskNote ?? null : input.riskNote,
-          input.notes === undefined ? prev.notes ?? null : input.notes,
-          JSON.stringify(input.alternatives ?? prev.alternatives),
-          input.status ?? prev.status,
+          input.costEstimate ?? null,
+          input.bookingNote ?? null,
+          input.riskNote ?? null,
+          input.notes ?? null,
+          JSON.stringify(input.alternatives ?? []),
+          input.status ?? 'planned',
           now,
-          prev.id,
         );
       this.normalizeDayOrder(input.tripId, resolvedDayIndex);
-      if (prev.dayIndex !== resolvedDayIndex) this.normalizeDayOrder(input.tripId, prev.dayIndex);
       this.bumpVersion(input.tripId, now);
-      return this.getStop(prev.id)!;
+      const saved = this.getStop(id)!;
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return saved;
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
+      } catch {}
+      throw err;
     }
-
-    const dayStops = this.listStops(input.tripId, resolvedDayIndex);
-    const nextOrder = input.orderIndex ?? dayStops.length;
-    const id = input.id?.trim() || genId('stop');
-    const encodedPoiJson = encodeStopPoiAndRefs(input.poi ?? null, input.references ?? null);
-    this.db
-      .prepare(
-        `INSERT INTO trip_stops (
-          id, trip_id, day_index, order_index, kind, name, city, timezone,
-          time_slot, start_time, end_time, stay_minutes, coord_json, elevation_m,
-          poi_json, cost_estimate, booking_note, risk_note, notes, alternatives_json,
-          status, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.tripId,
-        resolvedDayIndex,
-        nextOrder,
-        input.kind,
-        input.name.trim(),
-        input.city ?? null,
-        tz,
-        input.timeSlot ?? null,
-        startTime ?? null,
-        endTime ?? null,
-        input.stayMinutes ?? null,
-        input.coord ? JSON.stringify(input.coord) : null,
-        input.elevationM ?? null,
-        encodedPoiJson,
-        input.costEstimate ?? null,
-        input.bookingNote ?? null,
-        input.riskNote ?? null,
-        input.notes ?? null,
-        JSON.stringify(input.alternatives ?? []),
-        input.status ?? 'planned',
-        now,
-      );
-    this.normalizeDayOrder(input.tripId, resolvedDayIndex);
-    this.bumpVersion(input.tripId, now);
-    return this.getStop(id)!;
   }
 
   removeStop(tripId: string, stopId: string): boolean {

@@ -411,7 +411,7 @@
 }
 
 .tr-tl-canvas {
-  min-width: 640px;
+  min-width: 960px;
   display: flex;
   flex-direction: column;
 }
@@ -602,7 +602,7 @@
 .tr-tl-bar {
   position: absolute;
   height: 24px;
-  padding: 0 7px;
+  padding: 0 4px;
   border-radius: 5px;
   border: 1px solid color-mix(in srgb, var(--bar-c, var(--accent)) 65%, transparent);
   background: color-mix(in srgb, var(--bar-c, var(--accent)) 22%, var(--bg-field));
@@ -611,10 +611,26 @@
   font-size: 12px;
   display: flex;
   align-items: center;
+  gap: 4px;
   cursor: pointer;
   overflow: hidden;
   text-align: left;
   box-sizing: border-box;
+}
+
+.tr-tl-bar.instant {
+  width: auto;
+  max-width: 116px;
+  padding: 0 7px 0 5px;
+  border-radius: 999px;
+  border-style: dashed;
+}
+
+.tr-tl-node-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .tr-tl-bar:hover {
@@ -686,7 +702,7 @@
 
 .tr-sd-time-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) 56px auto 56px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(72px, 0.85fr) auto minmax(72px, 0.85fr);
   align-items: center;
   gap: 4px;
 }

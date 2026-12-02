@@ -15,6 +15,7 @@
       "syncPhone": "同步到手机",
       "createTrip": "新建方案",
       "editTrip": "编辑方案",
+      "deleteTrip": "删除当前方案",
       "mapTitle": "行程交互地图"
     },
     "en": {
@@ -28,6 +29,7 @@
       "syncPhone": "Sync to phone",
       "createTrip": "New Plan",
       "editTrip": "Edit Plan",
+      "deleteTrip": "Delete Plan",
       "mapTitle": "Interactive trip map"
     }
   },
@@ -105,6 +107,15 @@
               "label": "t:travel.editTrip",
               "act": "plugin:travel/openTripDialog",
               "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "delete",
+              "label": "t:travel.deleteTrip",
+              "act": "plugin:travel/confirmDeleteCurrentPlan",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
             },
             {
               "type": "button",

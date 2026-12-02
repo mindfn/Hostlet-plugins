@@ -2672,3 +2672,222 @@ test('travel 0.3.0: non-consecutive pre-trip prep date, safe external references
     h.cleanup();
   }
 });
+
+test('travel 0.3.0 review regressions: prep keeps return anchor, atomic stop validation (no ghost day), true-scale timeline, pinned undated day add, and confirmed plan delete', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    // 1a. Trip with 2026-12-31 (Day 1) and 2027-01-02 (Day 3): inserting prep on 2027-01-01 gap MUST NOT move return anchor!
+    const t1 = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '间隙筹备不移返程',
+        origin: { name: '华山北站', city: '华阴', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+        startDate: '2026-12-31',
+        endDate: '2027-01-02',
+      },
+      caller,
+    );
+    const trip1Id = t1.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 1, date: '2026-12-31', title: 'D1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 3, date: '2027-01-02', title: 'D3' }, caller);
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, dayIndex: 3, kind: 'sight', name: '西峰', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    const before1 = await h.ops.get('travel.trip_get').run({ tripId: trip1Id }, caller);
+    assert.equal(before1.stops.find((s: any) => s.kind === 'return')?.dayIndex, 3);
+
+    const gapPrep = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, date: '2027-01-01', kind: 'prep', name: '确认次日索道风力', startTime: '08:00', endTime: '08:00' },
+      caller,
+    );
+    assert.ok(gapPrep.stop.dayIndex <= 0, 'gap prep must allocate non-positive schedule-only dayIndex');
+    const after1 = await h.ops.get('travel.trip_get').run({ tripId: trip1Id }, caller);
+    assert.equal(after1.stops.find((s: any) => s.kind === 'return')?.dayIndex, 3, 'return anchor must remain on Day 3');
+
+    // 2. Rejected dated stop (invalid ref URL) MUST NOT create a ghost empty day!
+    const dayCountBeforeFail = after1.days.length;
+    await assert.rejects(
+      () =>
+        h.ops.get('travel.stop_upsert').run(
+          {
+            tripId: trip1Id,
+            date: '2027-01-09',
+            kind: 'sight',
+            name: '坏链接活动',
+            references: [{ title: 'broken', url: 'not-a-valid-url' }],
+          },
+          caller,
+        ),
+      /参考链接格式无效/,
+    );
+    const afterFail = await h.ops.get('travel.trip_get').run({ tripId: trip1Id }, caller);
+    assert.equal(afterFail.days.length, dayCountBeforeFail, 'failed stop_upsert must roll back / leave zero ghost days');
+
+    // 1b. Undated legacy plan (Day 1 & Day 2): adding dated prep MUST NOT move return anchor!
+    const t2 = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '无日期旧方案',
+        origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai', coord: { lat: 22.6097, lng: 114.0295, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip2Id = t2.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 1, title: 'Day 1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 2, title: 'Day 2' }, caller);
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, dayIndex: 2, kind: 'sight', name: '景点 B', coord: { lat: 23.1, lng: 113.2, crs: 'gcj02' } },
+      caller,
+    );
+    const undatedPrep = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, date: '2026-12-20', kind: 'prep', name: '提前买装备', startTime: '08:00', endTime: '08:00' },
+      caller,
+    );
+    assert.ok(undatedPrep.stop.dayIndex <= 0);
+    const after2 = await h.ops.get('travel.trip_get').run({ tripId: trip2Id }, caller);
+    assert.equal(after2.stops.find((s: any) => s.kind === 'return')?.dayIndex, 2, 'undated plan return anchor must stay on Day 2');
+
+    // 3, 4, 5. Test view.mjs: time input types, undated Day 3 pinned add, and confirmed plan deletion (zero request on single click!)
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const g = globalThis as any;
+    const prevS = g.S;
+    const prevHL = g.HL;
+    const prevVM = g.VM;
+    const prevVal = g.val;
+    const prevRender = g.render;
+    const prevToast = g.toast;
+    const prevWin = g.window;
+    const prevDoc = g.document;
+    const calls: { method: string; path: string; body: any }[] = [];
+    const dialogs: any[] = [];
+    let formValues: Record<string, string> = {};
+
+    const boardMock = {
+      hasTrip: true,
+      activeTripId: trip2Id,
+      topicPlans: [{ id: trip2Id, title: '无日期旧方案' }],
+      trips: [],
+      mapConfig: {},
+      mapData: { tripId: trip2Id, stops: [], legs: [] },
+      bundle: {
+        trip: { id: trip2Id, title: '无日期旧方案', region: 'cn', defaultProvider: 'amap', primaryMode: 'drive', homeTimezone: 'Asia/Shanghai', origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai' } },
+        days: [
+          { dayIndex: 0, date: '2026-12-20', title: '筹备 · 2026-12-20' },
+          { dayIndex: 1, title: 'Day 1' },
+          { dayIndex: 3, title: 'Day 3' },
+        ],
+        stops: [],
+        legs: [],
+        prepItems: [],
+        stats: {},
+      },
+    };
+    g.S = { plug: {} };
+    g.HL = { topic: { id: h.topic.id, title: '回归测试' } };
+    g.VM = { plugin: () => ({ board: boardMock, load: false, pending: false }) };
+    g.val = (id: string) => formValues[id] ?? '';
+    g.render = () => {};
+    g.toast = () => {};
+    g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+    g.document = { addEventListener: () => {}, querySelectorAll: () => [] };
+
+    const ac = new AbortController();
+    try {
+      const bindings = viewMod({
+        signal: ac.signal,
+        request: async (method: string, path: string, body: any) => {
+          calls.push({ method, path, body });
+          return { ok: true, deleted: true, stop: { id: 'stop_d3' } };
+        },
+        dialog: (spec: any) => dialogs.push(spec),
+      });
+      bindings.models.workbench();
+
+      // Clicking '+' on undated Day 3 opens dialog with empty date (NOT 2026-12-20!), type='time' controls, and saves into dayIndex=3!
+      bindings.actions.openAddActivityDialog({ dayIndex: '3', date: '' });
+      const actDlg = dialogs.at(-1);
+      assert.ok(actDlg);
+      assert.equal(actDlg.fields.find((f: any) => f.id === 'tr-act-date')?.value, '', 'undated Day 3 must NOT borrow dated prep day');
+      assert.equal(actDlg.fields.find((f: any) => f.id === 'tr-act-start')?.type, 'time');
+      assert.equal(actDlg.fields.find((f: any) => f.id === 'tr-act-end')?.type, 'time');
+      formValues = {
+        'tr-act-name': '无日期 Day 3 活动',
+        'tr-act-date': '',
+        'tr-act-start': '09:20',
+        'tr-act-end': '09:50',
+        'tr-act-kind': 'sight',
+      };
+      await actDlg.on();
+      const saveCall = calls.at(-1);
+      assert.equal(saveCall?.path, '/api/plugins/travel/stop');
+      assert.equal(saveCall?.body.dayIndex, 3, 'undated Day 3 activity must save into Day 3');
+      assert.equal(saveCall?.body.date, undefined);
+
+      // Clicking delete plan MUST NOT immediately call /trip-delete; it opens a confirmation dialog first!
+      const callsBeforeDeleteClick = calls.length;
+      bindings.actions.confirmDeleteCurrentPlan();
+      assert.equal(calls.length, callsBeforeDeleteClick, 'single click must NOT delete plan without confirmation');
+      const delDlg = dialogs.at(-1);
+      assert.ok(delDlg && delDlg.title.includes('无日期旧方案'));
+      await delDlg.on();
+      assert.equal(calls.at(-1)?.path, '/api/plugins/travel/trip-delete');
+      assert.deepEqual(calls.at(-1)?.body, { topicId: h.topic.id, tripId: trip2Id });
+    } finally {
+      ac.abort();
+      g.S = prevS;
+      g.HL = prevHL;
+      g.VM = prevVM;
+      g.val = prevVal;
+      g.render = prevRender;
+      g.toast = prevToast;
+      g.window = prevWin;
+      g.document = prevDoc;
+    }
+
+    // 3b. Verify components.js timeline rendering for instant 08:00 node + short non-overlapping 09:20-09:50 & 10:00-10:15 + syncModal has NO delete button
+    const prevPDL = (globalThis as any).PDL_COMPONENTS;
+    const prevH = (globalThis as any).h;
+    (globalThis as any).PDL_COMPONENTS = {};
+    (globalThis as any).h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      new Function(compCode)();
+      const tlHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: {
+          trip: { id: trip1Id, title: '时间轴测试' },
+          days: [{ dayIndex: 0, date: '2026-12-20', title: '筹备' }],
+          stops: [
+            { id: 's_node', dayIndex: 0, kind: 'prep', name: '08:00 抢票节点', startTime: '08:00', endTime: '08:00', status: 'planned' },
+            { id: 's_a', dayIndex: 0, kind: 'sight', name: '短任务A', startTime: '09:20', endTime: '09:50', status: 'planned' },
+            { id: 's_b', dayIndex: 0, kind: 'sight', name: '短任务B', startTime: '10:00', endTime: '10:15', status: 'planned' },
+          ],
+          legs: [],
+          prepItems: [],
+        },
+        visibleDays: [{ dayIndex: 0, date: '2026-12-20', title: '筹备' }],
+        selectedStopId: 's_node',
+        detailStop: { id: 's_node', dayIndex: 0, kind: 'prep', name: '08:00 抢票节点', startTime: '08:00', endTime: '08:00', status: 'planned' },
+      });
+      assert.match(tlHtml, /class="tr-tl-bar instant[\s\S]*?data-instant="true"/);
+      assert.doesNotMatch(tlHtml, /width:66\.67%/, '08:00 instant point must NOT draw to midnight');
+      assert.match(tlHtml, /left:38\.89%;width:2\.08%/, '09:20-09:50 must preserve exact 2.08% time width');
+      assert.match(tlHtml, /left:41\.67%;width:1\.04%/, '10:00-10:15 must preserve exact 1.04% time width');
+      assert.match(tlHtml, /id="tr-sd-start"[^>]*type="time"/, 'detail start input must use type="time"');
+      assert.match(tlHtml, /id="tr-sd-end"[^>]*type="time"/, 'detail end input must use type="time"');
+
+      const syncHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/syncModal']({
+        topicId: h.topic.id,
+        bundle: { trip: { id: trip1Id, title: '测试', defaultProvider: 'amap' } },
+        activeMapProvider: 'amap',
+      });
+      assert.doesNotMatch(syncHtml, /deleteCurrentPlan|删除当前方案/, 'sync modal must NOT contain one-click plan delete');
+    } finally {
+      (globalThis as any).PDL_COMPONENTS = prevPDL;
+      (globalThis as any).h = prevH;
+    }
+  } finally {
+    h.cleanup();
+  }
+});

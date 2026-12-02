@@ -286,32 +286,40 @@
       }
       if (day.date) prevDated = day.date;
 
-      // Split into timed (24h bars) vs untimed chips
+      // Split into timed (24h spans or instant point-in-time nodes) vs untimed chips
       const timed = [];
       const untimed = [];
       for (const s of dayStops) {
         const startMin = parseClockMin(s.startTime);
         if (startMin != null) {
-          let endMin = parseClockMin(s.endTime);
-          if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
-          else if (endMin <= startMin) endMin = 1440;
-          endMin = Math.min(1440, Math.max(startMin + 20, endMin));
-          timed.push({ stop: s, startMin, endMin });
+          const rawEndMin = parseClockMin(s.endTime);
+          const isInstant =
+            rawEndMin === startMin ||
+            (rawEndMin == null && !s.stayMinutes && s.kind === 'prep');
+          if (isInstant) {
+            timed.push({ stop: s, startMin, endMin: startMin, isInstant: true, laneReserveEnd: Math.min(1440, startMin + 200) });
+          } else {
+            let endMin = rawEndMin;
+            if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
+            else if (endMin < startMin) endMin = 1440; // genuine cross-midnight span
+            endMin = Math.min(1440, Math.max(startMin + 5, endMin));
+            timed.push({ stop: s, startMin, endMin, isInstant: false, laneReserveEnd: endMin });
+          }
         } else {
           untimed.push(s);
         }
       }
       timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
 
-      // Greedy lane packing so overlapping time windows stack cleanly: [  A  ] /    [  B  ]
+      // Greedy lane packing so overlapping time windows (or instant-node labels) stack cleanly
       const laneEnds = [];
       const placed = timed.map((item) => {
         let lane = laneEnds.findIndex((end) => end <= item.startMin);
         if (lane === -1) {
           lane = laneEnds.length;
-          laneEnds.push(item.endMin);
+          laneEnds.push(item.laneReserveEnd);
         } else {
-          laneEnds[lane] = item.endMin;
+          laneEnds[lane] = item.laneReserveEnd;
         }
         return { ...item, lane };
       });
@@ -319,19 +327,35 @@
       const trackHeight = laneCount * 30 + 10;
 
       const barsHtml = placed
-        .map(({ stop, startMin, endMin, lane }) => {
+        .map(({ stop, startMin, endMin, isInstant, lane }) => {
           const leftPct = (startMin / 1440) * 100;
-          const widthPct = Math.max(((endMin - startMin) / 1440) * 100, 4.5);
           const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
           const selected = stop.id === selectedStopId;
-          const tip = `${stop.name} (${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''})`;
+          const tip = isInstant
+            ? `${stop.name} (${stop.startTime || ''})`
+            : `${stop.name} (${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''})`;
+          if (isInstant) {
+            return `
+              <button type="button"
+                class="tr-tl-bar instant ${selected ? 'selected' : ''}"
+                data-act="plugin:travel/selectScheduleStop"
+                data-stop-id="${h(stop.id)}"
+                data-instant="true"
+                title="${h(tip)}"
+                style="left:${leftPct.toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
+                <span class="tr-tl-node-dot" style="background:${bg}"></span>
+                <span class="tr-tl-bar-t">${h(stop.name)}</span>
+              </button>`;
+          }
+          const rawWidthPct = ((endMin - startMin) / 1440) * 100;
+          const widthPct = Math.min(rawWidthPct, 100 - leftPct);
           return `
             <button type="button"
               class="tr-tl-bar ${selected ? 'selected' : ''}"
               data-act="plugin:travel/selectScheduleStop"
               data-stop-id="${h(stop.id)}"
               title="${h(tip)}"
-              style="left:${leftPct.toFixed(2)}%;width:${Math.min(widthPct, 100 - leftPct).toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
+              style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
               <span class="tr-tl-bar-t">${h(stop.name)}</span>
             </button>`;
         })
@@ -356,7 +380,7 @@
               <span class="tr-tl-day-date">${h(dayMainLabel)}</span>
               <span class="tr-tl-day-sub">${h(daySubLabel)}</span>
             </div>
-            <button type="button" class="tr-tl-day-add" data-act="plugin:travel/openAddActivityDialog" data-date="${h(day.date || '')}" title="该日加活动">＋</button>
+            <button type="button" class="tr-tl-day-add" data-act="plugin:travel/openAddActivityDialog" data-day-index="${h(day.dayIndex)}" data-date="${h(day.date || '')}" title="该日加活动">＋</button>
           </div>
           <div class="tr-tl-track-col">
             ${untimedHtml}
@@ -408,9 +432,9 @@
             <span class="tr-sd-label">时间</span>
             <div class="tr-sd-time-row">
               <input id="tr-sd-date" class="tr-input" type="date" value="${h(detailDate)}" />
-              <input id="tr-sd-start" class="tr-input tr-time-in" type="text" value="${h(detailStop.startTime || '')}" placeholder="13:00" />
+              <input id="tr-sd-start" class="tr-input tr-time-in" type="time" value="${h(detailStop.startTime || '')}" />
               <span class="tr-muted">~</span>
-              <input id="tr-sd-end" class="tr-input tr-time-in" type="text" value="${h(detailStop.endTime || '')}" placeholder="14:00" />
+              <input id="tr-sd-end" class="tr-input tr-time-in" type="time" value="${h(detailStop.endTime || '')}" />
             </div>
             <div class="tr-sd-time-preview">${h(detailDate ? `${detailDate}  ${timeDisplay}` : timeDisplay)}</div>
           </div>
@@ -563,7 +587,7 @@
           <div class="tr-modal-body">${bodyHtml}</div>
           <div class="tr-modal-foot">
             <button type="button" class="tr-btn primary" data-act="plugin:travel/syncPhone" ${props?.busy ? 'disabled' : ''}>刷新同步</button>
-            <button type="button" class="tr-btn danger" data-act="plugin:travel/deleteCurrentPlan" ${props?.busy ? 'disabled' : ''}>删除当前方案</button>
+            <button type="button" class="tr-btn" data-act="plugin:travel/closeSyncModal">关闭</button>
           </div>
         </div>
       </div>`;
