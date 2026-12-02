@@ -1,10 +1,9 @@
-/* The settings page and workbench share the capability panel and member voice editor. */
 export default function (ui) {
   const t = ui.t;
   const api = path => '/api/plugins/voice/' + path;
   const topicApi = (topic, path) => api('topics/' + encodeURIComponent(topic) + '/' + path);
   const currentTopic = () => S.route === 'chat' ? HL.topic?.id || '' : '';
-  const shown = () => ui.shown('voice') || ui.shown('voice.manage');
+  const shown = () => ui.shown('voice');
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
   let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
   let topic = currentTopic(), recording, requesting, captureJob;

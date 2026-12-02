@@ -44,6 +44,15 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
   return { dir, topic, ops, routes, messages, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+test('voice management opens from Settings and is absent from the workbench catalogue', () => {
+  const ui = JSON.parse(readFileSync(new URL('../console/pdl.json', import.meta.url), 'utf8'));
+  const entry = ui.inserts.find((item: { anchor: string }) => item.anchor === 'nav.settings');
+  assert.equal(entry?.node.open.page, 'voice');
+  assert.equal(ui.views['page.voice'].space, 'settings');
+  const panels = (ui.topicViews ?? []).filter((view: { places: string[] }) => view.places.includes('panel'));
+  assert.equal(panels.length, 0);
+});
+
 test('transcribe: cloud ASR with hints, glossary calibration, then optional polish', async () => {
   const calls: { url: string; body: any }[] = [];
   const fake = (async (url: string, init: any) => {
