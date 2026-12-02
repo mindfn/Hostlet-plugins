@@ -1,9 +1,11 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, release } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { audioExt, defaultExec, type Audio, type Exec } from './providers.ts';
+import { audioExt, defaultExec, type Audio, type Exec, type LiveTranscription } from './providers.ts';
 
 const source = fileURLToPath(new URL('../runtime/apple-speech.swift', import.meta.url));
 const bundled = fileURLToPath(new URL('../runtime/apple-speech-' + process.arch, import.meta.url));
@@ -54,6 +56,45 @@ export class NativeSpeech {
       const result = await this.exec(await this.helper(), [input, language || 'zh']);
       return result.stdout.trim();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  async stream(language: string, rate: number, update: (text: string) => void): Promise<LiveTranscription> {
+    const child = spawn(await this.helper(), ['stream', language || 'zh', String(rate)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const lines = createInterface({ input: child.stdout });
+    let final: string | undefined;
+    let detail = '';
+    const done = new Promise<string>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => {
+        lines.close();
+        if (code === 0 && final !== undefined) resolve(final.trim());
+        else reject(new Error(detail.trim() || 'Apple Speech 没有返回定稿'));
+      });
+    });
+    // The helper may fail while the browser is still recording. Finish can retry the saved WAV.
+    void done.catch(() => {});
+    child.stderr.setEncoding('utf8').on('data', data => { detail = (detail + data).slice(-4096); });
+    child.stdin.on('error', () => child.kill());
+    lines.on('line', line => {
+      try {
+        const result = JSON.parse(line);
+        if (typeof result.text !== 'string' || typeof result.final !== 'boolean') throw new Error('无效的转写结果');
+        if (result.final) final = result.text;
+        else update(result.text);
+      } catch (error) {
+        detail = (error as Error).message;
+        child.kill();
+      }
+    });
+    return {
+      write(bytes) { if (child.stdin.writable) child.stdin.write(bytes); },
+      async finish() {
+        child.stdin.end();
+        const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+        try { return await done; }
+        finally { clearTimeout(timer); }
+      },
+      cancel() { child.kill(); },
+    };
   }
   systemVoices() {
     if (this.voices && this.voices.until > Date.now()) return this.voices.result;
