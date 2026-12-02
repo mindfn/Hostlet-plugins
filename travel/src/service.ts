@@ -240,10 +240,11 @@ export class TravelService {
    * so routing, total distance, map rendering, and KML/GPX export share one source of truth.
    */
   private syncAnchorStops(trip: Trip): void {
-    const days = this.store.listDays(trip.id);
+    const days = this.store.listDays(trip.id).filter((d) => d.dayIndex >= 1);
     const allStops = this.store.listStops(trip.id);
+    const travelStops = allStops.filter((s) => s.dayIndex >= 1 && s.kind !== 'prep');
     const firstDay = days[0]?.dayIndex ?? 1;
-    const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...allStops.map((s) => s.dayIndex));
+    const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...travelStops.map((s) => s.dayIndex));
 
     const sameAnchorPoi = (
       a: TripStop['poi'] | undefined,
@@ -301,7 +302,9 @@ export class TravelService {
     const rId = returnAnchorId(trip.id);
     const freshStops = this.store.listStops(trip.id);
     const customReturn = freshStops.find((s) => s.kind === 'return' && s.id !== rId);
-    const hasNonAnchorStops = freshStops.some((s) => s.id !== oId && s.id !== rId && s.kind !== 'origin' && s.kind !== 'return');
+    const hasNonAnchorStops = freshStops.some(
+      (s) => s.id !== oId && s.id !== rId && s.kind !== 'origin' && s.kind !== 'return' && s.kind !== 'prep' && s.dayIndex >= 1,
+    );
     const effectiveReturn = trip.returnPoint ?? (hasNonAnchorStops ? trip.origin : undefined);
 
     if (customReturn || !effectiveReturn?.coord) {
@@ -374,15 +377,21 @@ export class TravelService {
 
   /** Compute expected (fromStopId->toStopId) adjacent pairs for a given day, including cross-day opening leg. */
   private computeExpectedPairsForDay(tripId: string, dayIndex: number): [TripStop, TripStop][] {
+    if (dayIndex < 1) return [];
     const allDays = Array.from(
-      new Set([...this.store.listDays(tripId).map((d) => d.dayIndex), ...this.store.listStops(tripId).map((s) => s.dayIndex)]),
-    ).sort((a, b) => a - b);
-    const dayStops = this.store.listStops(tripId, dayIndex).filter((s) => s.status !== 'skipped');
+      new Set([
+        ...this.store.listDays(tripId).map((d) => d.dayIndex),
+        ...this.store.listStops(tripId).map((s) => s.dayIndex),
+      ]),
+    )
+      .filter((d) => d >= 1)
+      .sort((a, b) => a - b);
+    const dayStops = this.store.listStops(tripId, dayIndex).filter((s) => s.status !== 'skipped' && s.kind !== 'prep');
     const pairs: [TripStop, TripStop][] = [];
 
     const prevPos = allDays.indexOf(dayIndex) - 1;
     if (prevPos >= 0 && dayStops.length > 0 && dayStops[0]!.kind !== 'origin') {
-      const prevDayStops = this.store.listStops(tripId, allDays[prevPos]!).filter((s) => s.status !== 'skipped');
+      const prevDayStops = this.store.listStops(tripId, allDays[prevPos]!).filter((s) => s.status !== 'skipped' && s.kind !== 'prep');
       const prevLast = prevDayStops[prevDayStops.length - 1];
       const todayFirst = dayStops[0]!;
       if (prevLast?.coord && todayFirst.coord && haversineMeters(prevLast.coord, todayFirst.coord) >= 50) {

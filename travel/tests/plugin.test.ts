@@ -2515,3 +2515,160 @@ test('console view.mjs binds writes to visible fallback plan, pins open dialogs,
     g.document = prevDoc;
   }
 });
+
+test('travel 0.3.0: non-consecutive pre-trip prep date, safe external references, calendar range filter, and sync modal', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    // 1. Create main trip starting 2026-12-31 with Day 1 & Day 2
+    const tripRes = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '华山 0.3.0 实测',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'transit',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai', coord: { lat: 22.6097, lng: 114.0295, crs: 'gcj02' } },
+        startDate: '2026-12-31',
+        endDate: '2027-01-01',
+      },
+      caller,
+    );
+    const tripId = tripRes.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId, dayIndex: 1, date: '2026-12-31', title: '前夜出发' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId, dayIndex: 2, date: '2027-01-01', title: '华山登山' }, caller);
+    const sightRes = await h.ops.get('travel.stop_upsert').run(
+      {
+        tripId,
+        dayIndex: 2,
+        kind: 'sight',
+        name: '西峰索道',
+        startTime: '09:00',
+        endTime: '11:30',
+        coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' },
+        references: [{ title: '华山官网预约', url: 'https://www.huashan16.com/' }],
+      },
+      caller,
+    );
+    assert.equal(sightRes.stop.references?.length, 1);
+    assert.equal(sightRes.stop.references?.[0]?.title, '华山官网预约');
+
+    // 2. Add a pre-trip non-consecutive prep activity on 2026-12-20 via `date`
+    const prepStopRes = await h.ops.get('travel.stop_upsert').run(
+      {
+        tripId,
+        date: '2026-12-20',
+        kind: 'prep',
+        name: '抢去程高铁票',
+        startTime: '08:00',
+        endTime: '08:30',
+        notes: 'A 提前 15 天 08:00 开售\nB 准备候补车次',
+        references: [{ title: '12306', url: 'https://www.12306.cn/' }],
+      },
+      caller,
+    );
+    assert.ok(prepStopRes.stop.dayIndex <= 0, 'pre-trip date before startDate must allocate dayIndex <= 0');
+    assert.equal(prepStopRes.stop.kind, 'prep');
+    assert.equal(prepStopRes.stop.references?.[0]?.url, 'https://www.12306.cn/');
+
+    // Verify Day 1 origin anchor & road routing were NOT disrupted by the Dec 20 pre-trip prep day
+    const bundle = await h.ops.get('travel.trip_get').run({ tripId }, caller);
+    const originAnchor = bundle.stops.find((s: any) => s.kind === 'origin');
+    assert.equal(originAnchor?.dayIndex, 1, 'origin anchor must stay on Day 1, not pre-trip dayIndex <= 0');
+    assert.ok(bundle.days.some((d: any) => d.date === '2026-12-20' && d.dayIndex <= 0));
+
+    // 3. Reject unsafe reference link protocol (javascript:)
+    await assert.rejects(
+      () =>
+        h.ops.get('travel.stop_upsert').run(
+          {
+            tripId,
+            dayIndex: 2,
+            kind: 'sight',
+            name: '恶意链接测试',
+            references: [{ title: 'bad', url: 'javascript:alert(1)' }],
+          },
+          caller,
+        ),
+      /仅支持 http\/https/,
+    );
+
+    // 4. Verify view.mjs 0.3.0 calendar range picker filters visibleDays & mapData + syncModal toggles
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const g = globalThis as any;
+    const prevS = g.S;
+    const prevHL = g.HL;
+    const prevVM = g.VM;
+    const prevRender = g.render;
+    const prevToast = g.toast;
+    const prevWin = g.window;
+    const prevDoc = g.document;
+    const calls: any[] = [];
+    const boardRoute = h.routes.get('GET /api/plugins/travel/board')!;
+    const boardData = await boardRoute({
+      query: new URLSearchParams({ topicId: h.topic.id, tripId }),
+      url: new URL(`http://127.0.0.1:4170/api/plugins/travel/board?topicId=${h.topic.id}&tripId=${tripId}`),
+    });
+
+    g.S = { plug: {} };
+    g.HL = { topic: { id: h.topic.id, title: '0.3.0 UI 测试' } };
+    g.VM = { plugin: () => ({ board: boardData, load: false, pending: false }) };
+    g.render = () => {};
+    g.toast = () => {};
+    g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+    g.document = { addEventListener: () => {}, querySelectorAll: () => [] };
+
+    const ac = new AbortController();
+    try {
+      const bindings = viewMod({
+        signal: ac.signal,
+        request: async (method: string, path: string, body: any) => {
+          calls.push({ method, path, body });
+          return { ok: true };
+        },
+        dialog: () => {},
+      });
+
+      let m = bindings.models.workbench();
+      assert.equal(m.showSyncModal, false);
+      assert.equal(m.routePanelProps.rangePicker.hasDates, true);
+      // Pre-trip prep stop should NOT leak into map stops!
+      assert.equal(m.mapPayload.mapData.stops.some((s: any) => s.kind === 'prep'), false);
+
+      // Pick date range: 2027-01-01 ~ 2027-01-01
+      const jan1 = new Date(2027, 0, 1, 12, 0, 0).getTime();
+      bindings.actions.pickRangeDate({ v: jan1 });
+      bindings.actions.pickRangeDate({ v: jan1 });
+      m = bindings.models.workbench();
+      assert.equal(m.routePanelProps.rangePicker.rangeStart, '2027-01-01');
+      assert.equal(m.routePanelProps.rangePicker.rangeEnd, '2027-01-01');
+      assert.equal(m.routePanelProps.visibleDays.length, 1);
+      assert.equal(m.routePanelProps.visibleDays[0].date, '2027-01-01');
+      assert.ok(m.mapPayload.mapData.stops.every((s: any) => s.dayIndex === 2));
+
+      // Clear date range restores all days
+      bindings.actions.clearDateRange();
+      m = bindings.models.workbench();
+      assert.equal(m.routePanelProps.rangePicker.rangeStart, '');
+      assert.equal(m.routePanelProps.visibleDays.length, 3);
+
+      // Sync modal opens & closes cleanly
+      bindings.actions.openSyncModal();
+      assert.equal(bindings.models.workbench().showSyncModal, true);
+      bindings.actions.closeSyncModal();
+      assert.equal(bindings.models.workbench().showSyncModal, false);
+    } finally {
+      ac.abort();
+      g.S = prevS;
+      g.HL = prevHL;
+      g.VM = prevVM;
+      g.render = prevRender;
+      g.toast = prevToast;
+      g.window = prevWin;
+      g.document = prevDoc;
+    }
+  } finally {
+    h.cleanup();
+  }
+});

@@ -22,6 +22,7 @@ export const STOP_KINDS = [
   'supply',
   'transit_hub',
   'waypoint',
+  'prep',
 ] as const;
 export type StopKind = (typeof STOP_KINDS)[number];
 
@@ -142,6 +143,11 @@ export interface PoiMetadata {
   url?: string;
 }
 
+export interface StopReference {
+  title: string;
+  url: string;
+}
+
 export interface StopAlternative {
   name: string;
   reason: string;
@@ -165,6 +171,7 @@ export interface TripStop {
   coord?: GeoPoint;
   elevationM?: number;
   poi?: PoiMetadata;
+  references?: StopReference[];
   costEstimate?: number;
   bookingNote?: string;
   riskNote?: string;
@@ -532,6 +539,7 @@ export function stopKindLabelZh(kind: StopKind): string {
     case 'supply': return '补给/休整';
     case 'transit_hub': return '交通枢纽';
     case 'waypoint': return '途经/观景';
+    case 'prep': return '筹备';
   }
 }
 

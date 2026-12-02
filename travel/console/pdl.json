@@ -6,26 +6,26 @@
   "i18n": {
     "zh": {
       "title": "行程规划",
-      "scopeCurrent": "当前主题",
-      "scopeAll": "全部主题",
+      "scopeCurrent": "当前方案",
+      "scopeAll": "全部方案",
       "tabMap": "路线与地图",
-      "tabSwimlane": "日程泳道",
-      "tabChecklist": "行前清单",
-      "recompute": "重算",
-      "syncPhone": "同步手机",
+      "tabSchedule": "日程安排",
+      "tabChecklist": "准备清单",
+      "recompute": "重算路线与天气",
+      "syncPhone": "同步到手机",
       "createTrip": "新建方案",
       "editTrip": "编辑方案",
       "mapTitle": "行程交互地图"
     },
     "en": {
       "title": "Travel Plan",
-      "scopeCurrent": "This Topic",
-      "scopeAll": "All Topics",
+      "scopeCurrent": "Current",
+      "scopeAll": "All Plans",
       "tabMap": "Map & Route",
-      "tabSwimlane": "Swimlane",
+      "tabSchedule": "Schedule",
       "tabChecklist": "Checklist",
-      "recompute": "Recompute",
-      "syncPhone": "Sync Phone",
+      "recompute": "Refresh routes & weather",
+      "syncPhone": "Sync to phone",
       "createTrip": "New Plan",
       "editTrip": "Edit Plan",
       "mapTitle": "Interactive trip map"
@@ -64,29 +64,13 @@
         {
           "type": "text",
           "variant": "meta",
-          "text": "正在加载行程数据…",
+          "text": "加载中…",
           "when": "$.loading"
         },
         {
           "type": "toolbar",
           "when": "$.ready",
           "items": [
-            {
-              "type": "select",
-              "id": "travel-plan-select",
-              "label": "方案",
-              "value": "$.activeTripId",
-              "options": "$.planOptions",
-              "change": "plugin:travel/selectPlan",
-              "when": "$.showPlanSelect"
-            },
-            {
-              "type": "button",
-              "label": "t:travel.createTrip",
-              "icon": "plus",
-              "act": "plugin:travel/openNewTripDialog",
-              "when": "$.showCurrentAny"
-            },
             {
               "type": "seg",
               "value": "$.scope",
@@ -97,29 +81,59 @@
                 { "v": "all", "label": "t:travel.scopeAll" }
               ]
             },
-            { "type": "grow" },
+            {
+              "type": "select",
+              "id": "tr-plan-select",
+              "label": "切换方案",
+              "value": "$.activeTripId",
+              "options": "$.planOptions",
+              "change": "plugin:travel/selectPlan",
+              "when": "$.showPlanSelect"
+            },
             {
               "type": "button",
-              "label": "t:travel.recompute",
-              "icon": "refresh",
-              "act": "plugin:travel/recompute",
-              "disabled": "$.busy",
+              "iconOnly": true,
+              "icon": "plus",
+              "label": "t:travel.createTrip",
+              "act": "plugin:travel/openNewTripDialog",
               "when": "$.showCurrentTrip"
             },
             {
               "type": "button",
-              "label": "t:travel.syncPhone",
-              "icon": "link",
-              "act": "plugin:travel/syncPhone",
-              "disabled": "$.busy",
-              "when": "$.showCurrentTrip"
-            },
-            {
-              "type": "button",
-              "label": "t:travel.editTrip",
+              "iconOnly": true,
               "icon": "pen",
+              "label": "t:travel.editTrip",
               "act": "plugin:travel/openTripDialog",
               "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "icon": "plus",
+              "label": "t:travel.createTrip",
+              "act": "plugin:travel/openTripDialog",
+              "primary": true,
+              "when": "$.showCurrentEmpty"
+            },
+            {
+              "type": "grow"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "refresh",
+              "label": "t:travel.recompute",
+              "act": "plugin:travel/recompute",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "link",
+              "label": "t:travel.syncPhone",
+              "act": "plugin:travel/openSyncModal",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
             }
           ]
         },
@@ -156,11 +170,6 @@
           "when": "$.showCurrentTrip",
           "blocks": [
             {
-              "type": "component",
-              "use": "plugin:travel/header",
-              "props": "$.headerProps"
-            },
-            {
               "type": "toolbar",
               "items": [
                 {
@@ -170,7 +179,7 @@
                   "args": { "k": "tab" },
                   "options": [
                     { "v": "map", "label": "t:travel.tabMap" },
-                    { "v": "swimlane", "label": "t:travel.tabSwimlane" },
+                    { "v": "schedule", "label": "t:travel.tabSchedule" },
                     { "v": "checklist", "label": "t:travel.tabChecklist" }
                   ]
                 }
@@ -179,7 +188,7 @@
             {
               "type": "split",
               "variant": "aside",
-              "when": "$.isMapTab",
+              "when": "$.showMapTab",
               "left": [
                 {
                   "type": "frame",
@@ -193,22 +202,28 @@
               "right": [
                 {
                   "type": "component",
-                  "use": "plugin:travel/routeSidePanel",
-                  "props": "$.routeSideProps"
+                  "use": "plugin:travel/routePanel",
+                  "props": "$.routePanelProps"
                 }
               ]
             },
             {
               "type": "component",
-              "use": "plugin:travel/swimlaneWorkspace",
-              "props": "$.swimlaneProps",
-              "when": "$.isSwimlaneTab"
+              "use": "plugin:travel/scheduleTimeline",
+              "props": "$.scheduleProps",
+              "when": "$.showScheduleTab"
             },
             {
               "type": "component",
               "use": "plugin:travel/prepWorkspace",
               "props": "$.checklistProps",
-              "when": "$.isChecklistTab"
+              "when": "$.showChecklistTab"
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/syncModal",
+              "props": "$.syncModalProps",
+              "when": "$.showSyncModal"
             }
           ]
         }

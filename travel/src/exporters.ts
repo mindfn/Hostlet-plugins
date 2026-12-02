@@ -34,6 +34,7 @@ const KML_STYLE_COLORS: Record<StopKind, string> = {
   supply: 'ff10b981',
   transit_hub: 'ff6366f1',
   waypoint: 'ff64748b',
+  prep: 'ffec4899',
 };
 
 const DAY_LINE_COLORS = ['ff2563eb', 'ff059669', 'ffd97706', 'ffdc2626', 'ff7c3aed', 'ff0891b2'];

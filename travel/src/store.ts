@@ -19,6 +19,7 @@ import {
   type PrepItem,
   type StopAlternative,
   type StopKind,
+  type StopReference,
   type StopStatus,
   type TimeSlot,
   type TransitDetails,
@@ -87,10 +88,70 @@ export interface UpsertDayInput {
   safetyNotes?: string | null;
 }
 
+function sanitizeReferences(refs?: StopReference[] | null): StopReference[] {
+  if (!Array.isArray(refs)) return [];
+  const out: StopReference[] = [];
+  for (const r of refs) {
+    if (!r || typeof r.url !== 'string') continue;
+    const url = r.url.trim();
+    if (!url) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error(`参考链接格式无效: ${url}`);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(`参考链接仅支持 http/https 协议: ${url}`);
+    }
+    const title = typeof r.title === 'string' && r.title.trim() ? r.title.trim() : parsed.hostname;
+    out.push({ title, url: parsed.toString() });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function decodeStopPoiAndRefs(raw: unknown): { poi?: PoiMetadata; references?: StopReference[] } {
+  if (typeof raw !== 'string' || !raw) return {};
+  const parsed = parseJson<Record<string, unknown> | undefined>(raw, undefined);
+  if (!parsed || typeof parsed !== 'object') return {};
+  const rawRefs = Array.isArray(parsed.references) ? (parsed.references as StopReference[]) : [];
+  const safeRefs: StopReference[] = [];
+  for (const r of rawRefs) {
+    if (!r || typeof r.url !== 'string') continue;
+    try {
+      const u = new URL(r.url.trim());
+      if (u.protocol === 'https:' || u.protocol === 'http:') {
+        safeRefs.push({ title: (typeof r.title === 'string' && r.title.trim()) || u.hostname, url: u.toString() });
+      }
+    } catch {
+      // ignore invalid stored ref
+    }
+  }
+  const rest: Record<string, unknown> = { ...parsed };
+  delete rest.references;
+  const hasPoiDetails =
+    Boolean(rest.poiId || rest.address || rest.openingHours || rest.rating != null || rest.phone || rest.url) ||
+    (typeof rest.provider === 'string' && rest.provider !== 'manual');
+  return {
+    poi: hasPoiDetails ? (rest as unknown as PoiMetadata) : undefined,
+    references: safeRefs.length ? safeRefs : undefined,
+  };
+}
+
+function encodeStopPoiAndRefs(poi?: PoiMetadata | null, references?: StopReference[] | null): string | null {
+  const cleanRefs = sanitizeReferences(references);
+  if (!poi && cleanRefs.length === 0) return null;
+  const obj: Record<string, unknown> = poi ? { ...poi } : { provider: 'manual' };
+  if (cleanRefs.length > 0) obj.references = cleanRefs;
+  return JSON.stringify(obj);
+}
+
 export interface UpsertStopInput {
   id?: string;
   tripId: string;
-  dayIndex: number;
+  dayIndex?: number;
+  date?: string | null;
   orderIndex?: number;
   kind: StopKind;
   name: string;
@@ -103,6 +164,7 @@ export interface UpsertStopInput {
   coord?: GeoPoint | null;
   elevationM?: number | null;
   poi?: PoiMetadata | null;
+  references?: StopReference[] | null;
   costEstimate?: number | null;
   bookingNote?: string | null;
   riskNote?: string | null;
@@ -354,6 +416,7 @@ export class TravelStore {
   }
 
   private rowToStop(row: Record<string, unknown>): TripStop {
+    const { poi, references } = decodeStopPoiAndRefs(row.poi_json);
     return {
       id: String(row.id),
       tripId: String(row.trip_id),
@@ -369,7 +432,8 @@ export class TravelStore {
       stayMinutes: typeof row.stay_minutes === 'number' ? row.stay_minutes : undefined,
       coord: row.coord_json ? parseJson<GeoPoint | undefined>(row.coord_json, undefined) : undefined,
       elevationM: typeof row.elevation_m === 'number' ? row.elevation_m : undefined,
-      poi: row.poi_json ? parseJson<PoiMetadata | undefined>(row.poi_json, undefined) : undefined,
+      poi,
+      references,
       costEstimate: typeof row.cost_estimate === 'number' ? row.cost_estimate : undefined,
       bookingNote: typeof row.booking_note === 'string' ? row.booking_note : undefined,
       riskNote: typeof row.risk_note === 'string' ? row.risk_note : undefined,
@@ -687,8 +751,8 @@ export class TravelStore {
   upsertDay(input: UpsertDayInput): TripDay {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
-    if (!Number.isInteger(input.dayIndex) || input.dayIndex < 1) {
-      throw new Error('dayIndex 必须为正整数（从 1 开始）');
+    if (!Number.isInteger(input.dayIndex)) {
+      throw new Error('dayIndex 必须为整数（正整数为行程日，0 或负整数为行前筹备日）');
     }
     const date = input.date ? assertValidIsoDate(input.date, 'day.date') : input.date;
     const existing = this.db
@@ -771,7 +835,37 @@ export class TravelStore {
       tripId,
       dayIndex,
       timezone: trip.homeTimezone,
-      title: `Day ${dayIndex}`,
+      title: dayIndex >= 1 ? `Day ${dayIndex}` : `行前筹备`,
+      cities: [],
+    });
+  }
+
+  resolveOrCreateDayByDate(tripId: string, rawDate: string): TripDay {
+    const date = assertValidIsoDate(rawDate, 'stop.date');
+    const days = this.listDays(tripId);
+    const matched = days.find((d) => d.date === date);
+    if (matched) return matched;
+    const trip = this.getTripById(tripId);
+    if (!trip) throw new Error(`行程不存在: ${tripId}`);
+    const firstDatedTripDay = days
+      .filter((d) => d.dayIndex >= 1 && d.date)
+      .sort((a, b) => a.dayIndex - b.dayIndex)[0];
+    const tripStart = trip.startDate ?? firstDatedTripDay?.date;
+    const isPreTrip = Boolean(tripStart && date < tripStart);
+    let nextIdx: number;
+    if (isPreTrip) {
+      const existingPre = days.map((d) => d.dayIndex).filter((n) => n <= 0);
+      nextIdx = existingPre.length ? Math.min(...existingPre) - 1 : 0;
+    } else {
+      const existingMain = days.map((d) => d.dayIndex).filter((n) => n >= 1);
+      nextIdx = existingMain.length ? Math.max(...existingMain) + 1 : 1;
+    }
+    return this.upsertDay({
+      tripId,
+      dayIndex: nextIdx,
+      date,
+      timezone: trip.homeTimezone,
+      title: isPreTrip ? `筹备 · ${date}` : `Day ${nextIdx}`,
       cities: [],
     });
   }
@@ -797,23 +891,34 @@ export class TravelStore {
   upsertStop(input: UpsertStopInput): TripStop {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
-    if (!Number.isInteger(input.dayIndex) || input.dayIndex < 1) {
-      throw new Error('dayIndex 必须为正整数（从 1 开始）');
-    }
     const startTime = input.startTime ? assertValidLocalTime(input.startTime, 'stop.startTime') : input.startTime;
     const endTime = input.endTime ? assertValidLocalTime(input.endTime, 'stop.endTime') : input.endTime;
     if (input.poi?.url) assertSafeNavUrl(input.poi.url, 'stop.poi.url');
 
-    const day = this.ensureDay(input.tripId, input.dayIndex);
     const prev = input.id ? this.getStop(input.id) : undefined;
     if (input.id && prev && prev.tripId !== input.tripId) {
       throw new Error(`点位 ${input.id} 不属于当前行程`);
     }
+
+    let day: TripDay;
+    if (typeof input.date === 'string' && input.date.trim()) {
+      day = this.resolveOrCreateDayByDate(input.tripId, input.date.trim());
+    } else {
+      const targetDayIndex = input.dayIndex ?? prev?.dayIndex ?? 1;
+      if (!Number.isInteger(targetDayIndex)) {
+        throw new Error('dayIndex 必须为整数');
+      }
+      day = this.ensureDay(input.tripId, targetDayIndex);
+    }
+    const resolvedDayIndex = day.dayIndex;
     const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? day.timezone ?? trip.homeTimezone, 'stop.timezone');
     const now = Date.now();
 
     if (prev) {
       const nextOrder = input.orderIndex ?? prev.orderIndex;
+      const nextPoi = input.poi === undefined ? prev.poi ?? null : input.poi;
+      const nextRefs = input.references === undefined ? prev.references ?? null : input.references;
+      const encodedPoiJson = encodeStopPoiAndRefs(nextPoi, nextRefs);
       this.db
         .prepare(
           `UPDATE trip_stops SET
@@ -825,7 +930,7 @@ export class TravelStore {
           WHERE id = ?`,
         )
         .run(
-          input.dayIndex,
+          resolvedDayIndex,
           nextOrder,
           input.kind,
           input.name.trim(),
@@ -837,7 +942,7 @@ export class TravelStore {
           input.stayMinutes === undefined ? prev.stayMinutes ?? null : input.stayMinutes,
           input.coord === undefined ? (prev.coord ? JSON.stringify(prev.coord) : null) : (input.coord ? JSON.stringify(input.coord) : null),
           input.elevationM === undefined ? prev.elevationM ?? null : input.elevationM,
-          input.poi === undefined ? (prev.poi ? JSON.stringify(prev.poi) : null) : (input.poi ? JSON.stringify(input.poi) : null),
+          encodedPoiJson,
           input.costEstimate === undefined ? prev.costEstimate ?? null : input.costEstimate,
           input.bookingNote === undefined ? prev.bookingNote ?? null : input.bookingNote,
           input.riskNote === undefined ? prev.riskNote ?? null : input.riskNote,
@@ -847,15 +952,16 @@ export class TravelStore {
           now,
           prev.id,
         );
-      this.normalizeDayOrder(input.tripId, input.dayIndex);
-      if (prev.dayIndex !== input.dayIndex) this.normalizeDayOrder(input.tripId, prev.dayIndex);
+      this.normalizeDayOrder(input.tripId, resolvedDayIndex);
+      if (prev.dayIndex !== resolvedDayIndex) this.normalizeDayOrder(input.tripId, prev.dayIndex);
       this.bumpVersion(input.tripId, now);
       return this.getStop(prev.id)!;
     }
 
-    const dayStops = this.listStops(input.tripId, input.dayIndex);
+    const dayStops = this.listStops(input.tripId, resolvedDayIndex);
     const nextOrder = input.orderIndex ?? dayStops.length;
     const id = input.id?.trim() || genId('stop');
+    const encodedPoiJson = encodeStopPoiAndRefs(input.poi ?? null, input.references ?? null);
     this.db
       .prepare(
         `INSERT INTO trip_stops (
@@ -868,7 +974,7 @@ export class TravelStore {
       .run(
         id,
         input.tripId,
-        input.dayIndex,
+        resolvedDayIndex,
         nextOrder,
         input.kind,
         input.name.trim(),
@@ -880,7 +986,7 @@ export class TravelStore {
         input.stayMinutes ?? null,
         input.coord ? JSON.stringify(input.coord) : null,
         input.elevationM ?? null,
-        input.poi ? JSON.stringify(input.poi) : null,
+        encodedPoiJson,
         input.costEstimate ?? null,
         input.bookingNote ?? null,
         input.riskNote ?? null,
@@ -889,7 +995,7 @@ export class TravelStore {
         input.status ?? 'planned',
         now,
       );
-    this.normalizeDayOrder(input.tripId, input.dayIndex);
+    this.normalizeDayOrder(input.tripId, resolvedDayIndex);
     this.bumpVersion(input.tripId, now);
     return this.getStop(id)!;
   }
@@ -916,7 +1022,7 @@ export class TravelStore {
         'UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?',
       );
       for (const item of items) {
-        if (!Number.isInteger(item.dayIndex) || item.dayIndex < 1) {
+        if (!Number.isInteger(item.dayIndex)) {
           throw new Error(`无效 dayIndex: ${item.dayIndex}`);
         }
         const prev = this.getStop(item.stopId);

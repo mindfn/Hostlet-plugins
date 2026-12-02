@@ -1,18 +1,29 @@
+/* Travel & Map Planning Plugin — Custom PDL Components (0.3.0 minimal UI + 24h schedule timeline) */
+'use strict';
 (() => {
-  'use strict';
+  const esc = (v) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  const h = typeof globalThis.h === 'function' ? globalThis.h : esc;
 
-  const KIND_META = {
-    origin: { label: '出发', cls: 'origin', lane: 'transport' },
-    return: { label: '返程', cls: 'return', lane: 'transport' },
-    transit_hub: { label: '枢纽', cls: 'hub', lane: 'transport' },
-    sight: { label: '玩', cls: 'sight', lane: 'sight' },
-    waypoint: { label: '途经', cls: 'waypoint', lane: 'sight' },
-    food: { label: '吃', cls: 'food', lane: 'food' },
-    lodging: { label: '住', cls: 'lodging', lane: 'lodging' },
-    supply: { label: '补给', cls: 'supply', lane: 'supply' },
+  const safeHref = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') return u.toString();
+    } catch {
+      return '';
+    }
+    return '';
   };
 
-  const MODE_LABEL = {
+  const MODE_LABELS = {
     motorcycle: '摩旅',
     drive: '自驾',
     transit: '高铁/公交',
@@ -24,655 +35,536 @@
     other: '交通',
   };
 
-  const LOAD_LABEL = {
-    light: { label: '体能·轻', cls: 'ok' },
-    moderate: { label: '体能·中', cls: 'warn' },
-    heavy: { label: '体能·高负荷', cls: 'danger' },
+  const KIND_COLORS = {
+    origin: '#2563eb',
+    return: '#2563eb',
+    sight: '#0284c7',
+    food: '#ea580c',
+    lodging: '#7c3aed',
+    supply: '#059669',
+    transit_hub: '#4f46e5',
+    waypoint: '#64748b',
+    prep: '#db2777',
   };
 
-  const STATUS_LABEL = {
-    planned: '计划中',
-    optional: '备选',
-    done: '已完成',
-    skipped: '已跳过',
-  };
-
-  const PREP_CAT_META = {
-    docs: { label: '证件票务', cls: 'hub' },
-    electronics: { label: '电子充电', cls: 'sight' },
-    gear: { label: '衣物装备', cls: 'supply' },
-    health: { label: '药品应急', cls: 'food' },
-    booking: { label: '预订核对', cls: 'lodging' },
-    general: { label: '其他', cls: 'waypoint' },
-  };
-
-  const DAY_COLORS = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#be185d'];
+  const DAY_COLORS = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2'];
   const dayColor = (dayIndex) => DAY_COLORS[(Math.max(1, Number(dayIndex) || 1) - 1) % DAY_COLORS.length];
 
-  const fmtDist = (m) => {
-    if (!m || m <= 0) return '—';
-    return m < 1000 ? Math.round(m) + 'm' : (m / 1000).toFixed(m >= 100000 ? 0 : 1) + ' km';
-  };
+  const fmtDist = (m) => (m == null ? '' : m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
   const fmtDur = (sec) => {
-    if (!sec || sec <= 0) return '—';
+    if (sec == null) return '';
     const mins = Math.round(sec / 60);
+    if (mins < 60) return `${mins}分`;
     const hr = Math.floor(mins / 60);
-    const mm = mins % 60;
-    return hr === 0 ? mm + '分' : mm === 0 ? hr + 'h' : hr + 'h ' + mm + 'm';
+    const rem = mins % 60;
+    return rem ? `${hr}h ${rem}m` : `${hr}h`;
   };
 
-  function safeHref(raw) {
-    if (typeof raw !== 'string' || !raw.trim()) return '';
-    try {
-      const u = new URL(raw.trim());
-      return u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:' ? u.href : '';
-    } catch {
-      return '';
-    }
-  }
-
-  function renderMapStatusChips(cfg) {
-    return [
-      cfg.hasAmapKey ? '<span class="tr-badge tr-badge-ok">高德 API 已就绪</span>' : '<span class="tr-badge">高德 Key 未配</span>',
-      cfg.hasAmapJsKey ? '<span class="tr-badge tr-badge-ok">高德原生底图</span>' : '<span class="tr-badge">OSM/地形底图</span>',
-      cfg.hasGoogleKey ? '<span class="tr-badge tr-badge-ok">Google API 已就绪</span>' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-  }
-
-  PDL_COMPONENTS['plugin:travel/header'] = (props) => {
-    const trip = props?.trip;
-    const stats = props?.stats;
-    if (!trip || !stats) return '';
-    const originText = trip.origin ? `${trip.origin.name}` : '未设出发点';
-    const returnText = trip.returnPoint && trip.returnPoint.name !== trip.origin?.name ? ` → ${trip.returnPoint.name}` : '';
-    const dateRange = trip.startDate ? `${trip.startDate}${trip.endDate ? ' ~ ' + trip.endDate : ''}` : `共 ${stats.totalDays} 天`;
-    const tzBadge = stats.hasCrossTimezone
-      ? `<span class="tr-badge tr-badge-warn">跨时区 ${h(stats.timezones.join(' / '))}</span>`
-      : `<span class="tr-badge">${h(trip.homeTimezone)}</span>`;
-    const planCount = Number(props?.planCount || 1);
-    return `
-      <div class="tr-header">
-        <div class="tr-header-main">
-          <div class="tr-title-row">
-            <span class="tr-title">${h(trip.title)}</span>
-            ${planCount > 1 ? `<span class="tr-badge tr-badge-ok">本主题 ${planCount} 套方案</span>` : ''}
-          </div>
-          <div class="tr-meta">
-            <span>${h(originText + returnText)}</span>
-            <span>·</span>
-            <span>${h(dateRange)}</span>
-            <span>·</span>
-            <span>${h(MODE_LABEL[trip.primaryMode] || trip.primaryMode)}</span>
-          </div>
-        </div>
-        <div class="tr-header-kpis">
-          ${tzBadge}
-          <span class="tr-kpi"><b>${stats.totalDays}</b> 天</span>
-          <span class="tr-kpi"><b>${stats.totalStops}</b> 站</span>
-          <span class="tr-kpi"><b>${h(fmtDist(stats.totalDistanceMeters))}</b></span>
-          <span class="tr-kpi"><b>${h(fmtDur(stats.totalDurationSeconds))}</b></span>
-          ${stats.estimatedCost > 0 ? `<span class="tr-kpi"><b>${h(trip.currency)} ${Math.round(stats.estimatedCost)}</b></span>` : ''}
-        </div>
-      </div>`;
+  const parseClockMin = (hhmm) => {
+    if (typeof hhmm !== 'string') return null;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+    if (!m) return null;
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh < 0 || hh > 24 || mm < 0 || mm > 59) return null;
+    if (hh === 24 && mm > 0) return null;
+    return hh * 60 + mm;
   };
 
-  PDL_COMPONENTS['plugin:travel/tripIndex'] = (props) => {
-    const cfg = props?.mapConfig || {};
-    const statusChips = renderMapStatusChips(cfg);
-    const topicTitle = props?.topicTitle ? `「${props.topicTitle}」` : '当前主题';
-    const tripCount = Number(props?.tripCount || 0);
-
-    return `
-      <div class="tr-side-scroll tr-map-side">
-        <div class="tr-card">
-          <div class="tr-card-h">
-            <span>开始规划 ${h(topicTitle)}</span>
-            <span class="tr-badge">支持同主题多方案</span>
-          </div>
-          <div class="tr-chips">${statusChips}</div>
-          <div class="tr-guide-steps">
-            <div class="tr-guide-step">
-              <span class="tr-step-num">1</span>
-              <div>
-                <div class="tr-guide-title">直接在地图上搜点或标点</div>
-                <div class="tr-guide-desc">在地图上方搜索框搜地点并点击「＋ 加入」，或点「📍 标点」直接在地图点击落点，人与成员双向共享。</div>
-              </div>
-            </div>
-            <div class="tr-guide-step">
-              <span class="tr-step-num">2</span>
-              <div>
-                <div class="tr-guide-title">或对话让成员生成多套方案</div>
-                <div class="tr-guide-desc">告诉成员出发地、日期与偏好，同一主题内可并存多套候选方案并在顶栏下拉切换对比。</div>
-              </div>
-            </div>
-            <div class="tr-guide-step">
-              <span class="tr-step-num">3</span>
-              <div>
-                <div class="tr-guide-title">三视图一体：路线地图 · 日程泳道 · 行前清单</div>
-                <div class="tr-guide-desc">泳道左选右编、行前清单随手勾选保存，并一键同步到高德或 Google Maps。</div>
-              </div>
-            </div>
-          </div>
-          <div class="tr-actions">
-            <button type="button" class="tr-link-btn primary" data-act="plugin:travel/openNewTripDialog">＋ 新建行程方案</button>
-          </div>
-          ${tripCount > 0 ? `<div class="tr-note-sm">提示：其他主题已有 ${tripCount} 套行程，可切顶部「全部主题」查看跳转。</div>` : ''}
-        </div>
-      </div>`;
+  const diffIsoDays = (a, b) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(a || '') || !/^\d{4}-\d{2}-\d{2}$/.test(b || '')) return 0;
+    const [ay, am, ad] = a.split('-').map(Number);
+    const [by, bm, bd] = b.split('-').map(Number);
+    return Math.round((Date.UTC(by, bm - 1, bd) - Date.UTC(ay, am - 1, ad)) / 86400000);
   };
 
-  PDL_COMPONENTS['plugin:travel/tripList'] = (props) => {
-    const trips = props?.trips || [];
-    const currentTopicId = props?.topicId || '';
-    const cfg = props?.mapConfig || {};
-    const statusChips = renderMapStatusChips(cfg);
+  const addIsoDays = (iso, delta) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return '';
+    const [y, m, d] = iso.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + delta));
+    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  };
 
-    if (!trips.length) {
-      return `
-        <div class="tr-scroll-body">
-          <div class="tr-empty">
-            <div class="tr-chips">${statusChips}</div>
-            <p class="tr-empty-title">Hostlet 中还没有已建行程</p>
-            <p class="tr-empty-sub">切回「当前主题」新建方案，或直接在地图上搜索添加第一个地点。</p>
-          </div>
-        </div>`;
+  /** Shared date-range selector reusing Hostlet's native PDL_COMPONENTS.calendar */
+  const renderRangePicker = (rp) => {
+    if (!rp) return '';
+    if (!rp.hasDates) {
+      const opts = (rp.dayFallbackOptions || [])
+        .map(([val, label]) => `<option value="${h(val)}" ${String(rp.dayFilter) === String(val) ? 'selected' : ''}>${h(label)}</option>`)
+        .join('');
+      return `<select class="tr-day-sel" data-change="plugin:travel/selectDayFallback" aria-label="日期范围">${opts}</select>`;
     }
 
-    const cards = trips
-      .map((t) => {
-        const isCurrent = t.topicId === currentTopicId;
-        const dateRange = t.startDate ? `${t.startDate}${t.endDate ? ' ~ ' + t.endDate : ''}` : `${t.totalDays} 天`;
-        const ownerLabel = t.topicTitle ? `主题：${t.topicTitle}` : `主题：${t.topicId}`;
-        return `
-          <button type="button" class="tr-trip-card ${isCurrent ? 'tr-trip-card-current' : ''}" data-act="openTopic" data-id="${h(t.topicId)}">
-            <div class="tr-trip-card-head">
-              <div class="tr-trip-card-title">${h(t.title)}</div>
-              <span class="tr-badge ${isCurrent ? 'tr-badge-ok' : ''}">${isCurrent ? '当前主题' : '前往主题 ↗'}</span>
-            </div>
-            <div class="tr-trip-card-topic">${h(ownerLabel)}</div>
-            <div class="tr-trip-card-sub">
-              出发: ${h(t.originName || t.originCity || '—')} · ${h(t.homeTimezone)} · ${h(dateRange)} · ${t.totalStops} 站 · ${h(fmtDist(t.totalDistanceMeters))}
-            </div>
-          </button>`;
-      })
-      .join('');
+    const filtered = Boolean(rp.rangeStart && rp.rangeEnd);
+    const calHtml =
+      rp.open && typeof PDL_COMPONENTS.calendar === 'function'
+        ? PDL_COMPONENTS.calendar(rp.calendar, {})
+        : '';
 
     return `
-      <div class="tr-scroll-body">
-        <div class="tr-card">
-          <div class="tr-card-h">
-            <span>全部主题行程索引</span>
-            <span class="tr-muted">共 ${trips.length} 套方案 · 点击跳转对应主题</span>
-          </div>
-          <div class="tr-chips">${statusChips}</div>
-          <div class="tr-trip-grid">${cards}</div>
-        </div>
-      </div>`;
-  };
-
-  /**
-   * Tab 1 Right/Bottom Panel:
-   * 1. Day/Date selector pills
-   * 2. Ordered stops list for selected day (click pans map, quick jump to detail/edit)
-   * 3. Single active map sync panel (ONLY Amap OR Google at a time, cleanly collapsible!)
-   */
-  PDL_COMPONENTS['plugin:travel/routeSidePanel'] = (props) => {
-    const bundle = props?.bundle;
-    const topicId = props?.topicId || '';
-    if (!bundle) return '';
-    const { trip, days = [], stops = [], legs = [] } = bundle;
-    const dayFilter = props?.dayFilter || 'all';
-    const selectedStopId = props?.selectedStopId || '';
-    const activeMap = props?.activeMapProvider === 'google' ? 'google' : 'amap';
-    const syncOpen = !!props?.syncOpen;
-    const cfg = props?.mapConfig || {};
-    const sync = trip.phoneSync;
-
-    const legByFrom = new Map(legs.map((l) => [l.fromStopId, l]));
-    const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
-
-    const dayPills = [
-      `<button type="button" class="tr-pill ${dayFilter === 'all' ? 'on' : ''}" data-act="plugin:travel/selectDay" data-day="all">全部 (${stops.length})</button>`,
-      ...dayIndexes.map((di) => {
-        const d = days.find((x) => x.dayIndex === di);
-        const dateShort = d?.date ? d.date.slice(5) : '';
-        const cnt = stops.filter((s) => s.dayIndex === di).length;
-        return `<button type="button" class="tr-pill ${String(dayFilter) === String(di) ? 'on' : ''}" data-act="plugin:travel/selectDay" data-day="${di}"><span class="tr-dot-mini" style="background:${dayColor(di)}"></span>D${di}${dateShort ? ' · ' + h(dateShort) : ''} (${cnt})</button>`;
-      }),
-    ].join('');
-
-    const visibleDays = dayIndexes.filter((di) => dayFilter === 'all' || String(dayFilter) === String(di));
-    const stopsListHtml = visibleDays
-      .map((di) => {
-        const d = days.find((x) => x.dayIndex === di);
-        const dayStops = stops.filter((s) => s.dayIndex === di);
-        const header = `
-          <div class="tr-side-day-h">
-            <span><span class="tr-dot-mini" style="background:${dayColor(di)}"></span><b>Day ${di}</b>${d?.date ? ` · ${h(d.date)}` : ''}${d?.title ? ` · ${h(d.title)}` : ''}</span>
-            <button type="button" class="tr-mini-btn" data-act="plugin:travel/openAddStopDialog" data-day-index="${di}">＋ 加点</button>
-          </div>`;
-        if (!dayStops.length) {
-          return `${header}<div class="tr-muted tr-side-empty">当日暂无点位，可在地图搜索或点「＋ 加点」添加</div>`;
-        }
-        const rows = dayStops
-          .map((s, idx) => {
-            const km = KIND_META[s.kind] || KIND_META.sight;
-            const isSel = s.id === selectedStopId;
-            const timeText = [s.startTime, s.endTime].filter(Boolean).join('–') || '';
-            const nextLeg = legByFrom.get(s.id);
-            const legLine =
-              nextLeg && (nextLeg.distanceMeters || nextLeg.durationSeconds || nextLeg.routeSummary)
-                ? `<div class="tr-side-leg">↓ ${h(MODE_LABEL[nextLeg.mode] || nextLeg.mode)} · ${h(fmtDist(nextLeg.distanceMeters))} · ${h(fmtDur(nextLeg.durationSeconds))}${nextLeg.transitDetails?.lineOrNumber ? ' · ' + h(nextLeg.transitDetails.lineOrNumber) : ''}</div>`
-                : '';
-            return `
-              <div class="tr-side-stop ${isSel ? 'sel' : ''} ${s.status === 'done' ? 'done' : ''}">
-                <button type="button" class="tr-side-stop-main" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
-                  <span class="tr-side-idx" style="background:${dayColor(di)}">${s.kind === 'origin' ? '起' : s.kind === 'return' ? '返' : idx + 1}</span>
-                  <div class="tr-side-stop-body">
-                    <div class="tr-side-stop-top">
-                      <span class="tr-tag tr-tag-${km.cls}">${h(km.label)}</span>
-                      <span class="tr-side-stop-name">${h(s.name)}</span>
-                    </div>
-                    <div class="tr-side-stop-sub">${h([timeText, s.city, s.poi?.address].filter(Boolean).join(' · ') || '点击在地图定位')}</div>
-                  </div>
-                </button>
-                <button type="button" class="tr-mini-btn" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}" data-switch-to-swimlane="true" title="查看并编辑详情">详情</button>
-              </div>
-              ${legLine}`;
-          })
-          .join('');
-        return `${header}${rows}`;
-      })
-      .join('');
-
-    // Single Selected Map Sync Card (NEVER render Amap & Google simultaneously!)
-    const personalUrl = safeHref(sync?.amapPersonalMapUrl);
-    const exportQ = `topicId=${encodeURIComponent(topicId)}&tripId=${encodeURIComponent(trip.id)}`;
-    const amapBody = `
-      ${sync?.amapQrSvg ? `<div class="tr-qr-wrap">${sync.amapQrSvg}<div class="tr-qr-cap">${personalUrl ? '手机高德扫码打开个人专属地图' : '手机扫码打开高德导航'}</div></div>` : '<div class="tr-muted">点击顶部「同步手机」生成高德个人专属地图二维码与分段导航。</div>'}
-      <div class="tr-actions">
-        ${personalUrl ? `<a class="tr-link-btn primary" href="${h(personalUrl)}" target="_blank" rel="noopener noreferrer">打开高德专属地图</a>` : ''}
-        ${personalUrl ? `<button type="button" class="tr-btn-sm" data-act="copy" data-text="${h(personalUrl)}">复制链接</button>` : ''}
-        <a class="tr-link-btn" href="/api/plugins/travel/export.gpx?${exportQ}" download="route.gpx">下载 GPX</a>
-      </div>
-      ${sync?.amapNote ? `<div class="tr-note-sm">${h(sync.amapNote)}</div>` : ''}
-      ${
-        (sync?.amapDayUrls || []).length
-          ? `<div class="tr-link-list">${sync.amapDayUrls
-              .map((u) => {
-                const href = safeHref(u.url);
-                return href ? `<a class="tr-day-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">🧭 ${h(u.label)}</a>` : '';
-              })
-              .filter(Boolean)
-              .join('')}</div>`
-          : ''
-      }`;
-
-    const googleBody = `
-      <div class="tr-actions">
-        <a class="tr-link-btn primary" href="/api/plugins/travel/export.kml?${exportQ}" download="route.kml">导出 KML (My Maps)</a>
-        <a class="tr-link-btn" href="/api/plugins/travel/export.gpx?${exportQ}" download="route.gpx">导出 GPX</a>
-      </div>
-      ${
-        (sync?.googleDayUrls || []).length
-          ? `<div class="tr-link-list">${sync.googleDayUrls
-              .map((u) => {
-                const href = safeHref(u.url);
-                return href ? `<a class="tr-day-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">🗺️ ${h(u.label)}</a>` : '';
-              })
-              .filter(Boolean)
-              .join('')}</div>`
-          : '<div class="tr-muted">点击顶部「同步手机」生成 Google Maps 按天分段导航链接。</div>'
-      }`;
-
-    const syncCard = `
-      <div class="tr-card">
-        <div class="tr-card-h">
-          <span>${activeMap === 'google' ? 'Google Maps 同步' : '高德地图同步'}</span>
-          <div class="tr-inline-acts">
-            <button type="button" class="tr-mini-btn" data-act="plugin:travel/setSyncMap" data-provider="${activeMap === 'google' ? 'amap' : 'google'}">切到${activeMap === 'google' ? '高德' : 'Google'}</button>
-            <button type="button" class="tr-mini-btn" data-act="plugin:travel/toggleSyncDrawer">${syncOpen ? '收起' : '展开二维码/导出'}</button>
-          </div>
+      <div class="tr-range-wrap">
+        <div class="tr-range-trigger-group">
+          <button type="button" class="tr-range-btn ${filtered ? 'on' : ''}" data-act="plugin:travel/toggleRangePicker">
+            <span>${h(rp.rangeLabel || '全部日期')}</span>
+          </button>
+          ${filtered ? `<button type="button" class="tr-range-clear" data-act="plugin:travel/clearDateRange" title="查看全部">×</button>` : ''}
         </div>
         ${
-          syncOpen
-            ? activeMap === 'google'
-              ? googleBody
-              : amapBody
-            : `<div class="tr-sync-compact">
-                <span class="tr-muted">${sync?.syncedAt ? '已同步手机链接与交付件' : '尚未同步到手机'} · ${activeMap === 'google' ? (cfg.hasGoogleKey ? 'Google Key 已配' : '支持导出 KML/GPX') : cfg.hasAmapKey ? '高德 Key 已配' : '未配高德 Key'}</span>
-                <button type="button" class="tr-mini-btn" data-act="plugin:travel/toggleSyncDrawer">查看</button>
+          rp.open
+            ? `<div class="tr-range-pop" role="dialog" aria-label="选择日期范围">
+                <div class="tr-range-pop-h">
+                  <button type="button" class="tr-icon-btn" data-act="plugin:travel/moveRangeMonth" data-delta="-1" aria-label="上个月">‹</button>
+                  <span class="tr-range-month">${h(rp.monthTitle)}</span>
+                  <button type="button" class="tr-icon-btn" data-act="plugin:travel/moveRangeMonth" data-delta="1" aria-label="下个月">›</button>
+                  <button type="button" class="tr-mini-btn" data-act="plugin:travel/clearDateRange">全部</button>
+                </div>
+                ${rp.pickingEnd ? '<div class="tr-range-hint">再点一天作为结束日期</div>' : ''}
+                ${calHtml}
               </div>`
+            : ''
         }
       </div>`;
+  };
+
+  /** Empty current topic right card */
+  PDL_COMPONENTS['plugin:travel/tripIndex'] = () => `
+    <div class="tr-empty-side">
+      <button type="button" class="tr-btn primary" data-act="plugin:travel/openTripDialog">＋ 新建方案</button>
+      <div class="tr-muted">也可直接在左侧地图搜点或点「标点」开始。</div>
+    </div>`;
+
+  /** All-plans list view (`scope === 'all'`) */
+  PDL_COMPONENTS['plugin:travel/tripList'] = (props) => {
+    const trips = props?.trips || [];
+    if (!trips.length) {
+      return '<div class="tr-muted tr-pad">暂无行程方案。</div>';
+    }
+    const cards = trips
+      .map(
+        (t) => `
+      <a class="tr-trip-row" href="#chat-${h(t.topicId)}">
+        <div class="tr-trip-row-main">
+          <div class="tr-trip-row-t">${h(t.title)}</div>
+          <div class="tr-muted">${h(t.topicTitle || '')}${t.startDate ? ` · ${h(t.startDate)}${t.endDate ? ' ~ ' + h(t.endDate) : ''}` : ''}</div>
+        </div>
+        <span class="tr-muted">${t.dayCount}天 · ${t.stopCount}站</span>
+      </a>`,
+      )
+      .join('');
+    return `<div class="tr-scroll-body"><div class="tr-trip-list">${cards}</div></div>`;
+  };
+
+  /**
+   * Tab 1 Right Panel: Date Range + Minimal Route Sequence List (click to expand inline notes/details)
+   */
+  PDL_COMPONENTS['plugin:travel/routePanel'] = (props) => {
+    const bundle = props?.bundle;
+    if (!bundle) return '';
+    const { stops = [], legs = [] } = bundle;
+    const visibleDays = (props?.visibleDays || bundle.days || [])
+      .filter((d) => d.dayIndex >= 1)
+      .slice()
+      .sort((a, b) => a.dayIndex - b.dayIndex);
+    const expandedStopId = props?.expandedStopId || '';
+    const legByFrom = new Map();
+    for (const l of legs) legByFrom.set(l.fromStopId, l);
+
+    const groupsHtml = visibleDays
+      .map((day) => {
+        const dayStops = stops.filter((s) => s.dayIndex === day.dayIndex && s.kind !== 'prep' && s.status !== 'skipped');
+        if (!dayStops.length) return '';
+        const color = dayColor(day.dayIndex);
+        const dayTag = day.date ? `D${day.dayIndex} · ${day.date.slice(5)}` : `Day ${day.dayIndex}`;
+        const itemsHtml = dayStops
+          .map((stop, idx) => {
+            const leg = legByFrom.get(stop.id);
+            const isExpanded = stop.id === expandedStopId;
+            const badgeText = stop.kind === 'origin' ? '起' : stop.kind === 'return' ? '终' : String(idx + 1);
+            const legInfo = leg
+              ? [MODE_LABELS[leg.mode] || leg.mode, fmtDist(leg.distanceMeters), fmtDur(leg.durationSeconds)].filter(Boolean).join(' · ')
+              : '';
+            const addr = stop.poi?.address || stop.city || '';
+            const detailNotes = stop.notes || [stop.bookingNote, stop.riskNote].filter(Boolean).join('\n');
+
+            return `
+              <div class="tr-route-item ${isExpanded ? 'expanded' : ''}">
+                <button type="button" class="tr-route-row" data-act="plugin:travel/toggleRouteStop" data-stop-id="${h(stop.id)}">
+                  <span class="tr-route-dot" style="background:${color}">${h(badgeText)}</span>
+                  <span class="tr-route-name">${h(stop.name)}</span>
+                  <span class="tr-route-chev">${isExpanded ? '▴' : '▾'}</span>
+                </button>
+                ${
+                  isExpanded
+                    ? `<div class="tr-route-expand">
+                        ${addr ? `<div class="tr-route-addr">${h(addr)}</div>` : ''}
+                        <textarea id="tr-rn-${h(stop.id)}" class="tr-route-note" rows="3" placeholder="写备注或详细信息…">${h(detailNotes)}</textarea>
+                        <div class="tr-route-expand-acts">
+                          <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/saveRouteStopNote" data-stop-id="${h(stop.id)}">保存</button>
+                          ${
+                            stop.kind !== 'origin' && stop.kind !== 'return'
+                              ? `<button type="button" class="tr-mini-btn danger" data-act="plugin:travel/removeStop" data-stop-id="${h(stop.id)}">删除</button>`
+                              : ''
+                          }
+                        </div>
+                      </div>`
+                    : ''
+                }
+              </div>
+              ${legInfo ? `<div class="tr-route-leg">↓ ${h(legInfo)}</div>` : ''}`;
+          })
+          .join('');
+
+        return `
+          <div class="tr-route-day">
+            <div class="tr-route-day-h">
+              <span class="tr-day-dot" style="background:${color}"></span>
+              <span>${h(dayTag)}</span>
+            </div>
+            ${itemsHtml}
+          </div>`;
+      })
+      .filter(Boolean)
+      .join('');
 
     return `
-      <div class="tr-side-scroll tr-map-side">
-        <div class="tr-card">
-          <div class="tr-card-h">
-            <span>日程与点位</span>
-            <button type="button" class="tr-mini-btn" data-act="plugin:travel/openAddStopDialog">＋ 手动加点</button>
-          </div>
-          <div class="tr-day-pills">${dayPills}</div>
-          <div class="tr-side-stops">${stopsListHtml}</div>
+      <div class="tr-route-panel">
+        <div class="tr-panel-bar">
+          ${renderRangePicker(props?.rangePicker)}
+          <button type="button" class="tr-icon-btn" data-act="plugin:travel/openAddStopDialog" title="添加点位" aria-label="添加点位">＋</button>
         </div>
-        ${syncCard}
+        <div class="tr-scroll-body">
+          ${groupsHtml || '<div class="tr-muted tr-pad">该范围内暂无点位。</div>'}
+        </div>
       </div>`;
   };
 
   /**
-   * Tab 2: Merged Itinerary Table + Swimlane Workspace
-   * Left: Swimlane schedule grouped by Day (filterable by day & kind)
-   * Right: Selected stop detail, connecting legs & direct inline editor!
+   * Tab 2: 日程安排 — 24-Hour Horizontal Axis × Day Vertical Axis + Auto-Collapsed Gaps + Overlapping Lanes + Compact Detail Card
    */
-  PDL_COMPONENTS['plugin:travel/swimlaneWorkspace'] = (props) => {
+  PDL_COMPONENTS['plugin:travel/scheduleTimeline'] = (props) => {
     const bundle = props?.bundle;
     if (!bundle) return '';
-    const { trip, days = [], stops = [], legs = [], stats } = bundle;
-    const dayFilter = props?.dayFilter || 'all';
-    const kindFilter = props?.kindFilter || 'all';
+    const { stops = [] } = bundle;
     const selectedStopId = props?.selectedStopId || '';
     const detailStop = props?.detailStop || null;
 
-    const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
-    const stopMap = new Map(stops.map((s) => [s.id, s]));
-    const legByFrom = new Map(legs.map((l) => [l.fromStopId, l]));
-    const legByTo = new Map(legs.map((l) => [l.toStopId, l]));
+    // Sort visible days chronologically (dated days by date asc, undated by dayIndex asc)
+    const rawDays = (props?.visibleDays || bundle.days || []).slice();
+    rawDays.sort((a, b) => {
+      if (a.date && b.date) return a.date.localeCompare(b.date);
+      if (a.date && !b.date) return -1;
+      if (!a.date && b.date) return 1;
+      return a.dayIndex - b.dayIndex;
+    });
 
-    const dayPills = [
-      `<button type="button" class="tr-pill ${dayFilter === 'all' ? 'on' : ''}" data-act="plugin:travel/selectDay" data-day="all">全部天数</button>`,
-      ...dayIndexes.map((di) => {
-        const d = days.find((x) => x.dayIndex === di);
-        const dateShort = d?.date ? d.date.slice(5) : '';
-        return `<button type="button" class="tr-pill ${String(dayFilter) === String(di) ? 'on' : ''}" data-act="plugin:travel/selectDay" data-day="${di}"><span class="tr-dot-mini" style="background:${dayColor(di)}"></span>D${di}${dateShort ? ' · ' + h(dateShort) : ''}</button>`;
-      }),
-    ].join('');
-
-    const kindPills = [
-      ['all', '全部'],
-      ['sight', '玩'],
-      ['food', '吃'],
-      ['lodging', '住'],
-      ['supply', '补给'],
-      ['transit_hub', '枢纽'],
-    ]
-      .map(
-        ([k, lbl]) =>
-          `<button type="button" class="tr-pill ${kindFilter === k ? 'on' : ''}" data-act="plugin:travel/setKindFilter" data-kind="${k}">${lbl}</button>`,
-      )
+    const hourTicks = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
+    const rulerHtml = hourTicks
+      .map((hr) => `<span class="tr-tl-tick" style="left:${(hr / 24) * 100}%">${String(hr).padStart(2, '0')}</span>`)
+      .join('');
+    const gridLinesHtml = hourTicks
+      .slice(1, -1)
+      .map((hr) => `<span class="tr-tl-gridline" style="left:${(hr / 24) * 100}%"></span>`)
       .join('');
 
-    const visibleDays = dayIndexes.filter((di) => dayFilter === 'all' || String(dayFilter) === String(di));
-    const lanes = [
-      { id: 'transport', label: '行 · 交通枢纽' },
-      { id: 'sight', label: '玩 · 景点途经' },
-      { id: 'food', label: '吃 · 餐饮美食' },
-      { id: 'lodging', label: '住 · 酒店营地' },
-      { id: 'supply', label: '补 · 补给保障' },
-    ];
+    const rowsParts = [];
+    let prevDated = null;
 
-    const swimlaneHtml = visibleDays
-      .map((di) => {
-        const day = days.find((d) => d.dayIndex === di);
-        const dStat = stats?.dayStats?.find((s) => s.dayIndex === di);
-        const dayStops = stops.filter((s) => s.dayIndex === di && (kindFilter === 'all' || s.kind === kindFilter));
-        const loadMeta = day?.physicalLoad ? LOAD_LABEL[day.physicalLoad] : null;
-        const weatherHtml = day?.weather
-          ? `<span class="tr-badge ${day.weather.unavailable ? 'tr-badge-warn' : ''}">⛅ ${h(day.weather.summary)}</span>`
+    for (const day of rawDays) {
+      const dayStops = stops.filter((s) => s.dayIndex === day.dayIndex && s.status !== 'skipped');
+
+      // Auto-collapse empty gap days between non-consecutive active dates (e.g. Dec 20 prep -> Dec 31 trip)
+      if (prevDated && day.date) {
+        const gap = diffIsoDays(prevDated, day.date) - 1;
+        if (gap >= 1) {
+          const insertDate = addIsoDays(prevDated, 1);
+          rowsParts.push(`
+            <div class="tr-tl-gap">
+              <span class="tr-tl-gap-label">⋯ 间隔 ${gap} 天</span>
+              <button type="button" class="tr-tl-gap-add" data-act="plugin:travel/openAddActivityDialog" data-date="${h(insertDate)}" data-kind="prep">＋ 插入活动</button>
+            </div>`);
+        }
+      }
+      if (day.date) prevDated = day.date;
+
+      // Split into timed (24h bars) vs untimed chips
+      const timed = [];
+      const untimed = [];
+      for (const s of dayStops) {
+        const startMin = parseClockMin(s.startTime);
+        if (startMin != null) {
+          let endMin = parseClockMin(s.endTime);
+          if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
+          else if (endMin <= startMin) endMin = 1440;
+          endMin = Math.min(1440, Math.max(startMin + 20, endMin));
+          timed.push({ stop: s, startMin, endMin });
+        } else {
+          untimed.push(s);
+        }
+      }
+      timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
+
+      // Greedy lane packing so overlapping time windows stack cleanly: [  A  ] /    [  B  ]
+      const laneEnds = [];
+      const placed = timed.map((item) => {
+        let lane = laneEnds.findIndex((end) => end <= item.startMin);
+        if (lane === -1) {
+          lane = laneEnds.length;
+          laneEnds.push(item.endMin);
+        } else {
+          laneEnds[lane] = item.endMin;
+        }
+        return { ...item, lane };
+      });
+      const laneCount = Math.max(1, laneEnds.length);
+      const trackHeight = laneCount * 30 + 10;
+
+      const barsHtml = placed
+        .map(({ stop, startMin, endMin, lane }) => {
+          const leftPct = (startMin / 1440) * 100;
+          const widthPct = Math.max(((endMin - startMin) / 1440) * 100, 4.5);
+          const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
+          const selected = stop.id === selectedStopId;
+          const tip = `${stop.name} (${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''})`;
+          return `
+            <button type="button"
+              class="tr-tl-bar ${selected ? 'selected' : ''}"
+              data-act="plugin:travel/selectScheduleStop"
+              data-stop-id="${h(stop.id)}"
+              title="${h(tip)}"
+              style="left:${leftPct.toFixed(2)}%;width:${Math.min(widthPct, 100 - leftPct).toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
+              <span class="tr-tl-bar-t">${h(stop.name)}</span>
+            </button>`;
+        })
+        .join('');
+
+      const untimedHtml = untimed.length
+        ? `<div class="tr-tl-untimed">${untimed
+            .map(
+              (s) =>
+                `<button type="button" class="tr-tl-chip ${s.id === selectedStopId ? 'selected' : ''}" data-act="plugin:travel/selectScheduleStop" data-stop-id="${h(s.id)}">${h(s.name)}</button>`,
+            )
+            .join('')}</div>`
+        : '';
+
+      const dayMainLabel = day.date ? day.date.slice(5) : day.dayIndex >= 1 ? `Day ${day.dayIndex}` : '筹备';
+      const daySubLabel = day.dayIndex <= 0 ? '筹备' : `D${day.dayIndex}`;
+
+      rowsParts.push(`
+        <div class="tr-tl-row">
+          <div class="tr-tl-day-cell">
+            <div class="tr-tl-day-label">
+              <span class="tr-tl-day-date">${h(dayMainLabel)}</span>
+              <span class="tr-tl-day-sub">${h(daySubLabel)}</span>
+            </div>
+            <button type="button" class="tr-tl-day-add" data-act="plugin:travel/openAddActivityDialog" data-date="${h(day.date || '')}" title="该日加活动">＋</button>
+          </div>
+          <div class="tr-tl-track-col">
+            ${untimedHtml}
+            <div class="tr-tl-track" style="height:${trackHeight}px">
+              ${gridLinesHtml}
+              ${barsHtml || (untimed.length ? '' : '<span class="tr-tl-empty-hint">—</span>')}
+            </div>
+          </div>
+        </div>`);
+    }
+
+    // Minimal right detail card (ONLY Title, Time, Notes/Bullets, References — zero prev/next leg or map-app clutter!)
+    let detailHtml = '';
+    if (detailStop) {
+      const detailDay = (bundle.days || []).find((d) => d.dayIndex === detailStop.dayIndex);
+      const detailDate = detailDay?.date || '';
+      const timeDisplay =
+        detailStop.startTime || detailStop.endTime
+          ? `${detailStop.startTime || '—'} ~ ${detailStop.endTime || '—'}`
+          : '未设时段';
+      const combinedNotes = detailStop.notes || [detailStop.bookingNote, detailStop.riskNote].filter(Boolean).join('\n');
+      const refs = Array.isArray(detailStop.references) ? detailStop.references : [];
+      const poiHref = detailStop.poi?.url ? safeHref(detailStop.poi.url) : '';
+      const allRefRows = refs
+        .map((r, idx) => {
+          const href = safeHref(r.url);
+          if (!href) return '';
+          return `
+            <div class="tr-ref-row">
+              <a class="tr-ref-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(r.title || href)} ↗</a>
+              <button type="button" class="tr-ref-del" data-act="plugin:travel/removeScheduleRef" data-stop-id="${h(detailStop.id)}" data-ref-index="${idx}" aria-label="移除参考">×</button>
+            </div>`;
+        })
+        .filter(Boolean)
+        .join('');
+      const poiRefRow =
+        poiHref && !refs.some((r) => r.url === poiHref)
+          ? `<div class="tr-ref-row"><a class="tr-ref-link" href="${h(poiHref)}" target="_blank" rel="noopener noreferrer">参考页 ↗</a></div>`
           : '';
 
-        const laneRows = lanes
-          .map((lane) => {
-            const laneStops = dayStops.filter((s) => (KIND_META[s.kind]?.lane || 'sight') === lane.id);
-            if (!laneStops.length && kindFilter !== 'all') return '';
-            const cards = laneStops
-              .map((s) => {
-                const km = KIND_META[s.kind] || KIND_META.sight;
-                const isSel = s.id === selectedStopId;
-                const timeText = [s.startTime, s.endTime].filter(Boolean).join('–') || s.timeSlot || '';
-                const outLeg = legByFrom.get(s.id);
-                const subParts = [
-                  timeText,
-                  s.costEstimate != null ? `${trip.currency} ${s.costEstimate}` : '',
-                  outLeg && (outLeg.distanceMeters || outLeg.durationSeconds)
-                    ? `→ ${MODE_LABEL[outLeg.mode] || outLeg.mode} ${fmtDist(outLeg.distanceMeters)}/${fmtDur(outLeg.durationSeconds)}`
-                    : '',
-                ].filter(Boolean);
-                return `
-                  <button type="button" class="tr-lane-item ${isSel ? 'sel' : ''} ${s.status === 'done' ? 'done' : ''} ${s.status === 'skipped' ? 'skipped' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
-                    <div class="tr-lane-item-top">
-                      <span class="tr-tag tr-tag-${km.cls}">${h(km.label)}</span>
-                      <span class="tr-lane-item-name">${h(s.name)}</span>
-                      ${s.status === 'done' ? '<span class="tr-badge tr-badge-ok">✓</span>' : ''}
-                      ${s.riskNote ? '<span class="tr-warn-dot" title="有风险提醒">⚠️</span>' : ''}
-                    </div>
-                    ${subParts.length ? `<div class="tr-lane-item-sub">${h(subParts.join(' · '))}</div>` : ''}
-                  </button>`;
-              })
-              .join('');
-
-            return `
-              <div class="tr-lane-row">
-                <div class="tr-lane-label">${h(lane.label)}</div>
-                <div class="tr-lane-cards">${cards || '<span class="tr-lane-empty">—</span>'}</div>
-              </div>`;
-          })
-          .filter(Boolean)
-          .join('');
-
-        return `
-          <div class="tr-day-card">
-            <div class="tr-day-head">
-              <div>
-                <span class="tr-day-title"><span class="tr-dot-mini" style="background:${dayColor(di)}"></span>Day ${di}${day?.date ? ` · ${h(day.date)}` : ''}</span>
-                ${day?.title ? `<span class="tr-day-sub">${h(day.title)}</span>` : ''}
-              </div>
-              <div class="tr-day-badges">
-                ${weatherHtml}
-                ${loadMeta ? `<span class="tr-badge tr-badge-${loadMeta.cls}">${h(loadMeta.label)}</span>` : ''}
-                ${dStat ? `<span class="tr-badge ${dStat.moveHoursWarn ? 'tr-badge-danger' : ''}">${h(fmtDist(dStat.distanceMeters))} · ${h(fmtDur(dStat.durationSeconds))}</span>` : ''}
-                <button type="button" class="tr-mini-btn" data-act="plugin:travel/openAddStopDialog" data-day-index="${di}">＋ 加点</button>
-              </div>
-            </div>
-            ${day?.environmentNotes || day?.safetyNotes ? `<div class="tr-day-notes">${day?.environmentNotes ? `<div><b>环境：</b>${h(day.environmentNotes)}</div>` : ''}${day?.safetyNotes ? `<div><b>安全：</b>${h(day.safetyNotes)}</div>` : ''}</div>` : ''}
-            <div class="tr-lane-stack">${laneRows}</div>
-          </div>`;
-      })
-      .join('');
-
-    // Right Detail & Direct Inline Editor Panel
-    let detailHtml = `
-      <div class="tr-card tr-detail-empty">
-        <div class="tr-card-h"><span>点位介绍与编辑</span></div>
-        <div class="tr-muted">点击左侧泳道中的任意点位卡片，即可在此查看完整时间、地点、交通衔接、介绍说明并直接编辑备注。</div>
-      </div>`;
-
-    if (detailStop) {
-      const s = detailStop;
-      const km = KIND_META[s.kind] || KIND_META.sight;
-      const inLeg = legByTo.get(s.id);
-      const outLeg = legByFrom.get(s.id);
-      const stopUrl = safeHref(s.poi?.url);
-
-      const renderLegBadge = (dirLabel, leg, otherId) => {
-        if (!leg) return '';
-        const otherName = stopMap.get(otherId)?.name || otherId;
-        const navHref = safeHref(leg.navUrl);
-        return `
-          <div class="tr-det-leg">
-            <div class="tr-det-leg-head">
-              <b>${h(dirLabel)}：${h(otherName)}</b>
-              <span class="tr-badge">${h(MODE_LABEL[leg.mode] || leg.mode)} · ${h(fmtDist(leg.distanceMeters))} · ${h(fmtDur(leg.durationSeconds))}</span>
-            </div>
-            ${leg.transitDetails?.lineOrNumber ? `<div class="tr-muted">班次：${h(leg.transitDetails.lineOrNumber)}</div>` : ''}
-            ${leg.routeSummary ? `<div class="tr-muted">${h(leg.routeSummary)}</div>` : ''}
-            ${leg.transferBufferMinutes != null ? `<div class="tr-muted">换乘/衔接缓冲：${leg.transferBufferMinutes} 分钟</div>` : ''}
-            ${(leg.warnings || []).map((w) => `<div class="tr-txt-danger">⚠️ ${h(w)}</div>`).join('')}
-            ${navHref ? `<a class="tr-day-link" href="${h(navHref)}" target="_blank" rel="noopener noreferrer">🧭 打开该段导航 ↗</a>` : ''}
-          </div>`;
-      };
-
-      const maxDay = Math.max(days.length, s.dayIndex, 1);
-      const dayOptsHtml = Array.from({ length: maxDay + 1 }, (_, i) => i + 1)
-        .map((d) => `<option value="${d}" ${d === s.dayIndex ? 'selected' : ''}>Day ${d}</option>`)
-        .join('');
-      const kindOptsHtml = Object.entries(KIND_META)
-        .map(([k, v]) => `<option value="${k}" ${k === s.kind ? 'selected' : ''}>${h(v.label)}</option>`)
-        .join('');
-      const statusOptsHtml = Object.entries(STATUS_LABEL)
-        .map(([k, v]) => `<option value="${k}" ${k === s.status ? 'selected' : ''}>${h(v)}</option>`)
-        .join('');
-
       detailHtml = `
-        <div class="tr-card tr-card-focus tr-detail-card">
-          <div class="tr-card-h">
-            <span><span class="tr-tag tr-tag-${km.cls}">${h(km.label)}</span> Day ${s.dayIndex} · 点位详情</span>
-            <div class="tr-inline-acts">
-              <button type="button" class="tr-mini-btn" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}" data-switch-to-map="true">在地图看</button>
-              ${stopUrl ? `<a class="tr-mini-btn" href="${h(stopUrl)}" target="_blank" rel="noopener noreferrer">地图 App ↗</a>` : ''}
+        <aside class="tr-tl-detail" aria-label="活动详情">
+          <div class="tr-sd-head">
+            <input id="tr-sd-name" class="tr-sd-title-input" type="text" value="${h(detailStop.name)}" placeholder="活动标题" />
+            <button type="button" class="tr-icon-btn" data-act="plugin:travel/closeScheduleDetail" aria-label="关闭">×</button>
+          </div>
+
+          <div class="tr-sd-field">
+            <span class="tr-sd-label">时间</span>
+            <div class="tr-sd-time-row">
+              <input id="tr-sd-date" class="tr-input" type="date" value="${h(detailDate)}" />
+              <input id="tr-sd-start" class="tr-input tr-time-in" type="text" value="${h(detailStop.startTime || '')}" placeholder="13:00" />
+              <span class="tr-muted">~</span>
+              <input id="tr-sd-end" class="tr-input tr-time-in" type="text" value="${h(detailStop.endTime || '')}" placeholder="14:00" />
+            </div>
+            <div class="tr-sd-time-preview">${h(detailDate ? `${detailDate}  ${timeDisplay}` : timeDisplay)}</div>
+          </div>
+
+          <div class="tr-sd-field">
+            <span class="tr-sd-label">说明</span>
+            <textarea id="tr-sd-notes" class="tr-sd-textarea" rows="6" placeholder="A 干嘛&#10;B 干嘛&#10;说明：...">${h(combinedNotes)}</textarea>
+          </div>
+
+          <div class="tr-sd-field">
+            <span class="tr-sd-label">参考</span>
+            <div class="tr-ref-list">
+              ${allRefRows}${poiRefRow}
+            </div>
+            <div class="tr-ref-add">
+              <input id="tr-sd-ref-title" class="tr-input" type="text" placeholder="名称" />
+              <input id="tr-sd-ref-url" class="tr-input" type="url" placeholder="https://..." />
+              <button type="button" class="tr-icon-btn" data-act="plugin:travel/addScheduleRef" data-stop-id="${h(detailStop.id)}" title="添加参考链接">＋</button>
             </div>
           </div>
 
-          <div class="tr-kv-mini">
-            <div><span>时区</span><b>${h(s.timezone)}</b></div>
-            ${s.city ? `<div><span>城市</span><b>${h(s.city)}</b></div>` : ''}
-            ${s.poi?.address ? `<div><span>地址</span><b>${h(s.poi.address)}</b></div>` : ''}
-            ${s.poi?.openingHours ? `<div><span>营业</span><b>${h(s.poi.openingHours)}</b></div>` : ''}
-            ${s.elevationM != null ? `<div><span>海拔</span><b>${s.elevationM} m</b></div>` : ''}
-            ${s.coord ? `<div><span>坐标</span><b>${s.coord.lat.toFixed(5)}, ${s.coord.lng.toFixed(5)} (${h(s.coord.crs)})</b></div>` : ''}
+          <div class="tr-sd-foot">
+            <button type="button" class="tr-btn primary" data-act="plugin:travel/saveScheduleDetail" data-stop-id="${h(detailStop.id)}">保存</button>
+            ${
+              detailStop.kind !== 'origin' && detailStop.kind !== 'return'
+                ? `<button type="button" class="tr-btn danger" data-act="plugin:travel/removeStop" data-stop-id="${h(detailStop.id)}">删除</button>`
+                : ''
+            }
           </div>
-
-          ${inLeg || outLeg ? `<div class="tr-det-legs">${renderLegBadge('上一段来自', inLeg, inLeg?.fromStopId)}${renderLegBadge('下一段前往', outLeg, outLeg?.toStopId)}</div>` : ''}
-
-          ${
-            (s.alternatives || []).length
-              ? `<div class="tr-det-alts"><b>备选方案：</b>${s.alternatives.map((a) => `${h(a.name)}（${h(a.reason)}）`).join('；')}</div>`
-              : ''
-          }
-
-          <div class="tr-det-form">
-            <label class="tr-field">
-              <span>名称</span>
-              <input id="tr-det-name" class="tr-input" type="text" value="${h(s.name)}" />
-            </label>
-            <div class="tr-field-grid-3">
-              <label class="tr-field">
-                <span>天数</span>
-                <select id="tr-det-day" class="tr-select">${dayOptsHtml}</select>
-              </label>
-              <label class="tr-field">
-                <span>分类</span>
-                <select id="tr-det-kind" class="tr-select">${kindOptsHtml}</select>
-              </label>
-              <label class="tr-field">
-                <span>状态</span>
-                <select id="tr-det-status" class="tr-select">${statusOptsHtml}</select>
-              </label>
-            </div>
-            <div class="tr-field-grid-3">
-              <label class="tr-field">
-                <span>开始时间</span>
-                <input id="tr-det-start" class="tr-input" type="text" placeholder="09:00" value="${h(s.startTime || '')}" />
-              </label>
-              <label class="tr-field">
-                <span>结束时间</span>
-                <input id="tr-det-end" class="tr-input" type="text" placeholder="11:30" value="${h(s.endTime || '')}" />
-              </label>
-              <label class="tr-field">
-                <span>预算 (${h(trip.currency)})</span>
-                <input id="tr-det-cost" class="tr-input" type="number" step="1" value="${s.costEstimate != null ? h(String(s.costEstimate)) : ''}" />
-              </label>
-            </div>
-            <label class="tr-field">
-              <span>预约 / 门票 / 停车说明</span>
-              <input id="tr-det-booking" class="tr-input" type="text" placeholder="提前实名购票 / 停车位说明…" value="${h(s.bookingNote || '')}" />
-            </label>
-            <label class="tr-field">
-              <span>风险提醒</span>
-              <input id="tr-det-risk" class="tr-input" type="text" placeholder="天气敏感 / 末班车时间 / 体力风险…" value="${h(s.riskNote || '')}" />
-            </label>
-            <label class="tr-field">
-              <span>介绍与备注（人与成员共享）</span>
-              <textarea id="tr-det-notes" class="tr-textarea" rows="3" placeholder="写下地点介绍、注意事项或个人备注…">${h(s.notes || '')}</textarea>
-            </label>
-            <div class="tr-actions tr-det-actions">
-              <button type="button" class="tr-link-btn primary" data-act="plugin:travel/saveStopDetail" data-stop-id="${h(s.id)}">保存修改</button>
-              <button type="button" class="tr-btn-sm tr-btn-danger-outline" data-act="plugin:travel/removeStop" data-stop-id="${h(s.id)}">删除点位</button>
-            </div>
-          </div>
-        </div>`;
+        </aside>`;
     }
 
     return `
-      <div class="tr-scroll-body">
-        <div class="tr-filter-row">
-          <div class="tr-day-pills">${dayPills}</div>
-          <div class="tr-kind-pills">${kindPills}</div>
+      <div class="tr-tl-page">
+        <div class="tr-panel-bar">
+          ${renderRangePicker(props?.rangePicker)}
+          <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openAddActivityDialog">＋ 添加活动</button>
         </div>
-        <div class="tr-lane-workspace">
-          <div class="tr-lane-col">${swimlaneHtml || '<div class="tr-empty">当前筛选条件下暂无点位</div>'}</div>
-          <div class="tr-detail-col">${detailHtml}</div>
+        <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
+          <div class="tr-tl-main">
+            <div class="tr-tl-canvas">
+              <div class="tr-tl-ruler-row">
+                <div class="tr-tl-day-corner">Day</div>
+                <div class="tr-tl-ruler">${rulerHtml}</div>
+              </div>
+              <div class="tr-tl-body">
+                ${rowsParts.join('') || '<div class="tr-muted tr-pad">暂无日程活动，点「＋ 添加活动」开始排期。</div>'}
+              </div>
+            </div>
+          </div>
+          ${detailHtml}
         </div>
       </div>`;
   };
 
+  /**
+   * Tab 3: 准备清单 — Ultra-Minimal Flat Checklist ([] [] [] +)
+   */
   PDL_COMPONENTS['plugin:travel/prepWorkspace'] = (props) => {
     const bundle = props?.bundle;
     if (!bundle) return '';
-    const { trip, prepItems = [] } = bundle;
+    const { prepItems = [] } = bundle;
 
-    const doneCount = prepItems.filter((p) => p.done).length;
-    const catOpts = Object.entries(PREP_CAT_META)
-      .map(([k, v]) => `<option value="${k}">${h(v.label)}</option>`)
+    const rowsHtml = prepItems
+      .map(
+        (item) => `
+      <div class="tr-flat-prep-row ${item.done ? 'done' : ''}">
+        <button type="button"
+          class="tr-prep-check ${item.done ? 'on' : ''}"
+          data-act="plugin:travel/togglePrepItem"
+          data-item-id="${h(item.id)}"
+          data-done="${item.done ? 'false' : 'true'}"
+          aria-pressed="${item.done ? 'true' : 'false'}"
+          aria-label="${item.done ? '取消完成' : '标记完成'}">${item.done ? '✓' : ''}</button>
+        <button type="button" class="tr-flat-prep-text" data-act="plugin:travel/editPrepItem" data-item-id="${h(item.id)}">${h(item.text)}</button>
+        <button type="button" class="tr-flat-prep-del" data-act="plugin:travel/deletePrepItem" data-item-id="${h(item.id)}" aria-label="删除">×</button>
+      </div>`,
+      )
       .join('');
-
-    const rowsHtml = prepItems.length
-      ? prepItems
-          .map((p) => {
-            const cm = PREP_CAT_META[p.category] || PREP_CAT_META.general;
-            return `
-              <div class="tr-prep-row ${p.done ? 'done' : ''}">
-                <button type="button" class="tr-prep-check" data-act="plugin:travel/togglePrepItem" data-item-id="${h(p.id)}" data-done="${p.done ? 'false' : 'true'}" aria-pressed="${p.done ? 'true' : 'false'}" title="${p.done ? '取消勾选' : '标记已准备'}">${p.done ? '✓' : ''}</button>
-                <div class="tr-prep-body">
-                  <div class="tr-prep-line">
-                    <span class="tr-tag tr-tag-${cm.cls}">${h(cm.label)}</span>
-                    <span class="tr-prep-text">${h(p.text)}</span>
-                  </div>
-                  ${p.note ? `<div class="tr-prep-note">${h(p.note)}</div>` : ''}
-                </div>
-                <div class="tr-prep-acts">
-                  <button type="button" class="tr-mini-btn" data-act="plugin:travel/editPrepItem" data-item-id="${h(p.id)}">改</button>
-                  <button type="button" class="tr-mini-btn danger" data-act="plugin:travel/deletePrepItem" data-item-id="${h(p.id)}">删</button>
-                </div>
-              </div>`;
-          })
-          .join('')
-      : `<div class="tr-prep-empty">
-          <span>还没有行前准备事项，可以直接在上方输入添加（如 身份证 / 手机 / 充电宝），或点击「载入常用清单」一键生成。</span>
-        </div>`;
 
     return `
       <div class="tr-scroll-body">
-        <div class="tr-card">
-          <div class="tr-card-h">
-            <span>行前准备清单（人与成员共享保存）</span>
-            <div class="tr-inline-acts">
-              <span class="tr-badge ${prepItems.length && doneCount === prepItems.length ? 'tr-badge-ok' : ''}">已准备 ${doneCount} / ${prepItems.length}</span>
-              <button type="button" class="tr-mini-btn" data-act="plugin:travel/loadPrepTemplate">＋ 载入常用清单</button>
+        <div class="tr-flat-prep">
+          ${rowsHtml}
+          <div class="tr-flat-prep-add">
+            <button type="button" class="tr-flat-add-plus" data-act="plugin:travel/addPrepItem" aria-label="添加">＋</button>
+            <input id="tr-prep-text" class="tr-flat-add-input" type="text" placeholder="添加事项，回车保存…" />
+          </div>
+        </div>
+      </div>`;
+  };
+
+  /**
+   * Phone Sync Modal (opened from top-right icon button — never permanently clutters the map view!)
+   */
+  PDL_COMPONENTS['plugin:travel/syncModal'] = (props) => {
+    const bundle = props?.bundle;
+    if (!bundle) return '';
+    const { trip } = bundle;
+    const topicId = props?.topicId || '';
+    const sync = trip.phoneSync;
+    const activeMapProvider = props?.activeMapProvider === 'google' ? 'google' : 'amap';
+    const exportQ = `topicId=${encodeURIComponent(topicId)}&tripId=${encodeURIComponent(trip.id)}`;
+
+    let bodyHtml = '';
+    if (activeMapProvider === 'amap') {
+      const personalUrl = safeHref(sync?.amapPersonalMapUrl);
+      const amapLinks = (sync?.amapDayUrls || [])
+        .map((u) => {
+          const href = safeHref(u.url);
+          return href ? `<a class="tr-link-btn" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(u.label)} ↗</a>` : '';
+        })
+        .filter(Boolean)
+        .join('');
+      bodyHtml = `
+        ${sync?.amapQrSvg ? `<div class="tr-qr-wrap">${sync.amapQrSvg}</div>` : '<div class="tr-muted">尚未生成二维码，点击下方「刷新同步」。</div>'}
+        <div class="tr-link-row">
+          ${personalUrl ? `<a class="tr-link-btn primary" href="${h(personalUrl)}" target="_blank" rel="noopener noreferrer">高德个人地图 ↗</a>` : ''}
+          <a class="tr-link-btn" href="/api/plugins/travel/export.gpx?${exportQ}" download="route.gpx">下载 GPX</a>
+        </div>
+        ${amapLinks ? `<div class="tr-link-row">${amapLinks}</div>` : ''}`;
+    } else {
+      const gLinks = (sync?.googleDayUrls || [])
+        .map((u) => {
+          const href = safeHref(u.url);
+          return href ? `<a class="tr-link-btn" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(u.label)} ↗</a>` : '';
+        })
+        .filter(Boolean)
+        .join('');
+      bodyHtml = `
+        ${gLinks ? `<div class="tr-link-row">${gLinks}</div>` : '<div class="tr-muted">尚未生成导航链接，点击下方「刷新同步」。</div>'}
+        <div class="tr-link-row">
+          <a class="tr-link-btn primary" href="/api/plugins/travel/export.kml?${exportQ}" download="route.kml">导出 KML</a>
+          <a class="tr-link-btn" href="/api/plugins/travel/export.gpx?${exportQ}" download="route.gpx">导出 GPX</a>
+        </div>`;
+    }
+
+    return `
+      <div class="tr-modal-mask">
+        <div class="tr-modal-backdrop" data-act="plugin:travel/closeSyncModal"></div>
+        <div class="tr-modal-card" role="dialog" aria-modal="true" aria-label="同步到手机">
+          <div class="tr-modal-head">
+            <span class="tr-modal-title">同步到手机</span>
+            <div class="tr-modal-switch">
+              <button type="button" class="tr-mini-btn ${activeMapProvider === 'amap' ? 'primary' : ''}" data-act="plugin:travel/setSyncMap" data-provider="amap">高德</button>
+              <button type="button" class="tr-mini-btn ${activeMapProvider === 'google' ? 'primary' : ''}" data-act="plugin:travel/setSyncMap" data-provider="google">Google</button>
             </div>
+            <button type="button" class="tr-icon-btn" data-act="plugin:travel/closeSyncModal" aria-label="关闭">×</button>
           </div>
-
-          <div class="tr-prep-add-bar">
-            <select id="tr-prep-cat" class="tr-select tr-prep-cat-sel" aria-label="事项分类">${catOpts}</select>
-            <input id="tr-prep-text" class="tr-input tr-prep-text-in" type="text" placeholder="添加要准备的事项（如 身份证、手机、充电宝、冰爪…）回车保存" />
-            <input id="tr-prep-note" class="tr-input tr-prep-note-in" type="text" placeholder="备注（可选）" />
-            <button type="button" class="tr-link-btn primary" data-act="plugin:travel/addPrepItem">＋ 添加</button>
+          <div class="tr-modal-body">${bodyHtml}</div>
+          <div class="tr-modal-foot">
+            <button type="button" class="tr-btn primary" data-act="plugin:travel/syncPhone" ${props?.busy ? 'disabled' : ''}>刷新同步</button>
+            <button type="button" class="tr-btn danger" data-act="plugin:travel/deleteCurrentPlan" ${props?.busy ? 'disabled' : ''}>删除当前方案</button>
           </div>
-
-          <div class="tr-prep-list">${rowsHtml}</div>
-          ${trip.gearAndSafetyNotes ? `<div class="tr-note-sm"><b>装备与安全总注</b> ${h(trip.gearAndSafetyNotes)}</div>` : ''}
         </div>
       </div>`;
   };

@@ -706,10 +706,11 @@ export default function travelPlugin(
             topicId: string,
             tripId: string,
             id: describe(string, '已有 stopId；省略则新增'),
-            dayIndex: describe(integer, '所属第几天（从 1 开始）'),
+            dayIndex: describe(integer, '所属第几天（可选，正整数为行程日，0/负数为行前筹备日；若传 date 将按日期自动匹配或创建）'),
+            date: describe(nullableString, '可选：归属具体日期 YYYY-MM-DD（支持行前筹备等不连续日期，自动匹配或创建对应日程行）'),
             orderIndex: describe(integer, '当日顺序（从 0 开始，省略追加到末尾）'),
-            kind: describe(enumeration(STOP_KINDS), '点位分类'),
-            name: describe(string, '点位名称'),
+            kind: describe(enumeration(STOP_KINDS), '点位或活动分类'),
+            name: describe(string, '点位或活动名称'),
             city: nullableString,
             timezone: describe(string, '显式 IANA 时区，默认继承当日时区'),
             timeSlot: { anyOf: [enumeration(TIME_SLOTS), { type: 'null' }] },
@@ -719,6 +720,15 @@ export default function travelPlugin(
             coord: { anyOf: [geoPointSchema, { type: 'null' }] },
             elevationM: nullableNumber,
             poi: { anyOf: [poiSchema, { type: 'null' }] },
+            references: {
+              anyOf: [
+                {
+                  type: 'array',
+                  items: object({ title: string, url: string }, ['url']),
+                },
+                { type: 'null' },
+              ],
+            },
             costEstimate: nullableNumber,
             bookingNote: describe(nullableString, '预约、门票、排队或摩托车停车备注'),
             riskNote: describe(nullableString, '单点安全/天气敏感/体能风险提示'),
@@ -727,7 +737,7 @@ export default function travelPlugin(
             status: enumeration(STOP_STATUSES),
             recomputeAdjacent: describe(boolean, '保存后是否自动重算当日非手工路段'),
           },
-          ['dayIndex', 'kind', 'name'],
+          ['kind', 'name'],
         ),
         run: (args: any, caller: Caller) => {
           const topicId = resolveTopicId(args, caller);

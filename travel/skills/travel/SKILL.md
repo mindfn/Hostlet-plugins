@@ -25,7 +25,8 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 - 按同行者的饮食需求、补给间隔和住宿位置排布每天的行程。
 - 根据场景补充入境、通信、停车、充电或无障碍需求。
 
-用 `travel.prep_upsert` 将需要动手的准备工作写成待办，例如下载离线地图、核对预约或备齐证件。
+- **行前筹备与外部参考**：提前购票、办签证或买装备等行前活动可直接用 `travel.stop_upsert({ kind: "prep", date: "YYYY-MM-DD", startTime, endTime, name, notes, references })` 写入日程时间轴（支持与出行日不连续，中间空窗天会自动折叠），并在 `references` 附上官方购票/预约/天气等真实外部参考链接。
+- 用 `travel.prep_upsert` 将需要动手的准备物品/待办写成扁平清单，例如下载离线地图、核对预约或备齐证件。
 
 ## 标准规划与迭代流程
 
