@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Ctx, ExternalPluginContext, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Topic } from 'hostlet/sdk';
+import type { Ctx, ExternalPluginContext, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Services, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
 import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
 
@@ -14,7 +14,8 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     let seq = 1;
     const ops = new Map<string, Op>();
     const sentMessages: PluginMemberSend[] = [];
-    const registeredSchedules: Array<{ key: string; op: string; when: unknown }> = [];
+    type ScheduledTask = Parameters<Services['schedule']['register']>[0];
+    const registeredSchedules: ScheduledTask[] = [];
     const disposers: Array<() => void> = [];
 
     const makeTopic = (input: { title: string; parentId?: string; defaultMember?: string }): Topic => {
@@ -123,7 +124,10 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       entry: {
         group: () => () => {},
         op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
-        invoke: async () => [],
+        invoke: async (name: string) => {
+          assert.equal(name, 'schedule.tasks');
+          return registeredSchedules;
+        },
       },
       topics: {
         get: (id: string) => topicsMap.get(id),
@@ -148,7 +152,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       tools: {},
       works: { link: () => {} },
       schedule: {
-        register: (task: { key: string; op: string; when: unknown }) => {
+        register: (task: ScheduledTask) => {
           registeredSchedules.push(task);
           return () => {};
         },
@@ -176,6 +180,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         applyOperation: async () => ({ saved: true as const, scope: 'plugin:github' }),
       },
       secrets: { get: () => undefined },
+      reload: () => {},
       topic: () => {
         const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github' && topic.deletedAt === null);
         if (bound) return bound;
@@ -213,9 +218,12 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const issueRuleInput = repoUpdate.input!.properties!.issueRule!.properties!;
     assert.deepEqual(issueRuleInput.topicMode?.enum, ['linked_topic', 'new_topic']);
 
-    // Verify native schedule registration
-    assert.equal(registeredSchedules.length, 1);
-    assert.equal(registeredSchedules[0]!.op, 'github.sync');
+    assert.deepEqual(registeredSchedules.map(({ key, op, args, when }) => ({ key, op, args, when })), [
+      { key: 'plugin:github:sync', op: 'github.sync', args: { scope: 'repos' }, when: { kind: 'every', minutes: 30 } },
+      { key: 'plugin:github:tracking', op: 'github.sync', args: { scope: 'tracking' }, when: { kind: 'every', minutes: 5 } },
+    ]);
+    const [scanJob, trackingJob] = registeredSchedules;
+    const sync = ops.get('github.sync')!;
 
     const caller = {
       topicId: 'top_1',
@@ -226,7 +234,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     await repoUpdate.run({
       repo: 'acme/demo',
       issueRule: { enabled: true, topicMode: 'new_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
-      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: null, mentionMode: 'mention_only', notifyMode: 'immediate', autoReply: false },
+      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: null, mentionMode: 'mention_only', notifyMode: 'digest', digestMaxItems: 1, autoReply: false },
       ignore: { onlyMentioned: false },
       syncNow: true,
     }, caller);
@@ -236,7 +244,10 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in linked topic top_1),
     // and Issue #23 (list says open, detail says closed -> must NOT create an orphan topic or tracking row).
     const topicsBeforeSync = topicsMap.size;
-    await ops.get('github.sync')!.run({}, caller);
+    const scan = await sync.run(scanJob!.args, caller) as { repos: { syncedRepos: number }; tracking: null; flushedDigests: number };
+    assert.equal(scan.repos.syncedRepos, 1);
+    assert.equal(scan.tracking, null);
+    assert.equal(scan.flushedDigests, 1);
     assert.equal(topicsMap.size, topicsBeforeSync + 1); // Only Issue #20 created a new topic
     const q = await ops.get('github.items_query')!.run({ tracked: 'tracked' }, caller) as {
       items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null; autoReply: boolean } | null }>;
@@ -258,10 +269,26 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
     assert.equal(sentMessages[1]!.targets, undefined);
     assert.doesNotMatch(sentMessages[1]!.content, /@agy comment text/);
-    assert.deepEqual(sentMessages[1]!.parts, [{ type: 'excerpt', author: 'dave', text: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22' }]);
+    assert.deepEqual(sentMessages[1]!.parts, [{ type: 'excerpt', title: 'acme/demo#22 Mentioned PR', author: 'dave', text: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22' }]);
     assert.ok(sentMessages.some((m) => m.content.includes('自动回复')));
 
+    const countBeforePolling = boardFetchRound;
+    const tracking = await sync.run(trackingJob!.args, caller) as { repos: null; tracking: { polled: number } };
+    assert.equal(tracking.repos, null);
+    assert.equal(tracking.tracking.polled, 2);
+    assert.equal(boardFetchRound, countBeforePolling);
+
+    const combined = await sync.run({}, caller) as { repos: { syncedRepos: number }; tracking: { polled: number } };
+    assert.equal(combined.repos.syncedRepos, 1);
+    assert.equal(combined.tracking.polled, 2);
+    assert.equal(boardFetchRound, countBeforePolling + 1);
+
     const boardView = ops.get('github.board_view')!;
+    const repositoryView = await boardView.run({ tab: 'repos' }, caller) as {
+      management: { task: ScheduledTask; trackingTask: ScheduledTask };
+    };
+    assert.equal(repositoryView.management.task, scanJob);
+    assert.equal(repositoryView.management.trackingTask, trackingJob);
     const scopedKeys = async (args: { repo: string; topicId?: string }) => {
       const result = await boardView.run({ ...args, state: 'open' }, caller) as {
         groups: Array<{ items: Array<{ subjectKey: string }> }>;
@@ -274,7 +301,11 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     // Verify repo cursors advanced to #23 (issue) and #22 (pr)
     const reposList = await ops.get('github.repos_list')!.run({}, caller) as {
       repos: Array<{ repo: string; lastIssueNumber: number; lastPrNumber: number }>;
+      schedule: ScheduledTask;
+      trackingSchedule: ScheduledTask;
     };
+    assert.equal(reposList.schedule, scanJob);
+    assert.equal(reposList.trackingSchedule, trackingJob);
     assert.equal(reposList.repos[0]!.lastIssueNumber, 23);
     assert.equal(reposList.repos[0]!.lastPrNumber, 22);
 

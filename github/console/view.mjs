@@ -548,7 +548,8 @@ export default function (ui) {
         }
 
         const management = showRepos && board?.management ? {
-          schedule: { task: board.management.task, label: t('schedule'), empty: t('scheduleMissing') },
+          schedule: { task: board.management.task, label: t('repositoryScan'), empty: t('scheduleMissing') },
+          trackingSchedule: { task: board.management.trackingTask, label: t('trackingPoll'), empty: t('scheduleMissing') },
         } : undefined;
 
         const page = board?.page ?? 1;

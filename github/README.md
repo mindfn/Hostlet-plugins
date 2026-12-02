@@ -10,7 +10,7 @@ Hostlet 独立外部插件：轻量化 GitHub 仓库看板与单归属 PR / Issu
 - **Maintainer 级仓库扩展配置**：
   - 独立启禁「Issue 通知」与「PR 通知」，分别配置关联主题或新建主题、默认负责成员、触发范围与通知策略。
   - 仓库级 Ignore 规则（黑/白名单、Bot 忽略与放行、自身回声、正文正则），过滤只作用于通知不阻断游标。
-- **原生定时拉取**：注册到 Hostlet `schedule` 服务并在「仓库」页嵌入 `schedule.taskSettings` 统一管理全局拉取周期。
+- 「仓库」页通过 Hostlet 原生定时任务分别管理仓库扫描和已跟踪条目轮询。新安装时仓库扫描默认每 30 分钟运行，供看板刷新和发现新 PR / Issue。跟踪轮询默认每 5 分钟检查已跟踪条目的评论、评审、CI 和状态。覆盖安装时仓库扫描沿用原任务的周期和启停。
 - **精简统一接口**：8 个正交宿主接口（`github.items_query`、`github.item_get`、`github.item_comments`、`github.item_update`、`github.repos_list`、`github.repo_update`、`github.repo_delete`、`github.sync`），统一经 `host_apis / host_api_info / host_invoke` 调用（零常驻 MCP 工具开销），全链路真分页与 64KB 预算保护。
 
 ## 开发与验证
