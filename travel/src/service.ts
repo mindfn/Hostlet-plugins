@@ -604,7 +604,7 @@ export class TravelService {
 
   /**
    * Generate phone sync deliverables (Amap personal map + QR SVG, Google Maps multi-mode links,
-   * Amap complete chained segment links, KML/GPX, itinerary.md) and persist them into topic `files/`.
+   * Amap complete chained segment links, KML/GPX, itinerary.md) and persist them into topic `artifacts/`.
    */
   async syncPhoneAndExports(topicId: string): Promise<{ sync: PhoneSyncSummary; bundle: TripBundle }> {
     const initial = this.requireBundle(topicId);
@@ -669,15 +669,15 @@ export class TravelService {
     };
 
     if (topicDir) {
-      const filesDir = join(topicDir, 'files');
+      const filesDir = join(topicDir, 'artifacts');
       mkdirSync(filesDir, { recursive: true });
-      kmlFile = 'files/route.kml';
-      gpxFile = 'files/route.gpx';
-      itineraryFile = 'files/itinerary.md';
+      kmlFile = 'artifacts/route.kml';
+      gpxFile = 'artifacts/route.gpx';
+      itineraryFile = 'artifacts/itinerary.md';
       writeFileSync(join(topicDir, kmlFile), buildKml(bundle), 'utf8');
       writeFileSync(join(topicDir, gpxFile), buildGpx(bundle), 'utf8');
       if (amapQrSvg) {
-        amapQrFile = 'files/amap-personal-map-qr.svg';
+        amapQrFile = 'artifacts/amap-personal-map-qr.svg';
         writeFileSync(join(topicDir, amapQrFile), amapQrSvg, 'utf8');
       }
       draftSync.kmlFile = kmlFile;

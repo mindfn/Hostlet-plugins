@@ -371,7 +371,7 @@ export function buildDayNavLinks(bundle: TripBundle): {
   return { googleDayUrls, amapDayUrls };
 }
 
-/** Generate human-readable Markdown itinerary synced into the trip topic's `files/itinerary.md`. */
+/** Generate human-readable Markdown itinerary synced into the trip topic's `artifacts/itinerary.md`. */
 export function buildItineraryMarkdown(bundle: TripBundle): string {
   const { trip, days, stops, legs, stats, checklist } = bundle;
   const stopMap = new Map(stops.map((s) => [s.id, s]));
@@ -400,7 +400,7 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
     lines.push('## 手机端地图同步');
     lines.push('');
     if (trip.phoneSync.amapPersonalMapUrl) {
-      lines.push(`- **高德个人专属地图**：[打开高德 App 专属地图](${trip.phoneSync.amapPersonalMapUrl})（二维码见 \`${trip.phoneSync.amapQrFile ?? 'files/amap-personal-map-qr.svg'}\`）`);
+      lines.push(`- **高德个人专属地图**：[打开高德 App 专属地图](${trip.phoneSync.amapPersonalMapUrl})（二维码见 \`${trip.phoneSync.amapQrFile ?? 'artifacts/amap-personal-map-qr.svg'}\`）`);
     } else if (trip.phoneSync.amapNote) {
       lines.push(`- **高德同步说明**：${trip.phoneSync.amapNote}`);
     }

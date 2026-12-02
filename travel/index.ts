@@ -766,7 +766,7 @@ export default function travelPlugin(
       // 13. Sync phone maps & topic deliverable files
       op({
         short: 'sync_phone',
-        about: '生成并刷新高德个人专属地图链接与 SVG 二维码、Google Maps 按天导航链接、KML/GPX 及主题 files/itinerary.md。',
+        about: '生成并刷新高德个人专属地图链接与 SVG 二维码、Google Maps 按天导航链接、KML/GPX 及主题 artifacts/itinerary.md。',
         http: ['POST', `${API}/sync-phone`],
         topic: 'topicId',
         reach: 'own',

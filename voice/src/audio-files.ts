@@ -12,7 +12,7 @@ export function readRecording(topic: Topic, name: string) {
   if (name.startsWith('res:') && (ref?.kind !== 'topic' || ref.topicId !== topic.id)) throw new HttpError(400, '音频资源应来自当前主题');
   const path = ref?.kind === 'topic' ? ref.path : name;
   const zone = path.split('/')[0];
-  if (!zone || !['attachments', 'files'].includes(zone) || isAbsolute(path)) throw new HttpError(400, '请选择主题目录 attachments/ 或 files/ 里的音频');
+  if (!zone || !['attachments', 'artifacts'].includes(zone) || isAbsolute(path)) throw new HttpError(400, '请选择主题目录 attachments/ 或 artifacts/ 里的音频');
   const root = realpathSync(topic.dir), file = resolve(root, path), area = join(root, zone);
   if (!belongs(area, file) || !existsSync(file)) throw new HttpError(404, '这个主题目录里没有这段录音');
   const real = realpathSync(file);
@@ -31,7 +31,7 @@ export function readRecording(topic: Topic, name: string) {
   if (!valid) throw new HttpError(400, '文件内容与标注的音频格式不符');
   return { bytes, mime };
 }
-export function destination(topic: Topic, folder: 'files/voice' | 'tmp/voice') {
+export function destination(topic: Topic, folder: 'artifacts/voice' | 'tmp/voice') {
   const root = realpathSync(topic.dir), directory = join(root, folder);
   for (const target of [join(root, folder.split('/')[0]!), directory]) {
     if (existsSync(target) && realpathSync(target) !== target) throw new HttpError(400, '音频输出目录必须在当前主题中');
@@ -43,10 +43,10 @@ export function publishAudio(topic: Topic, cached: string, name: string, preview
   let path = 'tmp/voice/' + basename(cached);
   if (!preview) {
     const stem = basename(name).replace(/[\u0000-\u001f/\\]/g, '').slice(0, 100) || 'speech';
-    const folder = destination(topic, 'files/voice');
+    const folder = destination(topic, 'artifacts/voice');
     for (let n = 1; ; n++) {
       const leaf = stem + (n === 1 ? '' : ' (' + n + ')') + extname(cached);
-      try { copyFileSync(cached, join(folder, leaf), constants.COPYFILE_EXCL); path = 'files/voice/' + leaf; break; }
+      try { copyFileSync(cached, join(folder, leaf), constants.COPYFILE_EXCL); path = 'artifacts/voice/' + leaf; break; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     }
   }

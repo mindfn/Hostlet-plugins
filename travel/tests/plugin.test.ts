@@ -271,12 +271,12 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
 
     const synced = await h.ops.get('travel.sync_phone').run({}, caller);
     assert.equal(synced.sync.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=huashan2027');
-    assert.ok(existsSync(join(h.topic.dir, 'files/itinerary.md')));
-    assert.ok(existsSync(join(h.topic.dir, 'files/route.kml')));
-    assert.ok(existsSync(join(h.topic.dir, 'files/route.gpx')));
-    assert.ok(existsSync(join(h.topic.dir, 'files/amap-personal-map-qr.svg')));
+    assert.ok(existsSync(join(h.topic.dir, 'artifacts/itinerary.md')));
+    assert.ok(existsSync(join(h.topic.dir, 'artifacts/route.kml')));
+    assert.ok(existsSync(join(h.topic.dir, 'artifacts/route.gpx')));
+    assert.ok(existsSync(join(h.topic.dir, 'artifacts/amap-personal-map-qr.svg')));
 
-    const md = readFileSync(join(h.topic.dir, 'files/itinerary.md'), 'utf8');
+    const md = readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8');
     assert.match(md, /amapuri:\/\/workInAmap\/createWithToken\?token=huashan2027/);
 
     // 4. Board endpoint exposes ONLY browser JS keys, NEVER server secret googleMapsKey or amapJsSecret

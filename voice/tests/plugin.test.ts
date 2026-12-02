@@ -143,7 +143,7 @@ test('the panel edits individual terms without overwriting a concurrent change',
   } finally { h.done(); }
 });
 
-test('speak: system voice reads a message conclusion into files/ and caches it', async () => {
+test('speak: system voice reads a message conclusion into artifacts/ and caches it', async () => {
   let runs = 0;
   const exec = async (file: string, args: string[]) => {
     if (file === '/usr/bin/say') return { stdout: 'Tingting zh_CN # 你好\nMeijia zh_TW # 你好', stderr: '' };
@@ -159,16 +159,16 @@ test('speak: system voice reads a message conclusion into files/ and caches it',
   try {
     h.messages.set('msg_1', { id: 'msg_1', topicId: 'top_1', content: '', attachments: [], parts: [{ type: 'text', text: '先查一下' }, { type: 'text', text: '**结论**：已合入。' }] });
     const out = await h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_1', name: 'reply' }) as any;
-    assert.equal(out.path, 'files/voice/reply.m4a');
+    assert.equal(out.path, 'artifacts/voice/reply.m4a');
     await h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_1', name: 'reply' });
     assert.equal(runs, 1, 'second read is served from the cache');
-    assert.ok(existsSync(join(h.topic.dir, 'files/voice/reply (2).m4a')));
+    assert.ok(existsSync(join(h.topic.dir, 'artifacts/voice/reply (2).m4a')));
     await assert.rejects(() => h.ops.get('voice.speak').run({ topicId: 'top_1', messageId: 'msg_x' }), /没有这条可见消息/);
   } finally { h.done(); }
 });
 
 test('speakable turns markdown into plain speech', () => {
-  assert.equal(speakable('## 结果\n- 看 [RFC](files/a.md) 和 `voice.speak`\n```ts\nx\n```\n详见 https://x.y/z'), '结果\n看 RFC 和 voice.speak\n（代码略）\n详见 链接');
+  assert.equal(speakable('## 结果\n- 看 [RFC](artifacts/a.md) 和 `voice.speak`\n```ts\nx\n```\n详见 https://x.y/z'), '结果\n看 RFC 和 voice.speak\n（代码略）\n详见 链接');
 });
 
 test('two authors, a member reading another member, and per-provider inheritance', async () => {
@@ -191,7 +191,7 @@ test('two authors, a member reading another member, and per-provider inheritance
     const read = await speak({ messageId: 'b', purpose: 'preview' });
     const gist = [...content].slice(0, 200).join('');
     await speak({ sourceMessageId: 'b', text: gist, purpose: 'preview' });
-    assert.match(work.path, /^files\/voice\//);
+    assert.match(work.path, /^artifacts\/voice\//);
     assert.match(read.path, /^tmp\/voice\//);
     assert.deepEqual(voices, ['onyx', 'nova', 'nova']); assert.equal(spoken[2], gist);
     await assert.rejects(() => speak({ sourceMessageId: 'b', text: '不是该条结论', purpose: 'preview' }), /原始结论/);

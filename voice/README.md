@@ -12,7 +12,7 @@
 
 在 0.1 试听版手工保存过「校准术语」的机主，覆盖安装前可一次性转换配置。停用语音插件，在包内运行 `node scripts/convert-0.1-glossary.mjs /原路径/plugins/voice/settings.json /临时路径/voice-settings.json`。核对新文件里的 `glossaryRecords` 后，用它替换原配置并升级。没有保存过自定义术语的安装可直接升级。
 
-成员可调用 `voice.transcribe` 和 `voice.speak`，随包的 voice skill 说明参数与声线来源。正式音频在 `files/voice/`，网页试听暂存在 `tmp/voice/`。如需云端服务，在宿主「密钥」页维护凭证及 endpoint，在「插件 → 语音」选择该连接，再到语音面板选云端模型。
+成员可调用 `voice.transcribe` 和 `voice.speak`，随包的 voice skill 说明参数与声线来源。正式音频在 `artifacts/voice/`，网页试听暂存在 `tmp/voice/`。如需云端服务，在宿主「密钥」页维护凭证及 endpoint，在「插件 → 语音」选择该连接，再到语音面板选云端模型。
 
 ## 开发与打包
 
