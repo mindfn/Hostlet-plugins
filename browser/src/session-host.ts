@@ -113,7 +113,7 @@ export class BrowserSessionHost {
     const session: Session = {
       topicId, roots, view, active: 0, lastUsed: this.now(),
       connection: Promise.resolve().then(() => (this.options.open ?? openPlaywright)(() => session.roots, () => view.prepare(),
-        join(roots[0], 'files', 'browser'), protocolVersion)).catch(async (error: unknown) => {
+        join(roots[0], 'tmp', 'browser'), protocolVersion)).catch(async (error: unknown) => {
         if (this.sessions.get(binding) === session) {
           this.sessions.delete(binding);
           await view.dispose();
