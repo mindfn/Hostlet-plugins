@@ -184,8 +184,18 @@
     const { stops = [], legs = [] } = bundle;
     const visibleDays = sortDaysCanonical((props?.visibleDays || bundle.days || []).filter((d) => d.dayIndex >= 1));
     const expandedStopId = props?.expandedStopId || '';
-    const legByFrom = new Map();
-    for (const l of legs) legByFrom.set(l.fromStopId, l);
+    const legByPair = new Map();
+    for (const l of legs) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
+    const orderedRouteStops = [];
+    for (const day of visibleDays) {
+      for (const s of stops.filter((x) => x.dayIndex === day.dayIndex && x.kind !== 'prep' && x.status !== 'skipped')) {
+        orderedRouteStops.push(s);
+      }
+    }
+    const nextStopById = new Map();
+    for (let i = 0; i < orderedRouteStops.length - 1; i++) {
+      nextStopById.set(orderedRouteStops[i].id, orderedRouteStops[i + 1].id);
+    }
 
     const groupsHtml = visibleDays
       .map((day) => {
@@ -195,7 +205,8 @@
         const dayTag = day.date ? `D${day.dayIndex} · ${day.date.slice(5)}` : `Day ${day.dayIndex}`;
         const itemsHtml = dayStops
           .map((stop, idx) => {
-            const leg = legByFrom.get(stop.id);
+            const nextId = nextStopById.get(stop.id);
+            const leg = nextId ? legByPair.get(`${stop.id}->${nextId}`) : undefined;
             const isExpanded = stop.id === expandedStopId;
             const badgeText = stop.kind === 'origin' ? '起' : stop.kind === 'return' ? '终' : String(idx + 1);
             const legInfo = leg

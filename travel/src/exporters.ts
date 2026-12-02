@@ -4,6 +4,7 @@ import {
   formatDistanceKm,
   formatDurationZh,
   formatUtcOffset,
+  isLegActiveInOrder,
   modeLabelZh,
   orderAllDayIndexes,
   orderTravelDayIndexes,
@@ -111,7 +112,7 @@ export function buildKml(bundle: TripBundle): string {
   for (const dayIndex of dayIndexes) {
     const day = days.find((d) => d.dayIndex === dayIndex);
     const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.kind !== 'prep' && s.status !== 'skipped');
-    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex && isLegActiveInOrder(l, days, stops));
     const items: string[] = [];
 
     dayStops.forEach((s, idx) => {
@@ -194,7 +195,7 @@ export function buildGpx(bundle: TripBundle): string {
 
   const trks: string[] = [];
   for (const dayIndex of dayIndexes) {
-    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex && isLegActiveInOrder(l, days, stops));
     const segs: string[] = [];
     for (const leg of dayLegs) {
       const pts = leg.polyline ? convertPolyline(leg.polyline, leg.polylineCrs ?? 'wgs84', 'wgs84') : [];
@@ -268,27 +269,28 @@ export function buildDayNavLinks(bundle: TripBundle): {
           ? stops.filter((s) => s.dayIndex === dayIndexes[pos - 1]! && s.kind !== 'prep' && s.status !== 'skipped' && s.coord)
           : [];
       const expectedPrevLast = prevDayStops[prevDayStops.length - 1];
-      const openingLeg = dayLegs.find((l) => l.toStopId === todayFirst.id && l.fromStopId !== todayFirst.id);
-      if (openingLeg && (openingLeg.manualOverride || !expectedPrevLast || openingLeg.fromStopId === expectedPrevLast.id)) {
-        const from = stopMap.get(openingLeg.fromStopId);
-        if (from?.coord && todayFirst.coord) {
+      if (expectedPrevLast?.coord && todayFirst.coord) {
+        // Match ONLY a stored leg (auto or manual) connecting the current canonical predecessor -> todayFirst.
+        // Retained obsolete/backward cross-day manual legs remain stored for editing but never hijack active navigation.
+        const activeOpening = legByPair.get(`${expectedPrevLast.id}->${todayFirst.id}`);
+        if (activeOpening) {
           edges.push({
-            from,
+            from: expectedPrevLast,
             to: todayFirst,
-            mode: openingLeg.mode,
-            avoidHighways: !!openingLeg.avoidHighways,
+            mode: activeOpening.mode,
+            avoidHighways: !!activeOpening.avoidHighways,
           });
-          seenPairs.add(`${from.id}->${todayFirst.id}`);
+          seenPairs.add(`${expectedPrevLast.id}->${todayFirst.id}`);
+        } else if (haversineMeters(expectedPrevLast.coord, todayFirst.coord) >= 50) {
+          const mode = trip.primaryMode;
+          edges.push({
+            from: expectedPrevLast,
+            to: todayFirst,
+            mode,
+            avoidHighways: mode === 'motorcycle',
+          });
+          seenPairs.add(`${expectedPrevLast.id}->${todayFirst.id}`);
         }
-      } else if (expectedPrevLast?.coord && todayFirst.coord && haversineMeters(expectedPrevLast.coord, todayFirst.coord) >= 50) {
-        const mode = trip.primaryMode;
-        edges.push({
-          from: expectedPrevLast,
-          to: todayFirst,
-          mode,
-          avoidHighways: mode === 'motorcycle',
-        });
-        seenPairs.add(`${expectedPrevLast.id}->${todayFirst.id}`);
       }
     }
 
@@ -455,7 +457,7 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
   for (const dayIndex of dayIndexes) {
     const day = days.find((d) => d.dayIndex === dayIndex);
     const dayStops = stops.filter((s) => s.dayIndex === dayIndex);
-    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex && isLegActiveInOrder(l, days, stops));
     const heading = [
       dayIndex >= 1 ? `### Day ${dayIndex}` : '### 行前筹备',
       day?.date ? `(${day.date})` : '',

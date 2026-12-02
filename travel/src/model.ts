@@ -603,6 +603,48 @@ export function orderAllDayIndexes(
   return sortTripDaysCanonical(Array.from(dayByIdx.values())).map((d) => d.dayIndex);
 }
 
+/**
+ * Determine whether a stored leg is active in the current canonical itinerary order
+ * for phone navigation, KML/GPX tracks, itinerary summary, and map polylines.
+ * Retained manual legs stay persisted in SQLite for editing, but a cross-day leg whose
+ * endpoints are no longer canonically adjacent (or now run backward after rescheduling)
+ * is excluded from active routing/exports.
+ */
+export function isLegActiveInOrder(
+  leg: TripLeg,
+  days: readonly { dayIndex: number; date?: string }[],
+  stops: readonly TripStop[],
+): boolean {
+  const stopMap = new Map(stops.map((s) => [s.id, s]));
+  const from = stopMap.get(leg.fromStopId);
+  const to = stopMap.get(leg.toStopId);
+  if (!from || !to) return false;
+  if (from.status === 'skipped' || to.status === 'skipped') return false;
+  if (from.kind === 'prep' || to.kind === 'prep') return false;
+  if (from.dayIndex < 1 || to.dayIndex < 1) return false;
+
+  const travelOrder = orderTravelDayIndexes(
+    days,
+    stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+  );
+  const rank = new Map(travelOrder.map((d, i) => [d, i]));
+  const fromRank = rank.get(from.dayIndex);
+  const toRank = rank.get(to.dayIndex);
+  if (fromRank == null || toRank == null) return false;
+
+  if (fromRank === toRank) {
+    return from.orderIndex < to.orderIndex;
+  }
+  if (toRank !== fromRank + 1) return false;
+  const prevDayStops = stops
+    .filter((s) => s.dayIndex === from.dayIndex && s.kind !== 'prep' && s.status !== 'skipped')
+    .sort((a, b) => a.orderIndex - b.orderIndex);
+  const nextDayStops = stops
+    .filter((s) => s.dayIndex === to.dayIndex && s.kind !== 'prep' && s.status !== 'skipped')
+    .sort((a, b) => a.orderIndex - b.orderIndex);
+  return prevDayStops[prevDayStops.length - 1]?.id === from.id && nextDayStops[0]?.id === to.id;
+}
+
 export function analyzeTrip(
   trip: Trip,
   days: TripDay[],

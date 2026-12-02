@@ -11,6 +11,7 @@ import {
 } from './exporters.ts';
 import {
   describeTimezoneShift,
+  isLegActiveInOrder,
   orderTravelDayIndexes,
   type MapProviderId,
   type PhoneSyncSummary,
@@ -1086,7 +1087,7 @@ export class TravelService {
       }));
 
     const mapLegs = bundle.legs
-      .filter((l) => l.dayIndex >= 1)
+      .filter((l) => l.dayIndex >= 1 && isLegActiveInOrder(l, bundle.days, bundle.stops))
       .slice()
       .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999))
       .map((l) => ({

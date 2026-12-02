@@ -3375,6 +3375,86 @@ test('travel 0.3.0 r5 regressions: reschedule prunes obsolete auto legs before d
     );
     assert.equal(afterConflict.days.find((d: any) => d.dayIndex === 3)?.date, '2027-01-02', 'Day 3 date must remain unchanged');
     assert.equal(afterConflict.legs.filter((l: any) => l.manualOverride).length, 1, 'manual leg must remain intact after conflict');
+
+    // 4. Retained cross-day manual leg -> swap/reorder days -> direct sync AND recompute-then-sync:
+    // Manual leg record MUST stay intact for editing, while nav links (Amap/Google), KML, GPX, Markdown, and mapData.legs
+    // MUST exclude the now-backward manual leg and connect 出发车站 -> 乙观景台 -> 甲游客中心 -> 返程车站!
+    const t3 = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '保留手工跨日段的改期回归',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-30',
+        endDate: '2027-01-03',
+        origin: { name: '出发车站', city: '华阴', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+        returnPoint: { name: '返程车站', city: '华阴', timezone: 'Asia/Shanghai', coord: { lat: 34.4817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip3Id = t3.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 1, date: '2026-12-30', title: 'D1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 2, date: '2026-12-31', title: 'D2' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 3, date: '2027-01-01', title: 'D3' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 4, date: '2027-01-03', title: 'D4' }, caller);
+    const firstStop = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip3Id, dayIndex: 2, kind: 'sight', name: '甲游客中心', coord: { lat: 34.55, lng: 110.0986, crs: 'gcj02' } },
+      caller,
+    );
+    const secondStop = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip3Id, dayIndex: 3, kind: 'sight', name: '乙观景台', coord: { lat: 34.51, lng: 110.0986, crs: 'gcj02' } },
+      caller,
+    );
+    const withManual = await h.ops.get('travel.leg_upsert').run(
+      {
+        tripId: trip3Id,
+        dayIndex: 3,
+        fromStopId: firstStop.stop.id,
+        toStopId: secondStop.stop.id,
+        mode: 'walk',
+        distanceMeters: 5400,
+        manualOverride: true,
+      },
+      caller,
+    );
+    const manualRecord = withManual.legs.find((l: any) => l.manualOverride);
+    assert.ok(manualRecord);
+    await h.ops.get('travel.recompute_routes').run({ tripId: trip3Id, refreshWeather: false }, caller);
+    const beforeSwapSync = await h.ops.get('travel.sync_phone').run({ tripId: trip3Id }, caller);
+    assert.match(beforeSwapSync.sync.amapDayUrls.find((u: any) => u.dayIndex === 3).label, /甲游客中心 → 乙观景台/);
+
+    // Move Day 2 to 2027-01-02 (after Day 3 = 2027-01-01) so manual leg now runs backward!
+    await h.ops.get('travel.day_upsert').run({ tripId: trip3Id, dayIndex: 2, date: '2027-01-02', title: 'D2-改期' }, caller);
+
+    // 4a. Direct sync WITHOUT recompute
+    const directAfterSwap = await h.ops.get('travel.sync_phone').run({ tripId: trip3Id }, caller);
+    const savedDirect = await h.ops.get('travel.trip_get').run({ tripId: trip3Id }, caller);
+    assert.deepEqual(savedDirect.legs.find((l: any) => l.id === manualRecord.id), manualRecord, 'manual leg must remain stored intact');
+    for (const nav of [directAfterSwap.sync.amapDayUrls, directAfterSwap.sync.googleDayUrls]) {
+      assert.match(nav[0].label, /出发车站 → 乙观景台/, 'direct sync must route origin -> Day 3 first');
+      assert.ok(!nav.some((u: any) => u.label.includes('甲游客中心 → 乙观景台')), 'direct sync must never emit backward manual leg');
+    }
+    const directKml = readFileSync(join(h.topic.dir, directAfterSwap.sync.kmlFile), 'utf8');
+    assert.ok(!/<name>甲游客中心 → 乙观景台 \(/.test(directKml), 'KML must not include obsolete backward manual leg');
+    const directBoard = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.topic.id, tripId: trip3Id }),
+    }) as any;
+    assert.ok(!directBoard.mapData.legs.some((l: any) => l.id === manualRecord.id), 'mapData.legs must exclude backward manual leg');
+
+    // 4b. Recompute AND THEN sync
+    await h.ops.get('travel.recompute_routes').run({ tripId: trip3Id, refreshWeather: false }, caller);
+    const recomputedSync = await h.ops.get('travel.sync_phone').run({ tripId: trip3Id }, caller);
+    const savedRecomputed = await h.ops.get('travel.trip_get').run({ tripId: trip3Id }, caller);
+    assert.deepEqual(savedRecomputed.legs.find((l: any) => l.id === manualRecord.id), manualRecord, 'manual leg must still stay stored after recompute');
+    for (const nav of [recomputedSync.sync.amapDayUrls, recomputedSync.sync.googleDayUrls]) {
+      assert.match(nav[0].label, /出发车站 → 乙观景台/, 'post-recompute sync must route origin -> Day 3 first');
+      assert.match(nav[1].label, /乙观景台 → 甲游客中心/);
+      assert.match(nav[2].label, /甲游客中心 → 返程车站/);
+      assert.ok(!nav.some((u: any) => u.label.includes('甲游客中心 → 乙观景台')), 'post-recompute sync must never emit backward manual leg');
+    }
+    const recomputedKml = readFileSync(join(h.topic.dir, recomputedSync.sync.kmlFile), 'utf8');
+    assert.ok(!/<name>甲游客中心 → 乙观景台 \(/.test(recomputedKml), 'post-recompute KML must not include obsolete backward manual leg');
   } finally {
     h.cleanup();
   }
