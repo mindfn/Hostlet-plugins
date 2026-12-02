@@ -884,6 +884,41 @@ export class TravelStore {
   }
 
   /**
+   * Invalidate only computed route fields on a single non-manual leg by id,
+   * preserving user-configured mode, avoidHighways, and times.
+   */
+  invalidateAutoLegById(tripId: string, legId: string, includeManual = false): number {
+    const now = Date.now();
+    const sql = includeManual
+      ? `UPDATE trip_legs SET
+          distance_meters = NULL,
+          duration_seconds = NULL,
+          toll_yuan = NULL,
+          route_summary = NULL,
+          polyline = NULL,
+          polyline_crs = NULL,
+          warnings_json = '[]',
+          nav_url = NULL,
+          updated_at = ?
+        WHERE trip_id = ? AND id = ?`
+      : `UPDATE trip_legs SET
+          distance_meters = NULL,
+          duration_seconds = NULL,
+          toll_yuan = NULL,
+          route_summary = NULL,
+          polyline = NULL,
+          polyline_crs = NULL,
+          warnings_json = '[]',
+          nav_url = NULL,
+          updated_at = ?
+        WHERE trip_id = ? AND id = ? AND manual_override = 0`;
+    const res = this.db.prepare(sql).run(now, tripId, legId);
+    const changed = Number(res.changes);
+    if (changed > 0) this.bumpVersion(tripId, now);
+    return changed;
+  }
+
+  /**
    * Invalidate only computed route fields on non-manual legs touching `stopId`,
    * preserving user-configured mode, avoidHighways, times, and leaving unrelated legs intact.
    */

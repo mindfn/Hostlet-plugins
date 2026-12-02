@@ -89,9 +89,9 @@ export class TravelService {
     // Origin anchor: sync if trip.origin has coord and user has not added a custom origin stop
     const oId = originAnchorId(trip.id);
     const customOrigin = allStops.find((s) => s.kind === 'origin' && s.id !== oId);
-    if (customOrigin) {
+    if (customOrigin || !trip.origin.coord) {
       if (allStops.some((s) => s.id === oId)) this.store.removeStop(trip.id, oId);
-    } else if (trip.origin.coord) {
+    } else {
       const prevOrigin = allStops.find((s) => s.id === oId);
       const originChanged =
         !!prevOrigin &&
@@ -270,23 +270,30 @@ export class TravelService {
     this.syncAnchorStops(trip);
 
     const dayChanged = prevDayIndex != null && prevDayIndex !== stop.dayIndex;
-    const coordChanged = !!prev && prev.tripId === trip.id && !sameCoord(prev.coord, stop.coord);
+    const coordOrTzChanged =
+      !!prev && prev.tripId === trip.id && (!sameCoord(prev.coord, stop.coord) || prev.timezone !== stop.timezone);
+    const statusBecameSkipped =
+      !!prev && prev.tripId === trip.id && prev.status !== 'skipped' && stop.status === 'skipped';
     const baseDays = Array.from(new Set([prevDayIndex, stop.dayIndex].filter((d): d is number => d != null)));
     const affectedDays = this.expandWithFollowingDays(trip.id, baseDays);
+
+    // Always invalidate stale computed route metrics on legs touching this stop FIRST
+    // (preserving mode/avoidHighways and leaving unrelated legs intact, even when recomputeAdjacent=true and coord is cleared)
+    if (coordOrTzChanged) {
+      this.store.invalidateAutoLegsForStop(trip.id, stop.id);
+    }
+    if (dayChanged || statusBecameSkipped) {
+      for (const d of affectedDays) {
+        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+        this.store.deleteStaleAutoLegs(trip.id, d, keep);
+      }
+    }
 
     if (recomputeAdjacent) {
       for (const d of affectedDays) {
         await this.recomputeRoutes(topicId, { dayIndex: d, refreshWeather: false });
       }
-    } else if (dayChanged) {
-      for (const d of affectedDays) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, d, keep);
-      }
-      if (coordChanged) this.store.invalidateAutoLegsForStop(trip.id, stop.id);
-      this.onChanged?.(topicId);
     } else {
-      if (coordChanged) this.store.invalidateAutoLegsForStop(trip.id, stop.id);
       this.onChanged?.(topicId);
     }
     return { stop: this.store.getStop(stop.id) ?? stop, bundle: this.requireBundle(topicId) };
@@ -386,8 +393,6 @@ export class TravelService {
     const weatherWarnings: string[] = [];
 
     for (const dayIndex of targetDays) {
-      const day = this.store.getDay(trip.id, dayIndex);
-
       // Snapshot existing legs BEFORE any deletion so per-leg mode & avoidHighways are preserved!
       const prevLegsByPair = new Map<string, TripLeg>();
       for (const l of this.store.listLegs(trip.id, dayIndex)) {
@@ -395,32 +400,87 @@ export class TravelService {
       }
 
       const pairs = this.computeExpectedPairsForDay(trip.id, dayIndex);
-      const keepPairs = new Set<string>();
-      for (const [from, to] of pairs) {
-        const pairKey = `${from.id}->${to.id}`;
-        keepPairs.add(pairKey);
-        const existing = prevLegsByPair.get(pairKey) ?? this.store.getLegBetween(trip.id, from.id, to.id);
+      for (const [origFrom, origTo] of pairs) {
+        const pairKey = `${origFrom.id}->${origTo.id}`;
+        const from = this.store.getStop(origFrom.id);
+        const to = this.store.getStop(origTo.id);
+        if (!from || !to || from.tripId !== trip.id || to.tripId !== trip.id || from.status === 'skipped' || to.status === 'skipped') {
+          continue;
+        }
+        const existing = this.store.getLegBetween(trip.id, from.id, to.id) ?? prevLegsByPair.get(pairKey);
         if (existing?.manualOverride && !opts.forceOverwriteManual) continue;
-        if (!from.coord || !to.coord) continue;
+        if (!from.coord || !to.coord) {
+          // Endpoint lacks coordinates: invalidate any stale computed metrics while keeping mode/avoidHighways
+          if (existing) {
+            this.store.invalidateAutoLegById(trip.id, existing.id, !!opts.forceOverwriteManual);
+          }
+          continue;
+        }
 
-        const mode: TransportMode = existing?.mode ?? trip.primaryMode;
+        const expectedFromCoord = { ...from.coord };
+        const expectedToCoord = { ...to.coord };
+        const expectedFromTz = from.timezone;
+        const expectedToTz = to.timezone;
+        const expectedFromName = from.name;
+        const expectedToName = to.name;
+
+        const latestTrip = this.store.getTripById(trip.id) ?? trip;
+        const mode: TransportMode = existing?.mode ?? latestTrip.primaryMode;
         const avoidHighways = existing ? !!existing.avoidHighways : mode === 'motorcycle';
-        const providerPref: MapProviderId | 'auto' = trip.defaultProvider === 'baidu' ? 'auto' : trip.defaultProvider;
+        const providerPref: MapProviderId | 'auto' = latestTrip.defaultProvider === 'baidu' ? 'auto' : latestTrip.defaultProvider;
 
         const planned = await this.router.planRoute({
-          origin: from.coord,
-          destination: to.coord,
+          origin: expectedFromCoord,
+          destination: expectedToCoord,
           mode,
           avoidHighways,
           provider: providerPref,
-          originName: from.name,
-          destinationName: to.name,
+          originName: expectedFromName,
+          destinationName: expectedToName,
         });
+
+        // Re-verify endpoints, adjacency on this day, and leg settings before writing back
+        // so in-flight route responses can never overwrite newer coordinates, reordered stops, or leg overrides.
+        const currentTrip = this.store.getTripById(trip.id);
+        const currentFrom = this.store.getStop(from.id);
+        const currentTo = this.store.getStop(to.id);
+        if (
+          !currentTrip ||
+          !currentFrom ||
+          currentFrom.tripId !== trip.id ||
+          currentFrom.status === 'skipped' ||
+          !sameCoord(currentFrom.coord, expectedFromCoord) ||
+          currentFrom.timezone !== expectedFromTz ||
+          currentFrom.name !== expectedFromName ||
+          !currentTo ||
+          currentTo.tripId !== trip.id ||
+          currentTo.status === 'skipped' ||
+          !sameCoord(currentTo.coord, expectedToCoord) ||
+          currentTo.timezone !== expectedToTz ||
+          currentTo.name !== expectedToName
+        ) {
+          continue;
+        }
+
+        const currentPairs = this.computeExpectedPairsForDay(trip.id, dayIndex);
+        if (!currentPairs.some(([a, b]) => a.id === from.id && b.id === to.id)) {
+          continue;
+        }
+
+        const currentLeg = this.store.getLegBetween(trip.id, from.id, to.id);
+        if (currentLeg) {
+          if (currentLeg.manualOverride && !opts.forceOverwriteManual) continue;
+          if (currentLeg.mode !== mode || !!currentLeg.avoidHighways !== avoidHighways) continue;
+        } else {
+          if (currentTrip.primaryMode !== mode || (mode === 'motorcycle') !== avoidHighways) continue;
+        }
+
+        const currentDay = this.store.getDay(trip.id, dayIndex);
         const warnings = [...planned.warnings];
-        const shift = describeTimezoneShift(from.timezone, to.timezone, {
-          departureLocal: existing?.departureLocalTime,
-          arrivalLocal: existing?.arrivalLocalTime,
-          fallbackDate: day?.date || trip.startDate,
+        const shift = describeTimezoneShift(currentFrom.timezone, currentTo.timezone, {
+          departureLocal: currentLeg?.departureLocalTime,
+          arrivalLocal: currentLeg?.arrivalLocalTime,
+          fallbackDate: currentDay?.date || currentTrip.startDate,
         });
         if (shift) warnings.push(shift);
 
@@ -432,8 +492,8 @@ export class TravelService {
           mode,
           provider: planned.provider,
           avoidHighways,
-          departureTimezone: from.timezone,
-          arrivalTimezone: to.timezone,
+          departureTimezone: currentFrom.timezone,
+          arrivalTimezone: currentTo.timezone,
           distanceMeters: planned.distanceMeters,
           durationSeconds: planned.durationSeconds,
           tollYuan: planned.tollYuan,
@@ -447,8 +507,9 @@ export class TravelService {
         recomputedLegs++;
       }
 
-      // Delete only stale auto legs that are no longer in the current pair sequence
-      this.store.deleteStaleAutoLegs(trip.id, dayIndex, keepPairs);
+      // Delete only stale auto legs that are no longer in the FRESH current pair sequence
+      const freshKeepPairs = new Set(this.computeExpectedPairsForDay(trip.id, dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
+      this.store.deleteStaleAutoLegs(trip.id, dayIndex, freshKeepPairs);
 
       if (opts.refreshWeather) {
         const weatherDay = this.store.getDay(trip.id, dayIndex);

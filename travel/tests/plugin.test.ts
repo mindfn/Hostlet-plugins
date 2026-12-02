@@ -1092,3 +1092,268 @@ test('in-flight weather response cannot overwrite rescheduled day, changed query
     h.cleanup();
   }
 });
+
+test('clearing stop coord with recomputeAdjacent=true invalidates stale polyline/distance while keeping leg mode, avoidHighways and unrelated legs', async () => {
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/v5/direction/')) {
+      return Response.json({
+        status: '1',
+        route: {
+          paths: [
+            {
+              distance: '2661',
+              cost: { duration: '1800', tolls: '0' },
+              steps: [{ road_name: '浅草通', polyline: '110.056,34.568;110.0725,34.5132' }],
+            },
+          ],
+        },
+      });
+    }
+    return new Response('unexpected ' + url, { status: 404 });
+  }) as typeof fetch;
+
+  const h = createHarness({ secrets: { amapKey: 'test-amap-key' }, fetchImpl: fakeFetch });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '清空坐标联动失效回归测试',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '起点站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' } },
+        returnPoint: { name: '返程机场', city: '咸阳', timezone: 'Asia/Shanghai', coord: { lat: 34.4471, lng: 108.7516, crs: 'gcj02' } },
+        startDate: '2026-12-02',
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 1, date: '2026-12-02', timezone: 'Asia/Shanghai', title: 'Day 1' }, caller);
+
+    const stopA = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '上野公园', coord: { lat: 34.50, lng: 110.05, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+    const stopB = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '浅草寺', coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+
+    const r0 = (await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller)).bundle;
+    const originAnchor = r0.stops.find((s: any) => s.kind === 'origin');
+    const returnAnchor = r0.stops.find((s: any) => s.kind === 'return');
+    assert.ok(originAnchor && returnAnchor);
+
+    // Customize non-manual legs: A->B walk, B->return motorcycle+avoidHighways
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: stopA.id, toStopId: stopB.id, mode: 'walk', avoidHighways: false, manualOverride: false },
+      caller,
+    );
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: stopB.id, toStopId: returnAnchor.id, mode: 'motorcycle', avoidHighways: true, manualOverride: false },
+      caller,
+    );
+    const beforeClear = (await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller)).bundle;
+    const abBefore = beforeClear.legs.find((l: any) => l.fromStopId === stopA.id && l.toStopId === stopB.id);
+    assert.equal(abBefore?.distanceMeters, 2661);
+    assert.ok(abBefore?.polyline);
+
+    // Clear stopB's coord WITH recomputeAdjacent: true -> stale 2661m & polyline MUST be cleared!
+    const afterClear = (
+      await h.ops.get('travel.stop_upsert').run(
+        {
+          id: stopB.id,
+          dayIndex: 1,
+          kind: 'sight',
+          name: '浅草寺',
+          coord: null,
+          recomputeAdjacent: true,
+        },
+        caller,
+      )
+    ).bundle;
+
+    const clearedStop = afterClear.stops.find((s: any) => s.id === stopB.id);
+    assert.equal(clearedStop?.coord, undefined);
+
+    const abAfter = afterClear.legs.find((l: any) => l.fromStopId === stopA.id && l.toStopId === stopB.id);
+    assert.equal(abAfter?.mode, 'walk', 'A->B mode must be preserved when B coord is cleared');
+    assert.equal(abAfter?.distanceMeters, undefined, 'stale distance 2661m must be cleared');
+    assert.equal(abAfter?.durationSeconds, undefined, 'stale duration must be cleared');
+    assert.equal(abAfter?.polyline, undefined, 'stale polyline must be cleared');
+    assert.equal(abAfter?.navUrl, undefined, 'stale navUrl must be cleared');
+
+    const bRetAfter = afterClear.legs.find((l: any) => l.fromStopId === stopB.id && l.toStopId === returnAnchor.id);
+    assert.equal(bRetAfter?.mode, 'motorcycle', 'B->return mode must be preserved');
+    assert.equal(bRetAfter?.avoidHighways, true, 'B->return avoidHighways must be preserved');
+    assert.equal(bRetAfter?.distanceMeters, undefined, 'B->return stale distance must be cleared');
+    assert.equal(bRetAfter?.polyline, undefined, 'B->return stale polyline must be cleared');
+
+    // Unrelated origin->A leg must remain computed
+    const origAAfter = afterClear.legs.find((l: any) => l.fromStopId === originAnchor.id && l.toStopId === stopA.id);
+    assert.equal(origAAfter?.distanceMeters, 2661, 'unrelated origin->A leg must stay computed');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('in-flight route response is discarded when returnPoint/endpoint, leg settings, or stop adjacency change concurrently', async () => {
+  const makeGate = () => {
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((r) => { markStarted = r; });
+    const released = new Promise<void>((r) => { release = r; });
+    return { started, markStarted, release, released };
+  };
+
+  let activeGate: ReturnType<typeof makeGate> | null = null;
+  let matchDestination = '';
+  let mockedDistance = '48800';
+
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/v5/direction/')) {
+      if (activeGate && matchDestination && url.includes(matchDestination)) {
+        const g = activeGate;
+        activeGate = null;
+        g.markStarted();
+        await g.released;
+        return Response.json({
+          status: '1',
+          route: {
+            paths: [
+              {
+                distance: mockedDistance,
+                cost: { duration: '3600', tolls: '25' },
+                steps: [{ road_name: '机场高速', polyline: '109.2785,34.3841;108.7516,34.4471' }],
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        status: '1',
+        route: {
+          paths: [
+            {
+              distance: '12000',
+              cost: { duration: '1200', tolls: '0' },
+              steps: [{ road_name: '默认道路', polyline: '108.9389,34.3767;109.2785,34.3841' }],
+            },
+          ],
+        },
+      });
+    }
+    return new Response('unexpected ' + url, { status: 404 });
+  }) as typeof fetch;
+
+  const h = createHarness({ secrets: { amapKey: 'test-amap-key' }, fetchImpl: fakeFetch });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    const origin = { name: '西安北站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' as const } };
+    const oldReturn = { name: '咸阳机场', city: '咸阳', timezone: 'Asia/Shanghai', coord: { lat: 34.4471, lng: 108.7516, crs: 'gcj02' as const } };
+    const newReturn = { name: '西安南站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.115, lng: 108.95, crs: 'gcj02' as const } };
+
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '在途算路竞态回归测试',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin,
+        returnPoint: oldReturn,
+        startDate: '2026-12-02',
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 1, date: '2026-12-02', timezone: 'Asia/Shanghai', title: 'Day 1' }, caller);
+
+    const stopA = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '兵马俑', coord: { lat: 34.3841, lng: 109.2785, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+    const initBundle = await h.ops.get('travel.trip_get').run({}, caller);
+    const originAnchor = initBundle.stops.find((s: any) => s.kind === 'origin');
+    const returnAnchor = initBundle.stops.find((s: any) => s.kind === 'return');
+    assert.ok(originAnchor && returnAnchor);
+
+    // Case A: While return leg (兵马俑 -> 咸阳机场) route is in flight, change returnPoint to 西安南站
+    const gateA = makeGate();
+    activeGate = gateA;
+    matchDestination = '108.7516';
+    mockedDistance = '48800';
+    const pendingA = h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+    await gateA.started;
+
+    await h.ops.get('travel.trip_upsert').run(
+      { title: '在途算路竞态回归测试', origin, returnPoint: newReturn },
+      caller,
+    );
+
+    gateA.release();
+    const resA = await pendingA;
+    const retStopAfterA = resA.bundle.stops.find((s: any) => s.id === returnAnchor.id);
+    assert.equal(retStopAfterA?.name, '西安南站');
+    const retLegAfterA = resA.bundle.legs.find((l: any) => l.fromStopId === stopA.id && l.toStopId === returnAnchor.id);
+    assert.equal(retLegAfterA?.distanceMeters, undefined, 'stale 48800m route to 咸阳机场 must be discarded');
+    assert.equal(retLegAfterA?.navUrl, undefined, 'stale navUrl pointing to 咸阳机场 must not be written');
+
+    // Case B: While origin->stopA (drive) route is in flight, user changes leg mode to walk (or manual override)
+    const gateB = makeGate();
+    activeGate = gateB;
+    matchDestination = '109.2785';
+    mockedDistance = '99999';
+    const pendingB = h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+    await gateB.started;
+
+    await h.ops.get('travel.leg_upsert').run(
+      { dayIndex: 1, fromStopId: originAnchor.id, toStopId: stopA.id, mode: 'walk', avoidHighways: false, manualOverride: false },
+      caller,
+    );
+
+    gateB.release();
+    const resB = await pendingB;
+    const origLegAfterB = resB.bundle.legs.find((l: any) => l.fromStopId === originAnchor.id && l.toStopId === stopA.id);
+    assert.equal(origLegAfterB?.mode, 'walk', 'stale drive response must not overwrite concurrent mode change to walk');
+    assert.notEqual(origLegAfterB?.distanceMeters, 99999, 'stale 99999m drive distance must be discarded');
+
+    // Case C: While stopA->stopB route is in flight, reorder stops to break A->B adjacency
+    const stopB = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'food', name: '回民街', coord: { lat: 34.265, lng: 108.943, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+    const gateC = makeGate();
+    activeGate = gateC;
+    matchDestination = '108.943';
+    mockedDistance = '77777';
+    const pendingC = h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+    await gateC.started;
+
+    // Swap stopB before stopA so A->B is no longer adjacent
+    await h.ops.get('travel.stop_reorder').run(
+      {
+        items: [
+          { stopId: stopB.id, dayIndex: 1, orderIndex: 1 },
+          { stopId: stopA.id, dayIndex: 1, orderIndex: 2 },
+        ],
+        recompute: false,
+      },
+      caller,
+    );
+
+    gateC.release();
+    const resC = await pendingC;
+    const staleAB = resC.bundle.legs.find((l: any) => l.fromStopId === stopA.id && l.toStopId === stopB.id);
+    assert.equal(staleAB, undefined, 'stale A->B leg must be discarded once reorder broke A->B adjacency');
+  } finally {
+    h.cleanup();
+  }
+});
