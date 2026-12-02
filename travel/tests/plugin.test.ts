@@ -3237,3 +3237,145 @@ test('travel 0.3.0 r4 unified day rules: partially-dated plan keeps anchors/legs
     h.cleanup();
   }
 });
+
+test('travel 0.3.0 r5 regressions: reschedule prunes obsolete auto legs before direct sync_phone (preserving manual legs), mapData pin order matches route order, and formal-day date conflict rejects cleanly', async () => {
+  const h = createHarness({});
+  try {
+    const caller = { topicId: h.topic.id };
+
+    // 1. Existing legs -> reschedule Day 2 after Day 3 ([1,2,3,4] -> [1,3,2,4]) -> direct sync_phone WITHOUT recompute:
+    // MUST prune obsolete cross-day auto legs, preserve manual legs, and export chronological [1->3, 3->2, 2->4] links!
+    const t1 = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '改期直同步回归',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-31',
+        endDate: '2027-01-04',
+        origin: { name: '出发车站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.376, lng: 108.939, crs: 'gcj02' } },
+        returnPoint: { name: '返程车站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.277, lng: 108.962, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip1Id = t1.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 1, date: '2026-12-31', title: 'D1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 2, date: '2027-01-01', title: 'D2' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 3, date: '2027-01-02', title: 'D3' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 4, date: '2027-01-04', title: 'D4' }, caller);
+    const sA = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, dayIndex: 2, kind: 'sight', name: '甲游客中心', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    const sA2 = await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, dayIndex: 2, kind: 'food', name: '甲午餐点', coord: { lat: 34.481, lng: 110.082, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip1Id, dayIndex: 3, kind: 'sight', name: '乙观景台', coord: { lat: 34.517, lng: 110.089, crs: 'gcj02' } },
+      caller,
+    );
+    // Add an intra-day manual leg on Day 2 to confirm rescheduling preserves manual legs!
+    await h.ops.get('travel.leg_upsert').run(
+      {
+        tripId: trip1Id,
+        dayIndex: 2,
+        fromStopId: sA.stop.id,
+        toStopId: sA2.stop.id,
+        mode: 'walk',
+        distanceMeters: 600,
+        durationSeconds: 480,
+        manualOverride: true,
+      },
+      caller,
+    );
+    const recBefore = await h.ops.get('travel.recompute_routes').run({ tripId: trip1Id, refreshWeather: false }, caller);
+    assert.ok(recBefore.bundle.legs.length >= 4, 'expected 3 cross-day auto legs + 1 manual intra-day leg');
+
+    // Move Day 2 to 2027-01-03 (after Day 3 = 2027-01-02)
+    const afterReschedule = await h.ops.get('travel.day_upsert').run(
+      { tripId: trip1Id, dayIndex: 2, date: '2027-01-03', title: 'D2-延期' },
+      caller,
+    );
+    assert.deepEqual(
+      afterReschedule.days.map((d: any) => d.dayIndex),
+      [1, 3, 2, 4],
+      'bundle.days must follow canonical rescheduled order [1, 3, 2, 4]',
+    );
+    assert.equal(
+      afterReschedule.legs.filter((l: any) => !l.manualOverride).length,
+      0,
+      'all obsolete cross-day auto legs must be pruned immediately upon rescheduling',
+    );
+    assert.equal(
+      afterReschedule.legs.filter((l: any) => l.manualOverride).length,
+      1,
+      'existing manual leg must be preserved across rescheduling',
+    );
+
+    // Direct sync_phone WITHOUT recompute_routes MUST export fresh chronological links starting from 出发车站 -> 乙观景台!
+    const directSync = await h.ops.get('travel.sync_phone').run({ tripId: trip1Id }, caller);
+    assert.match(directSync.sync.amapDayUrls[0].label, /出发车站 → 乙观景台/, 'first Amap link must start from origin -> Day 3');
+    assert.match(directSync.sync.googleDayUrls[0].label, /出发车站 → 乙观景台/, 'first Google link must start from origin -> Day 3');
+    assert.equal(directSync.sync.amapDayUrls[0].dayIndex, 3);
+    assert.equal(directSync.sync.amapDayUrls[1].dayIndex, 2);
+    assert.match(directSync.sync.amapDayUrls[1].label, /乙观景台 → 甲游客中心/, 'second link must connect Day 3 -> rescheduled Day 2');
+    assert.equal(directSync.sync.amapDayUrls[directSync.sync.amapDayUrls.length - 1].dayIndex, 4);
+    assert.match(directSync.sync.amapDayUrls[directSync.sync.amapDayUrls.length - 1].label, /甲午餐点 → 返程车站/);
+
+    // 2. Map pin order in /api/plugins/travel/board MUST match canonical route order ([D1, D3(01-01), D2(01-02)])!
+    const t2 = await h.ops.get('travel.trip_upsert').run(
+      {
+        createNew: true,
+        title: '地图标号与路线一致',
+        region: 'cn',
+        defaultProvider: 'amap',
+        primaryMode: 'drive',
+        startDate: '2026-12-31',
+        endDate: '2027-01-02',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.517, lng: 110.089, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const trip2Id = t2.trip.id;
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 1, date: '2026-12-31', title: 'D1' }, caller);
+    await h.ops.get('travel.day_upsert').run({ tripId: trip2Id, dayIndex: 2, date: '2027-01-02', title: 'D2' }, caller);
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, dayIndex: 1, kind: 'sight', name: '首日集合点', coord: { lat: 34.505, lng: 110.085, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, dayIndex: 2, kind: 'food', name: '末日返程前午餐', coord: { lat: 34.492, lng: 110.081, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      { tripId: trip2Id, date: '2027-01-01', kind: 'sight', name: '插入日期游客中心', coord: { lat: 34.477, lng: 110.077, crs: 'gcj02' } },
+      caller,
+    );
+    await h.ops.get('travel.recompute_routes').run({ tripId: trip2Id, refreshWeather: false }, caller);
+    const board = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.topic.id, tripId: trip2Id }),
+    }) as any;
+    assert.equal(board.hasTrip, true);
+    const pinNames = (board.mapData.stops as any[]).map((s) => `D${s.dayIndex}:${s.name}`);
+    const idxInserted = pinNames.indexOf('D3:插入日期游客中心');
+    const idxLastFood = pinNames.indexOf('D2:末日返程前午餐');
+    assert.ok(idxInserted >= 0 && idxLastFood > idxInserted, `mapData.stops must order inserted 01-01 before 01-02, got ${JSON.stringify(pinNames)}`);
+
+    // 3. Reassigning Day 3 to a date already occupied by formal Day 2 MUST fail and keep both days' stops & manual legs intact!
+    assert.throws(
+      () => h.ops.get('travel.day_upsert').run({ tripId: trip1Id, dayIndex: 3, date: '2027-01-03', title: '强行冲突' }, caller),
+      /已被 Day 2 占用/,
+    );
+    const afterConflict = await h.ops.get('travel.trip_get').run({ tripId: trip1Id }, caller);
+    assert.deepEqual(
+      afterConflict.days.filter((d: any) => d.date === '2027-01-03').map((d: any) => d.dayIndex),
+      [2],
+      'occupied date must still belong solely to Day 2',
+    );
+    assert.equal(afterConflict.days.find((d: any) => d.dayIndex === 3)?.date, '2027-01-02', 'Day 3 date must remain unchanged');
+    assert.equal(afterConflict.legs.filter((l: any) => l.manualOverride).length, 1, 'manual leg must remain intact after conflict');
+  } finally {
+    h.cleanup();
+  }
+});

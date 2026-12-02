@@ -1,4 +1,4 @@
-import { convertPoint, convertPolyline, decodePolyline } from './geo.ts';
+import { convertPoint, convertPolyline, decodePolyline, haversineMeters } from './geo.ts';
 import {
   describeTimezoneShift,
   formatDistanceKm,
@@ -250,28 +250,45 @@ export function buildDayNavLinks(bundle: TripBundle): {
   const googleDayUrls: NavLinkEntry[] = [];
   const amapDayUrls: NavLinkEntry[] = [];
 
-  for (const dayIndex of dayIndexes) {
+  for (let pos = 0; pos < dayIndexes.length; pos++) {
+    const dayIndex = dayIndexes[pos]!;
     const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.kind !== 'prep' && s.status !== 'skipped' && s.coord);
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
 
-    // Build ordered edge sequence for this day (including any inter-day opening leg targeting dayStops[0])
+    // Build ordered edge sequence for this day (including any inter-day opening leg targeting dayStops[0]).
+    // Never emit an obsolete non-manual cross-day leg if the canonical preceding day has changed;
+    // when no fresh stored opening leg exists yet (e.g. direct sync after date edit), synthesize from the canonical predecessor.
     const edges: NavEdge[] = [];
     const seenPairs = new Set<string>();
 
-    if (dayStops.length > 0) {
-      const openingLeg = dayLegs.find((l) => l.toStopId === dayStops[0]!.id && l.fromStopId !== dayStops[0]!.id);
-      if (openingLeg) {
+    if (dayStops.length > 0 && dayStops[0]!.kind !== 'origin') {
+      const todayFirst = dayStops[0]!;
+      const prevDayStops =
+        pos > 0
+          ? stops.filter((s) => s.dayIndex === dayIndexes[pos - 1]! && s.kind !== 'prep' && s.status !== 'skipped' && s.coord)
+          : [];
+      const expectedPrevLast = prevDayStops[prevDayStops.length - 1];
+      const openingLeg = dayLegs.find((l) => l.toStopId === todayFirst.id && l.fromStopId !== todayFirst.id);
+      if (openingLeg && (openingLeg.manualOverride || !expectedPrevLast || openingLeg.fromStopId === expectedPrevLast.id)) {
         const from = stopMap.get(openingLeg.fromStopId);
-        const to = dayStops[0]!;
-        if (from?.coord && to.coord) {
+        if (from?.coord && todayFirst.coord) {
           edges.push({
             from,
-            to,
+            to: todayFirst,
             mode: openingLeg.mode,
             avoidHighways: !!openingLeg.avoidHighways,
           });
-          seenPairs.add(`${from.id}->${to.id}`);
+          seenPairs.add(`${from.id}->${todayFirst.id}`);
         }
+      } else if (expectedPrevLast?.coord && todayFirst.coord && haversineMeters(expectedPrevLast.coord, todayFirst.coord) >= 50) {
+        const mode = trip.primaryMode;
+        edges.push({
+          from: expectedPrevLast,
+          to: todayFirst,
+          mode,
+          avoidHighways: mode === 'motorcycle',
+        });
+        seenPairs.add(`${expectedPrevLast.id}->${todayFirst.id}`);
       }
     }
 

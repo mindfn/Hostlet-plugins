@@ -485,8 +485,20 @@ export class TravelService {
     const { tripId, ...dayInput } = input;
     const trip = this.store.getTripByTopic(topicId, tripId);
     if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
+    const prevOrder = this.getOrderedTravelDayIndexes(trip.id);
     this.store.upsertDay({ ...dayInput, tripId: trip.id });
     this.syncAnchorStops(trip);
+    const nextOrder = this.getOrderedTravelDayIndexes(trip.id);
+    const orderChanged =
+      prevOrder.length !== nextOrder.length || prevOrder.some((d, i) => d !== nextOrder[i]);
+    if (orderChanged) {
+      // Prune obsolete non-manual cross-day auto legs whenever rescheduling changes travel-day order,
+      // preserving all manualOverride legs and still-valid same-day legs.
+      for (const d of new Set<number>([...prevOrder, ...nextOrder])) {
+        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+        this.store.deleteStaleAutoLegs(trip.id, d, keep);
+      }
+    }
     this.onChanged?.(topicId);
     return this.requireBundle(topicId, trip.id);
   }
@@ -500,10 +512,14 @@ export class TravelService {
     if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
     const prev = stopInput.id ? this.store.getStop(stopInput.id) : undefined;
     const prevDayIndex = prev && prev.tripId === trip.id ? prev.dayIndex : undefined;
+    const prevOrder = this.getOrderedTravelDayIndexes(trip.id);
 
     const stop = this.store.upsertStop({ ...stopInput, tripId: trip.id });
     this.syncAnchorStops(trip);
 
+    const nextOrder = this.getOrderedTravelDayIndexes(trip.id);
+    const orderChanged =
+      prevOrder.length !== nextOrder.length || prevOrder.some((d, i) => d !== nextOrder[i]);
     const dayChanged = prevDayIndex != null && prevDayIndex !== stop.dayIndex;
     const coordOrTzChanged =
       !!prev && prev.tripId === trip.id && (!sameCoord(prev.coord, stop.coord) || prev.timezone !== stop.timezone);
@@ -517,8 +533,9 @@ export class TravelService {
     if (coordOrTzChanged) {
       this.store.invalidateAutoLegsForStop(trip.id, stop.id);
     }
-    if (dayChanged || statusBecameSkipped) {
-      for (const d of affectedDays) {
+    if (dayChanged || statusBecameSkipped || orderChanged) {
+      const pruneDays = orderChanged ? new Set<number>([...prevOrder, ...nextOrder, ...affectedDays]) : new Set<number>(affectedDays);
+      for (const d of pruneDays) {
         const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
         this.store.deleteStaleAutoLegs(trip.id, d, keep);
       }
@@ -1038,8 +1055,15 @@ export class TravelService {
     const wgsLegs = extractLegWgs84Points(bundle);
     const gcjLegs = extractLegGcj02Points(bundle);
 
+    const travelOrder = orderTravelDayIndexes(
+      bundle.days,
+      bundle.stops.filter((s) => s.kind !== 'prep').map((s) => s.dayIndex),
+    );
+    const dayRank = new Map(travelOrder.map((d, idx) => [d, idx]));
     const mapStops = bundle.stops
-      .filter((s) => s.status !== 'skipped' && s.coord)
+      .filter((s) => s.status !== 'skipped' && s.coord && s.kind !== 'prep' && s.dayIndex >= 1)
+      .slice()
+      .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999) || a.orderIndex - b.orderIndex)
       .map((s) => ({
         id: s.id,
         dayIndex: s.dayIndex,
@@ -1061,7 +1085,11 @@ export class TravelService {
         amapNavUrl: s.poi?.url ?? '',
       }));
 
-    const mapLegs = bundle.legs.map((l) => ({
+    const mapLegs = bundle.legs
+      .filter((l) => l.dayIndex >= 1)
+      .slice()
+      .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999))
+      .map((l) => ({
       id: l.id,
       dayIndex: l.dayIndex,
       fromStopId: l.fromStopId,

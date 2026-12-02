@@ -10,6 +10,7 @@ import {
   assertValidLocalDateTime,
   assertValidLocalTime,
   assertValidTimezone,
+  sortTripDaysCanonical,
   type AnchorPlace,
   type MapProviderId,
   type PhoneSyncSummary,
@@ -787,10 +788,22 @@ export class TravelStore {
     this.db.exec(`SAVEPOINT ${sp}`);
     try {
       let targetId: string;
-      let resolvedDate: string | null;
+      const resolvedDate: string | null = prev ? (date === undefined ? prev.date ?? null : date) : (date ?? null);
+
+      // Single formal day per ISO date within a trip: reject reassigning a date already occupied by another formal travel day (dayIndex >= 1)
+      // so neither day's stops nor manual legs are silently overwritten or duplicated.
+      if (resolvedDate) {
+        const formalConflict = this.listDays(input.tripId).find(
+          (d) => d.dayIndex >= 1 && d.dayIndex !== input.dayIndex && d.date === resolvedDate,
+        );
+        if (formalConflict) {
+          throw new Error(
+            `日期 ${resolvedDate} 已被 Day ${formalConflict.dayIndex} 占用，不能重复分配给 ${input.dayIndex >= 1 ? `Day ${input.dayIndex}` : '筹备日'}；请先清空或调整 Day ${formalConflict.dayIndex} 的日期`,
+          );
+        }
+      }
 
       if (prev) {
-        resolvedDate = date === undefined ? prev.date ?? null : date;
         const dateOrTzChanged = resolvedDate !== (prev.date ?? null) || tz !== prev.timezone;
         const nextWeatherJson =
           input.weather !== undefined
@@ -821,7 +834,6 @@ export class TravelStore {
           );
         targetId = prev.id;
       } else {
-        resolvedDate = date ?? null;
         targetId = genId('day');
         this.db
           .prepare(
@@ -1396,12 +1408,15 @@ export class TravelStore {
   deleteStaleAutoLegs(tripId: string, dayIndex: number, keepPairs: Set<string>): void {
     const existing = this.listLegs(tripId, dayIndex);
     const del = this.db.prepare('DELETE FROM trip_legs WHERE id = ?');
+    let removed = 0;
     for (const l of existing) {
       if (l.manualOverride) continue;
       if (!keepPairs.has(`${l.fromStopId}->${l.toStopId}`)) {
         del.run(l.id);
+        removed++;
       }
     }
+    if (removed > 0) this.bumpVersion(tripId);
   }
 
   deleteAutoLegsForDay(tripId: string, dayIndex: number): void {
@@ -1411,9 +1426,14 @@ export class TravelStore {
   getBundle(topicId: string, dailyMoveHoursWarn = 6, tripId?: string): TripBundle | undefined {
     const trip = this.getTripByTopic(topicId, tripId);
     if (!trip) return undefined;
-    const days = this.listDays(trip.id);
-    const stops = this.listStops(trip.id);
-    const legs = this.listLegs(trip.id);
+    const days = sortTripDaysCanonical(this.listDays(trip.id));
+    const dayRank = new Map(days.map((d, idx) => [d.dayIndex, idx]));
+    const stops = this.listStops(trip.id)
+      .slice()
+      .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999) || a.orderIndex - b.orderIndex);
+    const legs = this.listLegs(trip.id)
+      .slice()
+      .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999));
     const prepItems = this.listPrepItems(trip.id);
     const { stats, checklist } = analyzeTrip(trip, days, stops, legs, dailyMoveHoursWarn);
     return { trip, days, stops, legs, stats, checklist, prepItems };
