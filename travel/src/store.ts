@@ -238,56 +238,6 @@ export class TravelStore {
         expires_at INTEGER NOT NULL
       );
     `);
-
-    // Upgrade older trip_legs tables that lacked foreign keys on from_stop_id / to_stop_id
-    const fkList = this.db.prepare('PRAGMA foreign_key_list(trip_legs)').all() as { table?: string; from?: string }[];
-    const hasStopFks =
-      fkList.some((fk) => fk.table === 'trip_stops' && fk.from === 'from_stop_id') &&
-      fkList.some((fk) => fk.table === 'trip_stops' && fk.from === 'to_stop_id');
-    if (!hasStopFks) {
-      this.db.exec(`
-        PRAGMA foreign_keys = OFF;
-        BEGIN IMMEDIATE;
-        CREATE TABLE trip_legs_v2 (
-          id TEXT PRIMARY KEY,
-          trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
-          day_index INTEGER NOT NULL,
-          from_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
-          to_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
-          mode TEXT NOT NULL,
-          provider TEXT NOT NULL DEFAULT 'manual',
-          avoid_highways INTEGER NOT NULL DEFAULT 0,
-          departure_local_time TEXT,
-          departure_timezone TEXT,
-          arrival_local_time TEXT,
-          arrival_timezone TEXT,
-          distance_meters REAL,
-          duration_seconds REAL,
-          toll_yuan REAL,
-          transfer_buffer_minutes INTEGER,
-          transit_details_json TEXT,
-          route_summary TEXT,
-          polyline TEXT,
-          polyline_crs TEXT,
-          warnings_json TEXT NOT NULL DEFAULT '[]',
-          nav_url TEXT,
-          manual_override INTEGER NOT NULL DEFAULT 0,
-          updated_at INTEGER NOT NULL,
-          CHECK(from_stop_id != to_stop_id),
-          UNIQUE(trip_id, from_stop_id, to_stop_id)
-        );
-        INSERT INTO trip_legs_v2
-          SELECT l.* FROM trip_legs l
-          JOIN trip_stops s1 ON s1.id = l.from_stop_id AND s1.trip_id = l.trip_id
-          JOIN trip_stops s2 ON s2.id = l.to_stop_id AND s2.trip_id = l.trip_id
-          WHERE l.from_stop_id != l.to_stop_id;
-        DROP TABLE trip_legs;
-        ALTER TABLE trip_legs_v2 RENAME TO trip_legs;
-        CREATE INDEX IF NOT EXISTS idx_trip_legs_day ON trip_legs(trip_id, day_index);
-        COMMIT;
-        PRAGMA foreign_keys = ON;
-      `);
-    }
   }
 
   private bumpVersion(tripId: string, now = Date.now()): void {
@@ -511,6 +461,15 @@ export class TravelStore {
     const now = Date.now();
 
     if (prev) {
+      const nextDate = date === undefined ? prev.date ?? null : date;
+      const dateOrTzChanged = nextDate !== (prev.date ?? null) || tz !== prev.timezone;
+      const nextWeatherJson =
+        input.weather !== undefined
+          ? (input.weather ? JSON.stringify(input.weather) : null)
+          : dateOrTzChanged
+            ? null
+            : (prev.weather ? JSON.stringify(prev.weather) : null);
+
       this.db
         .prepare(
           `UPDATE trip_days SET
@@ -520,12 +479,12 @@ export class TravelStore {
           WHERE id = ?`,
         )
         .run(
-          date === undefined ? prev.date ?? null : date,
+          nextDate,
           tz,
           input.title.trim(),
           JSON.stringify(input.cities ?? prev.cities),
           input.physicalLoad === undefined ? prev.physicalLoad ?? null : input.physicalLoad,
-          input.weather === undefined ? (prev.weather ? JSON.stringify(prev.weather) : null) : (input.weather ? JSON.stringify(input.weather) : null),
+          nextWeatherJson,
           input.environmentNotes === undefined ? prev.environmentNotes ?? null : input.environmentNotes,
           input.safetyNotes === undefined ? prev.safetyNotes ?? null : input.safetyNotes,
           now,

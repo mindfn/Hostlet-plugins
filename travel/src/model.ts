@@ -350,10 +350,15 @@ export function assertValidLocalDateTime(raw: string, field = 'localTime'): stri
   return `${m[1]}T${m[2]}${m[3] ? `:${m[3]}` : ''}`;
 }
 
-/** Validate that a string is a valid IANA timezone identifier (e.g. Asia/Shanghai). */
+const OFFSET_TZ_PATTERN = /^(?:(?:UTC|GMT)\s*)?[+-]\d/i;
+
+/** Validate that a string is a real IANA timezone identifier (e.g. Asia/Shanghai, UTC), rejecting raw offsets like +08:00. */
 export function assertValidTimezone(tz: string, field = 'timezone'): string {
   const trimmed = tz.trim();
   if (!trimmed) throw new Error(`${field} 不能为空，请填写显式 IANA 时区（如 Asia/Shanghai）`);
+  if (OFFSET_TZ_PATTERN.test(trimmed) || (trimmed !== 'UTC' && !trimmed.includes('/'))) {
+    throw new Error(`无效的 IANA 时区 (${field}): ${tz}，请使用如 Asia/Shanghai、America/New_York 等 IANA 标识`);
+  }
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
     return trimmed;
@@ -364,25 +369,43 @@ export function assertValidTimezone(tz: string, field = 'timezone'): string {
 
 export function isValidTimezone(tz: string | undefined): boolean {
   if (!tz || !tz.trim()) return false;
+  const trimmed = tz.trim();
+  if (OFFSET_TZ_PATTERN.test(trimmed) || (trimmed !== 'UTC' && !trimmed.includes('/'))) return false;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
     return true;
   } catch {
     return false;
   }
 }
 
-/** Build a reference UTC Date from a leg/day local datetime or YYYY-MM-DD date for DST-accurate offset queries. */
-export function referenceDateFromLocal(localOrDate?: string): Date {
+/**
+ * Convert a wall-clock local date/datetime string (e.g. "2026-03-08T04:30" or "2026-03-08")
+ * interpreted in `timeZone` into the exact UTC Date instant (accurate across DST transitions).
+ */
+export function localDateTimeToUtc(localOrDate: string | undefined, timeZone: string): Date {
   if (!localOrDate) return new Date();
-  const m = localOrDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+  const m = localOrDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
   if (!m) return new Date();
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = Number(m[3]);
   const hh = m[4] ? Number(m[4]) : 12;
   const mm = m[5] ? Number(m[5]) : 0;
-  return new Date(Date.UTC(y, mo - 1, d, hh, mm, 0));
+  const ss = m[6] ? Number(m[6]) : 0;
+  const wallUtc = Date.UTC(y, mo - 1, d, hh, mm, ss);
+  if (!isValidTimezone(timeZone)) return new Date(wallUtc);
+  let guess = new Date(wallUtc);
+  for (let i = 0; i < 3; i++) {
+    const offMs = timezoneOffsetMinutes(timeZone, guess) * 60_000;
+    guess = new Date(wallUtc - offMs);
+  }
+  return guess;
+}
+
+/** Build a reference UTC Date from a leg/day local datetime or YYYY-MM-DD date in an optional IANA timezone. */
+export function referenceDateFromLocal(localOrDate?: string, timeZone = 'UTC'): Date {
+  return localDateTimeToUtc(localOrDate, timeZone);
 }
 
 /** Compute UTC offset in minutes for an IANA timezone at a given reference instant. */
@@ -418,10 +441,34 @@ export function formatUtcOffset(tz: string, refDate = new Date()): string {
   return mm === '00' ? `UTC${sign}${Math.floor(abs / 60)}` : `UTC${sign}${hh}:${mm}`;
 }
 
-export function describeTimezoneShift(fromTz?: string, toTz?: string, refDate = new Date()): string | undefined {
+export interface TimezoneShiftContext {
+  departureLocal?: string;
+  arrivalLocal?: string;
+  fallbackDate?: string;
+}
+
+export function describeTimezoneShift(
+  fromTz?: string,
+  toTz?: string,
+  ref?: Date | TimezoneShiftContext,
+): string | undefined {
   if (!fromTz || !toTz || fromTz === toTz) return undefined;
   if (!isValidTimezone(fromTz) || !isValidTimezone(toTz)) return `${fromTz} → ${toTz}`;
-  const diffMins = timezoneOffsetMinutes(toTz, refDate) - timezoneOffsetMinutes(fromTz, refDate);
+
+  let depUtc: Date;
+  let arrUtc: Date;
+  if (ref instanceof Date) {
+    depUtc = ref;
+    arrUtc = ref;
+  } else if (ref) {
+    depUtc = localDateTimeToUtc(ref.departureLocal || ref.fallbackDate, fromTz);
+    arrUtc = ref.arrivalLocal ? localDateTimeToUtc(ref.arrivalLocal, toTz) : depUtc;
+  } else {
+    depUtc = new Date();
+    arrUtc = depUtc;
+  }
+
+  const diffMins = timezoneOffsetMinutes(toTz, arrUtc) - timezoneOffsetMinutes(fromTz, depUtc);
   const sign = diffMins >= 0 ? '+' : '-';
   const abs = Math.abs(diffMins);
   const hours = abs / 60;
@@ -510,8 +557,11 @@ export function analyzeTrip(
       dayLegs.reduce((sum, l) => sum + (l.tollYuan ?? 0), 0);
     const shifts: string[] = [];
     for (const l of dayLegs) {
-      const refDate = referenceDateFromLocal(l.departureLocalTime || day?.date || trip.startDate);
-      const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, refDate);
+      const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, {
+        departureLocal: l.departureLocalTime,
+        arrivalLocal: l.arrivalLocalTime,
+        fallbackDate: day?.date || trip.startDate,
+      });
       if (shift) shifts.push(shift);
     }
     totalDistanceMeters += dist;

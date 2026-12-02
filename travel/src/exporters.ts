@@ -14,7 +14,7 @@ import {
   type TripStop,
 } from './model.ts';
 import { buildAmapNavUrl } from './providers/amap.ts';
-import { buildGoogleMapsNavUrl } from './providers/google.ts';
+import { buildGoogleMapsNavUrl, MAX_GOOGLE_MOBILE_WAYPOINTS } from './providers/google.ts';
 
 function escapeXml(s: string): string {
   return s
@@ -280,24 +280,26 @@ export function buildDayNavLinks(bundle: TripBundle): {
     const navigableEdges = edges.filter((e) => e.mode !== 'flight');
     if (navigableEdges.length === 0) continue;
 
-    // 1. Google Maps: group contiguous runs with identical mode & chain continuity
-    const googleRuns: { mode: TransportMode; stops: TripStop[] }[] = [];
+    // 1. Google Maps: group contiguous runs with identical mode, avoidHighways, & chain continuity
+    // Enforce Google Maps URLs mobile browser waypoint cap (max 3 waypoints = 5 stops per link)
+    const googleRuns: { mode: TransportMode; avoidHighways: boolean; stops: TripStop[] }[] = [];
     for (const edge of navigableEdges) {
       const lastRun = googleRuns[googleRuns.length - 1];
       if (
         lastRun &&
         lastRun.mode === edge.mode &&
+        lastRun.avoidHighways === edge.avoidHighways &&
         lastRun.stops[lastRun.stops.length - 1]?.id === edge.from.id
       ) {
         lastRun.stops.push(edge.to);
       } else {
-        googleRuns.push({ mode: edge.mode, stops: [edge.from, edge.to] });
+        googleRuns.push({ mode: edge.mode, avoidHighways: edge.avoidHighways, stops: [edge.from, edge.to] });
       }
     }
 
     for (const run of googleRuns) {
-      // Google Maps transit URLs do not support multi-waypoints cleanly; emit pairwise for transit
-      const maxStopsPerLink = run.mode === 'transit' ? 2 : 11; // origin + up to 9 waypoints + dest
+      // Google Maps transit URLs do not support multi-waypoints; mobile browsers allow max 3 waypoints (5 stops)
+      const maxStopsPerLink = run.mode === 'transit' ? 2 : MAX_GOOGLE_MOBILE_WAYPOINTS + 2;
       const step = maxStopsPerLink - 1;
       for (let start = 0; start < run.stops.length - 1; start += step) {
         const slice = run.stops.slice(start, Math.min(run.stops.length, start + maxStopsPerLink));
@@ -305,15 +307,17 @@ export function buildDayNavLinks(bundle: TripBundle): {
         const first = slice[0]!;
         const last = slice[slice.length - 1]!;
         const mid = slice.slice(1, -1).map((s) => s.coord!);
+        const avoidTag = run.avoidHighways && (run.mode === 'drive' || run.mode === 'motorcycle') ? '·避高速' : '';
         googleDayUrls.push({
           dayIndex,
           mode: run.mode,
-          label: `Day ${dayIndex} [${modeLabelZh(run.mode)}] ${first.name} → ${last.name}${slice.length > 2 ? `（经 ${slice.length - 2} 站）` : ''}`,
+          label: `Day ${dayIndex} [${modeLabelZh(run.mode)}${avoidTag}] ${first.name} → ${last.name}${slice.length > 2 ? `（经 ${slice.length - 2} 站）` : ''}`,
           url: buildGoogleMapsNavUrl({
             origin: first.coord!,
             destination: last.coord!,
             waypoints: mid,
             mode: run.mode,
+            avoidHighways: run.avoidHighways,
           }),
         });
       }
@@ -459,8 +463,11 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
       for (const l of dayLegs) {
         const from = stopMap.get(l.fromStopId)?.name ?? l.fromStopId;
         const to = stopMap.get(l.toStopId)?.name ?? l.toStopId;
-        const refDate = referenceDateFromLocal(l.departureLocalTime || day?.date || trip.startDate);
-        const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, refDate);
+        const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, {
+          departureLocal: l.departureLocalTime,
+          arrivalLocal: l.arrivalLocalTime,
+          fallbackDate: day?.date || trip.startDate,
+        });
         const parts = [
           `**${from} → ${to}**`,
           modeLabelZh(l.mode),

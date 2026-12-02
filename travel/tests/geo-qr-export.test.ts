@@ -77,10 +77,21 @@ test('pure TS QR code encoder produces valid matrix and SVG for Amap deep links'
 
 test('IANA timezone validation, cross-timezone delta, and 8-dimension checklist + exporters', () => {
   assert.equal(assertValidTimezone('Asia/Shanghai'), 'Asia/Shanghai');
+  assert.equal(assertValidTimezone('UTC'), 'UTC');
   assert.throws(() => assertValidTimezone('Invalid/Zone'), /无效的 IANA 时区/);
+  assert.throws(() => assertValidTimezone('+08:00'), /无效的 IANA 时区/);
+  assert.throws(() => assertValidTimezone('UTC+8'), /无效的 IANA 时区/);
+  assert.throws(() => assertValidTimezone('GMT-4'), /无效的 IANA 时区/);
 
   const shift = describeTimezoneShift('Asia/Shanghai', 'Asia/Tokyo', new Date('2027-01-01T00:00:00Z'));
   assert.equal(shift, '跨时区 Asia/Shanghai → Asia/Tokyo（+1h）');
+
+  // Exact DST spring-forward boundary: New York 2026-03-08 04:30 local is ALREADY EDT (UTC-4), London is UTC+0 -> +4h!
+  const nyDstShift = describeTimezoneShift('America/New_York', 'Europe/London', {
+    departureLocal: '2026-03-08T04:30',
+    arrivalLocal: '2026-03-08T15:30',
+  });
+  assert.equal(nyDstShift, '跨时区 America/New_York → Europe/London（+4h）');
 
   const now = Date.now();
   const trip: Trip = {

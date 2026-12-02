@@ -122,11 +122,14 @@ export interface TravelPluginTestOptions {
   dbPath?: string;
   fetchImpl?: MapRouterOptions['fetchImpl'];
   amapBaseUrl?: string;
+  amapWebApiBaseUrl?: string;
   amapMcpUrl?: string;
   googlePlacesBaseUrl?: string;
   googleRoutesBaseUrl?: string;
   openMeteoBaseUrl?: string;
   amapMinIntervalMs?: number;
+  proxyTimeoutMs?: number;
+  proxyMaxBytes?: number;
 }
 
 export default function travelPlugin(
@@ -197,7 +200,7 @@ export default function travelPlugin(
             : undefined;
           return {
             amapJsKey,
-            hasAmapProxy: !!readSecret('amapJsSecret'),
+            hasAmapProxy: Boolean(amapJsKey && readSecret('amapJsSecret')),
             googleMapsJsKey,
             hasAmapKey: !!readSecret('amapKey'),
             hasGoogleKey: !!readSecret('googleMapsKey'),
@@ -264,6 +267,8 @@ export default function travelPlugin(
         'v5/direction/transit/integrated',
       ]);
       const AMAP_SAFE_MIME = /^(?:application\/json|text\/plain|(?:application|text)\/(?:x-)?javascript)(?:\s*;|$)/i;
+      const proxyTimeoutMs = testOpts.proxyTimeoutMs ?? 10_000;
+      const proxyMaxBytes = testOpts.proxyMaxBytes ?? 2 * 1024 * 1024;
 
       const amapProxyHandler = async (req: {
         params: Record<string, string>;
@@ -272,7 +277,10 @@ export default function travelPlugin(
         res: import('node:http').ServerResponse;
       }) => {
         const secret = readSecret('amapJsSecret');
-        if (!secret) throw new HttpError(404, '未配置高德 Web端安全密钥（amapJsSecret）');
+        const configuredJsKey = typeof readConfig('amapJsKey') === 'string' ? String(readConfig('amapJsKey')).trim() : '';
+        if (!secret || !configuredJsKey) {
+          throw new HttpError(404, '高德安全代理需同时配置 amapJsKey 与 amapJsSecret');
+        }
 
         // Enforce same-origin context for GET proxy requests carrying server-side secret
         const headers = req.raw?.headers;
@@ -304,24 +312,37 @@ export default function travelPlugin(
         const qs = new URLSearchParams(req.query);
         qs.delete('jscode');
         qs.delete('sig');
-        const configuredJsKey = typeof readConfig('amapJsKey') === 'string' ? String(readConfig('amapJsKey')).trim() : '';
         const callerKey = qs.get('key')?.trim() ?? '';
-        if (configuredJsKey) {
-          if (callerKey && callerKey !== configuredJsKey) {
-            throw new HttpError(403, '代理请求的 key 与当前配置的高德 JS API Key 不一致');
-          }
-          qs.set('key', configuredJsKey);
+        if (callerKey && callerKey !== configuredJsKey) {
+          throw new HttpError(403, '代理请求的 key 与当前配置的高德 JS API Key 不一致');
         }
+        qs.set('key', configuredJsKey);
         const cb = qs.get('callback');
         if (cb !== null && !/^[A-Za-z0-9_.$]{1,64}$/.test(cb)) {
           throw new HttpError(400, '非法 callback 参数');
         }
         qs.set('jscode', secret);
 
-        const upstreamBase = (testOpts.amapBaseUrl ?? 'https://restapi.amap.com').replace(/\/$/, '');
+        // Per Amap JS API v2 proxy docs: v4/map/styles goes to webapi.amap.com; v3/v5/v4 direction go to restapi.amap.com
+        const upstreamBase =
+          joined === 'v4/map/styles'
+            ? (testOpts.amapWebApiBaseUrl ?? 'https://webapi.amap.com').replace(/\/$/, '')
+            : (testOpts.amapBaseUrl ?? 'https://restapi.amap.com').replace(/\/$/, '');
         const upstreamUrl = `${upstreamBase}/${joined}?${qs.toString()}`;
         const fetchFn = testOpts.fetchImpl ?? fetch;
-        const upstreamRes = await fetchFn(upstreamUrl, { redirect: 'manual' });
+
+        let upstreamRes: Response;
+        try {
+          upstreamRes = await fetchFn(upstreamUrl, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(proxyTimeoutMs),
+          });
+        } catch (err) {
+          if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+            throw new HttpError(504, '高德安全代理上游响应超时');
+          }
+          throw err;
+        }
         if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
           throw new HttpError(502, '高德安全代理拒绝上游重定向响应');
         }
@@ -329,7 +350,34 @@ export default function travelPlugin(
         if (!AMAP_SAFE_MIME.test(rawCt)) {
           throw new HttpError(502, `高德安全代理拒绝不安全的上游响应类型: ${rawCt}`);
         }
-        const bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
+        const clHeader = Number(upstreamRes.headers.get('content-length') ?? '');
+        if (Number.isFinite(clHeader) && clHeader > proxyMaxBytes) {
+          throw new HttpError(502, `高德安全代理上游响应体超过上限 (${proxyMaxBytes} bytes)`);
+        }
+
+        // Stream with strict byte ceiling so chunked/unbounded responses cannot exhaust memory
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        if (upstreamRes.body) {
+          const reader = upstreamRes.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > proxyMaxBytes) {
+                  await reader.cancel();
+                  throw new HttpError(502, `高德安全代理上游响应体超过上限 (${proxyMaxBytes} bytes)`);
+                }
+                chunks.push(value);
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+        const bodyBuf = Buffer.concat(chunks);
         req.res.writeHead(upstreamRes.status, {
           'content-type': rawCt.toLowerCase().includes('javascript') ? 'application/javascript; charset=utf-8' : 'application/json; charset=utf-8',
           'x-content-type-options': 'nosniff',

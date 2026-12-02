@@ -9,11 +9,15 @@ export interface GoogleMapsClientOptions {
   routesBaseUrl?: string;
 }
 
+/** Official Google Maps URLs mobile browser waypoint limit is 3 (9 on desktop). */
+export const MAX_GOOGLE_MOBILE_WAYPOINTS = 3;
+
 export function buildGoogleMapsNavUrl(params: {
   origin?: GeoPoint;
   destination: GeoPoint;
   waypoints?: GeoPoint[];
   mode?: TransportMode;
+  avoidHighways?: boolean;
 }): string {
   const q = new URLSearchParams({ api: '1' });
   if (params.origin) {
@@ -22,13 +26,13 @@ export function buildGoogleMapsNavUrl(params: {
   }
   const d = convertPoint(params.destination, 'wgs84');
   q.set('destination', `${d.lat},${d.lng}`);
-  const wps = (params.waypoints ?? []).slice(0, 9).map((w) => {
+  const wps = (params.waypoints ?? []).slice(0, MAX_GOOGLE_MOBILE_WAYPOINTS).map((w) => {
     const p = convertPoint(w, 'wgs84');
     return `${p.lat},${p.lng}`;
   });
   if (wps.length > 0) q.set('waypoints', wps.join('|'));
   const modeMap: Record<TransportMode, string> = {
-    motorcycle: 'driving',
+    motorcycle: 'two-wheeler',
     drive: 'driving',
     transit: 'transit',
     walk: 'walking',
@@ -38,7 +42,11 @@ export function buildGoogleMapsNavUrl(params: {
     cablecar: 'walking',
     other: 'driving',
   };
-  q.set('travelmode', modeMap[params.mode ?? 'drive']);
+  const travelmode = modeMap[params.mode ?? 'drive'];
+  q.set('travelmode', travelmode);
+  if (params.avoidHighways && (travelmode === 'driving' || travelmode === 'two-wheeler')) {
+    q.set('avoid', 'highways');
+  }
   return `https://www.google.com/maps/dir/?${q.toString()}`;
 }
 
@@ -223,6 +231,7 @@ export class GoogleMapsClient {
         destination: d,
         waypoints: input.waypoints,
         mode: input.mode,
+        avoidHighways: input.avoidHighways,
       }),
       warnings: route.warnings ?? [],
     };

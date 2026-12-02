@@ -203,6 +203,7 @@ export class MapRouter {
           destination: input.destination,
           waypoints: input.waypoints,
           mode: input.mode,
+          avoidHighways: input.avoidHighways,
         });
     return {
       provider: 'manual',

@@ -10,6 +10,8 @@ function createHarness(opts: {
   config?: Record<string, unknown>;
   secrets?: Record<string, string>;
   fetchImpl?: typeof fetch;
+  proxyMaxBytes?: number;
+  proxyTimeoutMs?: number;
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-travel-plugin-'));
   const topic = { id: 'top_huashan', title: '元旦三天 · 华山', dir: join(dir, 'topics/top_huashan'), deletedAt: null } as any;
@@ -58,7 +60,12 @@ function createHarness(opts: {
     runtime: { has: (n: string) => n in services },
   } as any;
 
-  const plugin = travelPlugin(home, ext, { fetchImpl: opts.fetchImpl, amapMinIntervalMs: 0 });
+  const plugin = travelPlugin(home, ext, {
+    fetchImpl: opts.fetchImpl,
+    amapMinIntervalMs: 0,
+    proxyMaxBytes: opts.proxyMaxBytes,
+    proxyTimeoutMs: opts.proxyTimeoutMs,
+  });
   (plugin.start as any)(ctx);
 
   return {
@@ -79,12 +86,22 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
   const proxyUrls: string[] = [];
   const fakeFetch = (async (input: string | URL | Request, _init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/v4/map/styles')) {
+      proxyUrls.push(url);
+      return new Response(JSON.stringify({ status: '1', styles: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
     if (url.includes('/v3/config/district')) {
       if (url.includes('trigger=redirect')) {
         return new Response('', { status: 302, headers: { location: 'https://evil.example/' } });
       }
       if (url.includes('trigger=html')) {
         return new Response('<script>alert(1)</script>', { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (url.includes('trigger=huge')) {
+        return new Response('x'.repeat(2048), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       proxyUrls.push(url);
       return new Response(JSON.stringify({ status: '1', districts: [] }), {
@@ -136,6 +153,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     config: { amapJsKey: 'js-pub-key', googleMapsJsKey: 'google-browser-key' },
     secrets: { amapKey: 'web-key', amapJsSecret: 'top-secret-jscode', googleMapsKey: 'google-server-secret' },
     fetchImpl: fakeFetch,
+    proxyMaxBytes: 512,
   });
 
   try {
@@ -247,9 +265,9 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     );
 
     const rec = await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: true }, caller);
-    assert.equal(rec.recomputedLegs, 1);
+    assert.equal(rec.recomputedLegs, 2, 'station->center + center->round-trip return leg should be computed');
     assert.equal(rec.updatedWeatherDays, 1);
-    assert.equal(rec.bundle.legs.length, 2);
+    assert.equal(rec.bundle.legs.length, 3);
 
     const synced = await h.ops.get('travel.sync_phone').run({}, caller);
     assert.equal(synced.sync.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=huashan2027');
@@ -367,8 +385,54 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     assert.match(proxiedBody, /"status":"1"/);
     assert.match(proxyUrls[0] ?? '', /jscode=top-secret-jscode/);
     assert.ok(!(proxyUrls[0] ?? '').includes('spoofed'));
+
+    // 5g. v4/map/styles routes to webapi.amap.com (NOT restapi.amap.com)
+    await proxy3({
+      params: { p1: 'v4', p2: 'map', p3: 'styles' },
+      query: new URLSearchParams({ key: 'js-pub-key' }),
+      raw: sameOriginReq,
+      res: { writeHead: () => {}, end: () => {} },
+    });
+    assert.ok(proxyUrls[1]?.startsWith('https://webapi.amap.com/v4/map/styles?'), `expected webapi.amap.com, got ${proxyUrls[1]}`);
+
+    // 5h. Oversized response rejected with 502
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'js-pub-key', trigger: 'huge' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /超过上限/,
+    );
   } finally {
     h.cleanup();
+  }
+
+  // 5i. Incomplete credentials (secret set without amapJsKey) disables proxy completely
+  const hIncomplete = createHarness({
+    config: {},
+    secrets: { amapJsSecret: 'orphan-secret' },
+    fetchImpl: fakeFetch,
+  });
+  try {
+    const emptyB = hIncomplete.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: hIncomplete.emptyTopic.id }),
+    }) as any;
+    assert.equal(emptyB.mapConfig.hasAmapProxy, false);
+    await assert.rejects(
+      async () =>
+        hIncomplete.routes.get('GET /api/plugins/travel/amap-proxy/_AMapService/:p1/:p2/:p3')!({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'any' }),
+          raw: { headers: { host: '127.0.0.1:4170', 'sec-fetch-site': 'same-origin' } },
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /同时配置/,
+    );
+  } finally {
+    hIncomplete.cleanup();
   }
 });
 
@@ -575,7 +639,7 @@ test('origin & returnPoint anchor routing, FK integrity, cross-day move/reorder,
   }
 });
 
-test('multi-mode & multi-stop chained navigation links cover every stop and respect per-leg transport mode', async () => {
+test('multi-mode & multi-stop chained navigation links cover every stop, respect two-wheeler/avoid=highways & mobile 3-waypoint cap', async () => {
   const h = createHarness({});
   const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
   try {
@@ -593,32 +657,153 @@ test('multi-mode & multi-stop chained navigation links cover every stop and resp
     const s1 = tripBundle.stops[0];
     const s2 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'waypoint', name: '途经A', coord: { lat: 34.51, lng: 110.02, crs: 'gcj02' } }, caller)).stop;
     const s3 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'sight', name: '景点B', coord: { lat: 34.52, lng: 110.04, crs: 'gcj02' } }, caller)).stop;
-    const s4 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'food', name: '饭店C', coord: { lat: 34.53, lng: 110.06, crs: 'gcj02' } }, caller)).stop;
-    const s5 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'lodging', name: '客栈D', coord: { lat: 34.535, lng: 110.065, crs: 'gcj02' } }, caller)).stop;
+    const s4 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'waypoint', name: '途经C', coord: { lat: 34.525, lng: 110.05, crs: 'gcj02' } }, caller)).stop;
+    const s5 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'food', name: '饭店D', coord: { lat: 34.53, lng: 110.06, crs: 'gcj02' } }, caller)).stop;
+    const s6 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'lodging', name: '客栈E', coord: { lat: 34.535, lng: 110.065, crs: 'gcj02' } }, caller)).stop;
+    const s7 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'return', name: '返程终点', coord: { lat: 34.54, lng: 110.07, crs: 'gcj02' } }, caller)).stop;
 
-    // Legs 1..3: motorcycle (avoidHighways=true); Leg 4: walk
+    // 5 consecutive motorcycle (avoidHighways=true) legs -> 6 stops (exceeds mobile 3-waypoint cap, so Google must split into 2 links!)
     await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s1.id, toStopId: s2.id, mode: 'motorcycle', avoidHighways: true }, caller);
     await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s2.id, toStopId: s3.id, mode: 'motorcycle', avoidHighways: true }, caller);
     await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s3.id, toStopId: s4.id, mode: 'motorcycle', avoidHighways: true }, caller);
-    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s4.id, toStopId: s5.id, mode: 'walk' }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s4.id, toStopId: s5.id, mode: 'motorcycle', avoidHighways: true }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s5.id, toStopId: s6.id, mode: 'motorcycle', avoidHighways: false }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s6.id, toStopId: s7.id, mode: 'walk' }, caller);
 
     const finalBundle = await h.ops.get('travel.trip_get').run({}, caller);
     const { googleDayUrls, amapDayUrls } = buildDayNavLinks(finalBundle);
 
-    // Google: 1 driving link covering s1->s2->s3->s4 (2 waypoints) + 1 walking link covering s4->s5
-    assert.equal(googleDayUrls.length, 2);
-    assert.match(googleDayUrls[0]!.url, /travelmode=driving/);
-    assert.match(googleDayUrls[0]!.url, /waypoints=.*%7C/); // 2 waypoints
-    assert.match(googleDayUrls[1]!.url, /travelmode=walking/);
+    // Google:
+    // Link 1: s1->s2->s3->s4->s5 (two-wheeler, avoid=highways, 3 waypoints = mobile max!)
+    // Link 2: s5->s6 (two-wheeler, NO avoid=highways because avoidHighways changed!)
+    // Link 3: s6->s7 (walking)
+    assert.equal(googleDayUrls.length, 3);
+    assert.match(googleDayUrls[0]!.url, /travelmode=two-wheeler/);
+    assert.match(googleDayUrls[0]!.url, /avoid=highways/);
+    const wpCount0 = new URL(googleDayUrls[0]!.url).searchParams.get('waypoints')?.split('|').length ?? 0;
+    assert.equal(wpCount0, 3, 'Google mobile link must cap at 3 waypoints');
+    assert.match(googleDayUrls[1]!.url, /travelmode=two-wheeler/);
+    assert.ok(!googleDayUrls[1]!.url.includes('avoid=highways'), 'avoidHighways=false run must be split cleanly');
+    assert.match(googleDayUrls[2]!.url, /travelmode=walking/);
 
-    // Amap: s1->via s2->s3 (car, policy=3) + s3->s4 (car, policy=3) + s4->s5 (walk) => 3 chained links covering ALL 5 stops
-    assert.equal(amapDayUrls.length, 3);
+    // Also verify 7-stop single-mode run splits into 2 mobile-safe links (max 3 waypoints each)
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s5.id, toStopId: s6.id, mode: 'motorcycle', avoidHighways: true }, caller);
+    const bundle6 = await h.ops.get('travel.trip_get').run({}, caller);
+    const { googleDayUrls: gSplit } = buildDayNavLinks(bundle6);
+    assert.equal(gSplit.length, 3, '6-stop moto run splits into 5-stop (3 wp) + 2-stop (0 wp), plus 1 walk link');
+    for (const g of gSplit) {
+      const wps = new URL(g.url).searchParams.get('waypoints');
+      const count = wps ? wps.split('|').length : 0;
+      assert.ok(count <= 3, `waypoint count ${count} exceeds mobile limit 3`);
+    }
+
+    // Amap: s1->via s2->s3 (car, policy=3) + s3->via s4->s5 (car, policy=3) + s5->s6 (car, policy=0) + s6->s7 (walk)
+    assert.equal(amapDayUrls.length, 4);
     assert.match(amapDayUrls[0]!.url, /mode=car/);
     assert.match(amapDayUrls[0]!.url, /policy=3/);
     assert.match(amapDayUrls[0]!.url, /via=/);
-    assert.match(amapDayUrls[1]!.url, /mode=car/);
-    assert.match(amapDayUrls[2]!.url, /mode=walk/);
-    assert.ok(!amapDayUrls[2]!.url.includes('via='), 'Amap walk mode must not include via');
+    assert.match(amapDayUrls[2]!.url, /policy=0/);
+    assert.match(amapDayUrls[3]!.url, /mode=walk/);
+    assert.ok(!amapDayUrls[3]!.url.includes('via='));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('round-trip returnPoint:null, cross-day reorder refreshes Day 2 opening leg, day reschedule invalidates weather, NY->London DST exact +4h', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    // 1. Create 2-day trip with separate returnPoint first, then clear returnPoint: null to restore round-trip to origin
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '同点返程与跨日重排测试',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '西安北站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' } },
+        returnPoint: { name: '咸阳机场', city: '咸阳', timezone: 'Asia/Shanghai', coord: { lat: 34.4471, lng: 108.7516, crs: 'gcj02' } },
+        startDate: '2026-12-02',
+        endDate: '2026-12-03',
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run(
+      {
+        dayIndex: 1,
+        date: '2026-12-02',
+        title: 'Day 1',
+        timezone: 'Asia/Shanghai',
+        weather: { source: 'open-meteo', summary: '晴 8°C', tempMinC: 2, tempMaxC: 10, fetchedAt: Date.now() },
+      },
+      caller,
+    );
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 2, date: '2026-12-03', title: 'Day 2', timezone: 'Asia/Shanghai' }, caller);
+
+    const d1A = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'sight', name: '华山', coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' } }, caller)).stop;
+    const d1B = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'lodging', name: '渭南民宿', coord: { lat: 34.50, lng: 109.50, crs: 'gcj02' } }, caller)).stop;
+    const d2A = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 2, kind: 'sight', name: '兵马俑', coord: { lat: 34.3841, lng: 109.2785, crs: 'gcj02' } }, caller)).stop;
+
+    await h.ops.get('travel.recompute_routes').run({ refreshWeather: false }, caller);
+
+    // 2. Swap Day 1's last two stops (d1A <-> d1B) and recompute: Day 2's opening leg MUST update from d1B->d2A to d1A->d2A!
+    const afterSwap = await h.ops.get('travel.stop_reorder').run(
+      {
+        items: [
+          { stopId: d1B.id, dayIndex: 1, orderIndex: 1 },
+          { stopId: d1A.id, dayIndex: 1, orderIndex: 2 },
+        ],
+        recompute: true,
+      },
+      caller,
+    );
+    const day2Opening = afterSwap.legs.find((l: any) => l.dayIndex === 2 && l.toStopId === d2A.id);
+    assert.equal(day2Opening?.fromStopId, d1A.id, 'Day 2 opening leg must update to Day 1 new last stop after reorder');
+
+    // 3. Clear returnPoint: null -> round-trip back to origin (西安北站) enters routing, stats & mapData!
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '同点返程与跨日重排测试',
+        origin: { name: '西安北站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' } },
+        returnPoint: null,
+      },
+      caller,
+    );
+    const afterRoundTrip = (await h.ops.get('travel.recompute_routes').run({ refreshWeather: false }, caller)).bundle;
+    const returnStop = afterRoundTrip.stops.find((s: any) => s.kind === 'return');
+    assert.equal(returnStop?.name, '西安北站', 'returnPoint: null must materialize round-trip return anchor at origin');
+    const returnLeg = afterRoundTrip.legs.find((l: any) => l.fromStopId === d2A.id && l.toStopId === returnStop.id);
+    assert.ok(returnLeg && returnLeg.distanceMeters > 20_000, 'round-trip return leg must be computed');
+    const board = h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
+    assert.equal(board.mapData.returnPoint.name, '西安北站');
+
+    // 4. Rescheduling Day 1 from 2026-12-02 to 2027-04-01 invalidates stale weather snapshot!
+    const rescheduled = await h.ops.get('travel.day_upsert').run(
+      { dayIndex: 1, date: '2027-04-01', title: 'Day 1 (改期)' },
+      caller,
+    );
+    assert.equal(rescheduled.days[0].weather, undefined, 'rescheduled day must invalidate old weather snapshot');
+
+    // 5. NY (2026-03-08 04:30 local EDT = UTC-4) -> London (UTC+0) leg reports +4h (NOT +5h)!
+    const ny = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 2, kind: 'transit_hub', name: 'JFK', timezone: 'America/New_York' }, caller)).stop;
+    const lhr = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 2, kind: 'transit_hub', name: 'LHR', timezone: 'Europe/London' }, caller)).stop;
+    const nyLonBundle = await h.ops.get('travel.leg_upsert').run(
+      {
+        dayIndex: 2,
+        fromStopId: ny.id,
+        toStopId: lhr.id,
+        mode: 'flight',
+        departureLocalTime: '2026-03-08T04:30',
+        departureTimezone: 'America/New_York',
+        arrivalLocalTime: '2026-03-08T15:30',
+        arrivalTimezone: 'Europe/London',
+      },
+      caller,
+    );
+    const nyLonLeg = nyLonBundle.legs.find((l: any) => l.fromStopId === ny.id && l.toStopId === lhr.id);
+    assert.ok(nyLonLeg.warnings.some((w: string) => w.includes('+4h')), `expected +4h EDT->GMT shift, got ${nyLonLeg.warnings}`);
+    const d2Stat = nyLonBundle.stats.dayStats.find((s: any) => s.dayIndex === 2);
+    assert.ok(d2Stat.timezoneChanges.some((s: string) => s.includes('+4h')), `expected +4h in dayStats, got ${d2Stat.timezoneChanges}`);
   } finally {
     h.cleanup();
   }
