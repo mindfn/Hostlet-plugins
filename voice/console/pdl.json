@@ -214,30 +214,12 @@
       "part": "kids"
     }
   ],
-  "topicViews": [
-    {
-      "id": "voice.manage",
-      "title": "t:voice.panel",
-      "icon": "speaker",
-      "places": [
-        "panel"
-      ]
-    }
-  ],
   "views": {
     "page.voice": {
       "route": "voice",
       "space": "settings",
       "page": true,
       "label": "t:voice.panel",
-      "blocks": [
-        {
-          "type": "view",
-          "id": "voice.manage"
-        }
-      ]
-    },
-    "voice.manage": {
       "vm": "plugin:voice/panel",
       "blocks": [
         {
