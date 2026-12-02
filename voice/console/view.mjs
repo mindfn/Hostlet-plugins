@@ -1,24 +1,20 @@
-/* The settings page and workbench share the capability panel and member voice editor. */
 export default function (ui) {
   const t = ui.t;
   const api = path => '/api/plugins/voice/' + path;
   const topicApi = (topic, path) => api('topics/' + encodeURIComponent(topic) + '/' + path);
   const currentTopic = () => S.route === 'chat' ? HL.topic?.id || '' : '';
-  const shown = () => ui.shown('voice') || ui.shown('voice.manage');
+  const shown = () => ui.shown('voice');
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
   let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
-  let topic = currentTopic(), recording, requesting, captureJob;
+  let topic = currentTopic(), capture, attaching;
+  const recordings = new Map();
   let playing, queue = [], seen = new Set();
 
   function updateState(next) {
     if ((enabled.tts && !next.tts) || (enabled.autoRead && !next.autoRead)) stopPlayback();
     const changed = enabled.asr !== next.asr || enabled.tts !== next.tts;
     enabled = next;
-    if (!next.asr) {
-      if (requesting) requesting.cancelled = true;
-      if (captureJob) captureJob.cancelled = true;
-      if (recording) { release(recording); recording = undefined; mark(); }
-    }
+    if (!next.asr) cancelCapture();
     if (changed) render(true);
   }
   async function refreshState() {
@@ -57,8 +53,7 @@ export default function (ui) {
   const service = name => board?.services.find(s => s.service === name);
   const preference = (member, provider) => board?.profiles.find(p => p.member === member && p.provider === provider)?.voice || '';
   function panel() {
-    const tabs = ['services', 'members', 'terms'].map(id => ({ id, label: t(id), selected: id === tab }));
-    const vm = { tabs, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
+    const vm = { tab, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
       membersTab: !!board && tab === 'members', termsTab: !!board && tab === 'terms', device: board?.device || '' };
     if (!board) return vm;
     vm.capabilities = board.services.map(s => {
@@ -231,10 +226,11 @@ export default function (ui) {
   }
   function event(data, appended = false) {
     const m = data?.message;
-    if (!m || m.topicId !== currentTopic()) return;
-    for (const job of [recording, captureJob]) {
-      if (job && appended && m.from?.kind === 'person' && (m.thread === m.id ? '' : m.thread || '') === job.thread) job.sent = true;
+    if (appended && m?.from?.kind === 'person') {
+      if (capture?.topic === m.topicId) capture.sent = true;
+      for (const [key, offer] of recordings) if (offer.topic === m.topicId) recordings.delete(key);
     }
+    if (!m || m.topicId !== currentTopic()) return;
     if (!enabled.autoRead || !enabled.tts || document.hidden || !document.hasFocus() || !m.id || seen.has(m.id) ||
       m.from?.kind !== 'member' || m.status !== 'completed' || !(m.gist || '').trim() || m.gist.trim() === 'NO_REPLY' ||
       !HL.members.some(x => x.id === m.from.id && x.kind === 'agent')) return;
@@ -244,11 +240,34 @@ export default function (ui) {
   }
 
   function mark() {
+    const recording = capture?.phase === 'recording';
     for (const el of document.querySelectorAll('[data-act="plugin:voice/mic"]')) {
-      el.classList.toggle('on', !!recording);
-      el.setAttribute('aria-pressed', String(!!recording));
+      el.classList.toggle('on', recording);
+      el.setAttribute('aria-pressed', String(recording));
       el.title = recording ? t('recording') : t('mic');
     }
+  }
+  function position() {
+    const topic = currentTopic();
+    const reply = HU.floor?.mid || HU.floor?.thread || '';
+    return { topic, draft: hlComposerDraft(), key: JSON.stringify([topic, reply, reply ? '' : HU.quote || '']) };
+  }
+  function samePosition(r) {
+    const here = position();
+    return r.key === here.key && r.draft === here.draft;
+  }
+  function canWrite(r) {
+    return samePosition(r) && !r.moved && !r.sent && !r.draft.draft?.sending && !!document.getElementById(r.field);
+  }
+  function liveDraft() {
+    if (!capture?.partial || !canWrite(capture)) return {};
+    const text = capture.partial;
+    return { text: t('partial', text.length > 240 ? '…' + text.slice(-240) : text) };
+  }
+  function showPartial({ id, text }) {
+    if (capture?.id !== id || !canWrite(capture)) return;
+    capture.partial = text;
+    hlDrawSoon();
   }
   function release(r) {
     if (r.processor) { r.processor.onaudioprocess = null; r.processor.disconnect(); }
@@ -256,78 +275,159 @@ export default function (ui) {
     r.stream?.getTracks().forEach(track => track.stop());
     if (r.ctx && r.ctx.state !== 'closed') r.ctx.close().catch(() => {});
   }
-  function wav(r) {
-    const buffer = new ArrayBuffer(44 + r.frames * 2), view = new DataView(buffer);
-    const tag = (i, s) => { for (const c of s) view.setUint8(i++, c.charCodeAt(0)); };
-    tag(0, 'RIFF'); view.setUint32(4, 36 + r.frames * 2, true); tag(8, 'WAVEfmt ');
-    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-    view.setUint32(24, r.rate, true); view.setUint32(28, 2 * r.rate, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-    tag(36, 'data'); view.setUint32(40, r.frames * 2, true);
-    let at = 44;
-    for (const chunk of r.chunks) for (const f of chunk) { view.setInt16(at, Math.round(Math.max(-1, Math.min(1, f)) * (f < 0 ? 32768 : 32767)), true); at += 2; }
-    return new Blob([buffer], { type: 'audio/wav' });
+  function closeSession(r) {
+    if (r.id) fetch(r.url, { method: 'DELETE', keepalive: true }).catch(() => {});
+  }
+  function cancelCapture() {
+    const r = capture;
+    if (!r) return;
+    capture = undefined;
+    r.controller.abort();
+    release(r);
+    closeSession(r);
+    mark();
+    if (!ui.signal.aborted) hlDrawSoon();
+  }
+  async function captureRequest(r, path, bytes, timeout) {
+    const send = () => fetch(r.url + path, {
+      method: 'POST',
+      ...(bytes && { headers: { 'content-type': 'application/octet-stream' }, body: bytes }),
+      signal: AbortSignal.any([ui.signal, r.controller.signal, AbortSignal.timeout(timeout)]),
+    });
+    let res;
+    try { res = await send(); }
+    catch (error) {
+      if (r.controller.signal.aborted || ui.signal.aborted) throw error;
+      res = await send();
+    }
+    return (await response(res)).json();
+  }
+  function collect(r, samples) {
+    const size = samples.length * 2;
+    if (r.bytes + size + 44 > 25 * 1024 ** 2) {
+      finish().catch(ui.fail);
+      return;
+    }
+    const pcm = new DataView(new ArrayBuffer(size));
+    for (let i = 0; i < samples.length; i++) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      pcm.setInt16(i * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
+    }
+    const seq = r.seq++;
+    r.bytes += size;
+    r.upload = r.upload.then(() => {
+      if (capture === r && !r.uploadError) return captureRequest(r, '/chunk?seq=' + seq, pcm.buffer, 8000);
+    }).catch(error => {
+      r.uploadError = error;
+      if (capture === r && r.phase === 'recording') finish().catch(ui.fail);
+    });
   }
   async function record(field) {
-    if (requesting || captureJob) return;
-    const topicId = currentTopic(), draft = hlComposerDraft();
-    if (!topicId || !draft) { toast(t('noTopic')); return; }
-    const r = { topic: topicId, draft, thread: HU.floor?.thread || '', field: field || 'hl-input', chunks: [], frames: 0 };
-    requesting = r;
+    if (capture) return;
+    const origin = position();
+    if (!origin.topic || !origin.draft) { toast(t('noTopic')); return; }
+    const r = capture = { ...origin, field, phase: 'starting', controller: new AbortController(),
+      bytes: 0, seq: 0, upload: Promise.resolve() };
     try {
       await refreshState();
       if (!enabled.asr) { toast(t('asrOff')); return; }
+      if (capture !== r) return;
       r.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-      if (r.cancelled || !enabled.asr || ui.signal.aborted || currentTopic() !== r.topic || hlComposerDraft() !== draft) { release(r); return; }
-      r.ctx = new AudioContext({ sampleRate: 16000 });
-      r.rate = r.ctx.sampleRate;
+      if (capture !== r || !canWrite(r)) return;
+      const url = topicApi(r.topic, 'recordings');
+      const { id, rate } = await ui.request('POST', url, {});
+      r.id = id;
+      r.url = url + '/' + id;
+      if (capture !== r || !canWrite(r)) return;
+      r.ctx = new AudioContext({ sampleRate: rate });
       r.source = r.ctx.createMediaStreamSource(r.stream);
       r.processor = r.ctx.createScriptProcessor(4096, 1, 1);
       r.silent = r.ctx.createGain(); r.silent.gain.value = 0;
       r.processor.onaudioprocess = e => {
-        const samples = e.inputBuffer.getChannelData(0).slice();
-        if ((r.frames + samples.length) * 2 + 44 >= 25 * 1024 ** 2) { finish().catch(ui.fail); return; }
-        if (!r.hasSignal) r.hasSignal = samples.some(v => Math.abs(v) > 0.0003);
-        r.chunks.push(samples); r.frames += samples.length;
+        if (capture === r && r.phase === 'recording') collect(r, e.inputBuffer.getChannelData(0));
       };
       r.source.connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
       if (r.ctx.state === 'suspended') await r.ctx.resume();
-      if (r.cancelled || !enabled.asr || ui.signal.aborted) { release(r); return; }
-      recording = r; mark(); toast(t('recording'));
-    } catch (error) { release(r); if (error.name === 'NotAllowedError') toast(t('noMic')); else ui.fail(error); }
-    finally { requesting = undefined; }
+      if (capture !== r || !canWrite(r)) return;
+      r.phase = 'recording';
+      mark();
+      toast(t('recording'));
+    } catch (error) {
+      if (capture === r) {
+        if (error.name === 'NotAllowedError') toast(t('noMic'));
+        else ui.fail(error);
+      }
+    } finally {
+      if (r.phase === 'starting') {
+        if (capture === r) cancelCapture();
+        else { release(r); closeSession(r); }
+      }
+    }
   }
   async function finish() {
-    const r = recording;
-    if (!r) return;
-    recording = undefined; captureJob = r; release(r); mark();
+    const r = capture;
+    if (r?.phase !== 'recording') return;
+    r.phase = 'finishing';
+    release(r);
+    mark();
     try {
-      if (!r.frames || !r.hasSignal) { toast(t('empty')); return; }
-      const file = wav(r); r.chunks = [];
-      toast(t('transcribing'));
-      const upload = await response(await fetch('/api/topics/' + encodeURIComponent(r.topic) + '/attachments?name=voice-' + Date.now() + '.wav',
-        { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file, signal: ui.signal }));
-      const asset = await upload.json();
-      if (r.cancelled) return;
-      const result = await ui.request('POST', topicApi(r.topic, 'transcribe'), { file: asset.path });
-      if (r.cancelled || ui.signal.aborted) return;
-      if (!result.text?.trim()) { toast(t('empty')); return; }
-      if (!r.sent && !r.moved && currentTopic() === r.topic && hlComposerDraft() === r.draft && document.getElementById(r.field)) {
+      if (r.bytes) toast(t('transcribing'));
+      await r.upload;
+      if (capture !== r) return;
+      const { path, transcript: result, error } = await captureRequest(r, '/finish', null, 360_000);
+      if (capture !== r) return;
+      capture = undefined;
+      if (path && !r.sent) recordings.set(r.key, { key: r.key, draft: r.draft, topic: r.topic, id: r.id, field: r.field });
+      if (r.uploadError || error) { ui.fail(r.uploadError || Error(error)); return; }
+      if (result?.warning) toast(result.warning);
+      if (!result?.text.trim()) { toast(t('empty')); return; }
+      if (canWrite(r)) {
         A.insert({ into: r.field, text: result.text });
       } else {
         ui.dialog({ title: t('retain'), fields: [{ id: 'voice-kept-text', label: t('mic'), value: result.text, area: true }],
           ok: t('copy'), on: () => navigator.clipboard.writeText(val('voice-kept-text') || result.text).catch(ui.fail) });
       }
-    } finally { captureJob = undefined; }
+    } catch (error) {
+      if (capture === r) {
+        closeSession(r);
+        ui.fail(error);
+      }
+    } finally {
+      if (capture === r) capture = undefined;
+      if (!ui.signal.aborted) hlDrawSoon();
+    }
+  }
+  function offeredRecording() {
+    const offer = recordings.get(position().key);
+    return offer && samePosition(offer) ? offer : undefined;
+  }
+  async function attachRecording() {
+    const offer = offeredRecording();
+    if (!offer || attaching || !canWrite(offer)) return;
+    const r = attaching = { ...offer };
+    try {
+      const item = await ui.request('POST', topicApi(r.topic, 'recordings/' + r.id + '/attachment'), {});
+      if (recordings.get(r.key) !== offer || !canWrite(r)) return;
+      recordings.delete(r.key);
+      r.draft.attach.push(item);
+      hlStageDraftAttachments(r.topic, [item], (hlDraftSlot(r.draft).revision ?? 0) + 1);
+      A.insert({ into: r.field, text: hlFileMark(item.name) + ' ' });
+    } finally {
+      attaching = undefined;
+      if (!ui.signal.aborted) hlDrawSoon();
+    }
   }
   function visibility() { if (document.hidden) stopPlayback(); }
   document.addEventListener('visibilitychange', visibility);
   return {
-    models: { panel },
-    conditions: { asrOn: () => enabled.asr, ttsOn: () => enabled.tts },
+    models: { panel, liveDraft },
+    conditions: { asrOn: () => enabled.asr, ttsOn: () => enabled.tts,
+      hasPartial: () => !!liveDraft().text, hasRecording: () => !!offeredRecording() },
     actions: {
-      mic({ field }) { (recording ? finish() : record(field)).catch(ui.fail); },
+      mic({ field }) { (capture?.phase === 'recording' ? finish() : record(field)).catch(ui.fail); },
+      attachRecording: () => attachRecording().catch(ui.fail),
       readAloud({ mid }) { manual(mid); },
-      tab({ tab: id }) { tab = id; render(true); },
+      tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
       refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
       toggle({ service: id }) {
         const s = service(id);
@@ -351,19 +451,21 @@ export default function (ui) {
       },
       logs({ id }) { const m = board?.local.find(x => x.id === id); if (m) ui.dialog({ title: m.label, text: m.log || '尚无安装记录' }); },
     },
-    events: { 'voice.settings.changed': settingsChanged, 'message.appended': e => event(e, true), 'message.changed': event, 'turn.ended': event },
+    events: { 'voice.settings.changed': settingsChanged, 'voice.recording.partial': showPartial,
+      'message.appended': e => event(e, true), 'message.changed': event, 'turn.ended': event },
     update() {
       const id = currentTopic(), visible = shown();
       if (id !== topic) { topic = id; stopPlayback(); seen = new Set(); }
-      for (const r of [recording, captureJob]) if (r && (r.topic !== id || r.draft !== hlComposerDraft())) r.moved = true;
+      for (const r of [capture, attaching]) if (r && !samePosition(r)) r.moved = true;
+      if (capture?.draft.draft?.sending) capture.sent = true;
       if (visible && !wasShown) { wasShown = true; refresh(); }
       if (!visible) wasShown = false;
-      if (recording) mark();
+      mark();
     },
     dispose() {
       clearTimeout(timer); stopPlayback();
-      if (recording) release(recording);
-      recording = undefined; mark(); document.removeEventListener('visibilitychange', visibility);
+      cancelCapture();
+      document.removeEventListener('visibilitychange', visibility);
     },
   };
 }

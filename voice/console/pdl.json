@@ -10,6 +10,8 @@
       "mic": "语音输入",
       "read": "朗读",
       "recording": "正在录音，再点一次麦克风结束",
+      "partial": "待定 · {0}",
+      "attachRecording": "附上原声",
       "transcribing": "正在转写…",
       "empty": "没有听清，没写进草稿",
       "noTopic": "先打开一个主题再录音",
@@ -87,6 +89,8 @@
       "mic": "Dictate",
       "read": "Read aloud",
       "recording": "Recording. Click the mic again to stop",
+      "partial": "Draft transcription · {0}",
+      "attachRecording": "Attach original audio",
       "transcribing": "Transcribing…",
       "empty": "Nothing recognised; the draft is unchanged",
       "noTopic": "Open a topic before recording",
@@ -166,6 +170,8 @@
       "id": "mic",
       "anchor": "hlAttach",
       "at": "after",
+      "depth": 0,
+      "fallback": { "anchor": "composer.bar", "at": "inside", "after": null },
       "node": {
         "type": "button",
         "iconOnly": true,
@@ -177,6 +183,28 @@
         },
         "disabled": "$.input.sending",
         "when": "plugin:voice/asrOn"
+      }
+    },
+    {
+      "id": "liveDraft",
+      "anchor": "composer.bar",
+      "at": "before",
+      "node": {
+        "type": "view",
+        "id": "plugin:voice/liveDraft",
+        "when": "plugin:voice/hasPartial"
+      }
+    },
+    {
+      "id": "attachRecording",
+      "anchor": "plugin:voice/mic",
+      "at": "after",
+      "node": {
+        "type": "button",
+        "label": "t:voice.attachRecording",
+        "act": "plugin:voice/attachRecording",
+        "disabled": "$.input.sending",
+        "when": "plugin:voice/hasRecording"
       }
     },
     {
@@ -212,30 +240,24 @@
       "part": "kids"
     }
   ],
-  "topicViews": [
-    {
-      "id": "voice.manage",
-      "title": "t:voice.panel",
-      "icon": "speaker",
-      "places": [
-        "panel"
-      ]
-    }
-  ],
   "views": {
+    "plugin:voice/liveDraft": {
+      "vm": "plugin:voice/liveDraft",
+      "bare": true,
+      "blocks": [
+        {
+          "type": "toolbar",
+          "items": [
+            { "type": "text", "variant": "meta", "id": "voice-live-transcript", "text": "$.text" }
+          ]
+        }
+      ]
+    },
     "page.voice": {
       "route": "voice",
       "space": "settings",
       "page": true,
       "label": "t:voice.panel",
-      "blocks": [
-        {
-          "type": "view",
-          "id": "voice.manage"
-        }
-      ]
-    },
-    "voice.manage": {
       "vm": "plugin:voice/panel",
       "blocks": [
         {
@@ -252,17 +274,19 @@
           ]
         },
         {
-          "type": "tabs",
-          "label": "t:voice.panel",
-          "from": "$.tabs",
-          "act": "plugin:voice/tab",
-          "args": {
-            "tab": "@id"
-          },
-          "selected": "@selected",
-          "parts": [
+          "type": "toolbar",
+          "key": "voice.sections",
+          "items": [
             {
-              "text": "@label"
+              "type": "seg",
+              "label": "t:voice.panel",
+              "value": "$.tab",
+              "act": "plugin:voice/tab",
+              "options": [
+                { "v": "services", "label": "t:voice.services" },
+                { "v": "members", "label": "t:voice.members" },
+                { "v": "terms", "label": "t:voice.terms" }
+              ]
             }
           ]
         },

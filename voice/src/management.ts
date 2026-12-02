@@ -76,7 +76,10 @@ export class VoiceManagement {
     if (service === 'polish') items.push({ id: 'cloud', label: '密钥页配置的云端服务', cloud: true, ready: cloud });
     else {
       items.push({ id: 'openai', label: 'OpenAI · 云端', cloud: true, ready: cloud });
-      if (service === 'asr') items.push({ id: 'gemini', label: 'Gemini · 云端', cloud: true, ready: cloud });
+      if (service === 'asr') {
+        items.push({ id: 'openai-live', label: 'OpenAI 实时转写 · 云端', cloud: true, ready: cloud });
+        items.push({ id: 'gemini', label: 'Gemini · 云端', cloud: true, ready: cloud });
+      }
     }
     return items;
   }

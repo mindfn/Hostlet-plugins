@@ -4,13 +4,15 @@ import { join } from 'node:path';
 import { HttpError, OWNER_ID, messageGist, requireTopic, type ApiKey, type Caller, type ExternalPluginContext,
   type Home, type Message, type Plugin, type Setting, type Topic } from 'hostlet/sdk';
 import { applyGlossary, buildGlossary, type GlossaryRecord } from './src/glossary.ts';
-import { audioExt, defaultExec, mimeOfExt, polish, speak, transcribe, type Audio, type Exec, type Fetch, type ProviderEnv } from './src/providers.ts';
+import { audioExt, defaultExec, mimeOfExt, openaiLive, OPENAI_LIVE_RATE, polish, speak, transcribe,
+  type Audio, type Exec, type Fetch, type ProviderEnv, type LiveTranscription } from './src/providers.ts';
 import { speechText } from './src/speech-text.ts';
 import { destination, publishAudio, readRecording } from './src/audio-files.ts';
 import { LocalModels } from './src/local-models.ts';
 import { NativeSpeech } from './src/native.ts';
 import { VoiceManagement } from './src/management.ts';
 import { API, registerPanel } from './src/panel-api.ts';
+import { registerRecordings } from './src/recordings.ts';
 
 const str = { type: 'string' } as const;
 const MAX_TEXT = 4000;
@@ -49,7 +51,7 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         return resolved;
       }
       const env: ProviderEnv = { key, exec: opts.exec ?? defaultExec, fetch: opts.fetch ?? fetch };
-      async function dictate(audio: Audio) {
+      async function dictation() {
         const provider = await manager.effective('asr');
         if (provider === 'off') throw new HttpError(409, '语音转文字没有开启，请到「设置 → 语音」选择服务');
         const useTerms = manager.enabled('polish') && read('glossary', true);
@@ -58,26 +60,35 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         const hints = useTerms ? terms.words.slice(0, 80) : [];
         const language = read('language', 'zh');
         const expand = (p: string) => p.replace(/^~(?=[/\\])/, process.env.HOME || '');
-        let raw: string;
-        if (provider === 'apple') raw = await native.transcribe(audio, language);
-        else if (local.model(provider)) raw = (await local.infer(provider, { audio, language, hints })).text;
-        else raw = await transcribe({ audio, language, hints }, { provider, model: read('asrModel', ''),
-          whisperCli: expand(read('whisperCli', 'whisper-cli')), whisperModel: expand(read('whisperModel', '')) }, env);
-        let text = useTerms ? applyGlossary(raw, terms) : raw;
-        let warning = '', polished = false;
+        const asr = provider === 'openai-live' ? { provider: 'openai', model: 'gpt-transcribe' } :
+          { provider, model: read('asrModel', ''), whisperCli: expand(read('whisperCli', 'whisper-cli')),
+            whisperModel: expand(read('whisperModel', '')) };
         const polishProvider = manager.selected('polish');
-        if (polishProvider !== 'off' && text.trim()) {
-          const signal = AbortSignal.timeout(12_000);
-          try {
-            const result = local.model(polishProvider)
-              ? (await local.infer(polishProvider, { text: '只校正错字、标点和断句。保留点名、数字、否定，只返回原文的修订。\n' + text }, signal)).text
-              : await polish(text, hints, { model: read('polishModel', '') }, { ...env,
-                fetch: (url, init) => env.fetch(url, { ...init, signal }) });
-            if (!result.trim() || protectedWords(result) !== protectedWords(text)) throw Error('润色改变了点名、数字或否定，或未返回文字');
-            text = result.trim(); polished = true;
-          } catch (error) { warning = '已保留润色前的文字：' + (error as Error).message; }
-        }
-        return { raw, text, provider, calibrated: { glossary: useTerms, polish: polished }, ...(warning && { warning }) };
+        const polishModel = read('polishModel', '');
+        return {
+          provider, language, hints,
+          async recognize(audio: Audio) {
+            if (provider === 'apple') return native.transcribe(audio, language);
+            if (local.model(provider)) return (await local.infer(provider, { audio, language, hints })).text;
+            return transcribe({ audio, language, hints }, asr, env);
+          },
+          async calibrate(raw: string) {
+            let text = useTerms ? applyGlossary(raw, terms) : raw;
+            let warning = '', polished = false;
+            if (polishProvider !== 'off' && text.trim()) {
+              const signal = AbortSignal.timeout(12_000);
+              try {
+                const result = local.model(polishProvider)
+                  ? (await local.infer(polishProvider, { text: '只校正错字、标点和断句。保留点名、数字、否定，只返回原文的修订。\n' + text }, signal)).text
+                  : await polish(text, hints, { model: polishModel }, { ...env,
+                    fetch: (url, init) => env.fetch(url, { ...init, signal }) });
+                if (!result.trim() || protectedWords(result) !== protectedWords(text)) throw Error('润色改变了点名、数字或否定，或未返回文字');
+                text = result.trim(); polished = true;
+              } catch (error) { warning = '已保留润色前的文字：' + (error as Error).message; }
+            }
+            return { raw, text, provider, calibrated: { glossary: useTerms, polish: polished }, ...(warning && { warning }) };
+          },
+        };
       }
 
       async function synthesize(text: string, provider: string, voice: string): Promise<Audio> {
@@ -136,11 +147,32 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         return publishAudio(topic, file, input.name || 'speech-' + Date.now(), input.purpose === 'preview', mime, [...said].length);
       }
       ctx.effect(entry.group('voice', '主题语音输入、朗读与服务设置'));
+      registerRecordings(ctx, API + '/topics/:topicId/recordings', async publish => {
+        const job = await dictation();
+        const rate = job.provider === 'openai-live' ? OPENAI_LIVE_RATE : 16000;
+        let stream: LiveTranscription | undefined;
+        if (job.provider === 'apple') stream = await native.stream(job.language, rate, publish).catch(() => undefined);
+        else if (job.provider === 'openai-live') stream = await openaiLive(job.language, job.hints, env, publish);
+        return {
+          rate, stream,
+          async transcribe(audio) {
+            let raw: string;
+            if (!stream) raw = await job.recognize(audio);
+            else if (job.provider === 'apple') raw = await stream.finish().catch(() => job.recognize(audio));
+            else raw = await stream.finish();
+            return job.calibrate(raw);
+          },
+        };
+      });
       ctx.effect(entry.op({
         name: 'voice.transcribe', about: '转写当前主题的录音，返回原文和校准结果', topic: 'topicId', agent: true,
         http: ['POST', API + '/topics/:topicId/transcribe'],
         input: { type: 'object', properties: { topicId: str, file: str }, required: ['topicId', 'file'], additionalProperties: false },
-        run: async ({ topicId, file }: { topicId: string; file: string }, caller) => dictate(readRecording(topicFor(topicId, caller), file)),
+        async run({ topicId, file }: { topicId: string; file: string }, caller) {
+          const audio = readRecording(topicFor(topicId, caller), file);
+          const job = await dictation();
+          return job.calibrate(await job.recognize(audio));
+        },
         text: (v: { text: string; raw: string; warning?: string }) => [v.text, v.warning, v.text !== v.raw && '原始转写：' + v.raw].filter(Boolean).join('\n'),
       }));
       ctx.effect(entry.op({

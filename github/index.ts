@@ -29,7 +29,8 @@ import { GitHubBoardService } from './src/board.ts';
 
 const API = '/api/plugins/github';
 const BOARD_PAGE_SIZE = 20;
-const SYNC_SCHEDULE_KEY = 'plugin:github:sync';
+const REPOSITORY_SCAN_KEY = 'plugin:github:sync';
+const TRACKING_POLL_KEY = 'plugin:github:tracking';
 
 const string = { type: 'string' } as const;
 const nullableString = { type: ['string', 'null'] } as const;
@@ -95,17 +96,6 @@ function parseIgnorePatch(raw: Record<string, unknown> | undefined): IgnoreRuleP
   return patch;
 }
 
-interface ScheduleService {
-  register(input: {
-    key: string;
-    when: { kind: 'every'; minutes: number };
-    op: string;
-    args: Record<string, unknown>;
-    about?: string;
-    ref?: string;
-  }, by: string): Disposer;
-}
-
 export interface GitHubPluginOptions {
   apiClient?: GitHubApiClient;
   dbPath?: string;
@@ -118,7 +108,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
     title: 'GitHub 协作',
     about: '跟踪 GitHub 仓库的 PR 与 Issue（单归属路由、行内审查评论、延迟聚合通知与分页评论）。',
     group: '主题页',
-    needs: ['entry', 'topics', 'members', 'a2a', 'push', 'notices', 'works', 'schedule' as never],
+    needs: ['entry', 'topics', 'members', 'a2a', 'push', 'notices', 'works', 'schedule'],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
@@ -126,9 +116,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       const push = ctx.get('push');
       const notices = ctx.get('notices');
       const works = ctx.get('works');
-      const schedule = (ctx.runtime.has('schedule' as never)
-        ? (ctx.get('schedule' as never) as unknown as ScheduleService)
-        : undefined);
+      const schedule = ctx.get('schedule');
       const by = 'plugin:' + ctx.name;
       const publisher = members.register(ctx, { name: 'GitHub', handle: 'github', needsHandling: true });
 
@@ -293,13 +281,12 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         ...(opts.agent ? { agent: true } : {}),
       }));
 
-      const scheduleTask = async () => {
-        try {
-          const tasks = (await entry.invoke('schedule.tasks', {})) as Array<{ key?: string; rule: string; enabled: boolean; next: number }>;
-          return tasks.find(({ key }) => key === SYNC_SCHEDULE_KEY) ?? null;
-        } catch {
-          return null;
-        }
+      const scheduleTasks = async () => {
+        const tasks = (await entry.invoke('schedule.tasks', {}).catch(() => [])) as Array<{ key?: string; rule: string; enabled: boolean; next: number }>;
+        return {
+          task: tasks.find(({ key }) => key === REPOSITORY_SCAN_KEY) ?? null,
+          trackingTask: tasks.find(({ key }) => key === TRACKING_POLL_KEY) ?? null,
+        };
       };
 
       const decorateItem = (
@@ -435,7 +422,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
 
         const selfLogin = await api.getSelfLogin().then((r) => r.login).catch(() => null);
         const management = tab === 'repos'
-          ? { task: await scheduleTask(), pendingDigests: store.listPendingDigests().length }
+          ? { ...await scheduleTasks(), pendingDigests: store.listPendingDigests().length }
           : undefined;
 
         return {
@@ -684,14 +671,18 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       op(
         'repos_list',
         ['GET', `${API}/repos`],
-        '查询所有已配置的 GitHub 仓库、Issue/PR 通知与自动跟踪策略、过滤规则及全局定时拉取任务状态。',
+        '查询 GitHub 仓库、Issue / PR 通知规则、过滤规则，以及仓库扫描和跟踪轮询的定时任务。',
         object({ topicId: describe(string, '只查与指定 Hostlet 主题关联的仓库。省略时列出所有配置。') }),
-        async (args: { topicId?: string }) => ({
-          hubId,
-          repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
-          schedule: await scheduleTask(),
-          pendingDigests: store.listPendingDigests().length,
-        }),
+        async (args: { topicId?: string }) => {
+          const { task, trackingTask } = await scheduleTasks();
+          return {
+            hubId,
+            repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
+            schedule: task,
+            trackingSchedule: trackingTask,
+            pendingDigests: store.listPendingDigests().length,
+          };
+        },
         { agent: true },
       );
 
@@ -759,36 +750,49 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       op(
         'sync',
         ['POST', `${API}/sync`],
-        '执行一次 GitHub 同步：拉取启用仓库的 PR/Issue 看板、检测新增 Issue/PR 通知、轮询活跃 Tracking 动态，并刷出达到时间或条数阈值的延迟聚合通知。同时由全局定时任务自动周期触发。',
+        '执行 GitHub 仓库扫描、已跟踪条目轮询及到期摘要发送。可指定只运行其中一项。',
         object({
-          repo: repoInput,
+          scope: describe(enumeration(['repos', 'tracking']), 'repos 扫描仓库，tracking 轮询已跟踪条目。省略时执行两项。'),
+          repo: describe(repoInput, '要扫描的仓库，使用 owner/repo 或 GitHub 仓库链接。'),
           forceFlushDigests: describe(boolean, '传 true 立即发送已积累的摘要。'),
         }),
-        async (args: { repo?: string; forceFlushDigests?: boolean }) => {
-          const repoSummary = args.repo?.trim()
-            ? { syncedRepos: 1, ...(await board.syncRepo(args.repo)) }
-            : await board.syncAllEnabledRepos();
-          const pollSummary = await tracker.pollDueBatch({ maxItems: 25, budgetMs: 45_000 });
-          const extraFlush = args.forceFlushDigests ? tracker.flushDigests({ force: true }) : { flushedGroups: 0, flushedEntries: 0 };
+        async (args: { scope?: 'repos' | 'tracking'; repo?: string; forceFlushDigests?: boolean }) => {
+          let repoSummary = null;
+          if (args.scope !== 'tracking') {
+            repoSummary = args.repo?.trim()
+              ? { syncedRepos: 1, ...(await board.syncRepo(args.repo)) }
+              : await board.syncAllEnabledRepos();
+          }
+          const pollSummary = args.scope === 'repos' ? null : await tracker.pollDueBatch({ maxItems: 25, budgetMs: 45_000 });
+          const extraFlush = args.scope === 'repos' || args.forceFlushDigests
+            ? tracker.flushDigests({ force: args.forceFlushDigests }).flushedEntries
+            : 0;
           return {
             repos: repoSummary,
             tracking: pollSummary,
-            flushedDigests: pollSummary.flushedDigests + extraFlush.flushedEntries,
+            flushedDigests: (pollSummary?.flushedDigests ?? 0) + extraFlush,
           };
         },
         { agent: true },
       );
 
-      if (schedule) {
-        ctx.effect(schedule.register({
-          key: SYNC_SCHEDULE_KEY,
-          when: { kind: 'every', minutes: 5 },
-          op: 'github.sync',
-          args: {},
-          about: '定时同步 GitHub 仓库看板与跟踪动态',
-          ref: `chat-${hubId}`,
-        }, by));
-      }
+      // Reuse the repository scan key so schedule keeps the owner's saved rule and switch.
+      ctx.effect(schedule.register({
+        key: REPOSITORY_SCAN_KEY,
+        when: { kind: 'every', minutes: 30 },
+        op: 'github.sync',
+        args: { scope: 'repos' },
+        about: '定时扫描 GitHub 仓库，刷新看板并发现新 PR / Issue',
+        ref: `chat-${hubId}`,
+      }, by));
+      ctx.effect(schedule.register({
+        key: TRACKING_POLL_KEY,
+        when: { kind: 'every', minutes: 5 },
+        op: 'github.sync',
+        args: { scope: 'tracking' },
+        about: '定时轮询已跟踪的 GitHub PR / Issue',
+        ref: `chat-${hubId}`,
+      }, by));
 
       publish();
     },

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import voicePlugin from '../index.ts';
@@ -10,7 +10,7 @@ type Handler = (req: any) => unknown;
 
 function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?: any) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-voice-test-'));
-  const topic = { id: 'top_1', title: 'T', dir: join(dir, 'top_1'), parentId: null } as any;
+  const topic = { id: 'top_1', title: 'T', dir: join(dir, 'top_1'), parentId: null, archivedAt: null } as any;
   mkdirSync(join(topic.dir, 'attachments'), { recursive: true });
   const ops = new Map<string, any>();
   const routes = new Map<string, Handler>();
@@ -29,7 +29,15 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
     push: { send() {} },
     topics: { get: (id: string) => (id === topic.id ? topic : undefined) },
     members: { list: () => roster, get: (id: string) => roster.find(m => m.id === id) },
-    messages: { forMember: () => ({ get: (id: string) => messages.get(id) }) },
+    messages: {
+      forMember: () => ({ get: (id: string) => messages.get(id) }),
+      saveAttachment(id: string, name: string, data: Buffer) {
+        assert.equal(id, topic.id);
+        const path = 'attachments/' + name;
+        writeFileSync(join(topic.dir, path), data, { flag: 'wx' });
+        return { path, name, size: data.length };
+      },
+    },
   };
   const ctx = {
     name: 'voice',
@@ -43,6 +51,15 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
   (plugin.start as any)(ctx);
   return { dir, topic, ops, routes, messages, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
+
+test('voice management opens from Settings and is absent from the workbench catalogue', () => {
+  const ui = JSON.parse(readFileSync(new URL('../console/pdl.json', import.meta.url), 'utf8'));
+  const entry = ui.inserts.find((item: { anchor: string }) => item.anchor === 'nav.settings');
+  assert.equal(entry?.node.open.page, 'voice');
+  assert.equal(ui.views['page.voice'].space, 'settings');
+  const panels = (ui.topicViews ?? []).filter((view: { places: string[] }) => view.places.includes('panel'));
+  assert.equal(panels.length, 0);
+});
 
 test('transcribe: cloud ASR with hints, glossary calibration, then optional polish', async () => {
   const calls: { url: string; body: any }[] = [];
@@ -93,6 +110,65 @@ test('transcription uses the receipt for an existing topic attachment and reject
     await assert.rejects(() => op.run({ topicId: h.topic.id, file: 'res:topic/top_2/' + path }), /当前主题/);
     writeFileSync(join(h.topic.dir, path), 'plain text');
     await assert.rejects(() => op.run({ topicId: h.topic.id, file: path }), /格式/);
+  } finally { h.done(); }
+});
+
+test('recording finish saves a reusable WAV and only explicit attachment copies it', async () => {
+  let recognized = 0;
+  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, async () => {
+    recognized++;
+    return Response.json({ text: '艾特 Vela' });
+  });
+  const base = '/api/plugins/voice/topics/:topicId/recordings';
+  const call = (suffix: string, request: object) => h.routes.get('POST ' + base + suffix)!(request) as any;
+  try {
+    const topicId = h.topic.id, pcm = Buffer.from([32, 0, 67, 0]);
+    const { id, rate } = await call('', { params: { topicId } });
+    assert.equal(rate, 16_000);
+    const params = { topicId, id };
+    const chunk = (seq: number, body: Buffer, target = params) =>
+      call('/:id/chunk', { params: target, query: new URLSearchParams({ seq: String(seq) }), body });
+    assert.throws(() => chunk(0, pcm, { ...params, topicId: 'top_2' }), /会话已结束/);
+    assert.throws(() => chunk(1, pcm), /顺序不正确/);
+    chunk(0, pcm);
+    chunk(0, pcm);
+    assert.throws(() => chunk(0, Buffer.alloc(4)), /内容不一致/);
+    assert.equal(recognized, 0);
+
+    const [saved, replay] = await Promise.all([call('/:id/finish', { params }), call('/:id/finish', { params })]);
+    assert.deepEqual(saved, replay);
+    assert.equal(recognized, 1);
+    assert.equal(saved.transcript.text, '@astra');
+    assert.deepEqual(readdirSync(join(h.topic.dir, 'attachments')), []);
+    const wav = readFileSync(join(h.topic.dir, saved.path));
+    assert.equal(wav.readUInt32LE(24), 16_000);
+    assert.equal(wav.readUInt32LE(40), pcm.length);
+    assert.deepEqual(wav.subarray(44), pcm);
+
+    const op = h.ops.get('voice.transcribe');
+    const rerun = await op.run({ topicId, file: saved.resource }, { member: { id: 'm1' }, topicId });
+    assert.equal(rerun.text, '@astra');
+    await assert.rejects(() => op.run({ topicId, file: saved.resource }, { member: { id: 'm1' }, topicId: 'top_2' }), /当前主题/);
+    const copy = call('/:id/attachment', { params });
+    assert.deepEqual(call('/:id/attachment', { params }), copy);
+    assert.deepEqual(readFileSync(join(h.topic.dir, copy.path)), wav);
+    assert.deepEqual(readdirSync(join(h.topic.dir, 'attachments')), [copy.name]);
+    assert.ok(existsSync(join(h.topic.dir, saved.path)));
+  } finally { h.done(); }
+});
+
+test('a failed recognizer leaves its recording available to attach', async () => {
+  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, async () => new Response('', { status: 502 }));
+  const base = '/api/plugins/voice/topics/:topicId/recordings';
+  try {
+    const topicId = h.topic.id;
+    const { id } = await h.routes.get('POST ' + base)!({ params: { topicId } }) as { id: string };
+    const params = { topicId, id };
+    h.routes.get('POST ' + base + '/:id/chunk')!({ params, query: new URLSearchParams({ seq: '0' }), body: Buffer.alloc(4) });
+    const saved = await h.routes.get('POST ' + base + '/:id/finish')!({ params }) as { path: string; error: string };
+    assert.match(saved.error, /502/);
+    assert.ok(existsSync(join(h.topic.dir, saved.path)));
+    assert.doesNotThrow(() => h.routes.get('POST ' + base + '/:id/attachment')!({ params }));
   } finally { h.done(); }
 });
 
