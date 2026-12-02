@@ -49,14 +49,21 @@ export interface AnchorPlace {
   provider?: MapProviderId;
 }
 
+export interface NavLinkEntry {
+  dayIndex: number;
+  label: string;
+  url: string;
+  mode?: TransportMode;
+}
+
 export interface PhoneSyncSummary {
   amapPersonalMapUrl?: string;
   amapPersonalMapAt?: number;
   amapQrSvg?: string;
   amapQrFile?: string;
   amapNote?: string;
-  googleDayUrls?: { dayIndex: number; label: string; url: string }[];
-  amapDayUrls?: { dayIndex: number; label: string; url: string }[];
+  googleDayUrls?: NavLinkEntry[];
+  amapDayUrls?: NavLinkEntry[];
   kmlFile?: string;
   gpxFile?: string;
   itineraryFile?: string;
@@ -91,6 +98,7 @@ export interface WeatherSnapshot {
   tempMaxC?: number;
   precipProb?: number;
   windMaxKmh?: number;
+  unavailable?: boolean;
   fetchedAt: number;
 }
 
@@ -274,6 +282,74 @@ export interface WeatherQueryResult {
   forecast: WeatherForecastDay[];
 }
 
+const ALLOWED_NAV_PROTOCOLS = new Set(['https:', 'http:', 'amapuri:']);
+
+/** Validate external navigation/POI URL against safe protocol allowlist (https/http/amapuri). */
+export function assertSafeNavUrl(raw: string, field = 'url'): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error(`${field} 不能为空`);
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`无效的链接 (${field}): ${raw}`);
+  }
+  if (!ALLOWED_NAV_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error(`不允许的链接协议 (${field}): ${parsed.protocol}，仅允许 https / http / amapuri`);
+  }
+  return trimmed;
+}
+
+export function isSafeNavUrl(raw: string | undefined): boolean {
+  if (!raw || !raw.trim()) return false;
+  try {
+    return ALLOWED_NAV_PROTOCOLS.has(new URL(raw.trim()).protocol);
+  } catch {
+    return false;
+  }
+}
+
+/** Validate YYYY-MM-DD calendar date. */
+export function assertValidIsoDate(raw: string, field = 'date'): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) throw new Error(`无效日期格式 (${field}): ${raw}，应为 YYYY-MM-DD`);
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    throw new Error(`无效日历日期 (${field}): ${raw}`);
+  }
+  return trimmed;
+}
+
+/** Validate HH:mm local clock time (00:00–23:59). */
+export function assertValidLocalTime(raw: string, field = 'time'): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(\d{2}):(\d{2})$/);
+  if (!m) throw new Error(`无效时刻格式 (${field}): ${raw}，应为 HH:mm`);
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    throw new Error(`时刻超出范围 (${field}): ${raw}`);
+  }
+  return trimmed;
+}
+
+/** Validate YYYY-MM-DDTHH:mm (or space-separated) local datetime without implicit host offset. */
+export function assertValidLocalDateTime(raw: string, field = 'localTime'): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?$/);
+  if (!m) throw new Error(`无效本地日期时间格式 (${field}): ${raw}，应为 YYYY-MM-DDTHH:mm`);
+  assertValidIsoDate(m[1]!, field);
+  assertValidLocalTime(m[2]!, field);
+  if (m[3] != null && (Number(m[3]) < 0 || Number(m[3]) > 59)) {
+    throw new Error(`秒数超出范围 (${field}): ${raw}`);
+  }
+  return `${m[1]}T${m[2]}${m[3] ? `:${m[3]}` : ''}`;
+}
+
 /** Validate that a string is a valid IANA timezone identifier (e.g. Asia/Shanghai). */
 export function assertValidTimezone(tz: string, field = 'timezone'): string {
   const trimmed = tz.trim();
@@ -294,6 +370,19 @@ export function isValidTimezone(tz: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/** Build a reference UTC Date from a leg/day local datetime or YYYY-MM-DD date for DST-accurate offset queries. */
+export function referenceDateFromLocal(localOrDate?: string): Date {
+  if (!localOrDate) return new Date();
+  const m = localOrDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+  if (!m) return new Date();
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const hh = m[4] ? Number(m[4]) : 12;
+  const mm = m[5] ? Number(m[5]) : 0;
+  return new Date(Date.UTC(y, mo - 1, d, hh, mm, 0));
 }
 
 /** Compute UTC offset in minutes for an IANA timezone at a given reference instant. */
@@ -411,6 +500,7 @@ export function analyzeTrip(
   const dayStats: DayStat[] = [];
 
   for (const dayIndex of dayIndexes) {
+    const day = days.find((d) => d.dayIndex === dayIndex);
     const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped');
     const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
     const dist = dayLegs.reduce((sum, l) => sum + (l.distanceMeters ?? 0), 0);
@@ -420,7 +510,8 @@ export function analyzeTrip(
       dayLegs.reduce((sum, l) => sum + (l.tollYuan ?? 0), 0);
     const shifts: string[] = [];
     for (const l of dayLegs) {
-      const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone);
+      const refDate = referenceDateFromLocal(l.departureLocalTime || day?.date || trip.startDate);
+      const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, refDate);
       if (shift) shifts.push(shift);
     }
     totalDistanceMeters += dist;
@@ -476,11 +567,17 @@ export function analyzeTrip(
 
   const weatherIssues: string[] = [];
   const daysWithoutWeather = days.filter((d) => !d.weather);
+  const daysUnavailableWeather = days.filter((d) => d.weather?.unavailable);
   if (days.length === 0) weatherIssues.push('尚未查询天气');
-  else if (daysWithoutWeather.length > 0) {
-    weatherIssues.push(`Day ${daysWithoutWeather.map((d) => d.dayIndex).join(', ')} 尚未刷新天气快照`);
+  else {
+    if (daysWithoutWeather.length > 0) {
+      weatherIssues.push(`Day ${daysWithoutWeather.map((d) => d.dayIndex).join(', ')} 尚未刷新天气快照`);
+    }
+    if (daysUnavailableWeather.length > 0) {
+      weatherIssues.push(`Day ${daysUnavailableWeather.map((d) => d.dayIndex).join(', ')} 超出短期天气预报范围，暂无实况预报（临近出行前请重刷）`);
+    }
   }
-  const rainyNoAlt = days.filter((d) => (d.weather?.precipProb ?? 0) >= 60).filter((d) => {
+  const rainyNoAlt = days.filter((d) => !d.weather?.unavailable && (d.weather?.precipProb ?? 0) >= 60).filter((d) => {
     const ds = activeStops.filter((s) => s.dayIndex === d.dayIndex && s.kind === 'sight');
     return ds.length > 0 && ds.every((s) => s.alternatives.length === 0);
   });

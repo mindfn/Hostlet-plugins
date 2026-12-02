@@ -82,6 +82,7 @@ const weatherSchema: Schema = object(
     tempMaxC: number,
     precipProb: number,
     windMaxKmh: number,
+    unavailable: boolean,
     fetchedAt: integer,
   },
   ['source', 'summary'],
@@ -187,15 +188,22 @@ export default function travelPlugin(
           return t && t.deletedAt === null ? t.dir : undefined;
         },
         getDailyMoveHoursWarn: getDailyWarnHours,
-        getMapClientConfig: () => ({
-          amapJsKey: typeof readConfig('amapJsKey') === 'string' && String(readConfig('amapJsKey')).trim()
+        getMapClientConfig: () => {
+          const amapJsKey = typeof readConfig('amapJsKey') === 'string' && String(readConfig('amapJsKey')).trim()
             ? String(readConfig('amapJsKey')).trim()
-            : undefined,
-          hasAmapProxy: !!readSecret('amapJsSecret'),
-          googleMapsKey: readSecret('googleMapsKey'),
-          hasAmapKey: !!readSecret('amapKey'),
-          hasGoogleKey: !!readSecret('googleMapsKey'),
-        }),
+            : undefined;
+          const googleMapsJsKey = typeof readConfig('googleMapsJsKey') === 'string' && String(readConfig('googleMapsJsKey')).trim()
+            ? String(readConfig('googleMapsJsKey')).trim()
+            : undefined;
+          return {
+            amapJsKey,
+            hasAmapProxy: !!readSecret('amapJsSecret'),
+            googleMapsJsKey,
+            hasAmapKey: !!readSecret('amapKey'),
+            hasGoogleKey: !!readSecret('googleMapsKey'),
+            hasGoogleJsKey: !!googleMapsJsKey,
+          };
+        },
         onChanged: publishChanged,
       });
 
@@ -229,26 +237,103 @@ export default function travelPlugin(
       registerConsole();
       ctx.effect(() => unregisterConsole?.());
 
-      // Amap JS API 2.0 security proxy: injects `jscode` server-side so `amapJsSecret` never reaches browser
-      const amapProxyHandler = async (req: { params: Record<string, string>; query: URLSearchParams; res: import('node:http').ServerResponse }) => {
+      // Hardened Amap JS API 2.0 security proxy:
+      // - enforces same-origin browser request context
+      // - restricts to explicit Amap JS SDK endpoint allowlist
+      // - validates key/callback, strips caller jscode, injects server-side jscode
+      // - disables upstream redirects and rejects active HTML/SVG response MIME types
+      const AMAP_PROXY_ALLOWLIST = new Set([
+        'v3/config/district',
+        'v3/geocode/geo',
+        'v3/geocode/regeo',
+        'v3/place/text',
+        'v3/place/around',
+        'v3/place/detail',
+        'v3/direction/driving',
+        'v3/direction/walking',
+        'v3/direction/bicycling',
+        'v3/direction/transit/integrated',
+        'v4/map/styles',
+        'v4/direction/bicycling',
+        'v5/place/text',
+        'v5/place/around',
+        'v5/place/detail',
+        'v5/direction/driving',
+        'v5/direction/walking',
+        'v5/direction/bicycling',
+        'v5/direction/transit/integrated',
+      ]);
+      const AMAP_SAFE_MIME = /^(?:application\/json|text\/plain|(?:application|text)\/(?:x-)?javascript)(?:\s*;|$)/i;
+
+      const amapProxyHandler = async (req: {
+        params: Record<string, string>;
+        query: URLSearchParams;
+        raw?: import('node:http').IncomingMessage;
+        res: import('node:http').ServerResponse;
+      }) => {
         const secret = readSecret('amapJsSecret');
         if (!secret) throw new HttpError(404, '未配置高德 Web端安全密钥（amapJsSecret）');
+
+        // Enforce same-origin context for GET proxy requests carrying server-side secret
+        const headers = req.raw?.headers;
+        const secFetchSite = typeof headers?.['sec-fetch-site'] === 'string' ? headers['sec-fetch-site'] : '';
+        const referer = typeof headers?.referer === 'string' ? headers.referer : '';
+        const hostHeader = typeof headers?.host === 'string' ? headers.host : '';
+        let sameOriginOk = secFetchSite === 'same-origin';
+        if (!sameOriginOk && referer && hostHeader) {
+          try {
+            const refUrl = new URL(referer);
+            sameOriginOk = refUrl.host === hostHeader && (refUrl.protocol === 'http:' || refUrl.protocol === 'https:');
+          } catch {
+            sameOriginOk = false;
+          }
+        }
+        if (!sameOriginOk) {
+          throw new HttpError(403, '高德安全代理仅接受来自当前 Hostlet 同源页面的请求');
+        }
+
         const segs = [req.params.p1, req.params.p2, req.params.p3, req.params.p4].filter(Boolean) as string[];
-        if (segs.length < 2 || segs.some((s) => s.includes('..') || s.includes('/'))) {
+        if (segs.some((s) => s.includes('..') || s.includes('/') || s.includes('\\'))) {
           throw new HttpError(400, '非法代理路径');
         }
-        const allowedPrefix = new Set(['v3', 'v4', 'v5']);
-        if (!allowedPrefix.has(segs[0]!)) throw new HttpError(403, '仅允许转发高德 v3/v4/v5 服务路径');
+        const joined = segs.join('/');
+        if (!AMAP_PROXY_ALLOWLIST.has(joined)) {
+          throw new HttpError(403, `路径不在高德 JS API 代理白名单内: ${joined}`);
+        }
 
         const qs = new URLSearchParams(req.query);
+        qs.delete('jscode');
+        qs.delete('sig');
+        const configuredJsKey = typeof readConfig('amapJsKey') === 'string' ? String(readConfig('amapJsKey')).trim() : '';
+        const callerKey = qs.get('key')?.trim() ?? '';
+        if (configuredJsKey) {
+          if (callerKey && callerKey !== configuredJsKey) {
+            throw new HttpError(403, '代理请求的 key 与当前配置的高德 JS API Key 不一致');
+          }
+          qs.set('key', configuredJsKey);
+        }
+        const cb = qs.get('callback');
+        if (cb !== null && !/^[A-Za-z0-9_.$]{1,64}$/.test(cb)) {
+          throw new HttpError(400, '非法 callback 参数');
+        }
         qs.set('jscode', secret);
+
         const upstreamBase = (testOpts.amapBaseUrl ?? 'https://restapi.amap.com').replace(/\/$/, '');
-        const upstreamUrl = `${upstreamBase}/${segs.join('/')}?${qs.toString()}`;
+        const upstreamUrl = `${upstreamBase}/${joined}?${qs.toString()}`;
         const fetchFn = testOpts.fetchImpl ?? fetch;
-        const upstreamRes = await fetchFn(upstreamUrl);
+        const upstreamRes = await fetchFn(upstreamUrl, { redirect: 'manual' });
+        if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+          throw new HttpError(502, '高德安全代理拒绝上游重定向响应');
+        }
+        const rawCt = upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8';
+        if (!AMAP_SAFE_MIME.test(rawCt)) {
+          throw new HttpError(502, `高德安全代理拒绝不安全的上游响应类型: ${rawCt}`);
+        }
         const bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
         req.res.writeHead(upstreamRes.status, {
-          'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+          'content-type': rawCt.toLowerCase().includes('javascript') ? 'application/javascript; charset=utf-8' : 'application/json; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
           'cache-control': 'no-store',
         });
         req.res.end(bodyBuf);

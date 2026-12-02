@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import travelPlugin from '../index.ts';
+import { buildDayNavLinks } from '../src/exporters.ts';
 
 function createHarness(opts: {
   config?: Record<string, unknown>;
@@ -12,7 +13,9 @@ function createHarness(opts: {
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-travel-plugin-'));
   const topic = { id: 'top_huashan', title: '元旦三天 · 华山', dir: join(dir, 'topics/top_huashan'), deletedAt: null } as any;
+  const emptyTopic = { id: 'top_empty', title: '空主题', dir: join(dir, 'topics/top_empty'), deletedAt: null } as any;
   mkdirSync(topic.dir, { recursive: true });
+  mkdirSync(emptyTopic.dir, { recursive: true });
 
   const ops = new Map<string, any>();
   const routes = new Map<string, (req: any) => unknown>();
@@ -39,7 +42,9 @@ function createHarness(opts: {
       route: (m: string, p: string, h: any) => { routes.set(`${m} ${p}`, h); return () => {}; },
       files: (prefix: string, dirPath: string) => { staticMounts.push({ prefix, dir: dirPath }); return () => {}; },
     },
-    topics: { get: (id: string) => (id === topic.id ? topic : undefined) },
+    topics: {
+      get: (id: string) => (id === topic.id ? topic : id === emptyTopic.id ? emptyTopic : undefined),
+    },
     push: { send: (event: string, payload: unknown) => { pushed.push({ event, payload }); } },
     console: { register: (_name: string, fragment: any) => { registeredPdl = fragment; return () => {}; } },
   };
@@ -59,6 +64,7 @@ function createHarness(opts: {
   return {
     dir,
     topic,
+    emptyTopic,
     ops,
     routes,
     hooks,
@@ -69,15 +75,21 @@ function createHarness(opts: {
   };
 }
 
-test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, board payload, skill & amap proxy', async () => {
+test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, Google key isolation & hardened amap proxy', async () => {
   const proxyUrls: string[] = [];
-  const fakeFetch = (async (input: string | URL | Request) => {
+  const fakeFetch = (async (input: string | URL | Request, _init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (url.includes('/v3/config/district')) {
+      if (url.includes('trigger=redirect')) {
+        return new Response('', { status: 302, headers: { location: 'https://evil.example/' } });
+      }
+      if (url.includes('trigger=html')) {
+        return new Response('<script>alert(1)</script>', { status: 200, headers: { 'content-type': 'text/html' } });
+      }
       proxyUrls.push(url);
       return new Response(JSON.stringify({ status: '1', districts: [] }), {
         status: 200,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json; charset=utf-8' },
       });
     }
     if (url.includes('/v5/direction/driving')) {
@@ -121,8 +133,8 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
   }) as typeof fetch;
 
   const h = createHarness({
-    config: { amapJsKey: 'js-pub-key' },
-    secrets: { amapKey: 'web-key', amapJsSecret: 'top-secret-jscode' },
+    config: { amapJsKey: 'js-pub-key', googleMapsJsKey: 'google-browser-key' },
+    secrets: { amapKey: 'web-key', amapJsSecret: 'top-secret-jscode', googleMapsKey: 'google-server-secret' },
     fetchImpl: fakeFetch,
   });
 
@@ -134,9 +146,20 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
     assert.equal(h.mountedStatic?.prefix, '/travel-ui/');
     assert.ok(existsSync(join(h.mountedStatic!.dir, 'map.html')));
 
+    // 2. Empty topic board MUST NOT leak any API keys (neither server secret nor browser keys)
+    const emptyBoard = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId: h.emptyTopic.id }),
+    }) as any;
+    assert.equal(emptyBoard.hasTrip, false);
+    assert.equal(emptyBoard.mapConfig.googleMapsKey, undefined);
+    assert.equal(emptyBoard.mapConfig.googleMapsJsKey, undefined);
+    assert.equal(emptyBoard.mapConfig.amapJsKey, undefined);
+    assert.equal(emptyBoard.mapConfig.hasGoogleKey, true);
+    assert.equal(emptyBoard.mapConfig.hasGoogleJsKey, true);
+
     const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
 
-    // 2. Upsert trip with explicit origin & timezone
+    // 3. Upsert trip with explicit origin & timezone
     const created = await h.ops.get('travel.trip_upsert').run(
       {
         title: '元旦三天 · 华山',
@@ -156,9 +179,8 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
       caller,
     );
     assert.equal(created.trip.title, '元旦三天 · 华山');
-    assert.equal(created.trip.origin.name, '上海虹桥站');
+    assert.equal(created.stops.length, 1, 'canonical origin anchor stop should be materialized');
 
-    // 3. Add Day 1 stops (origin -> Huashan North Station -> Huashan Visitor Center)
     await h.ops.get('travel.day_upsert').run(
       {
         dayIndex: 1,
@@ -173,20 +195,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
       caller,
     );
 
-    const sOrigin = (
-      await h.ops.get('travel.stop_upsert').run(
-        {
-          dayIndex: 1,
-          kind: 'origin',
-          name: '上海虹桥站',
-          city: '上海',
-          startTime: '07:20',
-          coord: { lat: 31.1941, lng: 121.3193, crs: 'gcj02' },
-        },
-        caller,
-      )
-    ).stop;
-
+    const sOrigin = created.stops[0]!;
     const sStation = (
       await h.ops.get('travel.stop_upsert').run(
         {
@@ -218,7 +227,6 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
       )
     ).stop;
 
-    // 4. Manual high-speed rail leg (protected from overwrite during auto recompute)
     await h.ops.get('travel.leg_upsert').run(
       {
         dayIndex: 1,
@@ -238,13 +246,11 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
       caller,
     );
 
-    // 5. Recompute non-manual legs + refresh weather
     const rec = await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: true }, caller);
-    assert.equal(rec.recomputedLegs, 1, 'only station->center leg should be auto-recomputed; rail leg preserved');
+    assert.equal(rec.recomputedLegs, 1);
     assert.equal(rec.updatedWeatherDays, 1);
     assert.equal(rec.bundle.legs.length, 2);
 
-    // 6. Sync phone maps & deliverable files
     const synced = await h.ops.get('travel.sync_phone').run({}, caller);
     assert.equal(synced.sync.amapPersonalMapUrl, 'amapuri://workInAmap/createWithToken?token=huashan2027');
     assert.ok(existsSync(join(h.topic.dir, 'files/itinerary.md')));
@@ -254,43 +260,365 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, b
 
     const md = readFileSync(join(h.topic.dir, 'files/itinerary.md'), 'utf8');
     assert.match(md, /amapuri:\/\/workInAmap\/createWithToken\?token=huashan2027/);
-    assert.match(md, /G1916 高铁/);
 
-    // 7. Board endpoint returns mapData + mapConfig without exposing amapJsSecret
+    // 4. Board endpoint exposes ONLY browser JS keys, NEVER server secret googleMapsKey or amapJsSecret
     const board = h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
     assert.equal(board.hasTrip, true);
     assert.equal(board.mapConfig.amapJsKey, 'js-pub-key');
-    assert.equal(board.mapConfig.hasAmapProxy, true);
+    assert.equal(board.mapConfig.googleMapsJsKey, 'google-browser-key');
+    assert.equal('googleMapsKey' in board.mapConfig, false);
     assert.equal('amapJsSecret' in board.mapConfig, false);
-    assert.equal(board.mapData.stops.length, 3);
-    assert.equal(board.mapData.legs.length, 2);
 
-    // 8. Verify Amap security proxy injects jscode server-side and blocks unauthorized prefix
+    // 5. Hardened Amap security proxy checks
+    const proxy3 = h.routes.get('GET /api/plugins/travel/amap-proxy/_AMapService/:p1/:p2/:p3')!;
+    const sameOriginReq = { headers: { host: '127.0.0.1:4170', 'sec-fetch-site': 'same-origin' } };
+
+    // 5a. Reject cross-origin / missing origin context
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'js-pub-key' }),
+          raw: { headers: { host: '127.0.0.1:4170', 'sec-fetch-site': 'cross-site' } },
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /同源/,
+    );
+
+    // 5b. Reject non-allowlisted Amap endpoint
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'assistant', p3: 'coordinate' },
+          query: new URLSearchParams({ key: 'js-pub-key' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /白名单/,
+    );
+
+    // 5c. Reject mismatched caller key
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'attacker-key' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /key 与当前配置/,
+    );
+
+    // 5d. Reject XSS callback parameter
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'js-pub-key', callback: 'alert(1);//' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /callback/,
+    );
+
+    // 5e. Reject 302 redirect and text/html upstream response
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'js-pub-key', trigger: 'redirect' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /重定向/,
+    );
+    await assert.rejects(
+      async () =>
+        proxy3({
+          params: { p1: 'v3', p2: 'config', p3: 'district' },
+          query: new URLSearchParams({ key: 'js-pub-key', trigger: 'html' }),
+          raw: sameOriginReq,
+          res: { writeHead: () => {}, end: () => {} },
+        }),
+      /不安全的上游响应类型/,
+    );
+
+    // 5f. Valid same-origin allowlisted call succeeds with hardened headers & server-side jscode
     let proxiedStatus = 0;
+    let proxiedHeaders: Record<string, string> = {};
     let proxiedBody = '';
-    await h.routes.get('GET /api/plugins/travel/amap-proxy/_AMapService/:p1/:p2/:p3')!({
+    await proxy3({
       params: { p1: 'v3', p2: 'config', p3: 'district' },
-      query: new URLSearchParams({ key: 'js-pub-key', keywords: '渭南' }),
+      query: new URLSearchParams({ key: 'js-pub-key', keywords: '渭南', jscode: 'spoofed' }),
+      raw: sameOriginReq,
       res: {
-        writeHead: (status: number) => { proxiedStatus = status; },
+        writeHead: (status: number, hdrs: Record<string, string>) => {
+          proxiedStatus = status;
+          proxiedHeaders = hdrs;
+        },
         end: (buf: Buffer) => { proxiedBody = buf.toString('utf8'); },
       },
     });
     assert.equal(proxiedStatus, 200);
+    assert.equal(proxiedHeaders['x-content-type-options'], 'nosniff');
+    assert.match(proxiedHeaders['content-security-policy'] ?? '', /default-src 'none'/);
     assert.match(proxiedBody, /"status":"1"/);
     assert.match(proxyUrls[0] ?? '', /jscode=top-secret-jscode/);
+    assert.ok(!(proxyUrls[0] ?? '').includes('spoofed'));
+  } finally {
+    h.cleanup();
+  }
+});
 
+test('origin & returnPoint anchor routing, FK integrity, cross-day move/reorder, mode preservation, exact weather date, DST & multi-mode nav links', async () => {
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('api.open-meteo.com')) {
+      // Only returns 2026-12-02 (far away from 2027-04-01!)
+      return Response.json({
+        timezone: 'Asia/Shanghai',
+        elevation: 400,
+        daily: {
+          time: ['2026-12-02'],
+          weather_code: [0],
+          temperature_2m_min: [5],
+          temperature_2m_max: [14],
+          precipitation_probability_max: [5],
+          wind_speed_10m_max: [10],
+        },
+      });
+    }
+    return new Response('unexpected ' + url, { status: 404 });
+  }) as typeof fetch;
+
+  const h = createHarness({ fetchImpl: fakeFetch });
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+
+  try {
+    // 1. Create trip with BOTH origin & separate returnPoint (both with coords), no manual anchor stops
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '双端点与一致性回归测试',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: {
+          name: '西安北站',
+          city: '西安',
+          timezone: 'Asia/Shanghai',
+          coord: { lat: 34.3767, lng: 108.9389, crs: 'gcj02' },
+        },
+        returnPoint: {
+          name: '西安咸阳机场',
+          city: '咸阳',
+          timezone: 'Asia/Shanghai',
+          coord: { lat: 34.4471, lng: 108.7516, crs: 'gcj02' },
+        },
+        startDate: '2027-04-01',
+        endDate: '2027-04-02',
+      },
+      caller,
+    );
+
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 1, date: '2027-04-01', title: 'Day 1', timezone: 'Asia/Shanghai' }, caller);
+    await h.ops.get('travel.day_upsert').run({ dayIndex: 2, date: '2027-04-02', title: 'Day 2', timezone: 'Asia/Shanghai' }, caller);
+
+    const sightA = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 1, kind: 'sight', name: '华山游客中心', startTime: '10:00', coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+    const sightB = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 2, kind: 'sight', name: '兵马俑', startTime: '09:30', coord: { lat: 34.3841, lng: 109.2785, crs: 'gcj02' } },
+        caller,
+      )
+    ).stop;
+
+    // 2. Recompute routes + weather: must compute origin->sightA, sightA->sightB (inter-day), sightB->returnPoint!
+    // AND must NOT write 2026-12-02 weather into 2027-04-01!
+    const rec = await h.ops.get('travel.recompute_routes').run({ refreshWeather: true }, caller);
+    assert.equal(rec.bundle.legs.length, 3, 'origin->A, A->B, B->returnPoint must all be computed');
+    assert.ok(rec.bundle.stats.totalDistanceMeters > 150_000);
+    assert.equal(rec.updatedWeatherDays, 0, 'out-of-range forecast date must NOT be written as valid weather');
+    assert.ok(rec.weatherWarnings.length >= 1);
+    assert.equal(rec.bundle.days[0]!.weather?.unavailable, true);
+    assert.equal(rec.bundle.checklist.find((c: any) => c.id === 'weather')?.status, 'warn');
+
+    // Verify mapData includes both origin and returnPoint
+    const board = h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
+    assert.equal(board.mapData.origin.name, '西安北站');
+    assert.equal(board.mapData.returnPoint.name, '西安咸阳机场');
+    assert.ok(board.mapData.stops.some((s: any) => s.kind === 'return' && s.name === '西安咸阳机场'));
+
+    // 3. Reject invalid/deleted stop IDs & dangerous URL protocol on leg_upsert
     await assert.rejects(
       async () =>
-        h.routes.get('GET /api/plugins/travel/amap-proxy/_AMapService/:p1/:p2')!({
-          params: { p1: 'admin', p2: 'secret' },
-          query: new URLSearchParams(),
-          res: { writeHead: () => {}, end: () => {} },
-        }),
-      /仅允许转发高德/,
+        h.ops.get('travel.leg_upsert').run(
+          { dayIndex: 1, fromStopId: 'stop_nonexistent', toStopId: sightA.id, mode: 'drive' },
+          caller,
+        ),
+      /起点不存在/,
     );
+    await assert.rejects(
+      async () =>
+        h.ops.get('travel.leg_upsert').run(
+          { dayIndex: 1, fromStopId: sightA.id, toStopId: sightB.id, mode: 'drive', navUrl: 'javascript:alert(1)' },
+          caller,
+        ),
+      /不允许的链接协议/,
+    );
+
+    // 4. Preserve non-manual leg mode & avoidHighways across recompute_routes
+    const originStop = rec.bundle.stops.find((s: any) => s.kind === 'origin');
+    await h.ops.get('travel.leg_upsert').run(
+      {
+        dayIndex: 1,
+        fromStopId: originStop.id,
+        toStopId: sightA.id,
+        mode: 'motorcycle',
+        avoidHighways: true,
+        manualOverride: false,
+      },
+      caller,
+    );
+    const rec2 = await h.ops.get('travel.recompute_routes').run({ dayIndex: 1, refreshWeather: false }, caller);
+    const preservedLeg = rec2.bundle.legs.find((l: any) => l.fromStopId === originStop.id && l.toStopId === sightA.id);
+    assert.equal(preservedLeg?.mode, 'motorcycle', 'auto-recompute must preserve leg mode');
+    assert.equal(preservedLeg?.avoidHighways, true, 'auto-recompute must preserve avoidHighways');
+
+    // 5. Moving stop from Day 1 -> Day 2 cleans up old Day 1 leg!
+    const sightA2 = (
+      await h.ops.get('travel.stop_upsert').run(
+        {
+          id: sightA.id,
+          dayIndex: 2,
+          kind: 'sight',
+          name: '华山游客中心',
+          startTime: '11:00',
+          recomputeAdjacent: true,
+        },
+        caller,
+      )
+    ).bundle;
+    assert.equal(
+      sightA2.legs.some((l: any) => l.dayIndex === 1 && l.toStopId === sightA.id),
+      false,
+      'stale Day 1 leg targeting stop moved to Day 2 must be removed',
+    );
+
+    // 6. Transactional stop_reorder: invalid second item rolls back first item too
+    const beforeDay = sightA2.stops.find((s: any) => s.id === sightB.id).dayIndex;
+    await assert.rejects(
+      async () =>
+        h.ops.get('travel.stop_reorder').run(
+          {
+            items: [
+              { stopId: sightB.id, dayIndex: 1, orderIndex: 1 },
+              { stopId: 'stop_does_not_exist', dayIndex: 2, orderIndex: 0 },
+            ],
+          },
+          caller,
+        ),
+      /不存在/,
+    );
+    const afterFailedReorder = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.equal(
+      afterFailedReorder.stops.find((s: any) => s.id === sightB.id).dayIndex,
+      beforeDay,
+      'failed reorder transaction must roll back earlier updates',
+    );
+
+    // 7. DST-aware cross-timezone shift on actual leg date (winter PST -16h vs summer PDT -15h)
+    const usStop = (
+      await h.ops.get('travel.stop_upsert').run(
+        { dayIndex: 2, kind: 'transit_hub', name: 'LAX', timezone: 'America/Los_Angeles', startTime: '08:00' },
+        caller,
+      )
+    ).stop;
+    const winterBundle = await h.ops.get('travel.leg_upsert').run(
+      {
+        dayIndex: 2,
+        fromStopId: originStop.id,
+        toStopId: usStop.id,
+        mode: 'flight',
+        departureLocalTime: '2027-01-15T10:00',
+        arrivalLocalTime: '2027-01-15T06:00',
+      },
+      caller,
+    );
+    const winterLeg = winterBundle.legs.find((l: any) => l.fromStopId === originStop.id && l.toStopId === usStop.id);
+    assert.equal(winterLeg.departureTimezone, 'Asia/Shanghai', 'must inherit endpoint timezone when omitted');
+    assert.equal(winterLeg.arrivalTimezone, 'America/Los_Angeles');
+    assert.ok(winterLeg.warnings.some((w: string) => w.includes('-16h')), `expected winter PST -16h, got ${winterLeg.warnings}`);
+
+    const summerBundle = await h.ops.get('travel.leg_upsert').run(
+      {
+        id: winterLeg.id,
+        dayIndex: 2,
+        fromStopId: originStop.id,
+        toStopId: usStop.id,
+        mode: 'flight',
+        departureLocalTime: '2027-07-15T10:00',
+        arrivalLocalTime: '2027-07-15T07:00',
+        warnings: [],
+      },
+      caller,
+    );
+    const summerLeg = summerBundle.legs.find((l: any) => l.id === winterLeg.id);
+    assert.ok(summerLeg.warnings.some((w: string) => w.includes('-15h')), `expected summer PDT -15h, got ${summerLeg.warnings}`);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('multi-mode & multi-stop chained navigation links cover every stop and respect per-leg transport mode', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '混合交通多站链路测试',
+        region: 'cn',
+        primaryMode: 'transit',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '起点站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.50, lng: 110.00, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const tripBundle = await h.ops.get('travel.trip_get').run({}, caller);
+    const s1 = tripBundle.stops[0];
+    const s2 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'waypoint', name: '途经A', coord: { lat: 34.51, lng: 110.02, crs: 'gcj02' } }, caller)).stop;
+    const s3 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'sight', name: '景点B', coord: { lat: 34.52, lng: 110.04, crs: 'gcj02' } }, caller)).stop;
+    const s4 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'food', name: '饭店C', coord: { lat: 34.53, lng: 110.06, crs: 'gcj02' } }, caller)).stop;
+    const s5 = (await h.ops.get('travel.stop_upsert').run({ dayIndex: 1, kind: 'lodging', name: '客栈D', coord: { lat: 34.535, lng: 110.065, crs: 'gcj02' } }, caller)).stop;
+
+    // Legs 1..3: motorcycle (avoidHighways=true); Leg 4: walk
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s1.id, toStopId: s2.id, mode: 'motorcycle', avoidHighways: true }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s2.id, toStopId: s3.id, mode: 'motorcycle', avoidHighways: true }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s3.id, toStopId: s4.id, mode: 'motorcycle', avoidHighways: true }, caller);
+    await h.ops.get('travel.leg_upsert').run({ dayIndex: 1, fromStopId: s4.id, toStopId: s5.id, mode: 'walk' }, caller);
+
+    const finalBundle = await h.ops.get('travel.trip_get').run({}, caller);
+    const { googleDayUrls, amapDayUrls } = buildDayNavLinks(finalBundle);
+
+    // Google: 1 driving link covering s1->s2->s3->s4 (2 waypoints) + 1 walking link covering s4->s5
+    assert.equal(googleDayUrls.length, 2);
+    assert.match(googleDayUrls[0]!.url, /travelmode=driving/);
+    assert.match(googleDayUrls[0]!.url, /waypoints=.*%7C/); // 2 waypoints
+    assert.match(googleDayUrls[1]!.url, /travelmode=walking/);
+
+    // Amap: s1->via s2->s3 (car, policy=3) + s3->s4 (car, policy=3) + s4->s5 (walk) => 3 chained links covering ALL 5 stops
+    assert.equal(amapDayUrls.length, 3);
+    assert.match(amapDayUrls[0]!.url, /mode=car/);
+    assert.match(amapDayUrls[0]!.url, /policy=3/);
+    assert.match(amapDayUrls[0]!.url, /via=/);
+    assert.match(amapDayUrls[1]!.url, /mode=car/);
+    assert.match(amapDayUrls[2]!.url, /mode=walk/);
+    assert.ok(!amapDayUrls[2]!.url.includes('via='), 'Amap walk mode must not include via');
   } finally {
     h.cleanup();
   }

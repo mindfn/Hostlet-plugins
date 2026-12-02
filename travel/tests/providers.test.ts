@@ -128,7 +128,7 @@ test('Amap Web API + MCP personal map + SQLite cache + Google Places/Routes + Op
   assert.equal(poi2.candidates[0]!.poiId, 'B023A0001');
   assert.equal(calls.length, countBeforeCache, 'second identical POI search should hit SQLite cache');
 
-  // 2. Amap motorcycle route adds non-dedicated-motorcycle warning & avoidHighways strategy
+  // 2. Amap motorcycle route adds non-dedicated-motorcycle warning & uses v5 strategy=35 (avoid highways)
   const moto = await router.planRoute({
     origin: { lat: 34.37, lng: 108.94, crs: 'gcj02' },
     destination: { lat: 34.48, lng: 110.08, crs: 'gcj02' },
@@ -138,6 +138,19 @@ test('Amap Web API + MCP personal map + SQLite cache + Google Places/Routes + Op
   assert.equal(moto.distanceMeters, 125000);
   assert.ok(moto.warnings.some((w) => w.includes('摩托车')));
   assert.ok(moto.navUrl?.startsWith('https://uri.amap.com/navigation?'));
+  const amapMotoCall = calls.find((c) => c.url.includes('/v5/direction/driving'));
+  assert.ok(amapMotoCall?.url.includes('strategy=35'), `expected strategy=35 in ${amapMotoCall?.url}`);
+
+  // Driving without avoidHighways should send strategy=32
+  await router.planRoute({
+    origin: { lat: 34.37, lng: 108.94, crs: 'gcj02' },
+    destination: { lat: 34.49, lng: 110.09, crs: 'gcj02' },
+    mode: 'drive',
+    avoidHighways: false,
+    provider: 'amap',
+  });
+  const amapDriveCall = calls.filter((c) => c.url.includes('/v5/direction/driving')).at(-1);
+  assert.ok(amapDriveCall?.url.includes('strategy=32'), `expected strategy=32 in ${amapDriveCall?.url}`);
 
   // 3. Amap MCP personal map SSE parsing
   const pm = await router.createAmapPersonalMap('元旦华山', [

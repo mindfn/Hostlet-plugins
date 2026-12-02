@@ -30,6 +30,14 @@
     heavy: { label: '体能·高负荷', cls: 'danger' },
   };
 
+  const SLOT_RANK = {
+    morning: { label: '上午', mins: 510 },
+    noon: { label: '中午', mins: 720 },
+    afternoon: { label: '下午', mins: 870 },
+    evening: { label: '傍晚', mins: 1080 },
+    night: { label: '夜间', mins: 1260 },
+  };
+
   const fmtDist = (m) => {
     if (!m || m <= 0) return '—';
     return m < 1000 ? Math.round(m) + 'm' : (m / 1000).toFixed(m >= 100000 ? 0 : 1) + ' km';
@@ -41,6 +49,56 @@
     const mm = mins % 60;
     return hr === 0 ? mm + '分' : mm === 0 ? hr + 'h' : hr + 'h ' + mm + 'm';
   };
+
+  /** Allow only safe navigation protocols (https/http/amapuri) in rendered links. */
+  function safeHref(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    try {
+      const u = new URL(raw.trim());
+      return (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') ? u.href : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function parseClockMinutes(hm) {
+    if (typeof hm !== 'string') return null;
+    const m = hm.trim().match(/^(\d{2}):(\d{2})$/);
+    if (!m) return null;
+    return Number(m[1]) * 60 + Number(m[2]);
+  }
+
+  function stopTimeSlotKey(stop, idx) {
+    const mins = parseClockMinutes(stop.startTime);
+    if (mins !== null) {
+      return {
+        key: `t:${stop.startTime}`,
+        label: stop.startTime,
+        sortVal: mins,
+        tz: stop.timezone,
+      };
+    }
+    if (stop.kind === 'origin') {
+      return { key: 'anchor:origin', label: '出发', sortVal: -100, tz: stop.timezone };
+    }
+    if (stop.kind === 'return') {
+      return { key: 'anchor:return', label: '返程', sortVal: 2000, tz: stop.timezone };
+    }
+    if (stop.timeSlot && SLOT_RANK[stop.timeSlot]) {
+      return {
+        key: `s:${stop.timeSlot}`,
+        label: SLOT_RANK[stop.timeSlot].label,
+        sortVal: SLOT_RANK[stop.timeSlot].mins,
+        tz: stop.timezone,
+      };
+    }
+    return {
+      key: `o:${idx}`,
+      label: `#${idx + 1}`,
+      sortVal: 1500 + idx * 10,
+      tz: stop.timezone,
+    };
+  }
 
   PDL_COMPONENTS['plugin:travel/header'] = (props) => {
     const trip = props?.trip;
@@ -80,9 +138,10 @@
     const cfg = props?.mapConfig || {};
     const statusChips = [
       cfg.hasAmapKey ? '<span class="tr-badge tr-badge-ok">高德 Web服务已就绪</span>' : '<span class="tr-badge">高德 Key 未配</span>',
-      cfg.amapJsKey ? '<span class="tr-badge tr-badge-ok">高德交互底图已就绪</span>' : '<span class="tr-badge">开源交互底图模式</span>',
-      cfg.hasGoogleKey ? '<span class="tr-badge tr-badge-ok">Google Maps 已就绪</span>' : '<span class="tr-badge">Google Key 未配</span>',
-    ].join(' ');
+      cfg.hasAmapJsKey ? '<span class="tr-badge tr-badge-ok">高德交互底图已就绪</span>' : '<span class="tr-badge">开源交互底图模式</span>',
+      cfg.hasGoogleKey ? '<span class="tr-badge tr-badge-ok">Google 服务端已就绪</span>' : '<span class="tr-badge">Google 服务端未配</span>',
+      cfg.hasGoogleJsKey ? '<span class="tr-badge tr-badge-ok">Google JS 底图已就绪</span>' : '',
+    ].filter(Boolean).join(' ');
 
     if (!trips.length) {
       return `
@@ -120,6 +179,7 @@
     const stop = props?.selectedStop;
     const cfg = props?.mapConfig || {};
 
+    const stopUrl = safeHref(stop?.poi?.url);
     const stopCard = stop
       ? `
       <div class="tr-card tr-card-focus">
@@ -138,22 +198,23 @@
           ${stop.bookingNote ? `<div><span>预约/停车</span><b>${h(stop.bookingNote)}</b></div>` : ''}
           ${stop.riskNote ? `<div class="tr-warn-line"><span>⚠️ 风险</span><b>${h(stop.riskNote)}</b></div>` : ''}
         </div>
-        ${stop.poi?.url ? `<div class="tr-actions"><a class="tr-link-btn" href="${h(stop.poi.url)}" target="_blank" rel="noopener">在高德/地图打开</a></div>` : ''}
+        ${stopUrl ? `<div class="tr-actions"><a class="tr-link-btn" href="${h(stopUrl)}" target="_blank" rel="noopener noreferrer">在高德/地图打开</a></div>` : ''}
       </div>`
       : '';
 
+    const personalUrl = safeHref(sync?.amapPersonalMapUrl);
     const amapSection = `
       <div class="tr-card">
         <div class="tr-card-h">
           <span>高德地图（国内同步）</span>
           <span class="tr-badge ${cfg.hasAmapKey ? 'tr-badge-ok' : ''}">${cfg.hasAmapKey ? 'Key 已配' : '未配 Key'}</span>
         </div>
-        ${sync?.amapQrSvg ? `<div class="tr-qr-wrap">${sync.amapQrSvg}<div class="tr-qr-cap">${sync.amapPersonalMapUrl ? '手机高德扫码打开个人专属地图' : '手机扫码打开 Day 1 高德导航'}</div></div>` : '<div class="tr-muted">点击顶部「刷新手机同步」生成高德专属地图二维码与导航链接。</div>'}
+        ${sync?.amapQrSvg ? `<div class="tr-qr-wrap">${sync.amapQrSvg}<div class="tr-qr-cap">${personalUrl ? '手机高德扫码打开个人专属地图' : '手机扫码打开首段高德导航'}</div></div>` : '<div class="tr-muted">点击顶部「刷新手机同步」生成高德专属地图二维码与分段导航链接。</div>'}
         ${
-          sync?.amapPersonalMapUrl
+          personalUrl
             ? `<div class="tr-actions">
-                <a class="tr-link-btn primary" href="${h(sync.amapPersonalMapUrl)}" target="_blank" rel="noopener">打开高德专属地图</a>
-                <button type="button" class="tr-btn-sm" data-act="copy" data-text="${h(sync.amapPersonalMapUrl)}">复制链接</button>
+                <a class="tr-link-btn primary" href="${h(personalUrl)}" target="_blank" rel="noopener noreferrer">打开高德专属地图</a>
+                <button type="button" class="tr-btn-sm" data-act="copy" data-text="${h(personalUrl)}">复制链接</button>
               </div>`
             : ''
         }
@@ -161,7 +222,11 @@
         ${
           (sync?.amapDayUrls || []).length
             ? `<div class="tr-link-list">${sync.amapDayUrls
-                .map((u) => `<a class="tr-day-link" href="${h(u.url)}" target="_blank" rel="noopener">🧭 ${h(u.label)}</a>`)
+                .map((u) => {
+                  const href = safeHref(u.url);
+                  return href ? `<a class="tr-day-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">🧭 ${h(u.label)}</a>` : '';
+                })
+                .filter(Boolean)
                 .join('')}</div>`
             : ''
         }
@@ -181,7 +246,11 @@
         ${
           (sync?.googleDayUrls || []).length
             ? `<div class="tr-link-list">${sync.googleDayUrls
-                .map((u) => `<a class="tr-day-link" href="${h(u.url)}" target="_blank" rel="noopener">📍 Google ${h(u.label)}</a>`)
+                .map((u) => {
+                  const href = safeHref(u.url);
+                  return href ? `<a class="tr-day-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">📍 Google ${h(u.label)}</a>` : '';
+                })
+                .filter(Boolean)
                 .join('')}</div>`
             : ''
         }
@@ -234,6 +303,9 @@
           : stat?.durationSeconds
             ? `<span class="tr-badge">${h(fmtDist(stat.distanceMeters))} · ${h(fmtDur(stat.durationSeconds))}</span>`
             : '';
+        const weatherBadge = day?.weather
+          ? `<span class="tr-badge ${day.weather.unavailable ? 'tr-badge-warn' : ''}">🌤 ${h(day.weather.summary)}</span>`
+          : '';
 
         const rows = dayStops
           .map((s, idx) => {
@@ -243,6 +315,7 @@
             const nextLeg = dayLegs.find((l) => l.fromStopId === s.id);
             const isSel = s.id === selectedStopId;
             const nextStatus = s.status === 'done' ? 'planned' : 'done';
+            const legHref = safeHref(nextLeg?.navUrl);
 
             const legRow = nextLeg
               ? `<tr class="tr-leg-row">
@@ -254,7 +327,7 @@
                       ${nextLeg.departureLocalTime ? `<span>${h(nextLeg.departureLocalTime)}${nextLeg.departureTimezone ? ' (' + h(nextLeg.departureTimezone) + ')' : ''} → ${h(nextLeg.arrivalLocalTime || '')}${nextLeg.arrivalTimezone && nextLeg.arrivalTimezone !== nextLeg.departureTimezone ? ' (' + h(nextLeg.arrivalTimezone) + ')' : ''}</span>` : ''}
                       ${nextLeg.transferBufferMinutes != null ? `<span class="${nextLeg.transferBufferMinutes < 30 ? 'tr-txt-danger' : ''}">换乘缓冲 ${nextLeg.transferBufferMinutes}分</span>` : ''}
                       ${nextLeg.routeSummary ? `<span class="tr-muted">${h(nextLeg.routeSummary)}</span>` : ''}
-                      ${nextLeg.navUrl ? `<a class="tr-mini-nav" href="${h(nextLeg.navUrl)}" target="_blank" rel="noopener">一键导航 ↗</a>` : ''}
+                      ${legHref ? `<a class="tr-mini-nav" href="${h(legHref)}" target="_blank" rel="noopener noreferrer">一键导航 ↗</a>` : ''}
                     </div>
                     ${(nextLeg.warnings || []).map((w) => `<div class="tr-leg-warn">⚠️ ${h(w)}</div>`).join('')}
                   </td>
@@ -304,7 +377,7 @@
                 ${day?.cities?.length ? `<span class="tr-badge">${h(day.cities.join(' → '))}</span>` : ''}
               </div>
               <div class="tr-day-badges">
-                ${day?.weather ? `<span class="tr-badge">🌤 ${h(day.weather.summary)}</span>` : ''}
+                ${weatherBadge}
                 ${loadBadge}
                 ${moveBadge}
               </div>
@@ -325,6 +398,11 @@
     return `<div class="tr-scroll-body">${filterBar}${sections}</div>`;
   };
 
+  /**
+   * Time-aligned 5-swimlane timeline:
+   * Builds a shared chronological time-column axis per day so cards across all 5 lanes align vertically
+   * by their local clock time, and leg connectors span from departure column to arrival column.
+   */
   PDL_COMPONENTS['plugin:travel/swimlaneBoard'] = (props) => {
     const bundle = props?.bundle;
     if (!bundle) return '';
@@ -352,75 +430,139 @@
         const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped');
         const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
 
+        // Build chronological columns shared across all 5 lanes
+        const colByKey = new Map();
+        const stopToColKey = new Map();
+        dayStops.forEach((s, idx) => {
+          const info = stopTimeSlotKey(s, idx);
+          stopToColKey.set(s.id, info.key);
+          if (!colByKey.has(info.key)) {
+            colByKey.set(info.key, { ...info, tzs: new Set([s.timezone]) });
+          } else {
+            colByKey.get(info.key).tzs.add(s.timezone);
+          }
+        });
+        const columns = [...colByKey.values()].sort((a, b) => a.sortVal - b.sortVal);
+        const colIdxByKey = new Map(columns.map((c, i) => [c.key, i + 2])); // col 1 = lane label
+        const colCount = Math.max(1, columns.length);
+        const gridStyle = `grid-template-columns: 124px repeat(${colCount}, minmax(156px, 1fr));`;
+
+        const rulerCells = columns.length
+          ? columns
+              .map((c) => {
+                const extraTz = [...c.tzs].filter((tz) => tz && tz !== trip.homeTimezone);
+                return `<div class="tr-tl-tick"><b>${h(c.label)}</b>${extraTz.length ? ` <span class="tr-tz-inline">${h(extraTz.join('/'))}</span>` : ''}</div>`;
+              })
+              .join('')
+          : '<div class="tr-tl-tick">未排时段</div>';
+
+        const rulerRow = `<div class="tr-tl-grid tr-tl-ruler" style="${gridStyle}"><div class="tr-lane-label tr-tl-corner">当地时刻</div>${rulerCells}</div>`;
+
         const laneRows = lanes
           .map((lane) => {
-            const cards = [];
+            const cellHtml = new Map(); // colIdx (2..colCount+1) -> string[]
+            const addToCol = (colIdx, card) => {
+              if (!cellHtml.has(colIdx)) cellHtml.set(colIdx, []);
+              cellHtml.get(colIdx).push(card);
+            };
+            const spanCards = []; // spanning leg cards
+
             if (lane.id === 'transport') {
               for (const s of dayStops.filter((x) => (KIND_META[x.kind] || {}).lane === 'transport')) {
-                cards.push(`
-                  <div class="tr-lane-card transport ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                const col = colIdxByKey.get(stopToColKey.get(s.id)) || 2;
+                addToCol(
+                  col,
+                  `<div class="tr-lane-card transport ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
                     <div class="tr-lc-time">${h(s.startTime || s.timeSlot || '—')} · ${h((KIND_META[s.kind] || {}).label || s.kind)}</div>
                     <div class="tr-lc-title">${h(s.name)}</div>
                     ${s.timezone !== trip.homeTimezone ? `<div class="tr-lc-sub">${h(s.timezone)}</div>` : ''}
-                  </div>`);
+                  </div>`,
+                );
               }
               for (const l of dayLegs) {
                 const fromName = stopMap.get(l.fromStopId)?.name || '起点';
                 const toName = stopMap.get(l.toStopId)?.name || '终点';
-                cards.push(`
-                  <div class="tr-lane-card leg ${l.warnings?.length ? 'has-warn' : ''}">
-                    <div class="tr-lc-time">${h(MODE_LABEL[l.mode] || l.mode)} · ${h(fmtDist(l.distanceMeters))} · ${h(fmtDur(l.durationSeconds))}</div>
+                const fromCol = colIdxByKey.get(stopToColKey.get(l.fromStopId)) || 2;
+                const toCol = colIdxByKey.get(stopToColKey.get(l.toStopId)) || fromCol;
+                const startCol = Math.min(fromCol, toCol);
+                const endCol = Math.max(fromCol, toCol) + 1;
+                const legHref = safeHref(l.navUrl);
+                spanCards.push(
+                  `<div class="tr-lane-card leg ${l.warnings?.length ? 'has-warn' : ''}" style="grid-column:${startCol} / ${endCol}">
+                    <div class="tr-lc-time">${h(MODE_LABEL[l.mode] || l.mode)} · ${h(fmtDist(l.distanceMeters))} · ${h(fmtDur(l.durationSeconds))}${legHref ? ` · <a class="tr-mini-nav" href="${h(legHref)}" target="_blank" rel="noopener noreferrer">导航↗</a>` : ''}</div>
                     <div class="tr-lc-title">${h(fromName)} → ${h(toName)}</div>
                     ${l.transitDetails?.lineOrNumber ? `<div class="tr-lc-sub">班次: ${h(l.transitDetails.lineOrNumber)}</div>` : ''}
                     ${l.warnings?.length ? `<div class="tr-lc-warn">⚠️ ${h(l.warnings[0])}</div>` : ''}
-                  </div>`);
+                  </div>`,
+                );
               }
             } else if (lane.id === 'supply') {
               for (const s of dayStops.filter((x) => x.kind === 'supply')) {
-                cards.push(`
-                  <div class="tr-lane-card supply ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                const col = colIdxByKey.get(stopToColKey.get(s.id)) || 2;
+                addToCol(
+                  col,
+                  `<div class="tr-lane-card supply ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
                     <div class="tr-lc-time">${h(s.startTime || s.timeSlot || '补给')}</div>
                     <div class="tr-lc-title">${h(s.name)}</div>
                     ${s.notes ? `<div class="tr-lc-sub">${h(s.notes)}</div>` : ''}
-                  </div>`);
+                  </div>`,
+                );
               }
               for (const s of dayStops.filter((x) => x.riskNote)) {
-                cards.push(`
-                  <div class="tr-lane-card warn">
+                const col = colIdxByKey.get(stopToColKey.get(s.id)) || 2;
+                addToCol(
+                  col,
+                  `<div class="tr-lane-card warn">
                     <div class="tr-lc-time">⚠️ 点位风险 · ${h(s.name)}</div>
                     <div class="tr-lc-title">${h(s.riskNote)}</div>
-                  </div>`);
+                  </div>`,
+                );
               }
               if (day?.safetyNotes) {
-                cards.push(`
-                  <div class="tr-lane-card warn">
+                spanCards.push(
+                  `<div class="tr-lane-card warn" style="grid-column:2 / ${colCount + 2}">
                     <div class="tr-lc-time">🛡️ 当日安全与应急</div>
                     <div class="tr-lc-title">${h(day.safetyNotes)}</div>
-                  </div>`);
+                  </div>`,
+                );
               }
               if (stat?.moveHoursWarn) {
-                cards.push(`
-                  <div class="tr-lane-card danger">
+                spanCards.push(
+                  `<div class="tr-lane-card danger" style="grid-column:2 / ${colCount + 2}">
                     <div class="tr-lc-time">⏱ 疲劳预警</div>
                     <div class="tr-lc-title">当日移动 ${h(fmtDur(stat.durationSeconds))}，建议拆分或增加休整点</div>
-                  </div>`);
+                  </div>`,
+                );
               }
             } else {
               for (const s of dayStops.filter((x) => (KIND_META[x.kind] || {}).lane === lane.id)) {
-                cards.push(`
-                  <div class="tr-lane-card ${lane.id} ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
+                const col = colIdxByKey.get(stopToColKey.get(s.id)) || 2;
+                addToCol(
+                  col,
+                  `<div class="tr-lane-card ${lane.id} ${s.id === selectedStopId ? 'sel' : ''}" data-act="plugin:travel/selectStop" data-stop-id="${h(s.id)}">
                     <div class="tr-lc-time">${h([s.startTime, s.endTime].filter(Boolean).join('–') || s.timeSlot || '—')}${s.elevationM != null ? ` · ⛰️${s.elevationM}m` : ''}</div>
                     <div class="tr-lc-title">${h(s.name)}</div>
                     ${s.bookingNote ? `<div class="tr-lc-sub">🎫 ${h(s.bookingNote)}</div>` : ''}
                     ${s.alternatives?.length ? `<div class="tr-lc-sub">备选: ${h(s.alternatives[0].name)}</div>` : ''}
-                  </div>`);
+                  </div>`,
+                );
               }
             }
+
+            const cells = [];
+            for (let c = 2; c < colCount + 2; c++) {
+              const items = cellHtml.get(c) || [];
+              cells.push(`<div class="tr-tl-cell">${items.join('') || '<span class="tr-lane-empty">·</span>'}</div>`);
+            }
+            const spanTrack = spanCards.length
+              ? `<div class="tr-tl-grid tr-tl-span-row" style="${gridStyle}"><div class="tr-lane-label tr-tl-span-label">衔接 / 全日</div>${spanCards.join('')}</div>`
+              : '';
+
             return `
-              <div class="tr-lane-row">
+              <div class="tr-tl-grid tr-tl-lane" style="${gridStyle}">
                 <div class="tr-lane-label">${h(lane.label)}</div>
-                <div class="tr-lane-track">${cards.join('') || '<span class="tr-lane-empty">—</span>'}</div>
-              </div>`;
+                ${cells.join('')}
+              </div>${spanTrack}`;
           })
           .join('');
 
@@ -434,12 +576,12 @@
                 <span class="tr-badge">${h(day?.timezone || trip.homeTimezone)}</span>
               </div>
               <div class="tr-day-badges">
-                ${day?.weather ? `<span class="tr-badge">🌤 ${h(day.weather.summary)}</span>` : ''}
+                ${day?.weather ? `<span class="tr-badge ${day.weather.unavailable ? 'tr-badge-warn' : ''}">🌤 ${h(day.weather.summary)}</span>` : ''}
                 ${day?.physicalLoad && LOAD_LABEL[day.physicalLoad] ? `<span class="tr-badge tr-badge-${LOAD_LABEL[day.physicalLoad].cls}">${LOAD_LABEL[day.physicalLoad].label}</span>` : ''}
                 ${stat?.timezoneChanges?.length ? `<span class="tr-badge tr-badge-warn">${h(stat.timezoneChanges[0])}</span>` : ''}
               </div>
             </div>
-            <div class="tr-swimlane">${laneRows}</div>
+            <div class="tr-swimlane-scroll">${rulerRow}${laneRows}</div>
           </div>`;
       })
       .join('');

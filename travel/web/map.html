@@ -95,18 +95,16 @@
       };
 
       const state = {
-        engine: 'slippy', // 'amap' | 'google' | 'slippy'
-        layer: 'std',     // 'std' | 'topo'
+        engine: 'slippy',
+        layer: 'std',
         mapConfig: {},
         mapData: null,
         dayFilter: 'all',
         selectedStopId: '',
-        // Slippy Web Mercator camera
         centerLat: 34.5,
         centerLng: 109.0,
         zoom: 5,
         fittedOnce: false,
-        nativeReady: false,
         amapInstance: null,
         amapOverlays: [],
         googleInstance: null,
@@ -125,8 +123,110 @@
       const btnStd = document.getElementById('btn-std');
       const btnTopo = document.getElementById('btn-topo');
 
-      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const dayColor = (dayIndex) => DAY_COLORS[(Math.max(1, dayIndex) - 1) % DAY_COLORS.length];
+      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      const safeNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+      const safeStr = (v) => (typeof v === 'string' ? v : '');
+      const safePoint = (p) => {
+        if (!p || typeof p !== 'object') return null;
+        const lat = safeNum(p.lat), lng = safeNum(p.lng);
+        if (lat === null || lng === null || lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+        return { lat, lng };
+      };
+      const safePath = (arr) => {
+        if (!Array.isArray(arr)) return [];
+        const out = [];
+        for (const pair of arr) {
+          if (Array.isArray(pair) && pair.length >= 2) {
+            const lat = safeNum(pair[0]), lng = safeNum(pair[1]);
+            if (lat !== null && lng !== null && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+              out.push([lat, lng]);
+            }
+          }
+        }
+        return out;
+      };
+      const safeNavUrl = (raw) => {
+        if (typeof raw !== 'string' || !raw.trim()) return '';
+        try {
+          const u = new URL(raw.trim());
+          return (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') ? u.href : '';
+        } catch {
+          return '';
+        }
+      };
+      const dayColor = (dayIndex) => {
+        const idx = Math.max(1, Math.floor(Number(dayIndex) || 1));
+        return DAY_COLORS[(idx - 1) % DAY_COLORS.length];
+      };
+
+      function sanitizeAnchor(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const wgs84 = safePoint(raw.wgs84), gcj02 = safePoint(raw.gcj02);
+        if (!wgs84 && !gcj02) return null;
+        return {
+          name: safeStr(raw.name),
+          city: safeStr(raw.city),
+          timezone: safeStr(raw.timezone),
+          wgs84,
+          gcj02,
+        };
+      }
+
+      function sanitizeMapConfig(raw) {
+        if (!raw || typeof raw !== 'object') return {};
+        return {
+          amapJsKey: typeof raw.amapJsKey === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(raw.amapJsKey.trim()) ? raw.amapJsKey.trim() : '',
+          hasAmapProxy: !!raw.hasAmapProxy,
+          googleMapsJsKey: typeof raw.googleMapsJsKey === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(raw.googleMapsJsKey.trim()) ? raw.googleMapsJsKey.trim() : '',
+        };
+      }
+
+      function sanitizeMapData(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const region = raw.region === 'intl' || raw.region === 'mixed' ? raw.region : 'cn';
+        const stops = Array.isArray(raw.stops)
+          ? raw.stops
+              .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
+              .map((s) => ({
+                id: s.id,
+                dayIndex: Math.max(1, Math.floor(Number(s.dayIndex) || 1)),
+                orderIndex: Math.max(0, Math.floor(Number(s.orderIndex) || 0)),
+                kind: Object.prototype.hasOwnProperty.call(KIND_EMOJI, s.kind) ? s.kind : 'waypoint',
+                name: safeStr(s.name),
+                city: safeStr(s.city),
+                timezone: safeStr(s.timezone),
+                startTime: safeStr(s.startTime),
+                endTime: safeStr(s.endTime),
+                elevationM: safeNum(s.elevationM),
+                address: safeStr(s.address),
+                openingHours: safeStr(s.openingHours),
+                riskNote: safeStr(s.riskNote),
+                bookingNote: safeStr(s.bookingNote),
+                wgs84: safePoint(s.wgs84),
+                gcj02: safePoint(s.gcj02),
+                amapNavUrl: safeNavUrl(s.amapNavUrl),
+              }))
+          : [];
+        const legs = Array.isArray(raw.legs)
+          ? raw.legs
+              .filter((l) => l && typeof l === 'object' && typeof l.id === 'string')
+              .map((l) => ({
+                id: l.id,
+                dayIndex: Math.max(1, Math.floor(Number(l.dayIndex) || 1)),
+                mode: safeStr(l.mode),
+                wgs84: safePath(l.wgs84),
+                gcj02: safePath(l.gcj02),
+              }))
+          : [];
+        return {
+          tripTitle: safeStr(raw.tripTitle),
+          region,
+          origin: sanitizeAnchor(raw.origin),
+          returnPoint: sanitizeAnchor(raw.returnPoint),
+          stops,
+          legs,
+        };
+      }
 
       function filteredStops() {
         const stops = state.mapData?.stops || [];
@@ -137,18 +237,13 @@
         return legs.filter((l) => state.dayFilter === 'all' || String(l.dayIndex) === String(state.dayFilter));
       }
 
-      // Web Mercator projection helpers
-      function lngToX(lng, zoom) {
-        return ((lng + 180) / 360) * 256 * Math.pow(2, zoom);
-      }
+      function lngToX(lng, zoom) { return ((lng + 180) / 360) * 256 * Math.pow(2, zoom); }
       function latToY(lat, zoom) {
         const rad = Math.max(-85, Math.min(85, lat)) * Math.PI / 180;
         const n = Math.log(Math.tan(Math.PI / 4 + rad / 2));
         return (1 - n / Math.PI) / 2 * 256 * Math.pow(2, zoom);
       }
-      function xToLng(x, zoom) {
-        return (x / (256 * Math.pow(2, zoom))) * 360 - 180;
-      }
+      function xToLng(x, zoom) { return (x / (256 * Math.pow(2, zoom))) * 360 - 180; }
       function yToLat(y, zoom) {
         const n = Math.PI - (2 * Math.PI * y) / (256 * Math.pow(2, zoom));
         return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
@@ -156,16 +251,16 @@
 
       function computeBounds(crsKey) {
         const pts = [];
-        const stops = filteredStops();
-        for (const s of stops) {
+        for (const s of filteredStops()) {
           const p = s[crsKey];
           if (p) pts.push([p.lat, p.lng]);
         }
         for (const l of filteredLegs()) {
           for (const pt of (l[crsKey] || [])) pts.push(pt);
         }
-        if (state.mapData?.origin?.[crsKey] && state.dayFilter === 'all') {
-          pts.push([state.mapData.origin[crsKey].lat, state.mapData.origin[crsKey].lng]);
+        if (state.dayFilter === 'all') {
+          if (state.mapData?.origin?.[crsKey]) pts.push([state.mapData.origin[crsKey].lat, state.mapData.origin[crsKey].lng]);
+          if (state.mapData?.returnPoint?.[crsKey]) pts.push([state.mapData.returnPoint[crsKey].lat, state.mapData.returnPoint[crsKey].lng]);
         }
         if (!pts.length) return null;
         let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
@@ -202,17 +297,28 @@
         const stop = (state.mapData?.stops || []).find((s) => s.id === state.selectedStopId);
         if (!stop) {
           popupEl.style.display = 'none';
+          popupEl.textContent = '';
           return;
         }
         popupEl.style.display = 'block';
-        popupEl.innerHTML = `
-          <h4>${KIND_EMOJI[stop.kind] || '📍'} D${stop.dayIndex} · ${esc(stop.name)}</h4>
-          <div class="sub">${esc([stop.city, stop.timezone, stop.startTime ? (stop.startTime + (stop.endTime ? '–' + stop.endTime : '')) : ''].filter(Boolean).join(' · '))}</div>
-          ${stop.elevationM != null ? `<div class="sub">海拔：${stop.elevationM} m</div>` : ''}
-          ${stop.address ? `<div class="sub">${esc(stop.address)}</div>` : ''}
-          ${stop.bookingNote ? `<div class="sub">🎫 ${esc(stop.bookingNote)}</div>` : ''}
-          ${stop.riskNote ? `<div class="warn">⚠️ ${esc(stop.riskNote)}</div>` : ''}
-        `;
+        popupEl.textContent = '';
+        const h4 = document.createElement('h4');
+        h4.textContent = `${KIND_EMOJI[stop.kind] || '📍'} D${stop.dayIndex} · ${stop.name}`;
+        popupEl.appendChild(h4);
+
+        const addLine = (text, cls) => {
+          if (!text) return;
+          const div = document.createElement('div');
+          div.className = cls;
+          div.textContent = text;
+          popupEl.appendChild(div);
+        };
+        const timeRange = stop.startTime ? (stop.startTime + (stop.endTime ? '–' + stop.endTime : '')) : '';
+        addLine([stop.city, stop.timezone, timeRange].filter(Boolean).join(' · '), 'sub');
+        if (stop.elevationM !== null) addLine(`海拔：${stop.elevationM} m`, 'sub');
+        if (stop.address) addLine(stop.address, 'sub');
+        if (stop.bookingNote) addLine(`🎫 ${stop.bookingNote}`, 'sub');
+        if (stop.riskNote) addLine(`⚠️ ${stop.riskNote}`, 'warn');
       }
 
       function renderSlippy() {
@@ -220,7 +326,7 @@
         slippyWrap.style.display = 'block';
         const stops = filteredStops();
         const legs = filteredLegs();
-        emptyMsg.style.display = stops.length || state.mapData?.origin ? 'none' : 'flex';
+        emptyMsg.style.display = (stops.length || state.mapData?.origin || state.mapData?.returnPoint) ? 'none' : 'flex';
 
         const w = slippyWrap.clientWidth || 600;
         const h = slippyWrap.clientHeight || 420;
@@ -230,7 +336,6 @@
         const originX = cx - w / 2;
         const originY = cy - h / 2;
 
-        // Render tiles
         const maxTile = Math.pow(2, z);
         const tx0 = Math.floor(originX / 256);
         const tx1 = Math.floor((originX + w) / 256);
@@ -251,7 +356,6 @@
         }
         tileLayer.innerHTML = tileHtml.join('');
 
-        // Render route polylines in SVG
         const toScreen = (lat, lng) => [lngToX(lng, z) - originX, latToY(lat, z) - originY];
         const svgPaths = [];
         for (const l of legs) {
@@ -268,33 +372,58 @@
         vectorLayer.setAttribute('viewBox', `0 0 ${w} ${h}`);
         vectorLayer.innerHTML = svgPaths.join('');
 
-        // Render markers
-        const pins = [];
-        if (state.mapData?.origin?.wgs84 && state.dayFilter === 'all' && !stops.some((s) => s.kind === 'origin')) {
-          const [px, py] = toScreen(state.mapData.origin.wgs84.lat, state.mapData.origin.wgs84.lng);
-          pins.push(`<div class="pin" style="left:${px.toFixed(1)}px;top:${py.toFixed(1)}px;background:#1e40af"><span>🚩</span><span class="pin-label">${esc(state.mapData.origin.name)}</span></div>`);
+        markerLayer.textContent = '';
+        const appendStaticPin = (anchor, emoji, bg, prefix) => {
+          if (!anchor?.wgs84) return;
+          const [px, py] = toScreen(anchor.wgs84.lat, anchor.wgs84.lng);
+          const el = document.createElement('div');
+          el.className = 'pin';
+          el.style.left = `${px.toFixed(1)}px`;
+          el.style.top = `${py.toFixed(1)}px`;
+          el.style.background = bg;
+          const ic = document.createElement('span');
+          ic.textContent = emoji;
+          const lb = document.createElement('span');
+          lb.className = 'pin-label';
+          lb.textContent = `${prefix}${anchor.name}`;
+          el.appendChild(ic);
+          el.appendChild(lb);
+          markerLayer.appendChild(el);
+        };
+
+        if (state.dayFilter === 'all') {
+          if (state.mapData?.origin?.wgs84 && !stops.some((s) => s.kind === 'origin')) {
+            appendStaticPin(state.mapData.origin, '🚩', '#1e40af', '出发 ');
+          }
+          if (state.mapData?.returnPoint?.wgs84 && !stops.some((s) => s.kind === 'return')) {
+            appendStaticPin(state.mapData.returnPoint, '🏁', '#334155', '返程 ');
+          }
         }
+
         stops.forEach((s, idx) => {
           if (!s.wgs84) return;
           const [px, py] = toScreen(s.wgs84.lat, s.wgs84.lng);
-          const sel = s.id === state.selectedStopId ? ' sel' : '';
-          pins.push(
-            `<button type="button" class="pin${sel}" data-stop-id="${esc(s.id)}" style="left:${px.toFixed(1)}px;top:${py.toFixed(1)}px;background:${dayColor(s.dayIndex)}">` +
-              `<span>${KIND_EMOJI[s.kind] || (idx + 1)}</span>` +
-              `<span class="pin-label">D${s.dayIndex}-${idx + 1} ${esc(s.name)}</span>` +
-            `</button>`,
-          );
-        });
-        markerLayer.innerHTML = pins.join('');
-        markerLayer.querySelectorAll('[data-stop-id]').forEach((el) => {
-          el.addEventListener('click', (ev) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'pin' + (s.id === state.selectedStopId ? ' sel' : '');
+          btn.style.left = `${px.toFixed(1)}px`;
+          btn.style.top = `${py.toFixed(1)}px`;
+          btn.style.background = dayColor(s.dayIndex);
+          const ic = document.createElement('span');
+          ic.textContent = KIND_EMOJI[s.kind] || String(idx + 1);
+          const lb = document.createElement('span');
+          lb.className = 'pin-label';
+          lb.textContent = `D${s.dayIndex}-${idx + 1} ${s.name}`;
+          btn.appendChild(ic);
+          btn.appendChild(lb);
+          btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            const id = el.dataset.stopId;
-            state.selectedStopId = id;
+            state.selectedStopId = s.id;
             renderPopup();
             renderSlippy();
-            parent.postMessage({ type: 'selectStop', stopId: id }, '*');
+            parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
           });
+          markerLayer.appendChild(btn);
         });
 
         engineBadge.textContent = state.layer === 'topo' ? '地形' : 'OSM';
@@ -302,7 +431,6 @@
         renderPopup();
       }
 
-      // Optional Tier 1: Amap JS API 2.0 native interactive renderer
       let amapLoading = false;
       function loadAmapSdk(jsKey, hasProxy) {
         if (window.AMap) return Promise.resolve(window.AMap);
@@ -327,7 +455,7 @@
           const AMap = await loadAmapSdk(state.mapConfig.amapJsKey, state.mapConfig.hasAmapProxy);
           slippyWrap.style.display = 'none';
           nativeEl.style.display = 'block';
-          engineBadge.textContent = '底图：高德 JS API 2.0（原生 GCJ-02）';
+          engineBadge.textContent = '高德 2.0';
           creditEl.textContent = '© 高德地图 Amap';
           if (!state.amapInstance) {
             state.amapInstance = new AMap.Map('native-map', { zoom: 6, center: [109.0, 34.5], viewMode: '2D' });
@@ -346,20 +474,39 @@
             });
             state.amapOverlays.push(poly);
           }
-          filteredStops().forEach((s, idx) => {
+
+          const stops = filteredStops();
+          stops.forEach((s, idx) => {
             if (!s.gcj02) return;
+            const safeColor = dayColor(s.dayIndex);
             const marker = new AMap.Marker({
               position: [s.gcj02.lng, s.gcj02.lat],
               title: s.name,
-              label: { content: `<span style="padding:2px 6px;border-radius:6px;background:${dayColor(s.dayIndex)};color:#fff;font-size:11px">D${s.dayIndex}-${idx + 1} ${esc(s.name)}</span>`, direction: 'top' },
+              label: {
+                content: `<span style="padding:2px 6px;border-radius:6px;background:${safeColor};color:#fff;font-size:11px">D${Number(s.dayIndex)}-${idx + 1} ${esc(s.name)}</span>`,
+                direction: 'top',
+              },
             });
             marker.on('click', () => {
               state.selectedStopId = s.id;
               renderPopup();
-              parent.postMessage({ type: 'selectStop', stopId: s.id }, '*');
+              parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
             });
             state.amapOverlays.push(marker);
           });
+
+          if (state.dayFilter === 'all' && state.mapData?.returnPoint?.gcj02 && !stops.some((s) => s.kind === 'return')) {
+            const rp = state.mapData.returnPoint;
+            state.amapOverlays.push(new AMap.Marker({
+              position: [rp.gcj02.lng, rp.gcj02.lat],
+              title: `返程 ${rp.name}`,
+              label: {
+                content: `<span style="padding:2px 6px;border-radius:6px;background:#334155;color:#fff;font-size:11px">🏁 返程 ${esc(rp.name)}</span>`,
+                direction: 'top',
+              },
+            }));
+          }
+
           if (state.amapOverlays.length) {
             state.amapInstance.add(state.amapOverlays);
             if (!state.fittedOnce) {
@@ -374,7 +521,6 @@
         }
       }
 
-      // Optional Tier 2: Google Maps JS API native renderer
       let googleLoading = false;
       function loadGoogleSdk(apiKey) {
         if (window.google?.maps) return Promise.resolve(window.google.maps);
@@ -391,10 +537,10 @@
 
       async function renderGoogle() {
         try {
-          const gmaps = await loadGoogleSdk(state.mapConfig.googleMapsKey);
+          const gmaps = await loadGoogleSdk(state.mapConfig.googleMapsJsKey);
           slippyWrap.style.display = 'none';
           nativeEl.style.display = 'block';
-          engineBadge.textContent = '底图：Google Maps（原生）';
+          engineBadge.textContent = 'Google';
           creditEl.textContent = '© Google Maps';
           if (!state.googleInstance) {
             state.googleInstance = new gmaps.Map(nativeEl, { zoom: 6, center: { lat: 35.68, lng: 139.76 } });
@@ -416,7 +562,8 @@
             path.forEach((p) => bounds.extend(p));
             state.googleOverlays.push(poly);
           }
-          filteredStops().forEach((s, idx) => {
+          const stops = filteredStops();
+          stops.forEach((s, idx) => {
             if (!s.wgs84) return;
             const pos = { lat: s.wgs84.lat, lng: s.wgs84.lng };
             bounds.extend(pos);
@@ -429,10 +576,20 @@
             marker.addListener('click', () => {
               state.selectedStopId = s.id;
               renderPopup();
-              parent.postMessage({ type: 'selectStop', stopId: s.id }, '*');
+              parent.postMessage({ type: 'selectStop', stopId: s.id }, window.location.origin);
             });
             state.googleOverlays.push(marker);
           });
+          if (state.dayFilter === 'all' && state.mapData?.returnPoint?.wgs84 && !stops.some((s) => s.kind === 'return')) {
+            const pos = { lat: state.mapData.returnPoint.wgs84.lat, lng: state.mapData.returnPoint.wgs84.lng };
+            bounds.extend(pos);
+            state.googleOverlays.push(new gmaps.Marker({
+              position: pos,
+              map: state.googleInstance,
+              title: `返程 ${state.mapData.returnPoint.name}`,
+              label: 'R',
+            }));
+          }
           if (!bounds.isEmpty() && !state.fittedOnce) {
             state.googleInstance.fitBounds(bounds);
             state.fittedOnce = true;
@@ -450,7 +607,7 @@
         if (region === 'cn' && cfg.amapJsKey) {
           state.engine = 'amap';
           renderAmap();
-        } else if (region !== 'cn' && cfg.googleMapsKey) {
+        } else if (region !== 'cn' && cfg.googleMapsJsKey) {
           state.engine = 'google';
           renderGoogle();
         } else {
@@ -460,7 +617,6 @@
         }
       }
 
-      // Pan & Zoom interactions for slippy map
       let drag = null;
       slippyWrap.addEventListener('pointerdown', (e) => {
         if (e.target.closest('.pin')) return;
@@ -523,16 +679,18 @@
         if (state.engine === 'slippy') renderSlippy();
       });
 
+      // Strict trust boundary: only accept messages from the parent Hostlet window on same origin
       window.addEventListener('message', (e) => {
+        if (e.source !== window.parent || e.origin !== window.location.origin) return;
         const msg = e.data;
-        if (!msg || msg.type !== 'travel-map-state') return;
-        const dayChanged = msg.dayFilter !== state.dayFilter;
-        state.mapConfig = msg.mapConfig || {};
-        state.mapData = msg.mapData || null;
-        state.dayFilter = msg.dayFilter || 'all';
-        state.selectedStopId = msg.selectedStopId || '';
+        if (!msg || typeof msg !== 'object' || msg.type !== 'travel-map-state') return;
+        const nextDay = typeof msg.dayFilter === 'string' ? msg.dayFilter : 'all';
+        const dayChanged = nextDay !== state.dayFilter;
+        state.mapConfig = sanitizeMapConfig(msg.mapConfig);
+        state.mapData = sanitizeMapData(msg.mapData);
+        state.dayFilter = nextDay;
+        state.selectedStopId = typeof msg.selectedStopId === 'string' ? msg.selectedStopId : '';
         if (dayChanged) state.fittedOnce = false;
-        // Center on selected stop if user picked one in table/swimlane
         if (state.selectedStopId && state.engine === 'slippy') {
           const hit = (state.mapData?.stops || []).find((s) => s.id === state.selectedStopId);
           if (hit?.wgs84) {
@@ -544,8 +702,7 @@
         chooseAndRender();
       });
 
-      // Notify Hostlet PDL frame bridge that island is ready
-      parent.postMessage({ type: 'pdl-frame-ready' }, '*');
+      parent.postMessage({ type: 'pdl-frame-ready' }, window.location.origin);
     })();
   </script>
 </body>

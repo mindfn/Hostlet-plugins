@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type { GeoPoint } from './geo.ts';
 import {
   analyzeTrip,
+  assertSafeNavUrl,
+  assertValidIsoDate,
+  assertValidLocalDateTime,
+  assertValidLocalTime,
   assertValidTimezone,
   type AnchorPlace,
   type MapProviderId,
@@ -202,8 +206,8 @@ export class TravelStore {
         id TEXT PRIMARY KEY,
         trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
         day_index INTEGER NOT NULL,
-        from_stop_id TEXT NOT NULL,
-        to_stop_id TEXT NOT NULL,
+        from_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
+        to_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
         mode TEXT NOT NULL,
         provider TEXT NOT NULL DEFAULT 'manual',
         avoid_highways INTEGER NOT NULL DEFAULT 0,
@@ -223,6 +227,7 @@ export class TravelStore {
         nav_url TEXT,
         manual_override INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
+        CHECK(from_stop_id != to_stop_id),
         UNIQUE(trip_id, from_stop_id, to_stop_id)
       );
       CREATE INDEX IF NOT EXISTS idx_trip_legs_day ON trip_legs(trip_id, day_index);
@@ -233,6 +238,56 @@ export class TravelStore {
         expires_at INTEGER NOT NULL
       );
     `);
+
+    // Upgrade older trip_legs tables that lacked foreign keys on from_stop_id / to_stop_id
+    const fkList = this.db.prepare('PRAGMA foreign_key_list(trip_legs)').all() as { table?: string; from?: string }[];
+    const hasStopFks =
+      fkList.some((fk) => fk.table === 'trip_stops' && fk.from === 'from_stop_id') &&
+      fkList.some((fk) => fk.table === 'trip_stops' && fk.from === 'to_stop_id');
+    if (!hasStopFks) {
+      this.db.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN IMMEDIATE;
+        CREATE TABLE trip_legs_v2 (
+          id TEXT PRIMARY KEY,
+          trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          day_index INTEGER NOT NULL,
+          from_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
+          to_stop_id TEXT NOT NULL REFERENCES trip_stops(id) ON DELETE CASCADE,
+          mode TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'manual',
+          avoid_highways INTEGER NOT NULL DEFAULT 0,
+          departure_local_time TEXT,
+          departure_timezone TEXT,
+          arrival_local_time TEXT,
+          arrival_timezone TEXT,
+          distance_meters REAL,
+          duration_seconds REAL,
+          toll_yuan REAL,
+          transfer_buffer_minutes INTEGER,
+          transit_details_json TEXT,
+          route_summary TEXT,
+          polyline TEXT,
+          polyline_crs TEXT,
+          warnings_json TEXT NOT NULL DEFAULT '[]',
+          nav_url TEXT,
+          manual_override INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL,
+          CHECK(from_stop_id != to_stop_id),
+          UNIQUE(trip_id, from_stop_id, to_stop_id)
+        );
+        INSERT INTO trip_legs_v2
+          SELECT l.* FROM trip_legs l
+          JOIN trip_stops s1 ON s1.id = l.from_stop_id AND s1.trip_id = l.trip_id
+          JOIN trip_stops s2 ON s2.id = l.to_stop_id AND s2.trip_id = l.trip_id
+          WHERE l.from_stop_id != l.to_stop_id;
+        DROP TABLE trip_legs;
+        ALTER TABLE trip_legs_v2 RENAME TO trip_legs;
+        CREATE INDEX IF NOT EXISTS idx_trip_legs_day ON trip_legs(trip_id, day_index);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
+    }
   }
 
   private bumpVersion(tripId: string, now = Date.now()): void {
@@ -353,6 +408,8 @@ export class TravelStore {
   upsertTrip(input: UpsertTripInput): Trip {
     const originTz = assertValidTimezone(input.origin.timezone, 'origin.timezone');
     const homeTz = assertValidTimezone(input.homeTimezone ?? originTz, 'homeTimezone');
+    const startDate = input.startDate ? assertValidIsoDate(input.startDate, 'startDate') : input.startDate;
+    const endDate = input.endDate ? assertValidIsoDate(input.endDate, 'endDate') : input.endDate;
     const origin: AnchorPlace = { ...input.origin, timezone: originTz };
     let returnPoint: AnchorPlace | undefined;
     if (input.returnPoint) {
@@ -383,8 +440,8 @@ export class TravelStore {
           homeTz,
           JSON.stringify(origin),
           nextReturn ? JSON.stringify(nextReturn) : null,
-          input.startDate === undefined ? existing.startDate ?? null : input.startDate,
-          input.endDate === undefined ? existing.endDate ?? null : input.endDate,
+          startDate === undefined ? existing.startDate ?? null : startDate,
+          endDate === undefined ? existing.endDate ?? null : endDate,
           input.currency ?? existing.currency,
           input.budgetTotal === undefined ? existing.budgetTotal ?? null : input.budgetTotal,
           input.gearAndSafetyNotes === undefined ? existing.gearAndSafetyNotes ?? null : input.gearAndSafetyNotes,
@@ -413,8 +470,8 @@ export class TravelStore {
         homeTz,
         JSON.stringify(origin),
         returnPoint ? JSON.stringify(returnPoint) : null,
-        input.startDate ?? null,
-        input.endDate ?? null,
+        startDate ?? null,
+        endDate ?? null,
         input.currency ?? 'CNY',
         input.budgetTotal ?? null,
         input.gearAndSafetyNotes ?? null,
@@ -445,6 +502,7 @@ export class TravelStore {
     if (!Number.isInteger(input.dayIndex) || input.dayIndex < 1) {
       throw new Error('dayIndex 必须为正整数（从 1 开始）');
     }
+    const date = input.date ? assertValidIsoDate(input.date, 'day.date') : input.date;
     const existing = this.db
       .prepare('SELECT * FROM trip_days WHERE trip_id = ? AND day_index = ?')
       .get(input.tripId, input.dayIndex) as Record<string, unknown> | undefined;
@@ -462,7 +520,7 @@ export class TravelStore {
           WHERE id = ?`,
         )
         .run(
-          input.date === undefined ? prev.date ?? null : input.date,
+          date === undefined ? prev.date ?? null : date,
           tz,
           input.title.trim(),
           JSON.stringify(input.cities ?? prev.cities),
@@ -490,7 +548,7 @@ export class TravelStore {
         id,
         input.tripId,
         input.dayIndex,
-        input.date ?? null,
+        date ?? null,
         tz,
         input.title.trim(),
         JSON.stringify(input.cities ?? []),
@@ -542,6 +600,13 @@ export class TravelStore {
   upsertStop(input: UpsertStopInput): TripStop {
     const trip = this.getTripById(input.tripId);
     if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    if (!Number.isInteger(input.dayIndex) || input.dayIndex < 1) {
+      throw new Error('dayIndex 必须为正整数（从 1 开始）');
+    }
+    const startTime = input.startTime ? assertValidLocalTime(input.startTime, 'stop.startTime') : input.startTime;
+    const endTime = input.endTime ? assertValidLocalTime(input.endTime, 'stop.endTime') : input.endTime;
+    if (input.poi?.url) assertSafeNavUrl(input.poi.url, 'stop.poi.url');
+
     const day = this.ensureDay(input.tripId, input.dayIndex);
     const prev = input.id ? this.getStop(input.id) : undefined;
     if (input.id && prev && prev.tripId !== input.tripId) {
@@ -570,8 +635,8 @@ export class TravelStore {
           input.city === undefined ? prev.city ?? null : input.city,
           tz,
           input.timeSlot === undefined ? prev.timeSlot ?? null : input.timeSlot,
-          input.startTime === undefined ? prev.startTime ?? null : input.startTime,
-          input.endTime === undefined ? prev.endTime ?? null : input.endTime,
+          startTime === undefined ? prev.startTime ?? null : startTime,
+          endTime === undefined ? prev.endTime ?? null : endTime,
           input.stayMinutes === undefined ? prev.stayMinutes ?? null : input.stayMinutes,
           input.coord === undefined ? (prev.coord ? JSON.stringify(prev.coord) : null) : (input.coord ? JSON.stringify(input.coord) : null),
           input.elevationM === undefined ? prev.elevationM ?? null : input.elevationM,
@@ -613,8 +678,8 @@ export class TravelStore {
         input.city ?? null,
         tz,
         input.timeSlot ?? null,
-        input.startTime ?? null,
-        input.endTime ?? null,
+        startTime ?? null,
+        endTime ?? null,
         input.stayMinutes ?? null,
         input.coord ? JSON.stringify(input.coord) : null,
         input.elevationM ?? null,
@@ -642,21 +707,36 @@ export class TravelStore {
     return true;
   }
 
-  reorderStops(tripId: string, items: { stopId: string; dayIndex: number; orderIndex: number }[]): TripStop[] {
+  reorderStops(
+    tripId: string,
+    items: { stopId: string; dayIndex: number; orderIndex: number }[],
+  ): { stops: TripStop[]; touchedDays: number[] } {
     const now = Date.now();
     const touchedDays = new Set<number>();
-    const update = this.db.prepare('UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?');
-    for (const item of items) {
-      const prev = this.getStop(item.stopId);
-      if (!prev || prev.tripId !== tripId) throw new Error(`点位不存在: ${item.stopId}`);
-      this.ensureDay(tripId, item.dayIndex);
-      touchedDays.add(prev.dayIndex);
-      touchedDays.add(item.dayIndex);
-      update.run(item.dayIndex, item.orderIndex, now, item.stopId, tripId);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const update = this.db.prepare(
+        'UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?',
+      );
+      for (const item of items) {
+        if (!Number.isInteger(item.dayIndex) || item.dayIndex < 1) {
+          throw new Error(`无效 dayIndex: ${item.dayIndex}`);
+        }
+        const prev = this.getStop(item.stopId);
+        if (!prev || prev.tripId !== tripId) throw new Error(`点位不存在或不属于当前行程: ${item.stopId}`);
+        this.ensureDay(tripId, item.dayIndex);
+        touchedDays.add(prev.dayIndex);
+        touchedDays.add(item.dayIndex);
+        update.run(item.dayIndex, item.orderIndex, now, item.stopId, tripId);
+      }
+      for (const d of touchedDays) this.normalizeDayOrder(tripId, d);
+      this.bumpVersion(tripId, now);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    for (const d of touchedDays) this.normalizeDayOrder(tripId, d);
-    this.bumpVersion(tripId, now);
-    return this.listStops(tripId);
+    return { stops: this.listStops(tripId), touchedDays: [...touchedDays].sort((a, b) => a - b) };
   }
 
   private normalizeDayOrder(tripId: string, dayIndex: number): void {
@@ -684,8 +764,32 @@ export class TravelStore {
   }
 
   upsertLeg(input: UpsertLegInput): TripLeg {
-    if (input.departureTimezone) assertValidTimezone(input.departureTimezone, 'departureTimezone');
-    if (input.arrivalTimezone) assertValidTimezone(input.arrivalTimezone, 'arrivalTimezone');
+    if (input.fromStopId === input.toStopId) {
+      throw new Error('路段起点和终点不能相同');
+    }
+    const fromStop = this.getStop(input.fromStopId);
+    if (!fromStop || fromStop.tripId !== input.tripId) {
+      throw new Error(`路段起点不存在或不属于当前行程: ${input.fromStopId}`);
+    }
+    const toStop = this.getStop(input.toStopId);
+    if (!toStop || toStop.tripId !== input.tripId) {
+      throw new Error(`路段终点不存在或不属于当前行程: ${input.toStopId}`);
+    }
+
+    const depLocal = input.departureLocalTime ? assertValidLocalDateTime(input.departureLocalTime, 'departureLocalTime') : input.departureLocalTime;
+    const arrLocal = input.arrivalLocalTime ? assertValidLocalDateTime(input.arrivalLocalTime, 'arrivalLocalTime') : input.arrivalLocalTime;
+
+    // Local times MUST bind a valid IANA timezone (explicitly passed or inherited from endpoint stop)
+    let depTz = input.departureTimezone === undefined ? undefined : input.departureTimezone;
+    if (depTz) depTz = assertValidTimezone(depTz, 'departureTimezone');
+    else if (depLocal) depTz = assertValidTimezone(fromStop.timezone, 'departureTimezone');
+
+    let arrTz = input.arrivalTimezone === undefined ? undefined : input.arrivalTimezone;
+    if (arrTz) arrTz = assertValidTimezone(arrTz, 'arrivalTimezone');
+    else if (arrLocal) arrTz = assertValidTimezone(toStop.timezone, 'arrivalTimezone');
+
+    const navUrl = input.navUrl ? assertSafeNavUrl(input.navUrl, 'leg.navUrl') : input.navUrl;
+
     const existing =
       (input.id
         ? (this.db.prepare('SELECT * FROM trip_legs WHERE id = ? AND trip_id = ?').get(input.id, input.tripId) as Record<string, unknown> | undefined)
@@ -715,10 +819,10 @@ export class TravelStore {
           input.mode,
           input.provider ?? prev.provider,
           (input.avoidHighways ?? prev.avoidHighways) ? 1 : 0,
-          input.departureLocalTime === undefined ? prev.departureLocalTime ?? null : input.departureLocalTime,
-          input.departureTimezone === undefined ? prev.departureTimezone ?? null : input.departureTimezone,
-          input.arrivalLocalTime === undefined ? prev.arrivalLocalTime ?? null : input.arrivalLocalTime,
-          input.arrivalTimezone === undefined ? prev.arrivalTimezone ?? null : input.arrivalTimezone,
+          depLocal === undefined ? prev.departureLocalTime ?? null : depLocal,
+          depTz === undefined ? prev.departureTimezone ?? null : depTz,
+          arrLocal === undefined ? prev.arrivalLocalTime ?? null : arrLocal,
+          arrTz === undefined ? prev.arrivalTimezone ?? null : arrTz,
           input.distanceMeters === undefined ? prev.distanceMeters ?? null : input.distanceMeters,
           input.durationSeconds === undefined ? prev.durationSeconds ?? null : input.durationSeconds,
           input.tollYuan === undefined ? prev.tollYuan ?? null : input.tollYuan,
@@ -730,7 +834,7 @@ export class TravelStore {
           input.polyline === undefined ? prev.polyline ?? null : input.polyline,
           input.polylineCrs === undefined ? prev.polylineCrs ?? null : input.polylineCrs,
           JSON.stringify(input.warnings ?? prev.warnings),
-          input.navUrl === undefined ? prev.navUrl ?? null : input.navUrl,
+          navUrl === undefined ? prev.navUrl ?? null : navUrl,
           (input.manualOverride ?? prev.manualOverride) ? 1 : 0,
           now,
           prev.id,
@@ -759,10 +863,10 @@ export class TravelStore {
         input.mode,
         input.provider ?? 'manual',
         input.avoidHighways ? 1 : 0,
-        input.departureLocalTime ?? null,
-        input.departureTimezone ?? null,
-        input.arrivalLocalTime ?? null,
-        input.arrivalTimezone ?? null,
+        depLocal ?? null,
+        depTz ?? null,
+        arrLocal ?? null,
+        arrTz ?? null,
         input.distanceMeters ?? null,
         input.durationSeconds ?? null,
         input.tollYuan ?? null,
@@ -772,12 +876,24 @@ export class TravelStore {
         input.polyline ?? null,
         input.polylineCrs ?? null,
         JSON.stringify(input.warnings ?? []),
-        input.navUrl ?? null,
+        navUrl ?? null,
         input.manualOverride ? 1 : 0,
         now,
       );
     this.bumpVersion(input.tripId, now);
     return this.rowToLeg(this.db.prepare('SELECT * FROM trip_legs WHERE id = ?').get(id) as Record<string, unknown>);
+  }
+
+  /** Delete non-manual legs on a day whose (from,to) pair is no longer in `keepPairs`. */
+  deleteStaleAutoLegs(tripId: string, dayIndex: number, keepPairs: Set<string>): void {
+    const existing = this.listLegs(tripId, dayIndex);
+    const del = this.db.prepare('DELETE FROM trip_legs WHERE id = ?');
+    for (const l of existing) {
+      if (l.manualOverride) continue;
+      if (!keepPairs.has(`${l.fromStopId}->${l.toStopId}`)) {
+        del.run(l.id);
+      }
+    }
   }
 
   deleteAutoLegsForDay(tripId: string, dayIndex: number): void {
@@ -794,7 +910,6 @@ export class TravelStore {
     return { trip, days, stops, legs, stats, checklist };
   }
 
-  // Generic TTL API cache
   getCache<T>(key: string): T | undefined {
     const row = this.db
       .prepare('SELECT value_json, expires_at FROM api_cache WHERE cache_key = ?')

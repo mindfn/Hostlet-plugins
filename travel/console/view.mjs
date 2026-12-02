@@ -255,11 +255,18 @@ export default function (ui) {
         if (!msg || typeof msg !== 'object') return;
         const topicId = currentTopicId();
         const st = stateFor(topicId);
-        if (msg.type === 'selectStop') {
-          st.selectedStopId = msg.stopId || '';
+        if (msg.type === 'selectStop' && typeof msg.stopId === 'string') {
+          st.selectedStopId = msg.stopId;
           render(true);
         } else if (msg.type === 'openUrl' && typeof msg.url === 'string') {
-          window.open(msg.url, '_blank', 'noopener,noreferrer');
+          try {
+            const u = new URL(msg.url);
+            if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'amapuri:') {
+              window.open(u.href, '_blank', 'noopener,noreferrer');
+            }
+          } catch {
+            // reject malformed URL
+          }
         }
       },
     },

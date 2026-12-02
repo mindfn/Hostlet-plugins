@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { convertPoint } from './geo.ts';
+import { convertPoint, haversineMeters } from './geo.ts';
 import {
   buildDayNavLinks,
   buildGpx,
@@ -11,10 +11,13 @@ import {
 } from './exporters.ts';
 import {
   describeTimezoneShift,
+  referenceDateFromLocal,
   type MapProviderId,
   type PhoneSyncSummary,
   type TransportMode,
+  type Trip,
   type TripBundle,
+  type TripLeg,
   type TripStop,
 } from './model.ts';
 import { renderQrSvg } from './qr.ts';
@@ -30,12 +33,16 @@ export interface TravelServiceOptions {
   getMapClientConfig: () => {
     amapJsKey?: string;
     hasAmapProxy: boolean;
-    googleMapsKey?: string;
+    googleMapsJsKey?: string;
     hasAmapKey: boolean;
     hasGoogleKey: boolean;
+    hasGoogleJsKey: boolean;
   };
   onChanged?: (topicId: string) => void;
 }
+
+const originAnchorId = (tripId: string) => `anchor_origin_${tripId}`;
+const returnAnchorId = (tripId: string) => `anchor_return_${tripId}`;
 
 export class TravelService {
   readonly store: TravelStore;
@@ -62,6 +69,63 @@ export class TravelService {
     const b = this.getBundle(topicId);
     if (!b) throw new Error('当前主题尚未初始化行程，请先调用 travel.trip_upsert 创建行程。');
     return b;
+  }
+
+  /**
+   * Synchronize canonical origin/return anchor stops from Trip.origin & Trip.returnPoint
+   * so routing, total distance, map rendering, and KML/GPX export share one source of truth.
+   */
+  private syncAnchorStops(trip: Trip): void {
+    const days = this.store.listDays(trip.id);
+    const allStops = this.store.listStops(trip.id);
+    const firstDay = days[0]?.dayIndex ?? 1;
+    const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...allStops.map((s) => s.dayIndex));
+
+    // Origin anchor: sync if trip.origin has coord and user has not added a custom origin stop
+    const oId = originAnchorId(trip.id);
+    const customOrigin = allStops.find((s) => s.kind === 'origin' && s.id !== oId);
+    if (customOrigin) {
+      if (allStops.some((s) => s.id === oId)) this.store.removeStop(trip.id, oId);
+    } else if (trip.origin.coord) {
+      this.store.upsertStop({
+        id: oId,
+        tripId: trip.id,
+        dayIndex: firstDay,
+        orderIndex: 0,
+        kind: 'origin',
+        name: trip.origin.name,
+        city: trip.origin.city,
+        timezone: trip.origin.timezone,
+        coord: trip.origin.coord,
+        poi: trip.origin.poiId
+          ? { provider: trip.origin.provider ?? trip.defaultProvider, poiId: trip.origin.poiId }
+          : undefined,
+      });
+    }
+
+    // Return anchor: sync if trip.returnPoint has coord and user has not added a custom return stop
+    const rId = returnAnchorId(trip.id);
+    const freshStops = this.store.listStops(trip.id);
+    const customReturn = freshStops.find((s) => s.kind === 'return' && s.id !== rId);
+    if (customReturn || !trip.returnPoint?.coord) {
+      if (freshStops.some((s) => s.id === rId)) this.store.removeStop(trip.id, rId);
+    } else if (trip.returnPoint.coord) {
+      const lastDayStops = this.store.listStops(trip.id, lastDay).filter((s) => s.id !== rId);
+      this.store.upsertStop({
+        id: rId,
+        tripId: trip.id,
+        dayIndex: lastDay,
+        orderIndex: lastDayStops.length,
+        kind: 'return',
+        name: trip.returnPoint.name,
+        city: trip.returnPoint.city,
+        timezone: trip.returnPoint.timezone,
+        coord: trip.returnPoint.coord,
+        poi: trip.returnPoint.poiId
+          ? { provider: trip.returnPoint.provider ?? trip.defaultProvider, poiId: trip.returnPoint.poiId }
+          : undefined,
+      });
+    }
   }
 
   listTripsSummary() {
@@ -91,7 +155,6 @@ export class TravelService {
 
   upsertTrip(input: UpsertTripInput): TripBundle {
     const trip = this.store.upsertTrip(input);
-    // Ensure Day 1 exists if trip was just created and has no days yet
     if (this.store.listDays(trip.id).length === 0) {
       this.store.upsertDay({
         tripId: trip.id,
@@ -102,6 +165,7 @@ export class TravelService {
         cities: [trip.origin.city].filter(Boolean),
       });
     }
+    this.syncAnchorStops(trip);
     this.onChanged?.(trip.topicId);
     return this.requireBundle(trip.topicId);
   }
@@ -110,6 +174,7 @@ export class TravelService {
     const trip = this.store.getTripByTopic(topicId);
     if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
     this.store.upsertDay({ ...input, tripId: trip.id });
+    this.syncAnchorStops(trip);
     this.onChanged?.(topicId);
     return this.requireBundle(topicId);
   }
@@ -120,14 +185,34 @@ export class TravelService {
   ): Promise<{ stop: TripStop; bundle: TripBundle }> {
     const trip = this.store.getTripByTopic(topicId);
     if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
+    const prev = input.id ? this.store.getStop(input.id) : undefined;
+    const prevDayIndex = prev && prev.tripId === trip.id ? prev.dayIndex : undefined;
+
     const { recomputeAdjacent, ...stopInput } = input;
     const stop = this.store.upsertStop({ ...stopInput, tripId: trip.id });
+    this.syncAnchorStops(trip);
+
+    const dayChanged = prevDayIndex != null && prevDayIndex !== stop.dayIndex;
     if (recomputeAdjacent) {
-      await this.recomputeRoutes(topicId, { dayIndex: stop.dayIndex, refreshWeather: false });
+      const daysToRecompute = Array.from(new Set([prevDayIndex, stop.dayIndex].filter((d): d is number => d != null))).sort(
+        (a, b) => a - b,
+      );
+      for (const d of daysToRecompute) {
+        await this.recomputeRoutes(topicId, { dayIndex: d, refreshWeather: false });
+      }
+    } else if (dayChanged) {
+      // Remove stale auto legs on old day that still reference moved stop
+      const oldDayStops = this.store.listStops(trip.id, prevDayIndex!).filter((s) => s.status !== 'skipped');
+      const keepOld = new Set<string>();
+      for (let i = 0; i < oldDayStops.length - 1; i++) {
+        keepOld.add(`${oldDayStops[i]!.id}->${oldDayStops[i + 1]!.id}`);
+      }
+      this.store.deleteStaleAutoLegs(trip.id, prevDayIndex!, keepOld);
+      this.onChanged?.(topicId);
     } else {
       this.onChanged?.(topicId);
     }
-    return { stop, bundle: this.requireBundle(topicId) };
+    return { stop: this.store.getStop(stop.id) ?? stop, bundle: this.requireBundle(topicId) };
   }
 
   async removeStop(topicId: string, stopId: string, recomputeAdjacent = false): Promise<TripBundle> {
@@ -151,11 +236,19 @@ export class TravelService {
   ): Promise<TripBundle> {
     const trip = this.store.getTripByTopic(topicId);
     if (!trip) throw new Error('当前主题尚未创建行程。');
-    this.store.reorderStops(trip.id, items);
+    const { touchedDays } = this.store.reorderStops(trip.id, items);
+    this.syncAnchorStops(trip);
     if (recompute) {
-      const days = new Set(items.map((i) => i.dayIndex));
-      for (const d of days) await this.recomputeRoutes(topicId, { dayIndex: d, refreshWeather: false });
+      for (const d of touchedDays) {
+        await this.recomputeRoutes(topicId, { dayIndex: d, refreshWeather: false });
+      }
     } else {
+      for (const d of touchedDays) {
+        const dayStops = this.store.listStops(trip.id, d).filter((s) => s.status !== 'skipped');
+        const keep = new Set<string>();
+        for (let i = 0; i < dayStops.length - 1; i++) keep.add(`${dayStops[i]!.id}->${dayStops[i + 1]!.id}`);
+        this.store.deleteStaleAutoLegs(trip.id, d, keep);
+      }
       this.onChanged?.(topicId);
     }
     return this.requireBundle(topicId);
@@ -164,8 +257,15 @@ export class TravelService {
   upsertLeg(topicId: string, input: Omit<UpsertLegInput, 'tripId'>): TripBundle {
     const trip = this.store.getTripByTopic(topicId);
     if (!trip) throw new Error('当前主题尚未创建行程。');
+    const day = this.store.listDays(trip.id).find((d) => d.dayIndex === input.dayIndex);
+    const fromStop = this.store.getStop(input.fromStopId);
+    const toStop = this.store.getStop(input.toStopId);
+    const depTz = input.departureTimezone ?? fromStop?.timezone;
+    const arrTz = input.arrivalTimezone ?? toStop?.timezone;
+
     const warnings = [...(input.warnings ?? [])];
-    const shift = describeTimezoneShift(input.departureTimezone ?? undefined, input.arrivalTimezone ?? undefined);
+    const refDate = referenceDateFromLocal(input.departureLocalTime || day?.date || trip.startDate);
+    const shift = describeTimezoneShift(depTz, arrTz, refDate);
     if (shift && !warnings.some((w) => w.includes('跨时区'))) warnings.push(shift);
     if (input.transferBufferMinutes != null && input.transferBufferMinutes < 30 && !warnings.some((w) => w.includes('换乘缓冲'))) {
       warnings.push(`换乘缓冲仅 ${input.transferBufferMinutes} 分钟，建议预留至少 30–45 分钟`);
@@ -183,43 +283,72 @@ export class TravelService {
   async recomputeRoutes(
     topicId: string,
     opts: { dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean } = {},
-  ): Promise<{ recomputedLegs: number; updatedWeatherDays: number; bundle: TripBundle }> {
+  ): Promise<{ recomputedLegs: number; updatedWeatherDays: number; weatherWarnings: string[]; bundle: TripBundle }> {
+    const initial = this.requireBundle(topicId);
+    const { trip } = initial;
+    this.syncAnchorStops(trip);
+
     const bundle = this.requireBundle(topicId);
-    const { trip } = bundle;
-    const targetDays =
-      opts.dayIndex != null
-        ? [opts.dayIndex]
-        : Array.from(new Set([...bundle.days.map((d) => d.dayIndex), ...bundle.stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
+    const allDayIndexes = Array.from(new Set([...bundle.days.map((d) => d.dayIndex), ...bundle.stops.map((s) => s.dayIndex)])).sort(
+      (a, b) => a - b,
+    );
+    const targetDays = opts.dayIndex != null ? [opts.dayIndex] : allDayIndexes;
 
     let recomputedLegs = 0;
     let updatedWeatherDays = 0;
+    const weatherWarnings: string[] = [];
 
     for (const dayIndex of targetDays) {
+      const day = this.store.listDays(trip.id).find((d) => d.dayIndex === dayIndex);
       const dayStops = this.store.listStops(trip.id, dayIndex).filter((s) => s.status !== 'skipped');
-      if (!opts.forceOverwriteManual) {
-        this.store.deleteAutoLegsForDay(trip.id, dayIndex);
+
+      // Snapshot existing legs BEFORE any deletion so per-leg mode & avoidHighways are preserved!
+      const prevLegsByPair = new Map<string, TripLeg>();
+      for (const l of this.store.listLegs(trip.id, dayIndex)) {
+        prevLegsByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
       }
+
+      const pairs: [TripStop, TripStop][] = [];
+
+      // Inter-day continuity: connect previous day's last active stop to today's first active stop
+      const prevDayIdxPos = allDayIndexes.indexOf(dayIndex) - 1;
+      if (prevDayIdxPos >= 0 && dayStops.length > 0 && dayStops[0]!.kind !== 'origin') {
+        const prevDayStops = this.store.listStops(trip.id, allDayIndexes[prevDayIdxPos]!).filter((s) => s.status !== 'skipped');
+        const prevLast = prevDayStops[prevDayStops.length - 1];
+        const todayFirst = dayStops[0]!;
+        if (prevLast?.coord && todayFirst.coord && haversineMeters(prevLast.coord, todayFirst.coord) >= 50) {
+          pairs.push([prevLast, todayFirst]);
+        }
+      }
+
       for (let i = 0; i < dayStops.length - 1; i++) {
-        const from = dayStops[i]!;
-        const to = dayStops[i + 1]!;
-        const existing = this.store.getLegBetween(trip.id, from.id, to.id);
+        pairs.push([dayStops[i]!, dayStops[i + 1]!]);
+      }
+
+      const keepPairs = new Set<string>();
+      for (const [from, to] of pairs) {
+        const pairKey = `${from.id}->${to.id}`;
+        keepPairs.add(pairKey);
+        const existing = prevLegsByPair.get(pairKey) ?? this.store.getLegBetween(trip.id, from.id, to.id);
         if (existing?.manualOverride && !opts.forceOverwriteManual) continue;
         if (!from.coord || !to.coord) continue;
 
         const mode: TransportMode = existing?.mode ?? trip.primaryMode;
-        const providerPref: MapProviderId | 'auto' =
-          trip.defaultProvider === 'baidu' ? 'auto' : trip.defaultProvider;
+        const avoidHighways = existing ? !!existing.avoidHighways : mode === 'motorcycle';
+        const providerPref: MapProviderId | 'auto' = trip.defaultProvider === 'baidu' ? 'auto' : trip.defaultProvider;
+
         const planned = await this.router.planRoute({
           origin: from.coord,
           destination: to.coord,
           mode,
-          avoidHighways: existing?.avoidHighways ?? mode === 'motorcycle',
+          avoidHighways,
           provider: providerPref,
           originName: from.name,
           destinationName: to.name,
         });
         const warnings = [...planned.warnings];
-        const shift = describeTimezoneShift(from.timezone, to.timezone);
+        const refDate = referenceDateFromLocal(existing?.departureLocalTime || day?.date || trip.startDate);
+        const shift = describeTimezoneShift(from.timezone, to.timezone, refDate);
         if (shift) warnings.push(shift);
 
         this.store.upsertLeg({
@@ -229,7 +358,7 @@ export class TravelService {
           toStopId: to.id,
           mode,
           provider: planned.provider,
-          avoidHighways: existing?.avoidHighways ?? mode === 'motorcycle',
+          avoidHighways,
           departureTimezone: from.timezone,
           arrivalTimezone: to.timezone,
           distanceMeters: planned.distanceMeters,
@@ -245,18 +374,22 @@ export class TravelService {
         recomputedLegs++;
       }
 
+      // Delete only stale auto legs that are no longer in the current pair sequence
+      this.store.deleteStaleAutoLegs(trip.id, dayIndex, keepPairs);
+
       if (opts.refreshWeather) {
-        const day = this.store.listDays(trip.id).find((d) => d.dayIndex === dayIndex);
-        const anchorStop = dayStops.find((s) => s.coord && s.kind !== 'origin') ?? dayStops.find((s) => s.coord);
+        const anchorStop = dayStops.find((s) => s.coord && s.kind !== 'origin' && s.kind !== 'return') ?? dayStops.find((s) => s.coord);
         if (day && anchorStop?.coord) {
           try {
             const w = await this.router.getWeather({
               coord: anchorStop.coord,
               timezone: day.timezone,
-              days: 14,
+              days: 16,
             });
-            const matched =
-              (day.date ? w.forecast.find((f) => f.date === day.date) : undefined) ?? w.forecast[Math.min(dayIndex - 1, w.forecast.length - 1)];
+            const matched = day.date
+              ? w.forecast.find((f) => f.date === day.date)
+              : w.forecast[dayIndex - 1];
+
             if (matched) {
               this.store.upsertDay({
                 tripId: trip.id,
@@ -269,10 +402,28 @@ export class TravelService {
                   tempMaxC: matched.tempMaxC,
                   precipProb: matched.precipProb,
                   windMaxKmh: matched.windMaxKmh,
+                  unavailable: false,
                   fetchedAt: Date.now(),
                 },
               });
               updatedWeatherDays++;
+            } else {
+              const latestAvail = w.forecast[w.forecast.length - 1]?.date;
+              const msg = day.date
+                ? `暂无 ${day.date} 天气预报（当前预报窗口仅覆盖至 ${latestAvail ?? '近 16 天'}）`
+                : `Day ${dayIndex} 超出当前天气预报范围，暂无预报`;
+              weatherWarnings.push(msg);
+              this.store.upsertDay({
+                tripId: trip.id,
+                dayIndex,
+                title: day.title,
+                weather: {
+                  source: w.source,
+                  summary: msg,
+                  unavailable: true,
+                  fetchedAt: Date.now(),
+                },
+              });
             }
             if (w.elevationM != null && anchorStop.elevationM == null) {
               this.store.upsertStop({
@@ -292,14 +443,16 @@ export class TravelService {
     }
 
     this.onChanged?.(topicId);
-    return { recomputedLegs, updatedWeatherDays, bundle: this.requireBundle(topicId) };
+    return { recomputedLegs, updatedWeatherDays, weatherWarnings, bundle: this.requireBundle(topicId) };
   }
 
   /**
-   * Generate phone sync deliverables (Amap personal map + QR SVG, Google Maps day links, KML/GPX, itinerary.md)
-   * and persist them into the bound topic's `files/` directory.
+   * Generate phone sync deliverables (Amap personal map + QR SVG, Google Maps multi-mode links,
+   * Amap complete chained segment links, KML/GPX, itinerary.md) and persist them into topic `files/`.
    */
   async syncPhoneAndExports(topicId: string): Promise<{ sync: PhoneSyncSummary; bundle: TripBundle }> {
+    const initial = this.requireBundle(topicId);
+    this.syncAnchorStops(initial.trip);
     const bundle = this.requireBundle(topicId);
     const { trip, days, stops } = bundle;
     const { googleDayUrls, amapDayUrls } = buildDayNavLinks(bundle);
@@ -325,23 +478,22 @@ export class TravelService {
 
     if (trip.region !== 'intl') {
       if (!this.router.amap.hasKey()) {
-        amapNote = '未配置高德 Web服务 Key，暂未生成高德个人专属地图；已生成分段高德导航链接与 KML/GPX。';
+        amapNote = '未配置高德 Web服务 Key，暂未生成高德个人专属地图；已生成按段高德导航链接与 KML/GPX。';
       } else if (lines.length === 0) {
-        amapNote = '当前点位缺少高德 poiId（请先用 travel.search_poi 绑定真实高德 POI），已生成分段导航链接。';
+        amapNote = '当前点位缺少高德 poiId（请先用 travel.search_poi 绑定真实高德 POI），已生成按段导航链接。';
       } else {
         try {
           const created = await this.router.createAmapPersonalMap(trip.title, lines);
           amapPersonalMapUrl = created.url;
           amapQrSvg = renderQrSvg(created.url, { title: `${trip.title} · 高德个人专属地图` });
         } catch (err) {
-          amapNote = `高德个人专属地图生成失败（${err instanceof Error ? err.message : String(err)}），已保留分段高德导航链接。`;
+          amapNote = `高德个人专属地图生成失败（${err instanceof Error ? err.message : String(err)}），已保留按段高德导航链接。`;
         }
       }
     }
 
-    // Fallback QR for the primary day navigation link if personal map wasn't generated
     if (!amapQrSvg && amapDayUrls[0]?.url) {
-      amapQrSvg = renderQrSvg(amapDayUrls[0].url, { title: `${trip.title} · Day 1 高德导航` });
+      amapQrSvg = renderQrSvg(amapDayUrls[0].url, { title: `${trip.title} · ${amapDayUrls[0].label}` });
     }
 
     const topicDir = this.getTopicDir(topicId);
@@ -389,15 +541,23 @@ export class TravelService {
     return { sync: draftSync, bundle: updatedBundle };
   }
 
-  /** Build complete board payload consumed by Hostlet console PDL view & map iframe island. */
+  /** Build board payload consumed by Hostlet console PDL view & map iframe island. Never exposes server secrets. */
   buildBoardPayload(topicId: string) {
     const bundle = this.getBundle(topicId);
-    const mapConfig = this.getMapClientConfig();
+    const rawCfg = this.getMapClientConfig();
+
+    // Without a bound trip, return only boolean capability flags (no frontend keys either).
     if (!bundle) {
       return {
         hasTrip: false,
         topicId,
-        mapConfig,
+        mapConfig: {
+          hasAmapKey: rawCfg.hasAmapKey,
+          hasAmapJsKey: !!rawCfg.amapJsKey,
+          hasAmapProxy: rawCfg.hasAmapProxy,
+          hasGoogleKey: rawCfg.hasGoogleKey,
+          hasGoogleJsKey: rawCfg.hasGoogleJsKey,
+        },
         trips: this.listTripsSummary(),
       };
     }
@@ -444,7 +604,15 @@ export class TravelService {
     return {
       hasTrip: true,
       topicId,
-      mapConfig,
+      mapConfig: {
+        amapJsKey: rawCfg.amapJsKey,
+        hasAmapJsKey: !!rawCfg.amapJsKey,
+        hasAmapProxy: rawCfg.hasAmapProxy,
+        googleMapsJsKey: rawCfg.googleMapsJsKey,
+        hasAmapKey: rawCfg.hasAmapKey,
+        hasGoogleKey: rawCfg.hasGoogleKey,
+        hasGoogleJsKey: rawCfg.hasGoogleJsKey,
+      },
       bundle,
       mapData: {
         tripTitle: bundle.trip.title,

@@ -339,7 +339,8 @@ export class AmapClient {
       origin: `${o.lng},${o.lat}`,
       destination: `${d.lng},${d.lat}`,
       waypoints: waypointsParam || undefined,
-      strategy: avoidHw ? '3' : '32',
+      // Amap Routing 2.0 (v5): 32 = default recommended, 35 = avoid highways (不走高速)
+      strategy: avoidHw ? '35' : '32',
       show_fields: 'cost,polyline',
     });
     const path = data.route?.paths?.[0];

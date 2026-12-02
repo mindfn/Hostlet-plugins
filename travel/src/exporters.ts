@@ -5,8 +5,11 @@ import {
   formatDurationZh,
   formatUtcOffset,
   modeLabelZh,
+  referenceDateFromLocal,
   stopKindLabelZh,
+  type NavLinkEntry,
   type StopKind,
+  type TransportMode,
   type TripBundle,
   type TripStop,
 } from './model.ts';
@@ -74,9 +77,9 @@ export function buildKml(bundle: TripBundle): string {
   const stopMap = new Map(stops.map((s) => [s.id, s]));
   const folders: string[] = [];
 
-  // Origin & return folder if coordinates exist
+  // Only emit standalone anchor folder when origin/return aren't already materialized as day stops
   const anchors: string[] = [];
-  if (trip.origin.coord) {
+  if (trip.origin.coord && !stops.some((s) => s.kind === 'origin' && s.status !== 'skipped')) {
     const w = convertPoint(trip.origin.coord, 'wgs84');
     anchors.push(`    <Placemark>
       <name>${escapeXml(`出发点：${trip.origin.name}`)}</name>
@@ -85,7 +88,7 @@ export function buildKml(bundle: TripBundle): string {
       <Point><coordinates>${w.lng},${w.lat},0</coordinates></Point>
     </Placemark>`);
   }
-  if (trip.returnPoint?.coord) {
+  if (trip.returnPoint?.coord && !stops.some((s) => s.kind === 'return' && s.status !== 'skipped')) {
     const w = convertPoint(trip.returnPoint.coord, 'wgs84');
     anchors.push(`    <Placemark>
       <name>${escapeXml(`返程点：${trip.returnPoint.name}`)}</name>
@@ -207,51 +210,160 @@ export function buildGpx(bundle: TripBundle): string {
   ].join('\n');
 }
 
-/** Build per-day Google Maps & Amap multi-stop quick links. */
+interface NavEdge {
+  from: TripStop;
+  to: TripStop;
+  mode: TransportMode;
+  avoidHighways: boolean;
+}
+
+/**
+ * Build complete multi-mode navigation links per day:
+ * - Respects EVERY leg's actual transport mode & avoidHighways setting (instead of forcing trip.primaryMode)
+ * - Google Maps: merges consecutive same-mode navigable edges (max 9 waypoints per URL), skipping flights
+ * - Amap: respects `uri.amap.com/navigation` limits (1 `via` point only in `car` mode) by chaining
+ *   complete segments so ZERO intermediate stops are ever dropped!
+ */
 export function buildDayNavLinks(bundle: TripBundle): {
-  googleDayUrls: { dayIndex: number; label: string; url: string }[];
-  amapDayUrls: { dayIndex: number; label: string; url: string }[];
+  googleDayUrls: NavLinkEntry[];
+  amapDayUrls: NavLinkEntry[];
 } {
-  const { trip, days, stops } = bundle;
+  const { trip, days, stops, legs } = bundle;
+  const stopMap = new Map(stops.map((s) => [s.id, s]));
+  const legByPair = new Map(legs.map((l) => [`${l.fromStopId}->${l.toStopId}`, l]));
   const dayIndexes = Array.from(new Set([...days.map((d) => d.dayIndex), ...stops.map((s) => s.dayIndex)])).sort((a, b) => a - b);
-  const googleDayUrls: { dayIndex: number; label: string; url: string }[] = [];
-  const amapDayUrls: { dayIndex: number; label: string; url: string }[] = [];
+
+  const googleDayUrls: NavLinkEntry[] = [];
+  const amapDayUrls: NavLinkEntry[] = [];
 
   for (const dayIndex of dayIndexes) {
-    const pts = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped' && s.coord);
-    if (pts.length < 2) continue;
-    // Chunk Google Maps URLs by 11 stops (origin + 9 waypoints + destination)
-    for (let start = 0; start < pts.length - 1; start += 10) {
-      const slice = pts.slice(start, Math.min(pts.length, start + 11));
-      if (slice.length < 2) break;
-      const first = slice[0]!;
-      const last = slice[slice.length - 1]!;
-      const mid = slice.slice(1, -1).map((s) => s.coord!);
-      googleDayUrls.push({
-        dayIndex,
-        label: pts.length > 11 ? `Day ${dayIndex} (${start + 1}→${start + slice.length})` : `Day ${dayIndex} 全程`,
-        url: buildGoogleMapsNavUrl({
-          origin: first.coord!,
-          destination: last.coord!,
-          waypoints: mid,
-          mode: trip.primaryMode,
-        }),
+    const dayStops = stops.filter((s) => s.dayIndex === dayIndex && s.status !== 'skipped' && s.coord);
+    const dayLegs = legs.filter((l) => l.dayIndex === dayIndex);
+
+    // Build ordered edge sequence for this day (including any inter-day opening leg targeting dayStops[0])
+    const edges: NavEdge[] = [];
+    const seenPairs = new Set<string>();
+
+    if (dayStops.length > 0) {
+      const openingLeg = dayLegs.find((l) => l.toStopId === dayStops[0]!.id && l.fromStopId !== dayStops[0]!.id);
+      if (openingLeg) {
+        const from = stopMap.get(openingLeg.fromStopId);
+        const to = dayStops[0]!;
+        if (from?.coord && to.coord) {
+          edges.push({
+            from,
+            to,
+            mode: openingLeg.mode,
+            avoidHighways: !!openingLeg.avoidHighways,
+          });
+          seenPairs.add(`${from.id}->${to.id}`);
+        }
+      }
+    }
+
+    for (let i = 0; i < dayStops.length - 1; i++) {
+      const from = dayStops[i]!;
+      const to = dayStops[i + 1]!;
+      const key = `${from.id}->${to.id}`;
+      if (seenPairs.has(key)) continue;
+      seenPairs.add(key);
+      const leg = legByPair.get(key);
+      const mode = leg?.mode ?? trip.primaryMode;
+      edges.push({
+        from,
+        to,
+        mode,
+        avoidHighways: leg ? !!leg.avoidHighways : mode === 'motorcycle',
       });
     }
-    const first = pts[0]!;
-    const last = pts[pts.length - 1]!;
-    amapDayUrls.push({
-      dayIndex,
-      label: `Day ${dayIndex} (${first.name} → ${last.name})`,
-      url: buildAmapNavUrl({
-        from: { coord: first.coord!, name: first.name },
-        to: { coord: last.coord!, name: last.name },
-        via: pts.length >= 3 ? { coord: pts[1]!.coord!, name: pts[1]!.name } : undefined,
-        mode: trip.primaryMode,
-        avoidHighways: trip.primaryMode === 'motorcycle',
-      }),
-    });
+
+    const navigableEdges = edges.filter((e) => e.mode !== 'flight');
+    if (navigableEdges.length === 0) continue;
+
+    // 1. Google Maps: group contiguous runs with identical mode & chain continuity
+    const googleRuns: { mode: TransportMode; stops: TripStop[] }[] = [];
+    for (const edge of navigableEdges) {
+      const lastRun = googleRuns[googleRuns.length - 1];
+      if (
+        lastRun &&
+        lastRun.mode === edge.mode &&
+        lastRun.stops[lastRun.stops.length - 1]?.id === edge.from.id
+      ) {
+        lastRun.stops.push(edge.to);
+      } else {
+        googleRuns.push({ mode: edge.mode, stops: [edge.from, edge.to] });
+      }
+    }
+
+    for (const run of googleRuns) {
+      // Google Maps transit URLs do not support multi-waypoints cleanly; emit pairwise for transit
+      const maxStopsPerLink = run.mode === 'transit' ? 2 : 11; // origin + up to 9 waypoints + dest
+      const step = maxStopsPerLink - 1;
+      for (let start = 0; start < run.stops.length - 1; start += step) {
+        const slice = run.stops.slice(start, Math.min(run.stops.length, start + maxStopsPerLink));
+        if (slice.length < 2) break;
+        const first = slice[0]!;
+        const last = slice[slice.length - 1]!;
+        const mid = slice.slice(1, -1).map((s) => s.coord!);
+        googleDayUrls.push({
+          dayIndex,
+          mode: run.mode,
+          label: `Day ${dayIndex} [${modeLabelZh(run.mode)}] ${first.name} → ${last.name}${slice.length > 2 ? `（经 ${slice.length - 2} 站）` : ''}`,
+          url: buildGoogleMapsNavUrl({
+            origin: first.coord!,
+            destination: last.coord!,
+            waypoints: mid,
+            mode: run.mode,
+          }),
+        });
+      }
+    }
+
+    // 2. Amap: complete chained segments covering every stop!
+    // `uri.amap.com/navigation` supports `via` (max 1) ONLY in car mode (drive/motorcycle).
+    let idx = 0;
+    while (idx < navigableEdges.length) {
+      const e1 = navigableEdges[idx]!;
+      const e2 = navigableEdges[idx + 1];
+      const isCar1 = e1.mode === 'drive' || e1.mode === 'motorcycle';
+      const canPairVia =
+        isCar1 &&
+        e2 &&
+        e2.mode === e1.mode &&
+        e2.avoidHighways === e1.avoidHighways &&
+        e1.to.id === e2.from.id;
+
+      if (canPairVia) {
+        amapDayUrls.push({
+          dayIndex,
+          mode: e1.mode,
+          label: `Day ${dayIndex} [${modeLabelZh(e1.mode)}] ${e1.from.name} → 经 ${e1.to.name} → ${e2.to.name}`,
+          url: buildAmapNavUrl({
+            from: { coord: e1.from.coord!, name: e1.from.name },
+            via: { coord: e1.to.coord!, name: e1.to.name },
+            to: { coord: e2.to.coord!, name: e2.to.name },
+            mode: e1.mode,
+            avoidHighways: e1.avoidHighways,
+          }),
+        });
+        idx += 2;
+      } else {
+        amapDayUrls.push({
+          dayIndex,
+          mode: e1.mode,
+          label: `Day ${dayIndex} [${modeLabelZh(e1.mode)}] ${e1.from.name} → ${e1.to.name}`,
+          url: buildAmapNavUrl({
+            from: { coord: e1.from.coord!, name: e1.from.name },
+            to: { coord: e1.to.coord!, name: e1.to.name },
+            mode: e1.mode,
+            avoidHighways: e1.avoidHighways,
+          }),
+        });
+        idx += 1;
+      }
+    }
   }
+
   return { googleDayUrls, amapDayUrls };
 }
 
@@ -263,7 +375,8 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
 
   lines.push(`# ${trip.title}`);
   lines.push('');
-  lines.push(`- **出发点**：${trip.origin.name}（${trip.origin.city} · \`${trip.origin.timezone}\` ${formatUtcOffset(trip.origin.timezone)}）`);
+  const refStart = referenceDateFromLocal(trip.startDate);
+  lines.push(`- **出发点**：${trip.origin.name}（${trip.origin.city} · \`${trip.origin.timezone}\` ${formatUtcOffset(trip.origin.timezone, refStart)}）`);
   if (trip.returnPoint) {
     lines.push(`- **返程点**：${trip.returnPoint.name}（${trip.returnPoint.city} · \`${trip.returnPoint.timezone}\`）`);
   }
@@ -289,8 +402,11 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
     }
     if (trip.phoneSync.kmlFile) lines.push(`- **Google My Maps 路书**：\`${trip.phoneSync.kmlFile}\``);
     if (trip.phoneSync.gpxFile) lines.push(`- **GPX 轨迹**：\`${trip.phoneSync.gpxFile}\``);
+    for (const a of trip.phoneSync.amapDayUrls ?? []) {
+      lines.push(`- **高德 ${a.label}**：[一键导航](${a.url})`);
+    }
     for (const g of trip.phoneSync.googleDayUrls ?? []) {
-      lines.push(`- **Google Maps ${g.label}**：[一键打开导航](${g.url})`);
+      lines.push(`- **Google ${g.label}**：[一键打开导航](${g.url})`);
     }
     lines.push('');
   }
@@ -343,7 +459,8 @@ export function buildItineraryMarkdown(bundle: TripBundle): string {
       for (const l of dayLegs) {
         const from = stopMap.get(l.fromStopId)?.name ?? l.fromStopId;
         const to = stopMap.get(l.toStopId)?.name ?? l.toStopId;
-        const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone);
+        const refDate = referenceDateFromLocal(l.departureLocalTime || day?.date || trip.startDate);
+        const shift = describeTimezoneShift(l.departureTimezone, l.arrivalTimezone, refDate);
         const parts = [
           `**${from} → ${to}**`,
           modeLabelZh(l.mode),
