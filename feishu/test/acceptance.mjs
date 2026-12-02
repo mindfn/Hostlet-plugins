@@ -128,10 +128,26 @@ async function install(replace = false) {
 }
 const status = () => http('/api/plugins/feishu/status');
 const configure = (updates) => http('/api/config', { scope: 'plugin:feishu', updates }, 'PUT');
+const pushSetting = async () => (await http('/api/config?scope=plugin:feishu')).groups[0].fields.find((field) => field.key === 'allowProactivePush');
 const owner = { kind: 'member', id: 'owner' };
 async function until(read, label) {
   for (let i = 0; i < 300; i++) { const v = await read(); if (v) return v; await delay(20); }
   throw new Error('Timed out: ' + label);
+}
+// Configuration operations acknowledge the write before the plugin finishes its own reload.
+async function afterConfigReload(action) {
+  let reloaded = false;
+  const off = host.runtime._listen('plugin.changed', ({ name, kind }) => {
+    if (name === 'feishu' && kind === 'reloaded') reloaded = true;
+  });
+  try {
+    const result = await action();
+    assert.equal(result.saved, true);
+    await until(() => reloaded, 'Feishu reload after saving the configuration operation');
+    return result;
+  } finally {
+    off();
+  }
 }
 const wrap = (event) => ({ schema: '2.0', header: { app_id: appId, token, event_type: 'im.message.receive_v1', event_id: 'event_' + event.message.message_id }, event });
 function event(id, chat, text, parent, group = false) {
@@ -191,6 +207,10 @@ try {
   const request = (await say(one, '请点名协作者', [dm], head.id)).message;
   const question = await until(() => outbound('请点名协作者'), 'directed send');
   assert.equal(question.parent, 'om_in');
+  const beforePush = await pushSetting();
+  assert.equal(beforePush.value, beforePush.default);
+  if (initialVersion === '0.5.1') assert.equal(beforePush.value, false);
+  assert.equal(JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8')).allowProactivePush, undefined);
   await install(true);
   if (previousPath) {
     const version = require('../package.json').version;
@@ -203,6 +223,13 @@ try {
     assert.equal(members.get(id).needsHandling, true);
     assert.equal(members.canReceive(id), true);
   }
+  const afterPush = await pushSetting();
+  assert.deepEqual([afterPush.default, afterPush.value], [true, true]);
+  const firstPush = '默认开启后的主线点名';
+  await say(one, firstPush, [dm]);
+  const delivered = await until(() => outbound(firstPush), 'proactive push uses the new manifest default');
+  assert.equal(delivered.chat, 'oc_dm');
+  passed('覆盖前未保存推送配置，覆盖后按清单默认值发送主线点名');
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
   await push('om_reply', 'oc_dm', '稍后的答复', question.id);
   await push('om_extra', 'oc_dm', '补充说明', question.id);
@@ -351,7 +378,7 @@ async function verifyRegistration(manualRoutes) {
 
   assert.equal((await qr('state')).step, 'disconnect');
   assert.equal((await generate()).state, 'error');
-  assert.equal((await qr('disconnect')).saved, true);
+  await afterConfigReload(() => qr('disconnect'));
   assert.equal((await qr('state')).step, 'qr-generate');
   assert.deepEqual(registration.visits, []);
   await install(true);
@@ -393,8 +420,7 @@ async function verifyRegistration(manualRoutes) {
     const startAt = registration.visits.length;
     await generate();
     socket = undefined;
-    const result = await outcome();
-    assert.equal(result.saved, true);
+    const result = await afterConfigReload(outcome);
     assert.equal((await qr('state')).step, 'disconnect');
     const memberId = (await status()).bindings.find((item) => item.topicId === null).memberId;
     assert.match((await http('/api/plugins/feishu/route/state', {})).label, /尚未选择主题/);
@@ -426,8 +452,6 @@ async function verifyRegistration(manualRoutes) {
       assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
     }
     const chat = 'oc_scanned';
-    await configure({ allowProactivePush: 'true' });
-    await connectionIsReady();
     assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     const firstWord = region + ' 主动首发';
     const head = (await say(topicId, firstWord, [memberId])).message;
@@ -455,13 +479,13 @@ async function verifyRegistration(manualRoutes) {
     await say(topicId, followup, [memberId], message.id);
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
 
-    assert.equal((await qr('disconnect')).saved, true);
+    await afterConfigReload(() => qr('disconnect'));
     assert.equal((await status()).state, 'unconfigured');
     assert.equal(host.runtime.get('members').canReceive(memberId), false);
     assert.deepEqual((await settings()).bindings, manualRoutes);
     assert.equal((await credentials()).registeredApp, undefined);
     assert.equal((await credentials()).appSecret, undefined);
-    passed(region + ' 扫码后选题、密钥掩码、开启主动推送后单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
+    passed(region + ' 扫码后选题、密钥掩码、默认开启的单聊首发与引用往返、跨会话隔离、断开后保留手动绑定');
   }
 }
 
@@ -477,6 +501,8 @@ async function verifyDynamicRouting() {
     { chatId: 'oc_route_group', topicId: groupTopic, name: '路由群' },
   ];
   await configure({ region: 'feishu', mode: 'webhook', allowProactivePush: 'false', bindings: JSON.stringify(rows) });
+  await install(true);
+  assert.equal((await pushSetting()).value, false);
   registration.outcome = 'confirmed';
   await http('/api/plugins/feishu/qr/generate', {});
   await until(async () => (await http('/api/plugins/feishu/qr/status', {})).saved, '扫码应用授权');
@@ -641,6 +667,7 @@ async function verifyDynamicRouting() {
   const marker = '同题转发核对';
   const deliveries = () => sent.filter(m => m.text.includes(marker));
   await say(old, marker + '主线');
+  await say(old, marker + '关闭后点名', [dm]);
   await say(old, marker + '单聊', [], dmHead.id);
   await say(old, marker + '群聊', [], groupHead.id);
   await until(async () => deliveries().length >= 2 && (await status()).bindings.every(binding =>
@@ -648,7 +675,8 @@ async function verifyDynamicRouting() {
   assert.deepEqual(deliveries().map(m => [m.text.slice(m.text.indexOf(marker)), m.parent]).sort(), [
     [marker + '单聊', 'om_same_dm'], [marker + '群聊', 'om_same_group'],
   ]);
-  passed('扫码单聊和手填群接入同一主题，两楼回复各只发送到原 IM 消息一次，无关主线零外发');
+  assert.equal(attempts.some((m) => m.text.includes(marker + '关闭后点名')), false);
+  passed('显式关闭推送后覆盖保留设置，同主题的楼内回复各发一次，主线和主动点名零外发');
   await configure({ bindings: JSON.stringify(rows) });
   await command('om_route_group_table', '/where', /路由验收 › 原群聊/, rows[1].chatId);
   await incoming('om_route_group_plain', rows[1].chatId, '@_user_1 群聊仍按表接入');

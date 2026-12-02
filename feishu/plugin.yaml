@@ -1,5 +1,5 @@
 pluginId: feishu
-version: 0.5.1
+version: 0.5.2
 name: 飞书 / Lark
 icon: icon.svg
 description:
@@ -51,8 +51,8 @@ configuration:
   - key: allowProactivePush
     label: 允许成员主动 @ 推送到飞书
     kind: boolean
-    default: false
-    description: 默认只发送本会话从飞书发起那一楼的可见回复。开启后，主题中点名该会话的消息也会发送给它。
+    default: true
+    description: 在当前主题点名飞书会话可向它发送可见消息。关闭后，飞书发起的楼仍可接收回复。
   - key: region
     label: 应用平台
     kind: select

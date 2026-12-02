@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
@@ -73,7 +73,6 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const install = (replace = false, name = filename, file = archive) =>
       call('/api/plugins/install/archive?filename=' + name + (replace ? '&replace=1' : ''), file);
     const status = () => call('/api/weixin/status');
-    const enablePush = () => call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
     const workOnly = (rows: typeof provider.sent) => rows.filter((row) => !row.client_id.startsWith('hostlet-im-'));
     const work = () => workOnly(provider.sent);
     const get = () => host!.runtime;
@@ -118,9 +117,6 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
         assert.equal((await status()).topicId, undefined);
         const selected = await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select', { topicId: target.id });
         assert.equal(selected.state, 'done');
-        const pushing = nextReload(host!, 'weixin');
-        await enablePush();
-        await pushing;
       }
     }
     const linked = await status();
@@ -162,15 +158,13 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Human reply in first floor' });
     const direct = await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
       content: '@' + weixin.handle + '\u2063 Explicit dispatch',
+      replyTo: floor.id,
     });
     await until(() => work().length === 4, 'thread and explicit member paths');
     assert.deepEqual(work().slice(2).map((message) => message.context_token), ['context-two', 'context-two']);
     assert.match(sentText(work()[3]!), /Explicit dispatch/);
 
     await call('/api/topics/' + target.id + '/messages', { targets: [], content: 'Unlinked message' });
-    await call('/api/topics/' + other.id + '/messages', { targets: [weixin.id], content: 'Another topic' });
-    await until(() => messages().page(other.id).some((message) =>
-      message.from.id === weixin.id && /请在微信(?:的当前|已绑定的)主题发送。/.test(message.content)), 'unbound topic explains delivery scope');
     for (const visibility of ['shadow', [weixin.id]] as const) {
       get().get('a2a').send({
         from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Restricted content',
@@ -184,8 +178,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await delay(650);
     assert.equal(workOnly(provider.attempts).length, 4);
 
-    const send = async (content: string) => (await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
-      targets: [weixin.id], content,
+    const send = async (content: string, replyTo?: string) => (await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
+      targets: [weixin.id], content, replyTo,
     })).message.id;
     const attempts = (id: string) => provider.attempts.filter((message) => message.client_id === 'hostlet-' + id);
     const reachedWeChat = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
@@ -193,11 +187,11 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     let blocked: string | undefined;
     if (installed.version === '0.1.0') {
       provider.sendResponses.set('Blocked on the previous version', { ret: -3 });
-      blocked = await send('Blocked on the previous version');
+      blocked = await send('Blocked on the previous version', floor.id);
     } else {
       provider.pause(true);
     }
-    const resumed = await send('Survives reload');
+    const resumed = await send('Survives reload', floor.id);
     await until(async () => attempts(blocked ?? resumed).length === 1 && (await status()).state === 'recovering', 'a queued send failed before replacing the archive');
     await call('/api/plugins/weixin/switch', { action: 'disable' });
     assert.equal(members().canReceive(weixin.id), false);
@@ -207,11 +201,13 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.deepEqual(host.problems, []);
     assert.equal(members().canReceive(weixin.id), false);
     provider.pause(false);
+    const settings = join(home, 'plugins/weixin/settings.json');
+    if (existsSync(settings)) assert.equal(JSON.parse(readFileSync(settings, 'utf8')).allowProactivePush, undefined);
     const upgraded = await install(true);
     assert.equal(upgraded.state, 'stopped');
     assert.equal(upgraded.version, version);
-    await enablePush();
     await call('/api/plugins/weixin/switch', { action: 'enable' });
+    assert.equal(get().get('config').get('plugin:weixin', 'allowProactivePush'), true);
     assert.equal((await status()).topicId, target.id);
     assert.equal((await status()).handle, 'weixin');
     assert.equal(members().get(weixin.id)?.handle, 'weixin');
@@ -227,6 +223,9 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       assert.equal(attempts(resumed).length, 2);
     }
     assert.equal(provider.cursors.at(-1), 'cursor-two');
+    await call('/api/topics/' + other.id + '/messages', { targets: [weixin.id], content: 'Another topic' });
+    await until(() => messages().page(other.id).some((message) =>
+      message.from.id === weixin.id && /请在微信(?:的当前|已绑定的)主题发送。/.test(message.content)), 'unbound topic explains delivery scope');
 
     const quoteAnchor = provider.receipts.get(work()[3]!.client_id)!;
     const quoteTarget = members().save({ name: 'Quote target', handle: 'quoted', adapter: 'echo' });
@@ -239,7 +238,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await until(() => messages().page(target.id).some((message) => message.content === quoteText), 'quoted reply after restart');
     const quoted = messages().page(target.id).find((message) => message.content === quoteText)!;
     assert.deepEqual([quoted.from.id, quoted.thread, quoted.replyTo, quoted.read], [
-      weixin.id, direct.message.id, direct.message.id, [direct.message.id],
+      weixin.id, floor.id, direct.message.id, [direct.message.id],
     ]);
     assert.deepEqual(quoted.to, [quoteTarget.id]);
     await until(() => {
@@ -380,7 +379,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
 
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename, archive)).state, 'started');
     type Action = { id: string; call: { ask: { key: string; topic: boolean; label: string; required?: boolean }[] } };
-    const projection = await call<{ groups: { fields: { key: string; available: boolean; actions?: Action[]; default?: boolean }[] }[] }>('/api/config?scope=plugin:weixin');
+    const projection = await call<{ groups: { fields: { key: string; available: boolean; actions?: Action[]; default?: boolean; value?: boolean }[] }[] }>('/api/config?scope=plugin:weixin');
     const fields = projection.groups[0]!.fields;
     const scanner = fields.find((field) => field.key === 'weixin_qr_login')!;
     const picker = fields.find((field) => field.key === 'current_topic')!;
@@ -388,7 +387,8 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.deepEqual(scanner.actions![0]!.call.ask, []);
     assert.deepEqual(picker.actions![0]!.call.ask.map(({ key, topic, label }) => ({ key, topic, label })),
       [{ key: 'topicId', topic: true, label: '主题' }]);
-    assert.equal(fields.find((field) => field.key === 'allowProactivePush')?.default, false);
+    const proactivePush = fields.find((field) => field.key === 'allowProactivePush');
+    assert.deepEqual([proactivePush?.default, proactivePush?.value], [true, true]);
     assert.match(readFileSync(join(home, 'plugins/weixin/skills/weixin/SKILL.md'), 'utf8'), /\/members/);
     assert.equal((await qr('generate')).state, 'done');
     for (const step of ['qr-status', 'qr-status', 'verify-code']) assert.equal((await qr('status')).step, step);
@@ -428,11 +428,10 @@ test('an account without an initial topic can choose and switch routes in WeChat
       '/api/topics/' + topicId + '/messages', { targets: [member.id], content, replyTo },
     )).message.id;
     const floor = messages(before.id).find((message) => message.content === ordinary)!;
-    const ignored = await sendTo(before.id, '默认不主动推送');
+    const pushed = await sendTo(before.id, '默认开启的主动推送');
     const delivered = await sendTo(before.id, '可引用的旧回信', floor.id);
     const sentWork = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
-    await until(() => sentWork(delivered), 'a delivered message from the old topic has a provider receipt');
-    assert.equal(provider.attempts.some((message) => message.client_id === 'hostlet-' + ignored), false);
+    await until(() => sentWork(pushed) && sentWork(delivered), 'default proactive push and the floor reply are both delivered');
     const oldReceipt = provider.receipts.get('hostlet-' + delivered)!;
     provider.sendResponses.set('旧主题的在途回信', 'timeout');
     const inFlight = await sendTo(before.id, '旧主题的在途回信', floor.id);
@@ -474,16 +473,16 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await until(() => sent(/^已切到「接入前的主题」，「独立的新主题」中未送达的 0 条回信已丢弃$/), 'console selection announces its switch in WeChat');
     assert.equal((await status()).topicId, before.id);
     assert.equal(sentWork(waiting), false);
-    const enabling = nextReload(host, 'weixin');
-    await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
-    await enabling;
-    assert.equal(rt().get('members').get(member.id)?.suggest, false);
-    const pushed = await sendTo(before.id, '开启后的主动推送');
-    await until(() => sentWork(pushed), 'direct dispatch works after the owner enables push');
     const disabling = nextReload(host, 'weixin');
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'false' } }, 'PUT');
     await disabling;
+    assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename + '&replace=1', archive)).state, 'started');
+    assert.equal(rt().get('config').get('plugin:weixin', 'allowProactivePush'), false);
     assert.equal(rt().get('members').get(member.id)?.suggest, false);
+    const ignored = await sendTo(before.id, '显式关闭后的主动推送');
+    const floorReply = await sendTo(before.id, '关闭主动推送后仍回原楼', floor.id);
+    await until(() => sentWork(floorReply), 'the original floor still receives replies with proactive push off');
+    assert.equal(provider.attempts.some((message) => message.client_id === 'hostlet-' + ignored), false);
     assert.equal([...messages(before.id), ...messages(after.id), ...messages(created.id)]
       .some((message) => /^\/(use |where$|topics$|new |help$|members$)/.test(message.content)), false);
     assert.deepEqual(provider.faults, []);
