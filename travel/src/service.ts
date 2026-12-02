@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { convertPoint, haversineMeters, type GeoPoint } from './geo.ts';
 import {
@@ -92,6 +92,11 @@ export class TravelService {
     const firstDay = days[0]?.dayIndex ?? 1;
     const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...allStops.map((s) => s.dayIndex));
 
+    const sameAnchorPoi = (
+      a: TripStop['poi'] | undefined,
+      b: { provider: MapProviderId; poiId: string } | undefined,
+    ) => (!a && !b) || (!!a && !!b && a.provider === b.provider && a.poiId === b.poiId);
+
     // Origin anchor: sync if trip.origin has coord and user has not added a custom origin stop
     const oId = originAnchorId(trip.id);
     const customOrigin = allStops.find((s) => s.kind === 'origin' && s.id !== oId);
@@ -99,30 +104,43 @@ export class TravelService {
       if (allStops.some((s) => s.id === oId)) this.store.removeStop(trip.id, oId);
     } else {
       const prevOrigin = allStops.find((s) => s.id === oId);
-      const originChanged =
+      const desiredOriginPoi = trip.origin.poiId
+        ? { provider: trip.origin.provider ?? trip.defaultProvider, poiId: trip.origin.poiId }
+        : undefined;
+      const originUnchanged =
         !!prevOrigin &&
-        (!sameCoord(prevOrigin.coord, trip.origin.coord) || prevOrigin.timezone !== trip.origin.timezone);
-      this.store.upsertStop({
-        id: oId,
-        tripId: trip.id,
-        dayIndex: firstDay,
-        orderIndex: 0,
-        kind: 'origin',
-        name: trip.origin.name,
-        city: trip.origin.city,
-        timezone: trip.origin.timezone,
-        coord: trip.origin.coord,
-        poi: trip.origin.poiId
-          ? { provider: trip.origin.provider ?? trip.defaultProvider, poiId: trip.origin.poiId }
-          : undefined,
-      });
-      if (originChanged) {
-        // Invalidate only computed metrics on legs touching the origin anchor, keeping mode/avoidHighways & other legs intact
-        this.store.invalidateAutoLegsForStop(trip.id, oId);
-      }
-      if (prevOrigin && prevOrigin.dayIndex !== firstDay) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevOrigin.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, prevOrigin.dayIndex, keep);
+        prevOrigin.dayIndex === firstDay &&
+        prevOrigin.orderIndex === 0 &&
+        prevOrigin.kind === 'origin' &&
+        prevOrigin.name === trip.origin.name &&
+        (prevOrigin.city ?? '') === (trip.origin.city ?? '') &&
+        prevOrigin.timezone === trip.origin.timezone &&
+        sameCoord(prevOrigin.coord, trip.origin.coord) &&
+        sameAnchorPoi(prevOrigin.poi, desiredOriginPoi);
+      if (!originUnchanged) {
+        const originChanged =
+          !!prevOrigin &&
+          (!sameCoord(prevOrigin.coord, trip.origin.coord) || prevOrigin.timezone !== trip.origin.timezone);
+        this.store.upsertStop({
+          id: oId,
+          tripId: trip.id,
+          dayIndex: firstDay,
+          orderIndex: 0,
+          kind: 'origin',
+          name: trip.origin.name,
+          city: trip.origin.city,
+          timezone: trip.origin.timezone,
+          coord: trip.origin.coord,
+          poi: desiredOriginPoi,
+        });
+        if (originChanged) {
+          // Invalidate only computed metrics on legs touching the origin anchor, keeping mode/avoidHighways & other legs intact
+          this.store.invalidateAutoLegsForStop(trip.id, oId);
+        }
+        if (prevOrigin && prevOrigin.dayIndex !== firstDay) {
+          const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevOrigin.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
+          this.store.deleteStaleAutoLegs(trip.id, prevOrigin.dayIndex, keep);
+        }
       }
     }
 
@@ -137,31 +155,45 @@ export class TravelService {
       if (freshStops.some((s) => s.id === rId)) this.store.removeStop(trip.id, rId);
     } else {
       const prevReturn = freshStops.find((s) => s.id === rId);
-      const returnChanged =
-        !!prevReturn &&
-        (!sameCoord(prevReturn.coord, effectiveReturn.coord) || prevReturn.timezone !== effectiveReturn.timezone);
       const lastDayStops = this.store.listStops(trip.id, lastDay).filter((s) => s.id !== rId);
-      this.store.upsertStop({
-        id: rId,
-        tripId: trip.id,
-        dayIndex: lastDay,
-        orderIndex: lastDayStops.length,
-        kind: 'return',
-        name: effectiveReturn.name,
-        city: effectiveReturn.city,
-        timezone: effectiveReturn.timezone,
-        coord: effectiveReturn.coord,
-        poi: effectiveReturn.poiId
-          ? { provider: effectiveReturn.provider ?? trip.defaultProvider, poiId: effectiveReturn.poiId }
-          : undefined,
-      });
-      if (returnChanged) {
-        // Invalidate only computed metrics on legs touching the return anchor, keeping mode/avoidHighways & other legs intact
-        this.store.invalidateAutoLegsForStop(trip.id, rId);
-      }
-      if (prevReturn && prevReturn.dayIndex !== lastDay) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevReturn.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, prevReturn.dayIndex, keep);
+      const desiredReturnOrder = lastDayStops.length;
+      const desiredReturnPoi = effectiveReturn.poiId
+        ? { provider: effectiveReturn.provider ?? trip.defaultProvider, poiId: effectiveReturn.poiId }
+        : undefined;
+      const returnUnchanged =
+        !!prevReturn &&
+        prevReturn.dayIndex === lastDay &&
+        prevReturn.orderIndex === desiredReturnOrder &&
+        prevReturn.kind === 'return' &&
+        prevReturn.name === effectiveReturn.name &&
+        (prevReturn.city ?? '') === (effectiveReturn.city ?? '') &&
+        prevReturn.timezone === effectiveReturn.timezone &&
+        sameCoord(prevReturn.coord, effectiveReturn.coord) &&
+        sameAnchorPoi(prevReturn.poi, desiredReturnPoi);
+      if (!returnUnchanged) {
+        const returnChanged =
+          !!prevReturn &&
+          (!sameCoord(prevReturn.coord, effectiveReturn.coord) || prevReturn.timezone !== effectiveReturn.timezone);
+        this.store.upsertStop({
+          id: rId,
+          tripId: trip.id,
+          dayIndex: lastDay,
+          orderIndex: desiredReturnOrder,
+          kind: 'return',
+          name: effectiveReturn.name,
+          city: effectiveReturn.city,
+          timezone: effectiveReturn.timezone,
+          coord: effectiveReturn.coord,
+          poi: desiredReturnPoi,
+        });
+        if (returnChanged) {
+          // Invalidate only computed metrics on legs touching the return anchor, keeping mode/avoidHighways & other legs intact
+          this.store.invalidateAutoLegsForStop(trip.id, rId);
+        }
+        if (prevReturn && prevReturn.dayIndex !== lastDay) {
+          const keep = new Set(this.computeExpectedPairsForDay(trip.id, prevReturn.dayIndex).map(([a, b]) => `${a.id}->${b.id}`));
+          this.store.deleteStaleAutoLegs(trip.id, prevReturn.dayIndex, keep);
+        }
       }
     }
   }
@@ -714,8 +746,74 @@ export class TravelService {
       syncedAt: Date.now(),
     };
 
-    const savedTrip = this.store.savePhoneSync(expectedTripId, draftSync, expectedVersion);
+    const latestBundle = this.requireBundle(topicId);
+    const previewBundle: TripBundle = {
+      ...latestBundle,
+      trip: {
+        ...latestBundle.trip,
+        phoneSync: draftSync,
+        version: latestTrip.version + 1,
+      },
+    };
+
+    const backups: { path: string; existed: boolean; data?: Buffer }[] = [];
+    const rollbackExports = () => {
+      for (let i = backups.length - 1; i >= 0; i--) {
+        const b = backups[i]!;
+        try {
+          if (b.existed && b.data !== undefined) {
+            writeFileSync(b.path, b.data);
+          } else {
+            rmSync(b.path, { force: true });
+          }
+        } catch {
+          // best-effort rollback
+        }
+      }
+    };
+
+    // Write exports synchronously BEFORE persisting phoneSync, with full rollback on failure,
+    // so a write error (e.g. EISDIR/EACCES) never publishes broken artifact paths or advances trip version.
+    if (topicDir && kmlFile && gpxFile && itineraryFile) {
+      const filesDir = join(topicDir, 'artifacts');
+      mkdirSync(filesDir, { recursive: true });
+      const targets: { path: string; content: string }[] = [
+        { path: join(topicDir, kmlFile), content: buildKml(previewBundle) },
+        { path: join(topicDir, gpxFile), content: buildGpx(previewBundle) },
+        ...(amapQrSvg && amapQrFile ? [{ path: join(topicDir, amapQrFile), content: amapQrSvg }] : []),
+        { path: join(topicDir, itineraryFile), content: buildItineraryMarkdown(previewBundle) },
+      ];
+      try {
+        for (const target of targets) {
+          let existed = false;
+          let data: Buffer | undefined;
+          try {
+            const st = lstatSync(target.path);
+            if (st.isFile()) {
+              existed = true;
+              data = readFileSync(target.path);
+            }
+          } catch {
+            // file does not exist yet
+          }
+          writeFileSync(target.path, target.content, 'utf8');
+          backups.push({ path: target.path, existed, data });
+        }
+      } catch (err) {
+        rollbackExports();
+        throw err;
+      }
+    }
+
+    let savedTrip: Trip | undefined;
+    try {
+      savedTrip = this.store.savePhoneSync(expectedTripId, draftSync, expectedVersion);
+    } catch (err) {
+      rollbackExports();
+      throw err;
+    }
     if (!savedTrip) {
+      rollbackExports();
       const currentAfter = this.store.getTripByTopic(topicId);
       return {
         discarded: true,
@@ -725,18 +823,6 @@ export class TravelService {
     }
 
     const updatedBundle = this.requireBundle(topicId);
-
-    if (topicDir && kmlFile && gpxFile && itineraryFile) {
-      const filesDir = join(topicDir, 'artifacts');
-      mkdirSync(filesDir, { recursive: true });
-      writeFileSync(join(topicDir, kmlFile), buildKml(updatedBundle), 'utf8');
-      writeFileSync(join(topicDir, gpxFile), buildGpx(updatedBundle), 'utf8');
-      if (amapQrSvg && amapQrFile) {
-        writeFileSync(join(topicDir, amapQrFile), amapQrSvg, 'utf8');
-      }
-      writeFileSync(join(topicDir, itineraryFile), buildItineraryMarkdown(updatedBundle), 'utf8');
-    }
-
     this.onChanged?.(topicId);
     return { sync: draftSync, bundle: updatedBundle };
   }

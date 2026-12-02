@@ -18,11 +18,10 @@ export default function (ui) {
       return res;
     } catch (err) {
       lastError = err?.message || String(err);
-      if (typeof toast === 'function') toast(lastError, 'err');
+      if (typeof toast === 'function') toast(lastError, null, 'danger');
       throw err;
     } finally {
       busy = false;
-      if (typeof ui.invalidate === 'function') ui.invalidate();
       render(true);
     }
   }
@@ -333,7 +332,14 @@ export default function (ui) {
       },
       async syncPhone() {
         const topicId = currentTopicId();
-        await postJson('sync-phone', { topicId });
+        const res = await postJson('sync-phone', { topicId });
+        if (res?.discarded) {
+          const st = stateFor(topicId);
+          st.boardRev = (st.boardRev || 0) + 1;
+          render(true);
+          if (typeof toast === 'function') toast('同步期间行程已变更，本次同步结果已丢弃，请刷新后重试', null, 'warn');
+          return;
+        }
         if (typeof toast === 'function') toast('已刷新手机地图链接、二维码与主题交付件');
       },
       selectStop({ stopId, switchToMap }) {

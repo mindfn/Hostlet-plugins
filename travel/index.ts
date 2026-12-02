@@ -181,7 +181,27 @@ export default function travelPlugin(
         amapMinIntervalMs: testOpts.amapMinIntervalMs,
       });
 
-      const publishChanged = (topicId: string) => push.send('travel.changed', { topicId });
+      const publishChanged = (topicId: string) => {
+        push.send('travel.changed', { topicId });
+        push.send('travel.trips.changed', {});
+      };
+
+      // Cross-topic visibility refresh: moving a topic (or its ancestor) to/from trash, renaming, or purging
+      // must invalidate "All Trips" boards open on OTHER topics, which topic-scoped `topic.updated` does not match.
+      ctx.on('topic.updated', ({ topic, trashChanged }) => {
+        const affected = new Set<string>([topic.id, ...(trashChanged ?? [])]);
+        for (const id of affected) {
+          if (store.getTripByTopic(id)) {
+            push.send('travel.trips.changed', {});
+            return;
+          }
+        }
+      });
+      ctx.on('topic.purged', ({ topicIds }) => {
+        if (topicIds.some((id) => store.getTripByTopic(id))) {
+          push.send('travel.trips.changed', {});
+        }
+      });
 
       const service = new TravelService({
         store,

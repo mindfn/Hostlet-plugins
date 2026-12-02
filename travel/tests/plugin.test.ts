@@ -22,6 +22,7 @@ function createHarness(opts: {
   const ops = new Map<string, any>();
   const routes = new Map<string, (req: any) => unknown>();
   const hooks = new Map<string, () => unknown>();
+  const listeners = new Map<string, ((payload: any) => void)[]>();
   const pushed: { event: string; payload: unknown }[] = [];
   let registeredPdl: any = null;
   const staticMounts: { prefix: string; dir: string }[] = [];
@@ -55,7 +56,15 @@ function createHarness(opts: {
     name: 'travel',
     get: (n: string) => services[n],
     effect: () => {},
-    on: () => {},
+    on: (name: string, fn: (payload: any) => void) => {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+      return () => {
+        const cur = listeners.get(name);
+        if (cur) listeners.set(name, cur.filter((f) => f !== fn));
+      };
+    },
     hook: (name: string, fn: () => unknown) => { hooks.set(name, fn); },
     runtime: { has: (n: string) => n in services },
   } as any;
@@ -76,6 +85,9 @@ function createHarness(opts: {
     routes,
     hooks,
     pushed,
+    emitEvent: (name: string, payload: any) => {
+      for (const fn of listeners.get(name) ?? []) fn(payload);
+    },
     registeredPdl,
     mountedStatic: staticMounts[0] ?? null,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -1556,5 +1568,176 @@ test('trip_list and board trips exclude topics moved to trash (deletedAt !== nul
     assert.equal(emptyBoard.trips.length, 0, 'trashed topic must be excluded from board All Trips list');
   } finally {
     h.cleanup();
+  }
+});
+
+test('sync_phone export write failure preserves previous valid phoneSync, version, and rolls back partial files', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '导出失败原子性回归',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    await h.ops.get('travel.stop_upsert').run(
+      {
+        dayIndex: 1,
+        kind: 'sight',
+        name: '华山游客中心',
+        coord: { lat: 34.5132, lng: 110.0725, crs: 'gcj02' },
+      },
+      caller,
+    );
+
+    const beforeFail = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.equal(beforeFail.trip.phoneSync, undefined);
+    const vBefore = beforeFail.trip.version;
+
+    // Case A: First file (route.kml) is a directory -> EISDIR before any prior sync
+    mkdirSync(join(h.topic.dir, 'artifacts/route.kml'), { recursive: true });
+    await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
+
+    const afterFailA = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.equal(afterFailA.trip.phoneSync, undefined, 'failed export must NOT publish phoneSync');
+    assert.equal(afterFailA.trip.version, vBefore, 'failed export must NOT advance trip version');
+    assert.equal(existsSync(join(h.topic.dir, 'artifacts/route.gpx')), false);
+    assert.equal(existsSync(join(h.topic.dir, 'artifacts/itinerary.md')), false);
+
+    // Case B: Remove broken dir -> run a valid sync -> then break the 2nd file (route.gpx) to verify rollback
+    rmSync(join(h.topic.dir, 'artifacts/route.kml'), { recursive: true, force: true });
+    const firstValid = await h.ops.get('travel.sync_phone').run({}, caller);
+    assert.ok(firstValid.sync.syncedAt > 0);
+    const validVersion = firstValid.bundle.trip.version;
+    const validKmlBefore = readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8');
+
+    // Edit title so KML content would differ on the 2nd sync, then turn route.gpx into a directory
+    const edited = await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '导出失败原子性回归-新标题',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai', coord: { lat: 34.5817, lng: 110.0986, crs: 'gcj02' } },
+      },
+      caller,
+    );
+    const vBeforeFailB = edited.trip.version;
+    assert.ok(vBeforeFailB > validVersion);
+    rmSync(join(h.topic.dir, 'artifacts/route.gpx'), { force: true });
+    mkdirSync(join(h.topic.dir, 'artifacts/route.gpx'), { recursive: true });
+
+    await assert.rejects(() => h.ops.get('travel.sync_phone').run({}, caller), /EISDIR/);
+
+    const afterFailB = await h.ops.get('travel.trip_get').run({}, caller);
+    assert.deepEqual(afterFailB.trip.phoneSync, firstValid.bundle.trip.phoneSync, 'failed 2nd export must preserve previous valid phoneSync');
+    assert.equal(afterFailB.trip.version, vBeforeFailB, 'failed 2nd export must not bump version');
+    assert.equal(
+      readFileSync(join(h.topic.dir, 'artifacts/route.kml'), 'utf8'),
+      validKmlBefore,
+      'already-overwritten route.kml must be rolled back when route.gpx fails',
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('cross-topic trash/restore/purge emits global travel.trips.changed and PDL board refreshes on scope toggle', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    await h.ops.get('travel.trip_upsert').run(
+      {
+        title: '跨主题刷新测试',
+        region: 'cn',
+        primaryMode: 'drive',
+        homeTimezone: 'Asia/Shanghai',
+        origin: { name: '华山北站', city: '渭南', timezone: 'Asia/Shanghai' },
+      },
+      caller,
+    );
+    h.pushed.length = 0;
+
+    // 1. Direct topic trash emits global travel.trips.changed (no topicId so other topics' All Trips views invalidate)
+    h.topic.deletedAt = Date.now();
+    h.emitEvent('topic.updated', { topic: h.topic, trashChanged: [h.topic.id] });
+    assert.ok(
+      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
+      'trashing a topic with a trip must emit global travel.trips.changed',
+    );
+
+    // 2. Parent topic trash with subtree trashChanged also triggers global refresh
+    h.pushed.length = 0;
+    h.emitEvent('topic.updated', {
+      topic: { id: 'top_parent_folder', title: '父目录', deletedAt: Date.now() },
+      trashChanged: ['top_parent_folder', h.topic.id],
+    });
+    assert.ok(
+      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
+      'subtree trashChanged must emit global travel.trips.changed',
+    );
+
+    // 3. Permanent purge triggers global refresh
+    h.pushed.length = 0;
+    h.emitEvent('topic.purged', { topicIds: [h.topic.id] });
+    assert.ok(
+      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
+      'topic.purged must emit global travel.trips.changed',
+    );
+
+    // 4. PDL board declaration subscribes to travel.trips.changed & tracks state.scope for scope-switch refresh
+    const boardReq = h.registeredPdl?.requests?.board;
+    assert.ok(boardReq?.invalidateOn?.includes('travel.trips.changed'));
+    assert.ok(boardReq?.invalidateOn?.includes('topic.purged'));
+    assert.equal(boardReq?.query?.scope, 'state.scope');
+    assert.equal(boardReq?.query?.rev, 'state.boardRev');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('console view.mjs syncPhone shows discarded warning toast and bumps boardRev when response is discarded', async () => {
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prevS = g.S;
+  const prevHL = g.HL;
+  const prevRender = g.render;
+  const prevToast = g.toast;
+
+  const toasts: { msg: string; act: unknown; tone: unknown }[] = [];
+  g.S = { plug: {} };
+  g.HL = { topic: { id: 'top_ui_test', title: 'UI 测试' } };
+  g.render = () => {};
+  g.toast = (msg: string, act?: unknown, tone?: unknown) => {
+    toasts.push({ msg, act, tone });
+  };
+
+  try {
+    let mockResponse: any = { discarded: true };
+    const bindings = viewMod({
+      request: async () => mockResponse,
+      dialog: () => {},
+    });
+
+    await bindings.actions.syncPhone();
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0]!.msg, /已丢弃/);
+    assert.equal(toasts[0]!.tone, 'warn');
+    assert.equal(g.S.plug.travel.top_ui_test.boardRev, 1);
+
+    toasts.length = 0;
+    mockResponse = { sync: { syncedAt: Date.now() } };
+    await bindings.actions.syncPhone();
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0]!.msg, /已刷新手机地图链接/);
+    assert.equal(toasts[0]!.tone, undefined);
+  } finally {
+    g.S = prevS;
+    g.HL = prevHL;
+    g.render = prevRender;
+    g.toast = prevToast;
   }
 });
