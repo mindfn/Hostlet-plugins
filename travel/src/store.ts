@@ -840,27 +840,80 @@ export class TravelStore {
     });
   }
 
+  private pickPositiveDayIndex(days: TripDay[], date?: string): number {
+    const positiveDays = days.filter((d) => d.dayIndex >= 1);
+    const used = new Set(positiveDays.map((d) => d.dayIndex));
+    if (date) {
+      const datedPos = positiveDays
+        .filter((d) => typeof d.date === 'string' && d.date.length > 0)
+        .sort((a, b) => a.date!.localeCompare(b.date!) || a.dayIndex - b.dayIndex);
+      let prev: TripDay | undefined;
+      let next: TripDay | undefined;
+      for (const d of datedPos) {
+        if (d.date! < date) prev = d;
+        else if (d.date! > date && !next) next = d;
+      }
+      if (prev && next && next.dayIndex > prev.dayIndex + 1) {
+        for (let c = prev.dayIndex + 1; c < next.dayIndex; c++) {
+          if (!used.has(c)) return c;
+        }
+      }
+      if (!prev && next && next.dayIndex > 1) {
+        for (let c = 1; c < next.dayIndex; c++) {
+          if (!used.has(c)) return c;
+        }
+      }
+    }
+    return used.size ? Math.max(...used) + 1 : 1;
+  }
+
+  private promoteDayToTravel(tripId: string, day: TripDay): TripDay {
+    if (day.dayIndex >= 1) return day;
+    const days = this.listDays(tripId);
+    const nextIdx = this.pickPositiveDayIndex(days, day.date);
+    const now = Date.now();
+    const isDefaultPrepTitle =
+      day.title === '行前筹备' || (Boolean(day.date) && day.title === `筹备 · ${day.date}`);
+    const nextTitle = isDefaultPrepTitle ? `Day ${nextIdx}` : day.title;
+
+    this.db
+      .prepare('UPDATE trip_days SET day_index = ?, title = ?, updated_at = ? WHERE id = ?')
+      .run(nextIdx, nextTitle, now, day.id);
+    this.db
+      .prepare('UPDATE trip_stops SET day_index = ?, updated_at = ? WHERE trip_id = ? AND day_index = ?')
+      .run(nextIdx, now, tripId, day.dayIndex);
+    this.db
+      .prepare('UPDATE trip_legs SET day_index = ?, updated_at = ? WHERE trip_id = ? AND day_index = ?')
+      .run(nextIdx, now, tripId, day.dayIndex);
+    this.bumpVersion(tripId, now);
+
+    const updated = this.db.prepare('SELECT * FROM trip_days WHERE id = ?').get(day.id) as Record<string, unknown>;
+    return this.rowToDay(updated);
+  }
+
   resolveOrCreateDayByDate(tripId: string, rawDate: string, isPrep = false): TripDay {
     const date = assertValidIsoDate(rawDate, 'stop.date');
     const days = this.listDays(tripId);
     const matched = days.find((d) => d.date === date);
-    if (matched) return matched;
+    if (matched) {
+      // If a real travel stop (kind !== 'prep') lands on a date that previously only had a prep day (dayIndex <= 0),
+      // atomically promote that day (and its existing prep activities) into a positive travel day (dayIndex >= 1).
+      if (matched.dayIndex <= 0 && !isPrep) {
+        return this.promoteDayToTravel(tripId, matched);
+      }
+      return matched;
+    }
     const trip = this.getTripById(tripId);
     if (!trip) throw new Error(`行程不存在: ${tripId}`);
-    const firstDatedTripDay = days
-      .filter((d) => d.dayIndex >= 1 && d.date)
-      .sort((a, b) => a.dayIndex - b.dayIndex)[0];
-    const tripStart = trip.startDate ?? firstDatedTripDay?.date;
-    // Prep activities without an existing matching travel day ALWAYS live on schedule-only non-positive dayIndex (<= 0)
-    // so they never shift travel days or pull origin/return anchors!
-    const useScheduleOnlyDay = isPrep || Boolean(tripStart && date < tripStart);
+    // Only prep activities without an existing matching day allocate schedule-only non-positive dayIndex (<= 0).
+    // Real travel stops (kind !== 'prep') ALWAYS allocate a positive travel dayIndex (>= 1) so they appear on routes/map.
+    const useScheduleOnlyDay = isPrep;
     let nextIdx: number;
     if (useScheduleOnlyDay) {
       const existingPre = days.map((d) => d.dayIndex).filter((n) => n <= 0);
       nextIdx = existingPre.length ? Math.min(...existingPre) - 1 : 0;
     } else {
-      const existingMain = days.map((d) => d.dayIndex).filter((n) => n >= 1);
-      nextIdx = existingMain.length ? Math.max(...existingMain) + 1 : 1;
+      nextIdx = this.pickPositiveDayIndex(days, date);
     }
     return this.upsertDay({
       tripId,
@@ -927,6 +980,9 @@ export class TravelStore {
       } else {
         const targetDayIndex = input.dayIndex ?? prev?.dayIndex ?? 1;
         day = this.ensureDay(input.tripId, targetDayIndex);
+        if (day.dayIndex <= 0 && input.kind !== 'prep') {
+          day = this.promoteDayToTravel(input.tripId, day);
+        }
       }
       const resolvedDayIndex = day.dayIndex;
       const tz = assertValidTimezone(input.timezone ?? prev?.timezone ?? day.timezone ?? trip.homeTimezone, 'stop.timezone');

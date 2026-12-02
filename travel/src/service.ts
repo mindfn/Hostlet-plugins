@@ -17,6 +17,7 @@ import {
   type TransportMode,
   type Trip,
   type TripBundle,
+  type TripDay,
   type TripLeg,
   type TripStop,
 } from './model.ts';
@@ -235,28 +236,39 @@ export class TravelService {
     return b;
   }
 
+  /** Return travel day indexes (dayIndex >= 1) in chronological order: dated days by ISO date asc, undated by dayIndex asc. */
+  private getOrderedTravelDayIndexes(tripId: string): number[] {
+    const dayByIdx = new Map<number, TripDay>();
+    for (const d of this.store.listDays(tripId)) {
+      if (d.dayIndex >= 1) dayByIdx.set(d.dayIndex, d);
+    }
+    const idxSet = new Set<number>(dayByIdx.keys());
+    for (const s of this.store.listStops(tripId)) {
+      if (s.dayIndex >= 1 && s.kind !== 'prep') idxSet.add(s.dayIndex);
+    }
+    return Array.from(idxSet).sort((a, b) => {
+      const da = dayByIdx.get(a)?.date;
+      const db = dayByIdx.get(b)?.date;
+      if (da && db) return da.localeCompare(db) || a - b;
+      if (da && !db) return -1;
+      if (!da && db) return 1;
+      return a - b;
+    });
+  }
+
   /**
    * Synchronize canonical origin/return anchor stops from Trip.origin & Trip.returnPoint
    * so routing, total distance, map rendering, and KML/GPX export share one source of truth.
+   * Schedule-only prep days use dayIndex <= 0 and never affect travel-day anchors;
+   * adding `kind: 'prep'` activities onto an existing travel day (dayIndex >= 1) preserves its travel-day status.
    */
   private syncAnchorStops(trip: Trip): void {
     const allStops = this.store.listStops(trip.id);
     const oId = originAnchorId(trip.id);
     const rId = returnAnchorId(trip.id);
-    const stopsByDay = new Map<number, TripStop[]>();
-    for (const s of allStops) {
-      const list = stopsByDay.get(s.dayIndex) ?? [];
-      list.push(s);
-      stopsByDay.set(s.dayIndex, list);
-    }
-    const isPrepOnlyDay = (dayIndex: number): boolean => {
-      const ds = (stopsByDay.get(dayIndex) ?? []).filter((s) => s.id !== oId && s.id !== rId);
-      return ds.length > 0 && ds.every((s) => s.kind === 'prep');
-    };
-    const days = this.store.listDays(trip.id).filter((d) => d.dayIndex >= 1 && !isPrepOnlyDay(d.dayIndex));
-    const travelStops = allStops.filter((s) => s.dayIndex >= 1 && s.kind !== 'prep' && s.id !== oId && s.id !== rId);
-    const firstDay = days[0]?.dayIndex ?? 1;
-    const lastDay = Math.max(firstDay, ...days.map((d) => d.dayIndex), ...travelStops.map((s) => s.dayIndex));
+    const orderedTravelDays = this.getOrderedTravelDayIndexes(trip.id);
+    const firstDay = orderedTravelDays[0] ?? 1;
+    const lastDay = orderedTravelDays[orderedTravelDays.length - 1] ?? firstDay;
 
     const sameAnchorPoi = (
       a: TripStop['poi'] | undefined,
@@ -370,32 +382,23 @@ export class TravelService {
     return dayStops.find((s) => s.coord && s.kind !== 'origin' && s.kind !== 'return') ?? dayStops.find((s) => s.coord);
   }
 
-  /** Expand a set of mutated days to also include each immediately following day (for cross-day opening legs). */
+  /** Expand a set of mutated days to also include each chronologically following travel day (for cross-day opening legs). */
   private expandWithFollowingDays(tripId: string, days: number[]): number[] {
-    const allDays = Array.from(
-      new Set([...this.store.listDays(tripId).map((d) => d.dayIndex), ...this.store.listStops(tripId).map((s) => s.dayIndex)]),
-    ).sort((a, b) => a - b);
-    const out = new Set<number>(days);
+    const allDays = this.getOrderedTravelDayIndexes(tripId);
+    const out = new Set<number>(days.filter((d) => d >= 1));
     for (const d of days) {
       const idx = allDays.indexOf(d);
       if (idx >= 0 && idx + 1 < allDays.length) {
         out.add(allDays[idx + 1]!);
       }
     }
-    return [...out].sort((a, b) => a - b);
+    return allDays.filter((d) => out.has(d));
   }
 
-  /** Compute expected (fromStopId->toStopId) adjacent pairs for a given day, including cross-day opening leg. */
+  /** Compute expected (fromStopId->toStopId) adjacent pairs for a given travel day, including cross-day opening leg. */
   private computeExpectedPairsForDay(tripId: string, dayIndex: number): [TripStop, TripStop][] {
     if (dayIndex < 1) return [];
-    const allDays = Array.from(
-      new Set([
-        ...this.store.listDays(tripId).map((d) => d.dayIndex),
-        ...this.store.listStops(tripId).map((s) => s.dayIndex),
-      ]),
-    )
-      .filter((d) => d >= 1)
-      .sort((a, b) => a - b);
+    const allDays = this.getOrderedTravelDayIndexes(tripId);
     const dayStops = this.store.listStops(tripId, dayIndex).filter((s) => s.status !== 'skipped' && s.kind !== 'prep');
     const pairs: [TripStop, TripStop][] = [];
 
@@ -645,10 +648,7 @@ export class TravelService {
     const { trip } = initial;
     this.syncAnchorStops(trip);
 
-    const bundle = this.requireBundle(topicId, trip.id);
-    const allDayIndexes = Array.from(new Set([...bundle.days.map((d) => d.dayIndex), ...bundle.stops.map((s) => s.dayIndex)])).sort(
-      (a, b) => a - b,
-    );
+    const allDayIndexes = this.getOrderedTravelDayIndexes(trip.id);
     const targetDays = opts.dayIndex != null ? [opts.dayIndex] : allDayIndexes;
 
     let recomputedLegs = 0;

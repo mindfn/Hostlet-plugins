@@ -164,7 +164,12 @@
     const visibleDays = (props?.visibleDays || bundle.days || [])
       .filter((d) => d.dayIndex >= 1)
       .slice()
-      .sort((a, b) => a.dayIndex - b.dayIndex);
+      .sort((a, b) => {
+        if (a.date && b.date) return a.date.localeCompare(b.date) || a.dayIndex - b.dayIndex;
+        if (a.date && !b.date) return -1;
+        if (!a.date && b.date) return 1;
+        return a.dayIndex - b.dayIndex;
+      });
     const expandedStopId = props?.expandedStopId || '';
     const legByFrom = new Map();
     for (const l of legs) legByFrom.set(l.fromStopId, l);
@@ -302,7 +307,7 @@
             let endMin = rawEndMin;
             if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
             else if (endMin < startMin) endMin = 1440; // genuine cross-midnight span
-            endMin = Math.min(1440, Math.max(startMin + 5, endMin));
+            endMin = Math.min(1440, endMin);
             timed.push({ stop: s, startMin, endMin, isInstant: false, laneReserveEnd: endMin });
           }
         } else {

@@ -602,9 +602,11 @@
 .tr-tl-bar {
   position: absolute;
   height: 24px;
-  padding: 0 4px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
   border-radius: 5px;
-  border: 1px solid color-mix(in srgb, var(--bar-c, var(--accent)) 65%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bar-c, var(--accent)) 65%, transparent);
   background: color-mix(in srgb, var(--bar-c, var(--accent)) 22%, var(--bg-field));
   color: var(--fg-strong);
   font-family: inherit;
@@ -623,7 +625,8 @@
   max-width: 116px;
   padding: 0 7px 0 5px;
   border-radius: 999px;
-  border-style: dashed;
+  border: 1px dashed color-mix(in srgb, var(--bar-c, var(--accent)) 65%, transparent);
+  box-shadow: none;
 }
 
 .tr-tl-node-dot {
@@ -644,10 +647,16 @@
 }
 
 .tr-tl-bar-t {
+  min-width: 0;
+  padding: 0 4px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 1;
+}
+
+.tr-tl-bar.instant .tr-tl-bar-t {
+  padding: 0;
 }
 
 /* Tab 2 Right Compact Detail Card */
