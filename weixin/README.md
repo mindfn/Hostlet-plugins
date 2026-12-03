@@ -12,7 +12,7 @@ Hostlet 外部插件。用微信扫码连接机器人私聊，把文本投到当
 
 ## 开发与打包
 
-需要 Node.js 24，以及提供 SDK `mentions.parse` 和插件成员 `needsHandling` 声明的 Hostlet。类型检查读取与 `hostlet-plugins` 同级的 `hostlet` 仓库构建出的 SDK。以下命令在 `weixin/` 运行。
+需要 Node.js 24，以及提供 SDK `mentions.parse`、插件成员 `needsHandling`、成员附件与 `messages.attachment` 解析的 Hostlet。类型检查读取与 `hostlet-plugins` 同级的 `hostlet` 仓库构建出的 SDK。以下命令在 `weixin/` 运行。
 
 ```sh
 npm ci

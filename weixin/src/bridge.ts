@@ -127,7 +127,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         continue;
       }
       const parts: OutboundPart[] = [];
-      let topicDir: string | undefined;
+      let topicId: string | undefined;
       if (item.control !== null) {
         parts.push({ kind: 'text', text: item.control });
       } else {
@@ -139,7 +139,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           transportBackoff = SEND_RETRY_DELAY_MS;
           continue;
         }
-        topicDir = host.topics.get(message.topicId)?.dir;
+        topicId = message.topicId;
         if (message.content.trim()) {
           const name = host.members.get(message.from.id)?.name ?? message.from.id;
           parts.push({ kind: 'text', text: `【${name}】\n${message.content.trim()}` });
@@ -167,9 +167,15 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           if (part.kind === 'text') {
             sentId = await sendText(account, clientId, part.text, context, sendSignal);
           } else {
-            const loaded = topicDir
-              ? await readTopicAttachment(topicDir, part.path, WEIXIN_MEDIA_MAX_BYTES)
-              : { ok: false as const, name: part.path, reason: '主题目录不可用' };
+            let file: string | undefined;
+            if (topicId) {
+              try {
+                file = host.messages.attachment(topicId, part.path)?.file;
+              } catch {
+                file = undefined;
+              }
+            }
+            const loaded = await readTopicAttachment(file, part.path, WEIXIN_MEDIA_MAX_BYTES);
             if (!loaded.ok) {
               sentId = await sendText(account, clientId, `［附件未发送：${loaded.name}（${loaded.reason}）］`, context, sendSignal);
             } else if (isImageName(loaded.name)) {

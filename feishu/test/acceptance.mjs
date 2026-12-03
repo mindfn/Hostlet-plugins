@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash, createCipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -507,6 +509,7 @@ async function verifyDynamicRouting() {
   await http('/api/plugins/feishu/qr/generate', {});
   await until(async () => (await http('/api/plugins/feishu/qr/status', {})).saved, '扫码应用授权');
   await configure({ mode: 'webhook' });
+  await until(async () => (await status()).state === 'listening', 'webhook listening after qr auth');
   const bindings = (await status()).bindings;
   const dm = bindings.find((b) => b.name === '飞书单聊').memberId;
   const [manual, group] = rows.map((row) => bindings.find((b) => b.name === row.name).memberId);
@@ -706,6 +709,7 @@ async function verifyAttachments() {
     verificationToken: token, encryptKey: null, allowProactivePush: true,
     bindings: [{ chatId: 'oc_att', topicId, name: '附件测试单聊' }],
   });
+  await until(async () => (await status()).state === 'listening', 'webhook listening for attachment verification');
   const dmId = (await status()).bindings[0].memberId;
   const pushRaw = async (msg) => {
     const res = await webhook(JSON.stringify(wrap({
@@ -794,5 +798,78 @@ async function verifyAttachments() {
   assert.equal(replyMsg.thread, proactive.message.id);
   const dlReply = await fetch(host.url + '/api/topics/' + topicId + '/attachments/' + encodeURIComponent(replyMsg.attachments[0].replace(/^attachments\//, '')));
   assert.deepEqual(Buffer.from(await dlReply.arrayBuffer()), replyPng);
-  passed('飞书原生图片与文件双向收发、图文混排及凭据回复附件验收通过');
+
+  // 5. Local original references (edited original, moved original fallback, and old physical copy)
+  const extDir = await mkdtemp(join(tmpdir(), 'hostlet-feishu-local-orig-'));
+  try {
+    const extPng = join(extDir, 'live.png');
+    const extPdf = join(extDir, 'plan.pdf');
+    const livePng = Buffer.from('89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e', 'hex');
+    const livePdfV1 = Buffer.from('%PDF-1.7 feishu-local-original-v1');
+    const livePdfV2 = Buffer.from('%PDF-1.7 feishu-local-original-v2-edited');
+    await writeFile(extPng, livePng);
+    await writeFile(extPdf, livePdfV1);
+    const referenceHost = async (filePath) => (await http('/api/topics/' + topicId + '/attachments/reference', {
+      source: pathToFileURL(filePath).href,
+    })).path;
+    const refPngPath = await referenceHost(extPng);
+    const refPdfPath = await referenceHost(extPdf);
+    assert.equal(refPngPath, 'attachments/live.png');
+    assert.equal(refPdfPath, 'attachments/plan (2).pdf');
+    const topicDir = topics.get(topicId).dir;
+    assert.equal(existsSync(join(topicDir, refPngPath)), false, 'local original image is not copied into attachments/');
+    assert.equal(existsSync(join(topicDir, refPdfPath)), false, 'local original file is not copied into attachments/');
+
+    // Send live local original image & file (colliding alias keeps topic alias name)
+    const sentBeforeOrig = sent.length;
+    await http('/api/topics/' + topicId + '/messages', {
+      content: '', replyTo: imgMsg.id, attachments: [refPngPath, refPdfPath], targets: [],
+    });
+    await until(() => sent.length >= sentBeforeOrig + 2, 'feishu receives local original image and file');
+    const origBatch = sent.slice(sentBeforeOrig, sentBeforeOrig + 2);
+    assert.deepEqual(origBatch.map((m) => m.msgType), ['image', 'file']);
+    assert.deepEqual(uploadedImages.get(origBatch[0].payload.image_key).bytes, livePng);
+    const origFileV1 = uploadedFiles.get(origBatch[1].payload.file_key);
+    assert.equal(origFileV1.fileName, 'plan (2).pdf');
+    assert.deepEqual(origFileV1.bytes, livePdfV1);
+
+    // Edit original outside Hostlet -> next outbound uses updated live bytes
+    await writeFile(extPdf, livePdfV2);
+    const sentBeforeEdit = sent.length;
+    await http('/api/topics/' + topicId + '/messages', {
+      content: '', replyTo: imgMsg.id, attachments: [refPdfPath], targets: [],
+    });
+    await until(() => sent.length >= sentBeforeEdit + 1, 'feishu receives edited local original');
+    assert.equal(sent[sentBeforeEdit].msgType, 'file');
+    const origFileV2 = uploadedFiles.get(sent[sentBeforeEdit].payload.file_key);
+    assert.equal(origFileV2.fileName, 'plan (2).pdf');
+    assert.deepEqual(origFileV2.bytes, livePdfV2);
+
+    // Move original away after queuing -> graceful fallback text, and old physical copy still works
+    rejectWord = '稍后移走原件';
+    const sentBeforeMove = sent.length;
+    await http('/api/topics/' + topicId + '/messages', {
+      content: '稍后移走原件', replyTo: imgMsg.id, attachments: [refPdfPath], targets: [],
+    });
+    await until(() => attempts.some((a) => a.text.includes('稍后移走原件')), 'feishu move test paused on 503');
+    await rename(extPdf, extPdf + '.moved');
+    rejectWord = undefined;
+    await until(() =>
+      sent.slice(sentBeforeMove).some((m) => m.msgType === 'text' && m.text.includes('稍后移走原件')) &&
+      sent.slice(sentBeforeMove).some((m) => m.msgType === 'text' && /［附件未发送：plan \(2\)\.pdf（附件文件不存在）］/.test(m.text)),
+    'feishu delivers text and missing-original fallback');
+
+    const sentBeforeCopy = sent.length;
+    await http('/api/topics/' + topicId + '/messages', {
+      content: '', replyTo: imgMsg.id, attachments: [outPdfPath], targets: [],
+    });
+    const copySent = await until(() =>
+      sent.slice(sentBeforeCopy).find((m) => m.msgType === 'file' && uploadedFiles.get(m.payload.file_key)?.fileName === 'plan.pdf'),
+    'old physical copy still sends after original moved');
+    assert.deepEqual(uploadedFiles.get(copySent.payload.file_key).bytes, outPdf);
+  } finally {
+    rejectWord = undefined;
+    await rm(extDir, { recursive: true, force: true });
+  }
+  passed('飞书原生图片与文件双向收发、本机原件引用（改动/移走/旧副本）、图文混排及凭据回复附件验收通过');
 }

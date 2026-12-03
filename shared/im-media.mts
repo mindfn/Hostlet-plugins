@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { open } from 'node:fs/promises';
+import { basename, isAbsolute } from 'node:path';
 
 const RASTER_IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
@@ -73,25 +73,17 @@ function readErrorReason(error: unknown): string {
   return '附件文件无法读取';
 }
 
-export async function readTopicAttachment(topicDir: string, relPath: string, maxBytes: number): Promise<TopicAttachmentResult> {
-  const name = basename(relPath);
-  if (!name || name === '.' || name === '..' || name.includes('\\') || relPath !== `attachments/${name}`) {
+export async function readTopicAttachment(filePath: string | undefined, alias: string, maxBytes: number): Promise<TopicAttachmentResult> {
+  const name = basename(alias);
+  if (!name || name === '.' || name === '..' || name.includes('\\') || alias !== `attachments/${name}`) {
     return { ok: false, name: name || 'file', reason: '附件路径无效' };
   }
-  let attDir: string;
-  try {
-    const topicRoot = await realpath(topicDir);
-    attDir = join(topicRoot, 'attachments');
-    const attInfo = await lstat(attDir);
-    if (attInfo.isSymbolicLink() || !attInfo.isDirectory()) return { ok: false, name, reason: '附件目录无效' };
-    if (await realpath(attDir) !== attDir) return { ok: false, name, reason: '附件目录无效' };
-  } catch (error) {
-    return { ok: false, name, reason: readErrorReason(error) };
+  if (!filePath || !isAbsolute(filePath)) {
+    return { ok: false, name, reason: '附件文件不存在' };
   }
-  const full = join(attDir, name);
   let handle;
   try {
-    handle = await open(full, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    handle = await open(filePath, constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch (error) {
     return { ok: false, name, reason: readErrorReason(error) };
   }

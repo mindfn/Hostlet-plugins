@@ -297,7 +297,6 @@ export class Bridge {
     ];
     const parent = (source?.replyTo && this.store.external(row.member, source.replyTo))
       || (source?.thread && this.store.external(row.member, source.thread)) || undefined;
-    const topicDir = source ? this.ctx.get('topics').get(source.topicId)?.dir : undefined;
     for (let i = this.store.partCount(row); i < parts.length; i++) {
       if (this.stopped || (source && i > 0 && !this.source(route, row))) {
         if (!this.stopped) this.store.finish(row, 'skipped');
@@ -309,9 +308,15 @@ export class Bridge {
       if (part.kind === 'text') {
         id = await this.api.send(route.binding.recipient, part.text, uuid, parent);
       } else {
-        const loaded = topicDir
-          ? await readTopicAttachment(topicDir, part.path, FEISHU_FILE_MAX_BYTES)
-          : { ok: false as const, name: part.path, reason: '主题目录不可用' };
+        let file: string | undefined;
+        if (source) {
+          try {
+            file = this.ctx.get('messages').attachment(source.topicId, part.path)?.file;
+          } catch {
+            file = undefined;
+          }
+        }
+        const loaded = await readTopicAttachment(file, part.path, FEISHU_FILE_MAX_BYTES);
         if (!loaded.ok) {
           id = await this.api.send(route.binding.recipient, `［附件未发送：${loaded.name}（${loaded.reason}）］`, uuid, parent);
         } else if (isImageName(loaded.name) && loaded.data.byteLength <= FEISHU_IMAGE_MAX_BYTES) {

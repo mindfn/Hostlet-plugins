@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
@@ -645,21 +645,102 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     const quoteImgMsg = messages().find((m) => m.content === '引用刚才那张图')!;
     assert.equal(quoteImgMsg.thread, imgMsg.id);
 
-    // 4. Outbound symlink attachment falls back gracefully without crashing deliver()
+    // 4. Outbound symlink attachment: rejected on direct send, and swapped-in symlink falls back without crashing deliver()
     const outsideSecret = join(root, 'outside-secret.txt');
     writeFileSync(outsideSecret, 'never-leak-this');
     symlinkSync(outsideSecret, join(topic.dir, 'attachments', 'evil.txt'));
-    const symlinkMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
-      content: '', replyTo: imgMsg.id, attachments: ['attachments/evil.txt'], targets: [],
+    const rejectDirectSymlink = await fetch(host.url + '/api/topics/' + topic.id + '/messages', {
+      method: 'POST',
+      headers: { origin: host.url, 'content-type': 'application/json' },
+      body: JSON.stringify({ content: '', replyTo: imgMsg.id, attachments: ['attachments/evil.txt'], targets: [] }),
     });
+    assert.equal(rejectDirectSymlink.status, 400);
+
+    const swapPath = await upload('swap.txt', Buffer.from('safe-before-swap'));
+    provider.sendResponses.set('符号链接替换测试', 503);
+    const symlinkMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+      content: '符号链接替换测试', replyTo: imgMsg.id, attachments: [swapPath], targets: [],
+    });
+    await until(() => provider.attempts.some((m) => m.client_id === 'hostlet-' + symlinkMsg.message.id), 'symlink swap test paused on 503');
+    unlinkSync(join(topic.dir, swapPath));
+    symlinkSync(outsideSecret, join(topic.dir, swapPath));
+    provider.sendResponses.delete('符号链接替换测试');
     const afterSymlink = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
       content: '符号链接之后的正常消息', replyTo: imgMsg.id, targets: [],
     });
     await until(() => provider.sent.some((m) => m.client_id === 'hostlet-' + afterSymlink.message.id), 'deliver continues after rejected symlink attachment');
-    const symlinkSent = provider.sent.find((m) => m.client_id === 'hostlet-' + symlinkMsg.message.id)!;
-    assert.match(sentText(symlinkSent), /［附件未发送：evil\.txt（附件不允许为符号链接）］/);
-    assert.doesNotMatch(sentText(symlinkSent), /never-leak-this/);
+    const symlinkPart = provider.sent.find((m) => m.client_id === `hostlet-${symlinkMsg.message.id}-p1`)!;
+    assert.match(sentText(symlinkPart), /［附件未发送：swap\.txt（附件文件不存在）］/);
+    assert.doesNotMatch(sentText(symlinkPart), /never-leak-this/);
     assert.equal((await call<{ state: string }>('/api/weixin/status')).state, 'bound');
+
+    // 4b. Local original references: live bytes, edited original, moved original fallback, and old physical copy
+    const extDir = mkdtempSync(join(tmpdir(), 'hostlet-weixin-local-orig-'));
+    try {
+      const extPng = join(extDir, 'live.png');
+      const extPdf = join(extDir, 'report.pdf');
+      const livePng = Buffer.from('89504e470d0a1a0a0000000d4948445200000006000000060806000000e0ccdf80', 'hex');
+      const livePdfV1 = Buffer.from('%PDF-1.7 weixin-local-original-v1');
+      const livePdfV2 = Buffer.from('%PDF-1.7 weixin-local-original-v2-edited');
+      writeFileSync(extPng, livePng);
+      writeFileSync(extPdf, livePdfV1);
+      const reference = async (filePath: string) => (await call<{ path: string }>(
+        '/api/topics/' + topic.id + '/attachments/reference', { source: pathToFileURL(filePath).href },
+      )).path;
+      const refPngPath = await reference(extPng);
+      const refPdfPath = await reference(extPdf);
+      assert.equal(refPngPath, 'attachments/live.png');
+      assert.equal(refPdfPath, 'attachments/report (2).pdf');
+      assert.equal(existsSync(join(topic.dir, refPngPath)), false, 'local original image is not copied into attachments/');
+      assert.equal(existsSync(join(topic.dir, refPdfPath)), false, 'local original file is not copied into attachments/');
+
+      const liveMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+        content: '', replyTo: imgMsg.id, attachments: [refPngPath, refPdfPath], targets: [],
+      });
+      await until(() => provider.sent.some((m) => m.client_id === `hostlet-${liveMsg.message.id}-p1`), 'WeChat receives local original image and file');
+      const liveImgSent = provider.sent.find((m) => m.client_id === 'hostlet-' + liveMsg.message.id)!;
+      const liveFileSent = provider.sent.find((m) => m.client_id === `hostlet-${liveMsg.message.id}-p1`)!;
+      assert.equal(liveImgSent.item_list[0]!.type, 2);
+      assert.deepEqual(provider.uploaded.get(liveImgSent.item_list[0]!.image_item!.media.encrypt_query_param), { mediaType: 1, plaintext: livePng });
+      assert.equal(liveFileSent.item_list[0]!.type, 4);
+      assert.equal(liveFileSent.item_list[0]!.file_item!.file_name, 'report (2).pdf');
+      assert.equal(liveFileSent.item_list[0]!.file_item!.len, String(livePdfV1.length));
+      assert.deepEqual(provider.uploaded.get(liveFileSent.item_list[0]!.file_item!.media.encrypt_query_param), { mediaType: 3, plaintext: livePdfV1 });
+
+      // Edit original outside Hostlet -> next send reads updated bytes
+      writeFileSync(extPdf, livePdfV2);
+      const editedMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+        content: '', replyTo: imgMsg.id, attachments: [refPdfPath], targets: [],
+      });
+      await until(() => provider.sent.some((m) => m.client_id === 'hostlet-' + editedMsg.message.id), 'WeChat receives edited local original');
+      const editedSent = provider.sent.find((m) => m.client_id === 'hostlet-' + editedMsg.message.id)!;
+      assert.equal(editedSent.item_list[0]!.type, 4);
+      assert.equal(editedSent.item_list[0]!.file_item!.file_name, 'report (2).pdf');
+      assert.equal(editedSent.item_list[0]!.file_item!.len, String(livePdfV2.length));
+      assert.deepEqual(provider.uploaded.get(editedSent.item_list[0]!.file_item!.media.encrypt_query_param), { mediaType: 3, plaintext: livePdfV2 });
+
+      // Move original away after queuing -> graceful fallback text, and old physical copy still works
+      provider.sendResponses.set('移走原件测试', 503);
+      const movedMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+        content: '移走原件测试', replyTo: imgMsg.id, attachments: [refPdfPath], targets: [],
+      });
+      await until(() => provider.attempts.some((m) => m.client_id === 'hostlet-' + movedMsg.message.id), 'weixin move test paused on 503');
+      renameSync(extPdf, extPdf + '.moved');
+      provider.sendResponses.delete('移走原件测试');
+      const oldCopyMsg = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
+        content: '', replyTo: imgMsg.id, attachments: [outPdfPath], targets: [],
+      });
+      await until(() => provider.sent.some((m) => m.client_id === 'hostlet-' + oldCopyMsg.message.id), 'old physical copy still sends after original moved');
+      const movedFallback = provider.sent.find((m) => m.client_id === `hostlet-${movedMsg.message.id}-p1`)!;
+      assert.match(sentText(movedFallback), /［附件未发送：report \(2\)\.pdf（附件文件不存在）］/);
+      const oldCopySent = provider.sent.find((m) => m.client_id === 'hostlet-' + oldCopyMsg.message.id)!;
+      assert.equal(oldCopySent.item_list[0]!.type, 4);
+      assert.equal(oldCopySent.item_list[0]!.file_item!.file_name, 'report.pdf');
+      assert.deepEqual(provider.uploaded.get(oldCopySent.item_list[0]!.file_item!.media.encrypt_query_param), { mediaType: 3, plaintext: outPdf });
+    } finally {
+      provider.sendResponses.delete('移走原件测试');
+      rmSync(extDir, { recursive: true, force: true });
+    }
 
     // 5. Quoted image-only download failure falls back on the original floor and lets the batch advance
     const proactive2 = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {

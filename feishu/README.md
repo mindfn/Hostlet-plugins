@@ -4,7 +4,7 @@
 
 ## 安装和接入
 
-0.5.0 使用 Node 24，以及提供 `hostlet/sdk` 的 `mentions.parse`、成员登记项 `needsHandling` 和成员附件支持的 Hostlet。在插件管理中安装离线包，然后在设置页授权并选择会话。
+0.5.3 使用 Node 24，以及提供 `hostlet/sdk` 的 `mentions.parse`、成员登记项 `needsHandling`、成员附件与 `messages.attachment` 解析的 Hostlet。在插件管理中安装离线包，然后在设置页授权并选择会话。
 
 **扫码创建应用并绑定单聊**
 

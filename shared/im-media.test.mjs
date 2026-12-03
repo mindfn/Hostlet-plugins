@@ -21,43 +21,51 @@ test('isImageName accepts raster images and excludes svg/documents', () => {
   for (const name of ['a.svg', 'b.pdf', 'c.opus', 'README']) assert.equal(isImageName(name), false);
 });
 
-test('readTopicAttachment validates topic attachments path, symlinks, existence and size limit without throwing', async () => {
+test('readTopicAttachment validates alias, resolved path, symlinks, special files and size limit without throwing', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'im-media-'));
   const outside = mkdtempSync(join(tmpdir(), 'im-media-out-'));
-  const symlinkTopic = mkdtempSync(join(tmpdir(), 'im-media-symdir-'));
   try {
     mkdirSync(join(dir, 'attachments', 'nested'), { recursive: true });
-    writeFileSync(join(dir, 'attachments', 'ok.txt'), 'hello');
-    writeFileSync(join(dir, 'attachments', 'exact.bin'), Buffer.alloc(10, 0x41));
-    writeFileSync(join(dir, 'attachments', 'big.bin'), Buffer.alloc(11, 0x42));
-    writeFileSync(join(outside, 'secret.txt'), 'top-secret');
-    symlinkSync(join(outside, 'secret.txt'), join(dir, 'attachments', 'link.txt'));
-    symlinkSync(outside, join(symlinkTopic, 'attachments'));
+    const okPath = join(dir, 'attachments', 'ok.txt');
+    const exactPath = join(dir, 'attachments', 'exact.bin');
+    const bigPath = join(dir, 'attachments', 'big.bin');
+    const outsideOriginal = join(outside, 'notes.txt');
+    const linkPath = join(dir, 'attachments', 'link.txt');
+    writeFileSync(okPath, 'hello');
+    writeFileSync(exactPath, Buffer.alloc(10, 0x41));
+    writeFileSync(bigPath, Buffer.alloc(11, 0x42));
+    writeFileSync(outsideOriginal, 'v1-live');
+    symlinkSync(outsideOriginal, linkPath);
 
-    const ok = await readTopicAttachment(dir, 'attachments/ok.txt', 10);
+    const ok = await readTopicAttachment(okPath, 'attachments/ok.txt', 10);
     assert.deepEqual(ok, { ok: true, name: 'ok.txt', data: Buffer.from('hello') });
-    const exact = await readTopicAttachment(dir, 'attachments/exact.bin', 10);
+    const exact = await readTopicAttachment(exactPath, 'attachments/exact.bin', 10);
     assert.deepEqual(exact, { ok: true, name: 'exact.bin', data: Buffer.alloc(10, 0x41) });
 
-    assert.equal((await readTopicAttachment(dir, '../secret.txt', 10)).ok, false);
-    assert.equal((await readTopicAttachment(dir, 'files/ok.txt', 10)).ok, false);
-    assert.equal((await readTopicAttachment(dir, 'attachments/..', 10)).ok, false);
-    assert.equal((await readTopicAttachment(dir, 'attachments/missing.txt', 10)).ok, false);
-    assert.equal((await readTopicAttachment(dir, 'attachments/big.bin', 10)).ok, false);
-    assert.equal((await readTopicAttachment(dir, 'attachments/nested', 10)).ok, false);
+    // Local original outside topicDir keeps the topic alias name and follows live edits.
+    const liveV1 = await readTopicAttachment(outsideOriginal, 'attachments/notes (2).txt', 16);
+    assert.deepEqual(liveV1, { ok: true, name: 'notes (2).txt', data: Buffer.from('v1-live') });
+    writeFileSync(outsideOriginal, 'v2-edited');
+    const liveV2 = await readTopicAttachment(outsideOriginal, 'attachments/notes (2).txt', 16);
+    assert.deepEqual(liveV2, { ok: true, name: 'notes (2).txt', data: Buffer.from('v2-edited') });
 
-    const fileLink = await readTopicAttachment(dir, 'attachments/link.txt', 10);
+    assert.equal((await readTopicAttachment(okPath, '../secret.txt', 10)).ok, false);
+    assert.equal((await readTopicAttachment(okPath, 'files/ok.txt', 10)).ok, false);
+    assert.equal((await readTopicAttachment(okPath, 'attachments/..', 10)).ok, false);
+    assert.equal((await readTopicAttachment(undefined, 'attachments/missing.txt', 10)).ok, false);
+    assert.equal((await readTopicAttachment('relative/ok.txt', 'attachments/ok.txt', 10)).ok, false);
+    assert.equal((await readTopicAttachment(join(dir, 'attachments', 'missing.txt'), 'attachments/missing.txt', 10)).ok, false);
+    assert.equal((await readTopicAttachment(bigPath, 'attachments/big.bin', 10)).ok, false);
+    assert.equal((await readTopicAttachment(join(dir, 'attachments', 'nested'), 'attachments/nested', 10)).ok, false);
+
+    const fileLink = await readTopicAttachment(linkPath, 'attachments/link.txt', 10);
     assert.equal(fileLink.ok, false);
     assert.match(fileLink.reason, /符号链接/);
-
-    const dirLink = await readTopicAttachment(symlinkTopic, 'attachments/secret.txt', 10);
-    assert.equal(dirLink.ok, false);
-    assert.match(dirLink.reason, /目录无效/);
 
     if (process.platform !== 'win32') {
       const fifo = join(dir, 'attachments', 'pipe.fifo');
       execFileSync('mkfifo', [fifo]);
-      const fifoRes = await readTopicAttachment(dir, 'attachments/pipe.fifo', 10);
+      const fifoRes = await readTopicAttachment(fifo, 'attachments/pipe.fifo', 10);
       assert.equal(fifoRes.ok, false);
       assert.match(fifoRes.reason, /普通文件/);
     }
@@ -67,7 +75,7 @@ test('readTopicAttachment validates topic attachments path, symlinks, existence 
       writeFileSync(locked, 'nope');
       chmodSync(locked, 0o000);
       try {
-        const res = await readTopicAttachment(dir, 'attachments/locked.txt', 10);
+        const res = await readTopicAttachment(locked, 'attachments/locked.txt', 10);
         assert.equal(res.ok, false);
         assert.match(res.reason, /无法读取/);
       } finally {
@@ -77,6 +85,5 @@ test('readTopicAttachment validates topic attachments path, symlinks, existence 
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
-    rmSync(symlinkTopic, { recursive: true, force: true });
   }
 });
