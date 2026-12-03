@@ -54,7 +54,7 @@ export default function (ui) {
   const preference = (member, provider) => board?.profiles.find(p => p.member === member && p.provider === provider)?.voice || '';
   function panel() {
     const vm = { tab, loading: !board && !boardError, error: boardError, servicesTab: !!board && tab === 'services',
-      membersTab: !!board && tab === 'members', termsTab: !!board && tab === 'terms', device: board?.device || '' };
+      membersTab: !!board && tab === 'members', termsTab: !!board && tab === 'terms' };
     if (!board) return vm;
     vm.capabilities = board.services.map(s => {
       const provider = s.options.find(o => o.id === s.resolved)?.label;
@@ -70,9 +70,8 @@ export default function (ui) {
         canRemove: m.ready && !active && !m.inUse && !m.busy, failed: !m.ready && !m.busy, hasLog: !!m.log };
     });
     vm.ttsOn = service('tts').enabled;
-    const config = hlConfigGroup('plugin:voice'), autoField = hlConfigField('plugin:voice', 'autoRead'), cloudField = hlConfigField('plugin:voice', 'cloudKey');
+    const config = hlConfigGroup('plugin:voice'), autoField = hlConfigField('plugin:voice', 'autoRead');
     vm.autoReadForm = autoField ? cfModel({ ...config, stateKey: 'voice:autoRead', steps: [], fields: [autoField] }) : null;
-    vm.cloudForm = cloudField ? cfModel({ ...config, stateKey: 'voice:cloud', steps: [], fields: [cloudField] }) : null;
     vm.glossary = board.glossary;
     vm.terms = board.glossaryRecords;
     const provider = service('tts').resolved;
@@ -96,23 +95,33 @@ export default function (ui) {
   }
   function configure({ service: id }) {
     const s = service(id);
-    const parameters = { asr: ['language', 'asrModel', 'whisperCli', 'whisperModel'], tts: ['ttsModel', 'ttsRate'], polish: ['polishModel'] }[id];
+    const parameters = {
+      asr: { language: null, asrModel: ['openai', 'gemini'], whisperCli: ['whisper-cpp'], whisperModel: ['whisper-cpp'] },
+      tts: { ttsModel: ['openai'], ttsRate: ['auto', 'system'] },
+      polish: { polishModel: ['cloud'] }
+    }[id];
+    const parametersFor = provider => Object.keys(parameters).filter(key => !parameters[key] || parameters[key].includes(provider));
     const providerKey = { asr: 'asrProvider', tts: 'ttsProvider', polish: 'polishProvider' }[id];
     const initial = { ...board.settings };
     const value = s.selected === 'off' && id !== 'polish' ? 'auto' : s.selected;
-    const choices = s.options.filter(o => o.ready || o.id === value || o.id === 'whisper-cpp');
+    const choices = s.options.filter(o => o.ready || o.cloud || o.id === value || o.id === 'whisper-cpp');
     const scope = 'voice-configure:' + id;
-    const fields = [providerKey, ...parameters].map(key => {
+    const fields = [providerKey, ...Object.keys(parameters)].map(key => {
       const field = hlConfigField('plugin:voice', key);
       if (!field) return null;
       return { ...field, hidden: false, value: key === providerKey ? value : initial[key],
-        ...(key === providerKey ? { options: choices.map(o => ({ value: o.id, label: o.label })) } : {}) };
+        ...(key === providerKey ? { options: choices.map(o => ({
+          value: o.id, label: o.label, hint: field.options?.find(option => option.value === o.id)?.hint
+        })) } : {}) };
     }).filter(Boolean);
-    const detail = { scope, stateKey: scope, steps: [], fields, commitMode: 'external' };
+    const variants = { discriminator: providerKey, branches: choices.map(o => ({
+      id: o.id, when: { properties: { [providerKey]: { const: o.id } } }, fields: parametersFor(o.id)
+    })) };
+    const detail = { scope, stateKey: scope, steps: [], fields, variants, commitMode: 'external' };
     cfReset(scope);
     const popup = { title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [], on: () => {
       const values = cfValues(detail), settings = {};
-      for (const key of parameters) {
+      for (const key of parametersFor(values[providerKey])) {
         const raw = values[key];
         if (String(raw ?? '') === String(initial[key])) continue;
         if (key === 'ttsRate' && (!Number.isFinite(raw) || raw < 0)) throw Error(t('rateError'));
@@ -121,7 +130,14 @@ export default function (ui) {
       return change('service', { service: id, id: values[providerKey], settings });
     } };
     Object.defineProperty(popup, 'voiceConfigForm', { get: () => cfModel(detail) });
-    popup.body = { type: 'component', use: 'configForm', props: '$.voiceConfigForm' };
+    Object.defineProperty(popup, 'usesCloud', { get() {
+      const selected = cfValues(detail)[providerKey];
+      return choices.some(o => o.id === selected && o.cloud);
+    } });
+    popup.body = { type: 'box', blocks: [
+      { type: 'component', use: 'configForm', props: '$.voiceConfigForm' },
+      { type: 'button', label: t('configureCloudKey'), act: 'hlGo', args: { a: '#plugins/voice' }, when: '$.usesCloud' }
+    ] };
     ui.dialog(popup);
   }
   function editTerm({ term }) {

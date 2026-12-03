@@ -51,6 +51,7 @@
       "modelInstall": "安装模型",
       "installed": "模型与安装进度",
       "settings": "配置",
+      "configureCloudKey": "打开插件的 API 密钥设置",
       "on": "启用",
       "paused": "已停用",
       "rulesOnly": "仅使用术语表",
@@ -129,6 +130,7 @@
       "modelInstall": "Install a model",
       "installed": "Models and installation progress",
       "settings": "Configure",
+      "configureCloudKey": "Open the plugin’s API key settings",
       "on": "Enable",
       "paused": "Disabled",
       "rulesOnly": "Glossary only",
@@ -227,7 +229,6 @@
         {
           "type": "head",
           "title": "t:voice.panel",
-          "meta": "$.device",
           "actions": [
             {
               "type": "button",
@@ -333,15 +334,6 @@
           "when": [
             "$.servicesTab",
             "$.installations"
-          ]
-        },
-        {
-          "type": "component",
-          "use": "configForm",
-          "props": "$.cloudForm",
-          "when": [
-            "$.servicesTab",
-            "$.cloudForm"
           ]
         },
         {

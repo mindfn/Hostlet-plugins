@@ -67,6 +67,20 @@ test('voice management opens from Settings and is absent from the workbench cata
   assert.equal(panels.length, 0);
 });
 
+test('cloud services can be discovered before a key is configured and selecting one leaves local settings intact on failure', async () => {
+  const settings = { asrProvider: 'auto', asrModel: 'saved-model' };
+  const h = harness(settings, async () => { throw Error('unexpected network request'); });
+  try {
+    const dashboard = await h.ops.get('voice.dashboard').run({});
+    const asr = dashboard.services.find((s: { service: string }) => s.service === 'asr');
+    assert.deepEqual(asr.options.filter((o: { cloud?: boolean }) => o.cloud).map((o: { id: string; ready: boolean }) => [o.id, o.ready]),
+      [['openai', false], ['openai-live', false], ['gemini', false]]);
+    await assert.rejects(() => h.ops.get('voice.service_set').run({ service: 'asr', id: 'gemini', settings: { asrModel: 'edited-model' } }),
+      /API 密钥的记录名/);
+    assert.deepEqual(settings, { asrProvider: 'auto', asrModel: 'saved-model' });
+  } finally { h.done(); }
+});
+
 test('transcribe: cloud ASR with hints, glossary calibration, then optional polish', async () => {
   const calls: { url: string; body: any }[] = [];
   const fake = (async (url: string, init: any) => {

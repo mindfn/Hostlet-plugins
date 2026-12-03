@@ -73,7 +73,7 @@ export class VoiceManagement {
       const cli = String((changes.whisperCli ?? this.config.get('whisperCli')) || 'whisper-cli');
       items.push({ id: 'whisper-cpp', label: '外部 whisper.cpp', ready: !!file && existsSync(file) && await onPath(cli) });
     }
-    if (service === 'polish') items.push({ id: 'cloud', label: '密钥页配置的云端服务', cloud: true, ready: cloud });
+    if (service === 'polish') items.push({ id: 'cloud', label: '云端模型润色', cloud: true, ready: cloud });
     else {
       items.push({ id: 'openai', label: 'OpenAI · 云端', cloud: true, ready: cloud });
       if (service === 'asr') {
@@ -87,7 +87,8 @@ export class VoiceManagement {
     if (Object.keys(changes).some(key => !parameters[service].includes(key))) throw new HttpError(400, '此参数不属于所选能力');
     if (service !== 'polish' && id === 'off') return this.toggle(service, false);
     const option = (await this.options(service, changes)).find(m => m.id === id);
-    if (!option?.ready || (this.local.model(id) && !this.local.ready(id))) throw new HttpError(409, '该服务尚未就绪，请先安装模型或在插件配置中选好密钥');
+    if (option?.cloud && !option.ready) throw new HttpError(409, '请先在语音插件配置中填写对应 API 密钥的记录名');
+    if (!option?.ready || (this.local.model(id) && !this.local.ready(id))) throw new HttpError(409, '本机服务尚未就绪，请检查模型和运行环境');
     for (const [key, value] of Object.entries(changes)) this.config.set(key, value === '' ? null : value);
     if (service === 'polish') {
       if (id !== 'off') this.config.set('polishProvider', id);
