@@ -4,11 +4,12 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { testDirectory } from '../../../hostlet/tests/helpers.ts';
 
 const exec = promisify(execFile);
-const script = new URL('../scripts/migrate-from-review.mjs', import.meta.url).pathname;
-const mergeLoop = new URL('../../../hostlet/scripts/merge-loop.sh', import.meta.url).pathname;
+const script = fileURLToPath(new URL('../scripts/migrate-from-review.mjs', import.meta.url));
+const mergeLoop = fileURLToPath(new URL('../../../hostlet/scripts/merge-loop.sh', import.meta.url));
 
 test('the one-off migration copies the review ledger byte for byte and refuses to overwrite', async () => {
   const home = testDirectory('software-dev-migrate-');
