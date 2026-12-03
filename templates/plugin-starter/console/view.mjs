@@ -30,6 +30,14 @@ export default function (ui) {
           on: () => ui.request('POST', api('notes'), { topicId, text: val('starter-text') }),
         });
       },
+      clear() {
+        const topicId = HL.topic?.id;
+        if (!topicId) return;
+        ui.dialog({
+          title: t('clearAsk'), ok: t('clear'), danger: true,
+          on: () => ui.request('POST', api('notes/clear'), { topicId }),
+        });
+      },
       remove({ id }) {
         const topicId = HL.topic?.id;
         if (!topicId) return;

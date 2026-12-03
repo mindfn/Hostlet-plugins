@@ -10,9 +10,11 @@
       "text": "便签内容",
       "empty": "这个主题还没有便签。",
       "loading": "正在读取便签",
-      "help": "成员也能通过 host_invoke 读写这里的便签；删除需要机主批准。",
+      "help": "成员也能通过 host_invoke 读写这里的便签；成员删除需要机主批准，清空只有机主能做。",
       "remove": "删除这条便签？",
-      "delete": "删除"
+      "delete": "删除",
+      "clear": "清空",
+      "clearAsk": "清空这个主题的全部便签？"
     },
     "en": {
       "title": "Notes",
@@ -20,9 +22,11 @@
       "text": "Note",
       "empty": "No notes in this topic yet.",
       "loading": "Loading notes",
-      "help": "Members can read and add notes with host_invoke; removing one needs the owner's approval.",
+      "help": "Members can read and add notes with host_invoke; a member removing one needs the owner's approval, and only the owner can clear them.",
       "remove": "Remove this note?",
-      "delete": "Remove"
+      "delete": "Remove",
+      "clear": "Clear",
+      "clearAsk": "Clear every note in this topic?"
     }
   },
   "topicViews": [
@@ -42,6 +46,7 @@
         {
           "type": "section", "title": "t:starter.title", "help": "t:starter.help",
           "actions": [
+            { "type": "button", "label": "t:starter.clear", "act": "plugin:starter/clear" },
             { "type": "button", "label": "t:starter.add", "icon": "plus", "primary": true, "act": "plugin:starter/add" }
           ],
           "blocks": [

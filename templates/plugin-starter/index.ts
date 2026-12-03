@@ -86,6 +86,18 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
           return { removed: id };
         },
       }));
+
+      // No `agent` — only the owner can call it (from the console, or a local request with the console's Origin).
+      ctx.effect(entry.op({
+        name: `${group}.clear`, about: '清空当前主题的全部便签。只有机主能执行。',
+        input: object({ topicId: text }, ['topicId']), topic: 'topicId',
+        http: ['POST', `${api}/notes/clear`],
+        run({ topicId }) {
+          const cleared = store.clear(topicId);
+          changed(topicId);
+          return { cleared };
+        },
+      }));
     },
   };
 }

@@ -49,4 +49,11 @@ export class NoteStore {
     this.write(kept);
     return true;
   }
+
+  clear(topicId: string): number {
+    const all = this.read();
+    const kept = all.filter((note) => note.topicId !== topicId);
+    this.write(kept);
+    return all.length - kept.length;
+  }
 }

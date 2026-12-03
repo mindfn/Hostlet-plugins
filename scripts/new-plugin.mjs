@@ -25,15 +25,21 @@ const files = (dir) => readdirSync(dir).flatMap((entry) => {
   const path = join(dir, entry);
   return statSync(path).isDirectory() ? files(path) : [path];
 });
+// One pass, so an ID that itself contains "starter" is not rewritten twice, and replacement text is used literally.
+const names = {
+  'hostlet-plugin-starter': `hostlet-plugin-${id}`,
+  'starter-notes': `${id}-notes`,
+  '"ns": "starter"': `"ns": "${ns}"`,
+  't:starter.': `t:${ns}.`,
+  starter: id,
+  // The template sits two levels down; the generated plugin sits at the repository root.
+  '../../docs/': '../docs/',
+};
+const pattern = /hostlet-plugin-starter|starter-notes|"ns": "starter"|t:starter\.|\.\.\/\.\.\/docs\/|\bstarter\b/g;
 for (const file of files(target)) {
   const text = readFileSync(file, 'utf8');
-  let next = text
-    // The console namespace is used in `t:<ns>.<key>` text keys, so it stays a plain identifier.
-    .replace(/"ns": "starter"|t:starter\./g, (hit) => hit.replace('starter', ns))
-    .replaceAll('hostlet-plugin-starter', `hostlet-plugin-${id}`)
-    .replaceAll('starter-notes', `${id}-notes`)
-    .replace(/\bstarter\b/g, id);
-  if (name && file.endsWith('plugin.yaml')) next = next.replace(/^name: .*$/m, `name: ${JSON.stringify(name)}`);
+  let next = text.replace(pattern, (hit) => names[hit]);
+  if (name && file.endsWith('plugin.yaml')) next = next.replace(/^name: .*$/m, () => `name: ${JSON.stringify(name)}`);
   if (next !== text) writeFileSync(file, next);
 }
 renameSync(join(target, 'skills', 'starter-notes'), join(target, 'skills', `${id}-notes`));

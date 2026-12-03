@@ -5,6 +5,14 @@ import { realpathSync } from 'node:fs';
 import { test } from 'node:test';
 import { testHost } from '../../../hostlet/tests/helpers.ts';
 
+async function until(check: () => Promise<boolean>, what: string, timeoutMs = 10_000) {
+  const end = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 const pkg = realpathSync(new URL('..', import.meta.url));
 const id = 'starter';
 const group = id.replace(/[^a-z0-9_]/g, '_');
@@ -44,16 +52,48 @@ test('settings apply on the next call and the oldest notes are dropped', async (
   assert.deepEqual(notes.map((n) => n.text), ['c', 'b']);
 });
 
-test('removing a note is an owner operation; members must ask for approval', async (ctx) => {
+test('members add directly, ask the owner to remove, and cannot clear', async (ctx) => {
   const { t, entry } = await installed();
   ctx.after(() => t.close());
   const topic = t.topics.create({ title: 'notes' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const note = await entry.invoke(`${group}.add`, { topicId: topic.id, text: 'temp' }) as { id: string };
-  const declared = entry.ops().ops.find((op) => op.name === `${group}.remove`);
-  assert.equal(declared?.agent, 'approve');
-  await entry.invoke(`${group}.remove`, { topicId: topic.id, id: note.id });
-  const { notes } = await entry.invoke(`${group}.notes`, { topicId: topic.id }) as { notes: unknown[] };
-  assert.equal(notes.length, 0);
+  const count = async () => (await entry.invoke(`${group}.notes`, { topicId: topic.id }) as { notes: unknown[] }).notes.length;
+
+  // A member calls operations through the host's own MCP tools, as a running agent does.
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
+  const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
+  const hostInvoke = async (name: string, args: object) => {
+    const res = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { name, args, why: 'test' } } }),
+    });
+    const { result } = await res.json() as { result: { content: { text: string }[]; isError?: boolean } };
+    return { text: result.content[0]!.text, isError: result.isError === true };
+  };
+
+  // agent: true runs at once.
+  assert.equal((await hostInvoke(`${group}.add`, { text: 'from Ann' })).isError, false);
+  assert.equal(await count(), 2);
+
+  // agent: 'approve' sends an approval card; nothing runs until the owner approves it.
+  const asked = await hostInvoke(`${group}.remove`, { id: note.id });
+  const cards = t.host.runtime.get('cards');
+  const card = cards.pending({ topicId: topic.id }).find((one) => asked.text.includes(one.id));
+  assert.ok(card, asked.text);
+  assert.equal(await count(), 2);
+  const rev = (cards.get(card.id)!.parts[0] as { rev: number }).rev;
+  const answered = await fetch(`${t.host.url}/api/cards/${card.id}/answer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url }, body: JSON.stringify({ rev, approved: true }),
+  });
+  assert.equal(answered.status, 200, await answered.text());
+  await until(async () => (await count()) === 1, 'the approved removal to run');
+
+  // No `agent`: members cannot call it at all; the owner can.
+  assert.equal((await hostInvoke(`${group}.clear`, {})).isError, true);
+  assert.equal(await count(), 1);
+  await entry.invoke(`${group}.clear`, { topicId: topic.id });
+  assert.equal(await count(), 0);
 });
 
 test('the console fragment and the bundled skill are registered', async (ctx) => {
