@@ -1,0 +1,29 @@
+name: Build the official plugin catalog
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Generate catalog from published npm packages
+        run: node scripts/build-catalog.mjs "$RUNNER_TEMP/plugins.json"
+      - name: Attach the catalog to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload --clobber -- "$RELEASE_TAG" "$RUNNER_TEMP/plugins.json"

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -eu
+if [ "${1:-}" = preparing ]; then
+  exec cat >/dev/null
+fi
+# Feed the verifier only the main update and drain the rest of Git's input.
+while IFS=' ' read -r review_old review_new review_ref; do
+  if [ "$review_ref" = refs/heads/main ]; then
+    cat >/dev/null
+    break
+  fi
+done
+if [ "${review_ref:-}" != refs/heads/main ] || [ "$review_old" = "$review_new" ]; then
+  exit 0
+fi
+hook=$0
+if [ -L "$hook" ]; then
+  target=$(readlink "$hook")
+  case "$target" in
+    /*) hook=$target ;;
+    *) hook=$(dirname "$hook")/$target ;;
+  esac
+fi
+exec node "$(dirname "$hook")/review-gate.mjs" hook "$1" "$review_old" "$review_new"

@@ -1,0 +1,33 @@
+{
+  "name": "@hostlet-plugins/weixin",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist",
+    "plugin.yaml",
+    "icon.svg",
+    "skills",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-timeout=60000 tests/*.test.ts"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4"
+  },
+  "bundleDependencies": [
+    "qrcode"
+  ],
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/qrcode": "^1.5.5",
+    "typescript": "^5.9.2"
+  }
+}

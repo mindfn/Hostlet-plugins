@@ -1,0 +1,11 @@
+pluginId: memory-atlas
+version: 0.1.0-alpha.1
+name: 认知图谱记忆
+description: 从出处组织人物画像、实体别名、认知事件时间线和交互知识图谱。
+topicSwitch: false
+steps:
+  - text: 在全局记忆页或主题工作台的「记忆」选用「认知图谱记忆」，等待索引同步后点「打开 Atlas」。
+  - text: 在 Atlas 查看人物画像、实体与别名、事件时间线、知识图谱及索引健康。
+  - text: Atlas 就绪后，成员可用随包的 memory-atlas Skill 和三个 MCP 工具查询或维护带出处的事实。
+runtime:
+  entrypoint: index.ts

@@ -1,0 +1,463 @@
+{
+  "ns": "voice",
+  "eager": true,
+  "icons": {
+    "mic": "<rect x=\"9\" y=\"2\" width=\"6\" height=\"12\" rx=\"3\"/><path d=\"M19 10v1a7 7 0 0 1-14 0v-1\"/><path d=\"M12 18v4\"/><path d=\"M8 22h8\"/>",
+    "speaker": "<path d=\"M11 5 6 9H2v6h4l5 4V5z\"/><path d=\"M15.5 8.5a5 5 0 0 1 0 7\"/><path d=\"M19 5a10 10 0 0 1 0 14\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "mic": "语音输入",
+      "read": "朗读",
+      "recording": "正在录音，再点一次麦克风结束",
+      "refreshConsole": "请刷新控制台后再使用语音输入。",
+      "transcribing": "正在转写…",
+      "empty": "没有听清，没写进草稿",
+      "noTopic": "先打开一个主题再录音",
+      "noMic": "浏览器没给麦克风权限",
+      "asrOff": "语音转文字已停用，可在设置 → 语音中启用。",
+      "playing": "正在朗读，再点一次停止",
+      "panel": "语音",
+      "services": "语音服务",
+      "members": "成员声线",
+      "voice": "朗读声线",
+      "asr": "转写（ASR）",
+      "tts": "朗读（TTS）",
+      "polish": "纠正",
+      "models": "本地模型",
+      "author": "成员",
+      "defaultVoice": "默认声线",
+      "follow": "跟随默认",
+      "listen": "试听",
+      "save": "保存",
+      "install": "安装",
+      "remove": "卸载",
+      "choose": "选用",
+      "refresh": "刷新",
+      "loading": "正在读取语音服务…",
+      "logs": "安装日志",
+      "emptyModels": "当前设备没有可安装的模型",
+      "emptyMembers": "还没有成员",
+      "openPanel": "打开语音设置",
+      "retry": "重试",
+      "retain": "原草稿位置已改变，可以复制转写结果。",
+      "copy": "复制转写",
+      "manual": "播放",
+      "autoplay": "浏览器需要你点击一次才能播放。",
+      "stop": "停用",
+      "removeModel": "卸载模型",
+      "modelUnavailable": "朗读服务尚未启用，请先选择服务。",
+      "terms": "术语表",
+      "modelInstall": "安装模型",
+      "installed": "模型与安装进度",
+      "settings": "配置",
+      "configureCloudKey": "打开插件的 API 密钥设置",
+      "on": "启用",
+      "paused": "已停用",
+      "rulesOnly": "仅使用术语表",
+      "recommend": "本机推荐",
+      "requirement": "建议内存 {0} GiB、可用空间 {1} GiB",
+      "installedState": "已安装",
+      "failed": "安装失败",
+      "selectedModel": "使用中",
+      "step1": "创建运行环境",
+      "step2": "安装运行依赖",
+      "step3": "准备并验证模型文件",
+      "progress": "第 {0}/3 步 · {1}",
+      "sizeOnDisk": "模型文件 {0} MiB",
+      "provider": "使用服务",
+      "language": "识别语言",
+      "whisperCli": "外部 whisper.cpp 命令",
+      "whisperModel": "外部 whisper.cpp 模型文件",
+      "asrModel": "云端转写模型",
+      "ttsModel": "云端朗读模型",
+      "ttsRate": "系统朗读语速（字/分钟）",
+      "polishModel": "云端纠正模型",
+      "rateError": "语速请填非负数，留空使用系统默认。",
+      "glossary": "使用术语表校准",
+      "newTerm": "添加术语",
+      "editTerm": "编辑术语",
+      "standard": "标准写法",
+      "aliases": "口述别名（逗号分隔）",
+      "deleteTerm": "删除术语",
+      "emptyTerms": "还没有自定义术语",
+      "noneToInstall": "此设备没有其他满足条件的模型可安装。",
+      "removeDetail": "将删除 {0} 及它的专用运行环境。",
+      "needService": "先安装或选择一个就绪的服务。"
+    },
+    "en": {
+      "mic": "Dictate",
+      "read": "Read aloud",
+      "recording": "Recording. Click the mic again to stop",
+      "refreshConsole": "Reload the console to use dictation.",
+      "transcribing": "Transcribing…",
+      "empty": "Nothing recognised; the draft is unchanged",
+      "noTopic": "Open a topic before recording",
+      "noMic": "The browser did not allow the microphone",
+      "asrOff": "Enable transcription in Settings → Voice.",
+      "playing": "Reading aloud. Click again to stop",
+      "panel": "Voice",
+      "services": "Services",
+      "members": "Member voices",
+      "voice": "Reading voice",
+      "asr": "Transcription (ASR)",
+      "tts": "Read aloud (TTS)",
+      "polish": "Correction",
+      "models": "Local models",
+      "author": "Member",
+      "defaultVoice": "Default voice",
+      "follow": "Use default",
+      "listen": "Preview",
+      "save": "Save",
+      "install": "Install",
+      "remove": "Uninstall",
+      "choose": "Use",
+      "refresh": "Refresh",
+      "loading": "Loading voice services…",
+      "logs": "Installation log",
+      "emptyModels": "No installable models for this device",
+      "emptyMembers": "No members",
+      "openPanel": "Open Voice settings",
+      "retry": "Retry",
+      "retain": "The original draft moved. Copy the transcription to keep it.",
+      "copy": "Copy transcription",
+      "manual": "Play",
+      "autoplay": "Click to start audio playback.",
+      "stop": "Disable",
+      "removeModel": "Uninstall model",
+      "modelUnavailable": "Enable a reading service before selecting a voice.",
+      "terms": "Glossary",
+      "modelInstall": "Install a model",
+      "installed": "Models and installation progress",
+      "settings": "Configure",
+      "configureCloudKey": "Open the plugin’s API key settings",
+      "on": "Enable",
+      "paused": "Disabled",
+      "rulesOnly": "Glossary only",
+      "recommend": "Recommended for this device",
+      "requirement": "Requires {0} GiB RAM and {1} GiB disk",
+      "installedState": "Installed",
+      "failed": "Installation failed",
+      "selectedModel": "In use",
+      "step1": "Creating the environment",
+      "step2": "Installing dependencies",
+      "step3": "Preparing and verifying model files",
+      "progress": "Step {0}/3 · {1}",
+      "sizeOnDisk": "{0} MiB of model files",
+      "provider": "Service",
+      "language": "Recognition language",
+      "whisperCli": "External whisper.cpp command",
+      "whisperModel": "External whisper.cpp model file",
+      "asrModel": "Cloud transcription model",
+      "ttsModel": "Cloud speech model",
+      "ttsRate": "System speech rate (words per minute)",
+      "polishModel": "Cloud correction model",
+      "rateError": "Enter a non-negative rate or leave blank for the system default.",
+      "glossary": "Apply glossary corrections",
+      "newTerm": "Add term",
+      "editTerm": "Edit term",
+      "standard": "Term",
+      "aliases": "Spoken aliases (comma separated)",
+      "deleteTerm": "Delete term",
+      "emptyTerms": "No custom terms",
+      "noneToInstall": "No additional models fit this device.",
+      "removeDetail": "Remove {0} and its dedicated runtime.",
+      "needService": "Install or select an available service first."
+    }
+  },
+  "inserts": [
+    {
+      "id": "mic",
+      "anchor": "hlAttach",
+      "at": "after",
+      "depth": 0,
+      "fallback": { "anchor": "composer.bar", "at": "inside", "after": null },
+      "node": {
+        "type": "button",
+        "iconOnly": true,
+        "icon": "mic",
+        "label": "t:voice.mic",
+        "act": "plugin:voice/mic",
+        "args": {
+          "field": "$.inputId"
+        },
+        "disabled": "$.input.sending",
+        "when": "plugin:voice/asrOn"
+      }
+    },
+    {
+      "id": "read",
+      "anchor": "chat.msg",
+      "at": "inside",
+      "after": "msg.copy",
+      "node": {
+        "title": "t:voice.read",
+        "icon": "speaker",
+        "open": {
+          "action": "plugin:voice/readAloud",
+          "args": {
+            "mid": "@mid"
+          }
+        },
+        "when": "plugin:voice/ttsOn"
+      },
+      "part": "kids"
+    },
+    {
+      "id": "settings",
+      "anchor": "nav.settings",
+      "at": "inside",
+      "after": "ext",
+      "node": {
+        "title": "t:voice.panel",
+        "icon": "speaker",
+        "open": {
+          "page": "voice"
+        }
+      },
+      "part": "kids"
+    }
+  ],
+  "views": {
+    "page.voice": {
+      "route": "voice",
+      "space": "settings",
+      "page": true,
+      "label": "t:voice.panel",
+      "vm": "plugin:voice/panel",
+      "blocks": [
+        {
+          "type": "head",
+          "title": "t:voice.panel",
+          "actions": [
+            {
+              "type": "button",
+              "label": "t:voice.refresh",
+              "icon": "refresh",
+              "act": "plugin:voice/refresh"
+            }
+          ]
+        },
+        {
+          "type": "toolbar",
+          "key": "voice.sections",
+          "items": [
+            {
+              "type": "seg",
+              "label": "t:voice.panel",
+              "value": "$.tab",
+              "act": "plugin:voice/tab",
+              "options": [
+                { "v": "services", "label": "t:voice.services" },
+                { "v": "members", "label": "t:voice.members" },
+                { "v": "terms", "label": "t:voice.terms" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "empty",
+          "text": "t:voice.loading",
+          "when": "$.loading"
+        },
+        {
+          "type": "text",
+          "text": "$.error",
+          "when": "$.error"
+        },
+        {
+          "type": "settings",
+          "when": "$.servicesTab",
+          "from": "$.capabilities",
+          "itemKey": "@id",
+          "row": {
+            "label": "@label",
+            "ctls": [
+              {
+                "type": "status",
+                "text": "@detail"
+              },
+              {
+                "type": "button",
+                "label": "t:voice.install",
+                "act": "plugin:voice/install",
+                "args": {
+                  "service": "@id"
+                }
+              },
+              {
+                "type": "button",
+                "label": "t:voice.settings",
+                "act": "plugin:voice/configure",
+                "icon": "gear",
+                "iconOnly": true,
+                "args": {
+                  "service": "@id"
+                }
+              },
+              {
+                "type": "switch",
+                "label": "@label",
+                "value": "@enabled",
+                "act": "plugin:voice/toggle",
+                "args": {
+                  "service": "@id"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "component",
+          "use": "configForm",
+          "props": "$.autoReadForm",
+          "when": [
+            "$.servicesTab",
+            "$.ttsOn",
+            "$.autoReadForm"
+          ]
+        },
+        {
+          "type": "head",
+          "variant": "detail",
+          "title": "t:voice.installed",
+          "when": [
+            "$.servicesTab",
+            "$.installations"
+          ]
+        },
+        {
+          "type": "list",
+          "from": "$.installations",
+          "id": "voice-installations",
+          "row": "voice.installation",
+          "when": [
+            "$.servicesTab",
+            "$.installations"
+          ]
+        },
+        {
+          "type": "list",
+          "id": "voice-member-list",
+          "from": "$.members",
+          "row": "voice.person",
+          "empty": "t:voice.emptyMembers",
+          "scroll": true,
+          "when": "$.membersTab"
+        },
+        {
+          "type": "settings",
+          "when": "$.termsTab",
+          "rows": [
+            {
+              "label": "t:voice.glossary",
+              "control": {
+                "type": "switch",
+                "act": "plugin:voice/glossary",
+                "value": "$.glossary",
+                "label": "t:voice.glossary"
+              }
+            }
+          ]
+        },
+        {
+          "type": "toolbar",
+          "when": "$.termsTab",
+          "items": [
+            {
+              "type": "button",
+              "label": "t:voice.newTerm",
+              "act": "plugin:voice/editTerm",
+              "icon": "plus"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "id": "voice-terms",
+          "from": "$.terms",
+          "row": "voice.term",
+          "empty": "t:voice.emptyTerms",
+          "scroll": true,
+          "when": "$.termsTab"
+        }
+      ]
+    }
+  },
+  "rows": {
+    "voice.person": {
+      "layout": "two",
+      "key": "@id",
+      "title": "@name",
+      "sub": "@detail",
+      "act": "plugin:voice/memberVoice",
+      "args": {
+        "memberId": "@id"
+      }
+    },
+    "voice.installation": {
+      "layout": "two",
+      "key": "@id",
+      "title": "@label",
+      "sub": "@detail",
+      "cols": [
+        {
+          "w": "auto",
+          "control": {
+            "type": "button",
+            "label": "t:voice.remove",
+            "act": "plugin:voice/removeModel",
+            "when": "@canRemove",
+            "args": {
+              "id": "@id"
+            }
+          }
+        },
+        {
+          "w": "auto",
+          "control": {
+            "type": "button",
+            "label": "t:voice.retry",
+            "act": "plugin:voice/install",
+            "when": "@failed",
+            "args": {
+              "service": "@service",
+              "id": "@id"
+            }
+          }
+        }
+      ],
+      "acts": [
+        {
+          "label": "t:voice.logs",
+          "icon": "file",
+          "act": "plugin:voice/logs",
+          "args": {
+            "id": "@id"
+          },
+          "when": "@hasLog"
+        }
+      ]
+    },
+    "voice.term": {
+      "layout": "two",
+      "key": "@term",
+      "title": "@term",
+      "sub": "@aliases",
+      "act": "plugin:voice/editTerm",
+      "args": {
+        "term": "@term"
+      },
+      "acts": [
+        {
+          "label": "t:voice.deleteTerm",
+          "icon": "trash",
+          "act": "plugin:voice/deleteTerm",
+          "args": {
+            "term": "@term"
+          }
+        }
+      ]
+    }
+  }
+}

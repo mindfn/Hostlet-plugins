@@ -1,0 +1,244 @@
+{
+  "ns": "travel",
+  "icons": {
+    "travel": "<path d=\"M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 1 1 13 0c0 5.4-6.5 11-6.5 11Z\"/><circle cx=\"12\" cy=\"10\" r=\"2.4\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "title": "行程规划",
+      "scopeCurrent": "当前方案",
+      "scopeAll": "全部方案",
+      "tabMap": "路线与地图",
+      "tabSchedule": "日程安排",
+      "tabChecklist": "准备清单",
+      "recompute": "重算路线与天气",
+      "syncPhone": "同步到手机",
+      "createTrip": "新建方案",
+      "editTrip": "编辑方案",
+      "deleteTrip": "删除当前方案",
+      "mapTitle": "行程交互地图"
+    },
+    "en": {
+      "title": "Travel Plan",
+      "scopeCurrent": "Current",
+      "scopeAll": "All Plans",
+      "tabMap": "Map & Route",
+      "tabSchedule": "Schedule",
+      "tabChecklist": "Checklist",
+      "recompute": "Refresh routes & weather",
+      "syncPhone": "Sync to phone",
+      "createTrip": "New Plan",
+      "editTrip": "Edit Plan",
+      "deleteTrip": "Delete Plan",
+      "mapTitle": "Interactive trip map"
+    }
+  },
+  "topicViews": [
+    {
+      "id": "travel.plan",
+      "title": "t:travel.title",
+      "icon": "travel",
+      "places": ["main", "panel"],
+      "defaultPanel": "chat"
+    }
+  ],
+  "requests": {
+    "board": {
+      "path": "board",
+      "invalidateOn": ["travel.changed", "travel.trips.changed", "topic.updated", "topic.purged"],
+      "query": {
+        "topicId": "host:currentTopic.id",
+        "scope": "state.scope",
+        "rev": "state.boardRev"
+      }
+    }
+  },
+  "views": {
+    "travel.plan": {
+      "vm": "plugin:travel/workbench",
+      "blocks": [
+        {
+          "type": "notice",
+          "tone": "danger",
+          "text": "$.error",
+          "when": "$.error"
+        },
+        {
+          "type": "text",
+          "variant": "meta",
+          "text": "加载中…",
+          "when": "$.loading"
+        },
+        {
+          "type": "toolbar",
+          "when": "$.ready",
+          "items": [
+            {
+              "type": "seg",
+              "value": "$.scope",
+              "act": "plugSet",
+              "args": { "k": "scope" },
+              "options": [
+                { "v": "current", "label": "t:travel.scopeCurrent" },
+                { "v": "all", "label": "t:travel.scopeAll" }
+              ]
+            },
+            {
+              "type": "select",
+              "id": "tr-plan-select",
+              "label": "切换方案",
+              "value": "$.activeTripId",
+              "options": "$.planOptions",
+              "change": "plugin:travel/selectPlan",
+              "when": "$.showPlanSelect"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "plus",
+              "label": "t:travel.createTrip",
+              "act": "plugin:travel/openNewTripDialog",
+              "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "pen",
+              "label": "t:travel.editTrip",
+              "act": "plugin:travel/openTripDialog",
+              "when": "$.showCurrentTrip"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "delete",
+              "label": "t:travel.deleteTrip",
+              "act": "plugin:travel/confirmDeleteCurrentPlan",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
+            },
+            {
+              "type": "button",
+              "icon": "plus",
+              "label": "t:travel.createTrip",
+              "act": "plugin:travel/openTripDialog",
+              "primary": true,
+              "when": "$.showCurrentEmpty"
+            },
+            {
+              "type": "grow"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "refresh",
+              "label": "t:travel.recompute",
+              "act": "plugin:travel/recompute",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
+            },
+            {
+              "type": "button",
+              "iconOnly": true,
+              "icon": "link",
+              "label": "t:travel.syncPhone",
+              "act": "plugin:travel/openSyncModal",
+              "when": "$.showCurrentTrip",
+              "disabled": "$.busy"
+            }
+          ]
+        },
+        {
+          "type": "component",
+          "use": "plugin:travel/tripList",
+          "props": "$.tripListProps",
+          "when": "$.showAllTrips"
+        },
+        {
+          "type": "split",
+          "variant": "aside",
+          "when": "$.showCurrentEmpty",
+          "left": [
+            {
+              "type": "frame",
+              "key": "$.mapFrameKey",
+              "src": "$.mapSrc",
+              "title": "t:travel.mapTitle",
+              "tall": true,
+              "message": "$.emptyMapPayload"
+            }
+          ],
+          "right": [
+            {
+              "type": "component",
+              "use": "plugin:travel/tripIndex",
+              "props": "$.tripIndexProps"
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "when": "$.showCurrentTrip",
+          "blocks": [
+            {
+              "type": "toolbar",
+              "items": [
+                {
+                  "type": "seg",
+                  "value": "$.tab",
+                  "act": "plugSet",
+                  "args": { "k": "tab" },
+                  "options": [
+                    { "v": "map", "label": "t:travel.tabMap" },
+                    { "v": "schedule", "label": "t:travel.tabSchedule" },
+                    { "v": "checklist", "label": "t:travel.tabChecklist" }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "split",
+              "variant": "aside",
+              "when": "$.showMapTab",
+              "left": [
+                {
+                  "type": "frame",
+                  "key": "$.mapFrameKey",
+                  "src": "$.mapSrc",
+                  "title": "t:travel.mapTitle",
+                  "tall": true,
+                  "message": "$.mapPayload"
+                }
+              ],
+              "right": [
+                {
+                  "type": "component",
+                  "use": "plugin:travel/routePanel",
+                  "props": "$.routePanelProps"
+                }
+              ]
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/scheduleTimeline",
+              "props": "$.scheduleProps",
+              "when": "$.showScheduleTab"
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/prepWorkspace",
+              "props": "$.checklistProps",
+              "when": "$.showChecklistTab"
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/syncModal",
+              "props": "$.syncModalProps",
+              "when": "$.showSyncModal"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

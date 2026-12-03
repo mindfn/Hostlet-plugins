@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { Ctx, MemorySearchResult } from 'hostlet/sdk';
+import { Ledger, revise } from '../src/ledger.ts';
+import type { Revision } from '../src/ledger.ts';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const hostRepo = realpathSync(join(repo, '..', '..', 'hostlet'));
+type Host = { runtime: Ctx['runtime']; url: string; problems: string[]; stop(): Promise<void> };
+
+const api = '/api/memory-atlas';
+const request = async (host: Host, path: string, method = 'GET', body?: object) =>
+  fetch(host.url + path, { method, headers: { origin: host.url, 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+async function read<T = any>(host: Host, path: string, method = 'GET', body?: object): Promise<T> {
+  const res = await request(host, path, method, body);
+  const payload = await res.text();
+  assert.equal(res.status, 200, method + ' ' + path + '\n' + payload);
+  return JSON.parse(payload) as T;
+}
+async function installPlugin(host: Host, replace = false) {
+  const installed = await read(host, '/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: repo }, ...(replace ? { replace: true } : {}) });
+  assert.equal(installed.name, 'memory-atlas');
+  return installed;
+}
+const query = (opts: Record<string, string>) => '?' + new URLSearchParams(opts);
+const select = (host: Host, id: string) => read(host, '/api/memory/engine', 'POST', { id });
+const search = (host: Host, q: string, opts: Record<string, string> = {}) =>
+  read<MemorySearchResult>(host, '/api/memory/search' + query({ q, ...opts }));
+
+async function assertCapabilities(host: Host, active: boolean) {
+  const { groups, ops } = host.runtime.get('entry').ops();
+  assert.equal(groups.some(({ name }) => name === 'memory_atlas'), active);
+  const atlasOps = ops.filter(({ name }) => name.startsWith('memory_atlas.'));
+  assert.equal(atlasOps.length, active ? 15 : 0);
+  assert.deepEqual(atlasOps.filter(({ agent }) => agent === true).map(({ tool }) => tool?.name).sort(),
+    active ? ['atlas_entity', 'atlas_event', 'atlas_profile'] : []);
+  const status = await host.runtime.get('memory').status();
+  assert.equal(status.panel, active ? 'atlas.memory' : undefined);
+  const fragments = await read(host, '/api/console/pdl');
+  assert.equal(Object.hasOwn(fragments, 'memory-atlas'), active);
+  const skill = await request(host, '/api/skills/memory-atlas');
+  assert.equal(skill.status, active ? 200 : 404);
+  if (active) assert.match((await skill.json() as { text: string }).text, /baseVersion/);
+}
+
+async function hostAt(home: string, compiled = false): Promise<Host> {
+  process.env.HOSTLET_PORT = '0';
+  process.env.HOSTLET_HOST = '127.0.0.1';
+  process.env.HOSTLET_LOG = 'silent';
+  const { startHost } = await import(pathToFileURL(join(hostRepo, compiled ? 'dist/main.js' : 'src/main.ts')).href);
+  const host: Host = await startHost(['--home', home]);
+  assert.deepEqual(host.problems, []);
+  host.runtime.get('a2a').hold(true);
+  return host;
+}
+
+test('facts keep their latest versions and history across compaction', () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-ledger-'));
+  try {
+    const ledger = new Ledger<Revision & { text: string }>(home, 'events', 350);
+    let current: Revision | undefined;
+    for (let version = 1; version <= 7; version++) {
+      current = revise(current, 'atlas_event_one', version === 7 ? 'retired' : 'active');
+      ledger.append({ ...current, text: 'version ' + version + 'x'.repeat(90) });
+    }
+    assert.ok(readdirSync(home).some((name) => /^events\.archive-.+\.jsonl$/.test(name)));
+    assert.equal(readFileSync(join(home, 'events.jsonl'), 'utf8').trim().split('\n').length, 1);
+    const reopened = new Ledger<Revision>(home, 'events');
+    assert.equal(reopened.latest.get('atlas_event_one')?.state, 'retired');
+    assert.deepEqual(reopened.history('atlas_event_one').map(({ version }) => version), [1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('external Atlas scopes its capabilities to activation and anchors recall to original evidence after switching back', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-host-'));
+  const host = await hostAt(home);
+  try {
+    const runtime = host.runtime;
+    const memory = runtime.get('memory');
+    assert.equal((await memory.status()).engineId, 'fts-tree');
+    assert.equal((await request(host, api + '/overview')).status, 404);
+    await installPlugin(host);
+    assert.equal((await memory.status()).engineId, 'fts-tree');
+    assert.ok((await memory.status()).engines.some(({ id }) => id === 'atlas'));
+    await assertCapabilities(host, false);
+    assert.equal((await request(host, api + '/overview')).status, 404);
+    const page = await request(host, '/memory-ui/atlas/');
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /location\.replace\('\/\?memory-atlas=.*#memory/);
+
+    const topics = runtime.get('topics'), messages = runtime.get('messages');
+    const origin = topics.create({ title: 'Logistics' });
+    const referred = topics.create({ title: 'Operational notes' });
+    const topic = topics.create({ title: 'Vega rollout', parentId: origin.id, tags: ['retrieval'], refs: [{ topicId: referred.id }] });
+    const publish = (content: string, more?: { topicId?: string; thread?: string; replyTo?: string }) =>
+      messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content, ...more });
+    const reference = publish('Initial plan', { topicId: referred.id });
+    const evidence = publish('Vega uses the mirror. The formal decision is documented here.');
+    const eventSource = publish('Vega rollout chosen after a vega_probe run. #chat-' + referred.id + '/' + reference.id,
+      { thread: evidence.id, replyTo: evidence.id });
+    const dropped = publish('removedcorpusmarker');
+    const person = runtime.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
+    const servers = async () => (await runtime.serial('session.mcp', { topicId: topic.id, member: person })).flat();
+    assert.ok(!(await servers()).some(({ name }) => name === 'memory-atlas'));
+    const file = join(topic.dir, 'artifacts', 'handbook.md');
+    writeFileSync(file, '# Intro\nOther context\n\n## Rollback\nUse `vega_probe` to check Vega.\n');
+    const stamp = await memory.saveNote({ topicId: topic.id, who: 'Tester', text: 'notebefore' });
+
+    await select(host, 'atlas');
+    await assertCapabilities(host, true);
+    const status = await memory.status();
+    assert.deepEqual(status.modes.map(({ id }) => id), ['atlas', 'entity', 'timeline', 'lexical']);
+    assert.equal(status.engines.find(({ id }) => id === 'atlas')?.manageUrl, undefined);
+    const pdl = await read(host, '/api/console/pdl/memory-atlas');
+    assert.equal(pdl.views['atlas.memory'].vm, 'plugin:memory-atlas/view');
+    assert.match(pdl.components.js[0], /plugin:memory-atlas\/nodeDragGraph/);
+    assert.equal((await read(host, '/api/console/pdl'))['memory-atlas'].inserts, undefined);
+    const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
+    assert.equal(scoped.hits[0]?.where.label, 'artifacts/handbook.md §Rollback L4–L5');
+    assert.equal((await search(host, 'artifacts/handbook.md')).by, 'exact');
+
+    const people = await read(host, api + '/entities?type=person&query=Mira');
+    assert.equal(people.items[0].name, 'Mira');
+    const original = (await read(host, api + '/entities', 'POST', { name: 'Vega', type: 'tool', aliases: ['VegaRelay'] })).record;
+    const target = (await read(host, api + '/entities', 'POST', { name: 'Relay engine', type: 'tool', aliases: ['HubEngine'] })).record;
+    const src = { topicId: topic.id, messageId: evidence.id };
+    const profile = (await read(host, api + '/profiles', 'POST', { dimension: 'principle', subject: 'Mira', text: 'Prefer the stable relay', source: src })).record;
+    assert.equal(profile.version, 1);
+    const invalid = await request(host, api + '/profiles', 'POST', { dimension: 'fact', subject: 'Mira', text: 'Unbound', source: { topicId: referred.id, messageId: evidence.id } });
+    assert.equal(invalid.status, 400);
+    const fresh = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'Prefer the stable relay with reversible releases' });
+    assert.equal(fresh.record.version, 2);
+    const conflict = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'stale value' });
+    assert.deepEqual(conflict, { conflict: true, record: fresh.record });
+
+    const at = Date.parse('2026-11-18T12:00:00Z');
+    const record = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Use the stable relay',
+      summary: 'Vega rollout follows the stable relay', entities: ['VegaRelay'], at, source: { topicId: topic.id, messageId: eventSource.id } })).record;
+    assert.equal((await read(host, api + '/events' + query({ since: '2026-11-18', until: '2026-11-18', who: 'Mira', entity: 'Vega', kind: 'decision', topicId: topic.id }))).items[0].id, record.id);
+    assert.equal((await read(host, api + '/events?until=2026-11-17')).total, 0);
+    assert.equal((await read(host, api + '/events?kind=milestone')).total, 0);
+    const beforeMerge = await read(host, api + '/entities' + query({ id: original.id }));
+    assert.ok(beforeMerge.mentions.some((p: { docId: string }) => p.docId === evidence.id));
+    await read(host, api + '/entities/merge', 'POST', { id: original.id, targetId: target.id });
+    const merged = await read(host, api + '/entities' + query({ id: original.id, history: 'true' }));
+    assert.equal(merged.state, 'retired');
+    assert.equal(merged.mergedInto, target.id);
+    assert.deepEqual(merged.history.map((p: { version: number }) => p.version), [1, 2]);
+    const targetEntity = await read(host, api + '/entities' + query({ id: target.id }));
+    assert.ok(targetEntity.aliases.includes('VegaRelay'));
+    assert.ok(targetEntity.mentions.some((p: { docId: string }) => p.docId === evidence.id));
+    const filteredTimeline = await read(host, api + '/events?kind=milestone&includeFilters=true');
+    assert.equal(filteredTimeline.total, 0);
+    assert.deepEqual(filteredTimeline.filters.topicIds, [topic.id]);
+    assert.ok(filteredTimeline.filters.entities.some((choice: { id: string; label: string; sub: string }) =>
+      choice.id === target.id && choice.label === target.name && choice.sub.includes('VegaRelay')));
+
+    const aliases = await search(host, 'VegaRelay', { mode: 'entity' });
+    assert.equal(aliases.hits[0]?.id, eventSource.id);
+    assert.match(aliases.hits[0]!.text, /认知事件.*Use the stable relay/);
+    assert.equal((await search(host, 'VegaRelay', { mode: 'lexical' })).total, 0);
+    const recall = await search(host, 'Mira');
+    assert.ok(recall.hits.some(({ text }) => /人物画像.*Prefer the stable relay/s.test(text)));
+    assert.ok(recall.hits.some(({ text }) => /认知事件.*Vega rollout/s.test(text)));
+    assert.equal((await memory.get(evidence.id))?.text, evidence.content);
+    assert.equal((await search(host, record.id)).hits[0]?.id, eventSource.id);
+    assert.ok((await search(host, '*', { mode: 'timeline', limit: '20' })).hits.some((hit) => hit.text.includes('认知事件')));
+    const stats = await read(host, api + '/overview');
+    assert.equal(stats.profiles, 1);
+    assert.equal(stats.events, 1);
+    assert.equal(stats.missingSources.length, 0);
+    assert.ok(stats.documents > 6 && stats.passages >= stats.documents);
+    for (const n of Object.values(stats.edges.byKind) as number[]) assert.ok(n > 0, JSON.stringify(stats.edges));
+    const graph = await read(host, api + '/graph' + query({ focus: 'VegaRelay', depth: '2', limit: '30' }));
+    assert.equal(graph.focus, target.id);
+    assert.ok(graph.nodes.some((n: { id: string }) => n.id === record.id));
+    assert.ok(graph.edges.some((e: { kind: string }) => e.kind === 'about'));
+
+    const mcp = await servers();
+    const rpcRequest = (name: string, method: string, params: object) => {
+      const server = mcp.find((entry) => entry.name === name)!;
+      return fetch(server.url!, { method: 'POST', headers: { ...server.headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+    };
+    const rpc = async (name: string, method: string, params: object) => {
+      const res = await rpcRequest(name, method, params);
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json() as { result: any }).result;
+    };
+    const tool = (name: string, args: object) => rpc('memory-atlas', 'tools/call', { name, arguments: args });
+    assert.deepEqual((await rpc('memory-atlas', 'tools/list', {})).tools.map(({ name }: { name: string }) => name).sort(), ['atlas_entity', 'atlas_event', 'atlas_profile']);
+    assert.match((await tool('atlas_entity', { action: 'get', name: 'VegaRelay' })).content[0].text, /Relay engine/);
+    assert.match((await tool('atlas_profile', { action: 'list', subject: 'Mira' })).content[0].text, /reversible releases/);
+    assert.match((await tool('atlas_event', { action: 'list', entity: 'VegaRelay' })).content[0].text, /Use the stable relay/);
+    assert.equal((await tool('atlas_event', { action: 'add', kind: 'unknown' })).isError, true);
+    assert.equal((await tool('atlas_profile', { action: 'add', subject: 'Mira', dimension: 'taste', text: 'Needs a citation' })).isError, true);
+    const answer = await rpc('hostlet', 'tools/call', { name: 'memory_search', arguments: { query: 'Mira' } });
+    assert.match(answer.content[0].text, /人物画像/);
+    assert.match(answer.content[0].text, /认知事件/);
+
+    const facts = () => ['entities', 'profiles', 'events'].map((name) =>
+      readFileSync(join(home, 'plugins', 'memory', 'atlas-store', name + '.jsonl'), 'utf8'));
+    const stored = facts();
+    await select(host, 'fts-tree');
+    await assertCapabilities(host, false);
+    assert.ok(!(await servers()).some(({ name }) => name === 'memory-atlas'));
+    assert.equal((await request(host, api + '/overview')).status, 404);
+    assert.equal((await request(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 2, text: 'stale browser' })).status, 404);
+    assert.equal((await rpcRequest('memory-atlas', 'tools/call', {
+      name: 'atlas_event', arguments: { action: 'retire', id: record.id, baseVersion: 1 },
+    })).status, 404);
+    assert.equal((await request(host, '/api/memory/rebuild', 'POST', { engineId: 'atlas' })).status, 409);
+    assert.deepEqual(facts(), stored);
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
+    await assertCapabilities(host, false);
+    messages.revise(evidence.id, { content: 'Vega uses a reversible path updatedcorpusmarker', parts: [] });
+    messages.remove(dropped.id, 'owner');
+    writeFileSync(file, '# Intro\n## Changed\nupdatedcorpusmarker vega_probe\n');
+    await memory.updateNote(stamp.id, { text: 'updatedcorpusmarker' });
+    await select(host, 'atlas');
+    await assertCapabilities(host, true);
+    assert.ok((await servers()).some(({ name }) => name === 'memory-atlas'));
+    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].title, 'Use the stable relay');
+    assert.equal((await read(host, api + '/entities' + query({ id: original.id }))).mergedInto, target.id);
+    assert.deepEqual(facts(), stored);
+    assert.equal((await search(host, 'removedcorpusmarker', { mode: 'lexical' })).total, 0);
+    const after = await search(host, 'updatedcorpusmarker', { mode: 'lexical' });
+    assert.deepEqual(new Set(after.hits.map(({ kind }) => kind)), new Set(['file', 'message', 'note']));
+    await memory.rebuild();
+    assert.deepEqual(await search(host, 'updatedcorpusmarker', { mode: 'lexical' }), after);
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    const db = new DatabaseSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), { readOnly: true });
+    assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE family <> 'corpus'").get()?.n, 2);
+    db.close();
+    assert.ok(readFileSync(join(home, 'plugins', 'memory', 'atlas-store', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
+    await read(host, '/api/plugins/memory-atlas/update', 'POST');
+    await search(host, 'Mira');
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    const visitor = (await read(host, api + '/profiles', 'POST', { subject: 'Juno', dimension: 'habit', text: 'Uses mirrors', source: src })).record;
+    await read(host, api + '/profiles/' + visitor.id, 'PATCH', { baseVersion: 1, subject: 'Juno', text: 'Checks mirrors' });
+    const guest = (await read(host, api + '/events', 'POST', { who: 'Silas', kind: 'decision', title: 'Review first', summary: 'A guest decision', source: src })).record;
+    await read(host, api + '/events/' + guest.id, 'PATCH', { baseVersion: 1, who: 'Silas', title: 'Review twice' });
+    await memory.rebuild();
+    assert.equal((await read(host, api + '/profiles?subject=Juno')).items[0].subjectName, 'Juno');
+    assert.equal((await read(host, api + '/events?who=Silas')).items[0].whoName, 'Silas');
+    assert.ok((await search(host, 'Juno', { mode: 'entity' })).hits.some(({ text }) => text.includes('Checks mirrors')));
+    const revision = (await read(host, '/api/console/pdl'))['memory-atlas'].revision;
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
+    assert.equal((await request(host, '/api/console/pdl')).status, 404);
+    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
+    await assertCapabilities(host, true);
+    assert.notEqual((await read(host, '/api/console/pdl'))['memory-atlas'].revision, revision);
+    // A topic artifact can be the evidence of an event.
+    const fromDoc = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Keep the rollback probe',
+      summary: 'The handbook keeps vega_probe for rollback', source: { topicId: topic.id, doc: 'artifacts/handbook.md' } })).record;
+    assert.equal(fromDoc.source.doc, 'artifacts/handbook.md');
+  } finally {
+    await host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the built host loads the same external TypeScript plugin and preserves durable facts after restart', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-package-'));
+  const first = await hostAt(home, true);
+  let record: { id: string };
+  try {
+    await installPlugin(first);
+    await select(first, 'atlas');
+    const made = await read(first, '/api/topics', 'POST', { title: 'Packaged host', summary: 'Confirmed the next release.' });
+    record = (await read(first, api + '/events', 'POST', { kind: 'decision', title: 'Release', summary: 'Confirmed', source: { topicId: made.id, doc: 'summary.md' } })).record;
+  } finally {
+    await first.stop();
+  }
+  const reopened = await hostAt(home, true);
+  try {
+    assert.equal((await reopened.runtime.get('memory').status()).engineId, 'atlas');
+    const hit = (await search(reopened, 'Release', { mode: 'timeline' })).hits[0]!;
+    await assertCapabilities(reopened, true);
+    assert.equal((await read(reopened, api + '/events')).items[0].id, record.id);
+    assert.match(hit.text, /认知事件/);
+    assert.match(hit.id, /^page:top_.*:summary$/);
+    assert.match((await reopened.runtime.get('memory').get(hit.id))!.text, /Confirmed the next release/);
+  } finally {
+    await reopened.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

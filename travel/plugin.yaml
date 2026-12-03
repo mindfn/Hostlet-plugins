@@ -1,0 +1,95 @@
+pluginId: travel
+version: 0.1.0-alpha.3
+name: 旅行与地图规划
+description:
+  default: 接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源，在主题内直出交互地图、行程总表、5 泳道图与手机地图同步包。
+  translations:
+    zh: 接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源，在主题内直出交互地图、行程总表、5 泳道图与手机地图同步包。
+    en: Travel itinerary planner with Amap, Google Maps, Open-Meteo, interactive map, table/swimlane views, and mobile map sync.
+steps:
+  - mode: amap
+    text: 前往高德开放平台控制台 https://console.amap.com/dev/key/app 创建应用并申请免费个人「Web服务」Key，填入下方「高德 Web服务 Key」；同一把 Key 即可查真实 POI、算路、查天气并生成高德个人专属地图二维码。
+  - mode: amap
+    text: 如需在控制台渲染原生高德交互底图，可在同一应用下再建一个免费「Web端 (JS API)」Key 与安全密钥填入下方（安全密钥仅由后端代理转发，不暴露给浏览器）；不填也会自动用开源交互底图渲染。
+  - mode: google
+    text: 前往 Google Cloud 控制台 https://console.cloud.google.com/google/maps-apis/credentials 启用 Places API (New) 与 Routes API，创建服务端 API Key 填入下方（仅服务端使用，绝不暴露给浏览器）。
+  - mode: google
+    text: 如需在控制台渲染原生 Google Maps 交互底图，可另建浏览器端 Maps JS Key（建议限制 HTTP Referrer 为 http://127.0.0.1:*）填入下方；不填也会自动用开源交互底图渲染。
+  - mode: auto
+    text: 国内行程请前往高德开放平台 https://console.amap.com/dev/key/app 申请「Web服务」Key（以及可选「Web端 JS API」Key + 安全密钥）。
+  - mode: auto
+    text: 海外行程请前往 Google Cloud 控制台 https://console.cloud.google.com/google/maps-apis/credentials 申请服务端 Key（Places API New + Routes API）与可选浏览器端 Maps JS Key。
+configuration:
+  - key: defaultProvider
+    label: 默认主力地图服务
+    kind: select
+    default: amap
+    options:
+      - value: amap
+        label: 高德地图（国内主力）
+        hint: 仅展开高德配置项；申请地址 https://console.amap.com/dev/key/app
+        docsUrl: https://console.amap.com/dev/key/app
+      - value: google
+        label: Google Maps（海外主力）
+        hint: 仅展开 Google Maps 配置项；申请地址 https://console.cloud.google.com/google/maps-apis/credentials
+        docsUrl: https://console.cloud.google.com/google/maps-apis/credentials
+      - value: auto
+        label: 同时配置双图（按国内/海外自动切换）
+        hint: 同时展开高德与 Google Maps 配置项，国内行程走高德、海外行程走 Google
+    description: 切换要配置和默认使用的地图服务；已保存的另一家服务商密钥不会被清空。
+  - key: amapKey
+    label: 高德 Web服务 Key
+    kind: secret
+    required: false
+    description: 驱动国内 POI 检索、路径规划、4 天天气与高德官方 MCP 个人专属地图链接（仅服务端使用）。
+  - key: amapSecuritySecret
+    label: 高德 Web服务数字签名私钥（可选）
+    kind: secret
+    required: false
+    description: 仅在你的高德 Web服务 Key 开启了数字签名校验时填写（仅服务端使用）。
+  - key: amapJsKey
+    label: 高德 Web端 (JS API) Key（可选）
+    kind: string
+    required: false
+    description: 填写后控制台地图区直接渲染原生高德 JS API 2.0 交互底图；留空则自动用开源交互底图。
+  - key: amapJsSecret
+    label: 高德 Web端安全密钥（可选）
+    kind: secret
+    required: false
+    description: 与高德 JS API Key 配套的安全密钥（jscode），仅由同源白名单后端代理转发，不暴露给浏览器。
+  - key: googleMapsKey
+    label: Google Maps 服务端 API Key（可选）
+    kind: secret
+    required: false
+    description: 仅服务端用于 Places API (New) 与 Routes API v2，绝不下发至控制台前端；留空不影响国内行程使用。
+  - key: googleMapsJsKey
+    label: Google Maps 浏览器端 JS Key（可选）
+    kind: string
+    required: false
+    description: 仅用于控制台渲染原生 Google Maps JS 交互底图，建议在 GCP 控制台限制为 Maps JavaScript API 与本地 HTTP Referrer。
+  - key: defaultDailyMoveHoursWarn
+    label: 单日移动时长预警阈值（小时）
+    kind: number
+    required: false
+    default: 6
+    description: 单日累计交通/骑行时长超过该值时，在泳道图与 8 维度核对中高亮提示。
+configurationVariants:
+  discriminator: defaultProvider
+  branches:
+    - id: amap
+      when:
+        properties:
+          defaultProvider: { const: amap }
+      fields: [amapKey, amapSecuritySecret, amapJsKey, amapJsSecret]
+    - id: google
+      when:
+        properties:
+          defaultProvider: { const: google }
+      fields: [googleMapsKey, googleMapsJsKey]
+    - id: auto
+      when:
+        properties:
+          defaultProvider: { const: auto }
+      fields: [amapKey, amapSecuritySecret, amapJsKey, amapJsSecret, googleMapsKey, googleMapsJsKey]
+runtime:
+  entrypoint: index.ts

@@ -1,0 +1,156 @@
+import { join } from 'node:path';
+import type { Call, Reply } from './loopback-transport.ts';
+import { rpcError } from './loopback-transport.ts';
+import { openPlaywright } from './playwright-mcp.ts';
+import type { Connection } from './playwright-mcp.ts';
+import type { SharedBrowserPool, TopicView } from './shared-browser-pool.ts';
+
+export const CALL_DEADLINE_MS = 5 * 60_000;
+export const CLOSE_GRACE_MS = 5_000;
+const SESSION_IDLE_MS = 30 * 60_000;
+const TOPIC_IDLE_MS = 30 * 60_000;
+
+export interface BrowserCall {
+  topicId: string;
+  binding: string;
+  roots: [string, ...string[]];
+  protocolVersion?: string;
+  call: Call;
+}
+
+interface Session {
+  topicId: string;
+  roots: BrowserCall['roots'];
+  view: TopicView;
+  connection: Promise<Connection>;
+  active: number;
+  lastUsed: number;
+}
+
+interface Options {
+  idleTimeoutMs: number;
+  onPoisoned(): void;
+  now?: () => number;
+  deadlineMs?: number;
+  open?: typeof openPlaywright;
+}
+
+export class BrowserSessionHost {
+  private readonly pool: SharedBrowserPool;
+  private readonly options: Options;
+  private readonly now: () => number;
+  private readonly sessions = new Map<string, Session>();
+  private readonly topics = new Map<string, number>();
+  private serving = true;
+  private idleSince?: number;
+  private reaping?: Promise<boolean>;
+
+  constructor(pool: SharedBrowserPool, options: Options) {
+    this.pool = pool;
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.idleSince = this.now();
+  }
+
+  status() {
+    return { browserRunning: this.pool.running, sessions: this.sessions.size, pages: this.pool.pageCount };
+  }
+
+  async call(request: BrowserCall): Promise<Reply> {
+    if (this.reaping) await this.reaping;
+    const { call } = request;
+    if (!this.serving) return rpcError(call.id, -32000, 'The shared browser is shutting down');
+    const session = this.session(request);
+    session.active++;
+    this.idleSince = undefined;
+    const timedOut = Symbol();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), this.options.deadlineMs ?? CALL_DEADLINE_MS);
+    });
+    try {
+      const reply = await Promise.race([
+        session.connection.then((connection) => connection.request(call.method, call.params)),
+        deadline,
+      ]);
+      if (reply !== timedOut) return { ...reply, id: call.id };
+      if (this.serving) {
+        this.stopServing();
+        // Let the HTTP response for the expired call go out before retiring this process.
+        setImmediate(this.options.onPoisoned);
+      }
+      return rpcError(call.id, -32001, 'The browser call timed out and was not retried. The shared browser will restart on the next call.');
+    } catch (error) {
+      return rpcError(call.id, -32000, error instanceof Error ? error.message : String(error));
+    } finally {
+      clearTimeout(timer);
+      session.active--;
+      session.lastUsed = this.now();
+      if (this.serving) this.topics.set(request.topicId, session.lastUsed);
+    }
+  }
+
+  stopServing(): void { this.serving = false; }
+
+  reap(): Promise<boolean> {
+    return this.reaping ??= this.reapIdle().finally(() => { this.reaping = undefined; });
+  }
+
+  async closeAll(): Promise<void> {
+    this.stopServing();
+    await this.reaping;
+    await Promise.all([this.pool.close(), ...[...this.sessions].map(([binding, session]) => this.release(binding, session))]);
+  }
+
+  private session(request: BrowserCall): Session {
+    const { binding, topicId, roots, protocolVersion } = request;
+    const existing = this.sessions.get(binding);
+    if (existing) {
+      existing.roots = roots;
+      return existing;
+    }
+    const view = this.pool.view({ topicId, binding });
+    const session: Session = {
+      topicId, roots, view, active: 0, lastUsed: this.now(),
+      connection: Promise.resolve().then(() => (this.options.open ?? openPlaywright)(() => session.roots, () => view.prepare(),
+        join(roots[0], 'tmp', 'browser'), protocolVersion)).catch(async (error: unknown) => {
+        if (this.sessions.get(binding) === session) {
+          this.sessions.delete(binding);
+          await view.dispose();
+        }
+        throw error;
+      }),
+    };
+    this.sessions.set(binding, session);
+    return session;
+  }
+
+  private async release(binding: string, session: Session): Promise<void> {
+    this.sessions.delete(binding);
+    try {
+      await (await session.connection).close();
+    } finally {
+      await session.view.dispose();
+    }
+  }
+
+  private async reapIdle(): Promise<boolean> {
+    if (!this.serving) return false;
+    const now = this.now();
+    for (const [binding, session] of this.sessions) {
+      if (!session.active && now - session.lastUsed >= SESSION_IDLE_MS) await this.release(binding, session);
+    }
+    const inUse = new Set([...this.sessions.values()].map(({ topicId }) => topicId));
+    for (const [topicId, used] of this.topics) {
+      if (inUse.has(topicId) || now - used < TOPIC_IDLE_MS) continue;
+      await this.pool.closeTopic(topicId);
+      this.topics.delete(topicId);
+    }
+    if (this.sessions.size || this.pool.pageCount) return false;
+    if (this.pool.running) await this.pool.close();
+    this.idleSince ??= this.now();
+    if (now - this.idleSince < this.options.idleTimeoutMs) return false;
+    this.stopServing();
+    return true;
+  }
+}

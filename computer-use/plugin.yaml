@@ -1,0 +1,10 @@
+pluginId: computer-use
+version: 0.1.0-alpha.1
+name: 桌面控制
+description: 查看机主当前的 macOS 窗口，按批批准键鼠操作。网页任务优先使用无头 Playwright。
+topicSwitch: true
+runtime:
+  entrypoint: index.ts
+steps:
+  - text: macOS 14 及以上可直接使用安装包。在主题设置的「插件」里选择哪些主题可以访问桌面。
+  - text: 首次截屏、读取辅助功能树或执行已批准的输入时，插件会向 macOS 请求相应权限。若仍缺权，可在「系统设置 → 隐私与安全性」中为系统列出的承载进程开启对应项目。

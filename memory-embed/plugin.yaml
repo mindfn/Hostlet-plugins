@@ -1,0 +1,15 @@
+pluginId: memory-embed
+version: 0.1.0-alpha.1
+name: 本地语义检索
+description: 在设备上运行嵌入模型，为记忆提供语义和混合检索。
+topicSwitch: false
+configuration:
+  - key: model
+    kind: string
+    label: 嵌入模型
+    description: 本地语义检索的嵌入模型。留空时按本机环境自动选择推荐模型；换了之后要重新安装，已有的条目会重新算一遍。
+  - key: autoStart
+    kind: boolean
+    label: 宿主启动时自动启动模型
+    description: 宿主启动时自动启动记忆的小模型。只在装好之后才有用。
+    default: true

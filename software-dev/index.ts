@@ -1,0 +1,385 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
+import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
+import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
+import type { Repository } from './src/git.ts';
+
+const requestName = 'review.request';
+const text = { type: 'string', minLength: 1 } as const;
+const stage = { type: 'string', enum: ['实现', '转述', '需求', '未知'] } as const;
+const requestInput = object({
+  dir: { ...text, description: '主题引用范围内的仓库目录' },
+  branch: { ...text, description: '目标分支，如 main' },
+  commit: { ...text, description: '候选提交 SHA 或可解析为提交的 Git 引用' },
+  plan: { ...text, description: '关联的规划编号' },
+  reviewer: { ...text, member: true, description: '点名的跨系列复核人' },
+  fixes: object({ commit: text, stage, source: text, missed: { type: 'boolean' } }, ['commit', 'stage']),
+  supersedes: { ...text, description: '同仓库、同规划先前打回或撤销的复核卡编号' },
+}, ['dir', 'branch', 'commit', 'plan', 'reviewer']);
+const updateFields = { dir: text, old: text, new: text };
+const updateInput = object(updateFields, ['dir', 'old', 'new']);
+
+const fields: SignField[] = [
+  { key: 'tests', label: '全量测试结果', options: ['passed', 'failed', 'skipped'], when: 'always', required: true },
+  { key: 'reason', label: '打回原因', options: ['过度防御', '改动越界', '漏测试', '需求理解偏', '违反设计约束', '缺陷', '交单不全', '其他'], when: 'reject', required: true },
+  { key: 'stage', label: '出问题的环节', options: [...stage.enum], when: 'reject', required: true },
+  { key: 'source', label: '原话出处消息编号', when: 'reject' },
+  { key: 'highlight', label: '值得肯定的实现', when: 'approve' },
+];
+
+type Request = FromSchema<typeof requestInput>;
+type Update = FromSchema<typeof updateInput> & { repo: string; card: string };
+type Review = Omit<ReviewRecord, 'status' | 'signatures' | 'updates'>;
+interface Intent extends Update {
+  id: string;
+  hash: string;
+  by: string;
+  turnId: string;
+  expiresAt: number;
+}
+interface Prepared extends Update {
+  transaction: string;
+  at: number;
+  offset: number;
+  intent?: string;
+}
+interface Receipt extends ReviewMergedEvent {
+  repo: string;
+  transaction: string;
+}
+interface Ledger {
+  reviews: Review[];
+  intents: Intent[];
+  prepared: Prepared[];
+  updates: Receipt[];
+}
+
+const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
+const actionOf = (id: string) => 'hostlet-review:' + id;
+const finiteIntent = 10 * 60_000;
+const transactionWindow = 60_000;
+const transactionId = /^[1-9][0-9]{0,9}$/;
+const sameUpdate = (a: Update, b: Omit<Update, 'card'>) => a.repo === b.repo && a.old === b.old && a.new === b.new;
+const locate = (dir: string) => {
+  try { return repository(dir); }
+  catch { throw new ArgsError('dir 必须指向可读取的 Git 仓库'); }
+};
+const commitAt = (dir: string, ref: string) => {
+  const found = commitOf(dir, ref);
+  if (!found) throw new ArgsError(`无法把 ${ref} 解析成完整的 Git 提交号`);
+  return found;
+};
+
+export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  return {
+    name: ext.id,
+    needs: ['entry', 'topics', 'plans', 'cards', 'models', 'a2a'],
+    start(ctx) {
+      const entry = ctx.get('entry'), topics = ctx.get('topics'), plans = ctx.get('plans');
+      const cards = ctx.get('cards'), models = ctx.get('models'), a2a = ctx.get('a2a');
+      const file = home.path('data', ext.id, 'reviews.json');
+      const empty: Ledger = { reviews: [], intents: [], prepared: [], updates: [] };
+      let ledger = home.checkOnly ? empty : readJson(file, empty);
+      const save = (next: Ledger) => {
+        writeDocuments(home, [{ path: file, value: next }]);
+        ledger = next;
+      };
+      const cardOf = (id: string) => cards.get(id)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card');
+      const refs = (caller: Caller) => caller.topicId ? topics.refsOf(caller.topicId).flatMap(({ path }) => {
+        try { return [realpathSync.native(path)]; } catch { return []; }
+      }) : [];
+      const scoped = (dir: string, caller: Caller) => {
+        if (!caller.member) return locate(dir);
+        const roots = refs(caller);
+        let input: string;
+        try { input = realpathSync.native(dir); } catch { throw new ArgsError('找不到仓库目录'); }
+        if (!roots.some((root) => within(root, input))) throw new HttpError(403, '仓库不在当前主题的引用目录范围内');
+        const repo = locate(input);
+        if (!roots.some((root) => within(root, repo.dir))) throw new HttpError(403, '仓库主目录不在当前主题的引用范围内');
+        return repo;
+      };
+      const roundOf = ({ member, topicId }: Caller) => topicId && member
+        ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
+      const status = (row: Review): ReviewRecord['status'] => {
+        if (row.revoked) return 'revoked';
+        if (ledger.updates.some((update) => update.card === row.card)) return 'merged';
+        if (row.decision) return row.decision.resolution;
+        const card = cardOf(row.card);
+        if (card?.answer?.approved !== undefined) return card.answer.approved ? 'approved' : 'rejected';
+        return card?.state === 'closed' ? 'withdrawn' : 'pending';
+      };
+      const list = (after?: string, limit = 50, roots?: string[]) => {
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ArgsError('每页条数须在 1 至 100 之间');
+        const rows = ledger.reviews.filter((row) => !roots || roots.some((root) => within(root, row.dir)))
+          .sort((left, right) => left.at - right.at || left.card.localeCompare(right.card));
+        const start = after === undefined ? 0 : rows.findIndex((row) => row.card === after) + 1;
+        if (after !== undefined && !start) throw new ArgsError('分页游标已失效');
+        const page = rows.slice(start, start + limit);
+        const items: ReviewRecord[] = page.map((row) => ({ ...row, status: status(row),
+          signatures: cardOf(row.card)?.signs ?? row.decision?.answer?.signs ?? [],
+          updates: ledger.updates.filter((one) => one.card === row.card) }));
+        return { items: structuredClone(items), next: start + page.length < rows.length ? page.at(-1)!.card : null };
+      };
+      ctx.provide('review', { list: (opts) => list(opts?.after, opts?.limit) });
+      const approved = (row: Review) => {
+        const card = cardOf(row.card);
+        const answer = card?.answer;
+        if (row.revoked || !answer?.approved || card?.outcome?.ok !== true) return false;
+        if (answer.via === 'owner') return answer.by === OWNER_ID;
+        if (answer.via !== 'quorum' || !card.quorum) return false;
+        const families = models.familiesOf(models.effectiveModel(row.author, row.turnId));
+        const valid = new Set(answer.signs?.filter((vote) => {
+          const other = models.familiesOf(models.effectiveModel(vote.by, vote.turnId));
+          return vote.approved && vote.by !== row.author && card.quorum!.who.includes(vote.by)
+            && !other.some((one) => families.includes(one));
+        }).map((vote) => vote.by));
+        return valid.size >= card.quorum.need;
+      };
+      const byCommit = (repo: Repository, branch: string, commit: string) => ledger.reviews.findLast((row) =>
+        row.repo === repo.key && row.branch === branch && row.commit === commit && approved(row));
+      const gateReview = (repo: Repository, old: string, next: string) => {
+        for (const commit of candidates(repo.dir, old, next)) {
+          const row = byCommit(repo, 'main', commit);
+          if (row) return row;
+        }
+      };
+      const allowed = (row: Review) => {
+        const card = cardOf(row.card);
+        return { ok: true as const, kind: 'review' as const, card: row.card, commit: row.commit, plan: row.plan,
+          via: card?.answer?.via, approvedBy: card?.answer?.by, signs: card?.signs ?? [] };
+      };
+      const denied = { ok: false as const, reason: '没有有效的复核签名，或这次分支更新超出了复核的提交' };
+      const finish = (prepared: Prepared) => {
+        const intent = ledger.intents.find((one) => one.id === prepared.intent);
+        const row = ledger.reviews.find((one) => one.card === prepared.card)!;
+        const { offset: _offset, ...update } = prepared;
+        const receipt: Receipt = {
+          ...update, at: Date.now(), plan: row.plan, commit: row.commit,
+          ...(intent ? { by: intent.by, turnId: intent.turnId } : {}),
+        };
+        save({ ...ledger, prepared: ledger.prepared.filter((one) => one !== prepared),
+          intents: ledger.intents.filter((one) => one !== intent), updates: [...ledger.updates, receipt] });
+        ctx.runtime.emit('review.merged', receipt);
+        return receipt;
+      };
+      const observed = (prepared: Prepared) => sawUpdate(prepared.dir, prepared.old, prepared.new, prepared.offset,
+        prepared.intent ? actionOf(prepared.intent) : undefined);
+      const recover = () => {
+        const now = Date.now();
+        for (const item of ledger.prepared) {
+          try { if (observed(item)) finish(item); }
+          catch (error) { log(ext.id, 'could not verify a prepared Git update', error); }
+        }
+        const prepared = ledger.prepared.filter((one) => {
+          if (now < one.at + transactionWindow) return true;
+          try { return refLocked(one.dir); } catch { return false; }
+        });
+        const reserved = new Set(prepared.map((one) => one.intent));
+        const intents = ledger.intents.filter((one) => now < one.expiresAt || reserved.has(one.id));
+        if (prepared.length !== ledger.prepared.length || intents.length !== ledger.intents.length) save({ ...ledger, prepared, intents });
+      };
+      if (!home.checkOnly) {
+        if (ctx.runtime.ready) recover();
+        else ctx.hook('host.ready', recover);
+      }
+
+      ctx.on('approval.requested', (event) => {
+        if (event.op !== requestName || ledger.reviews.some((row) => row.card === event.card)) return;
+        const args = event.args as Request;
+        const repo = locate(args.dir);
+        save({ ...ledger, reviews: [...ledger.reviews, {
+          ...args, repo: repo.key, card: event.card, topicId: event.topicId, author: event.by, turnId: event.turnId,
+          at: cards.get(event.card)?.createdAt ?? Date.now(), source: plans.source(args.plan)!,
+        }] });
+      });
+      ctx.on('approval.settled', (event) => {
+        if (event.op !== requestName) return;
+        const { resolution, via, answer, note } = event;
+        save({ ...ledger, reviews: ledger.reviews.map((row) => row.card === event.card
+          ? { ...row, decision: { resolution, via, answer, note } } : row) });
+      });
+      ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
+      ctx.effect(entry.op({
+        name: requestName, about: '请一位跨系列成员复核候选提交。通过后可用于本地 Git 合入。',
+        input: requestInput, http: ['POST', '/api/plugins/review/request'], agent: 'approve',
+        normalize(args, caller, inputs) {
+          if (inputs?.length) throw new ArgsError('复核提请须先给出完整参数');
+          if (!caller.member) throw new HttpError(403, '请从成员所在主题提请复核');
+          const repo = scoped(args.dir, caller);
+          const commit = commitAt(repo.dir, args.commit);
+          const target = branchRef(repo.dir, args.branch);
+          const fixes = args.fixes && { ...args.fixes, commit: commitAt(repo.dir, args.fixes.commit) };
+          if (fixes && (!commitOf(repo.dir, target) || !ancestor(repo.dir, fixes.commit, target))) {
+            throw new ArgsError('fixes.commit 必须已合入目标分支');
+          }
+          if (!plans.source(args.plan)) throw new ArgsError('找不到这条规划');
+          const related = ledger.reviews.filter((row) => row.repo === repo.key);
+          if (related.some((row) => row.commit === commit && status(row) === 'rejected')) {
+            throw new HttpError(409, '这份提交已被打回，请修改并用新的提交提审');
+          }
+          if (args.supersedes && !related.some((row) => row.card === args.supersedes && row.plan === args.plan
+              && ['rejected', 'revoked'].includes(status(row)))) {
+            throw new ArgsError('supersedes 必须指向同仓库同规划中已打回或撤销的卡');
+          }
+          const normalized = { ...args, dir: repo.dir, commit, ...(fixes ? { fixes } : {}) };
+          if (!caller.approved) {
+            const accepted = byCommit(repo, args.branch, commit);
+            if (accepted) throw new HttpError(409, `这份提交已通过复核（${accepted.card}）`);
+            const pending = related.find((row) => row.commit === commit && row.branch === args.branch && status(row) === 'pending'
+              && cardOf(row.card)?.state === 'pending' && (cardOf(row.card)?.expiresAt ?? Infinity) > Date.now());
+            if (pending) {
+              const { dir, branch, commit, plan, reviewer, fixes, supersedes } = pending;
+              const existing = { dir, branch, commit, plan, reviewer, ...(fixes ? { fixes } : {}), ...(supersedes ? { supersedes } : {}) };
+              if (pending.author !== caller.member.id || !isDeepStrictEqual(normalized, existing)) {
+                throw new HttpError(409, `这份提交已在等复核（${pending.card}），请在原卡处理`);
+              }
+            }
+          }
+          return normalized;
+        },
+        subjects: () => [],
+        signers: ({ reviewer }) => [reviewer],
+        sign: { members: 1, onReject: 'reject', ownerInbox: false, fields },
+        grant: ({ dir, branch, commit }) => ({ key: JSON.stringify([locate(dir).key, branch, commit]), label: commit, once: true }),
+        stale: ({ dir, commit }) => commitOf(dir, commit) === commit ? undefined : '候选提交已经不在了',
+        approval: ({ dir, branch, commit, plan }) => ({
+          title: '复核候选提交', target: `${dir} → ${branch} · ${commit}`,
+          impact: `通过后允许合入该提交。关联规划 ${address.item('plans', plan)}`,
+        }),
+        run(args, caller) {
+          if (!caller.approved || !ledger.reviews.some((row) => row.card === caller.approvalCard
+              && row.author === caller.member?.id && row.commit === args.commit)) {
+            throw new HttpError(409, '复核须由原审批卡执行');
+          }
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.check', about: '查验提交的复核结论。传 old 时查验主干从 old 到 commit 的完整更新。',
+        input: object({ dir: text, branch: text, commit: text, old: text }, ['dir', 'branch', 'commit']),
+        http: ['GET', '/api/plugins/review/check'], agent: true,
+        run({ dir, branch, commit, old }, caller) {
+          const repo = scoped(dir, caller);
+          branchRef(repo.dir, branch);
+          if (!oid.test(commit)) throw new ArgsError('查验须传完整提交号');
+          if (old !== undefined && (branch !== 'main' || !oid.test(old))) throw new ArgsError('分支更新查验须传 main 和完整的旧提交号');
+          if (old !== undefined && fromOrigin(repo.dir, commit)) return { ok: true, kind: 'remote' };
+          const row = old === undefined ? byCommit(repo, branch, commit) : gateReview(repo, old, commit);
+          return row ? allowed(row) : denied;
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.intent', about: '在当前成员回合登记一次已复核的主干更新，返回供本次 Git 合入使用的凭据。',
+        input: updateInput, http: ['POST', '/api/plugins/review/intent'], agent: true,
+        run(input, caller) {
+          const turnId = roundOf(caller);
+          if (!turnId || !caller.member) throw new HttpError(403, '请在发起合入的成员回合登记');
+          const repo = scoped(input.dir, caller);
+          recover();
+          if (commitOf(repo.dir, main) !== input.old) throw new HttpError(409, '主干已变化，请重做合入验证');
+          const row = gateReview(repo, input.old, input.new);
+          if (!row) throw new HttpError(409, denied.reason);
+          if (row.author === caller.member.id) throw new HttpError(403, '请由独立复核成员发起合入');
+          const id = randomBytes(12).toString('hex');
+          const token = id + '.' + randomBytes(24).toString('hex');
+          const expiresAt = Date.now() + finiteIntent;
+          const intent: Intent = { ...input, dir: repo.dir, repo: repo.key, card: row.card, id, hash: tokenHash(token),
+            by: caller.member.id, turnId, expiresAt };
+          save({ ...ledger, intents: [...ledger.intents, intent] });
+          return { id, token, expiresAt, card: row.card };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.updated', about: '本地 Git 钩子登记主干引用事务并确认实际更新。',
+        input: object({ ...updateFields, phase: { type: 'string', enum: ['prepared', 'committed', 'aborted'] },
+          transaction: text, token: text }, ['dir', 'old', 'new', 'phase', 'transaction']),
+        http: ['POST', '/api/plugins/review/updated'],
+        run({ dir, old, new: next, phase, transaction, token }) {
+          if (!transactionId.test(transaction) || !oid.test(old) || !oid.test(next)) throw new ArgsError('Git 引用事务参数无效');
+          const repo = locate(dir);
+          const update = { dir: repo.dir, repo: repo.key, old, new: next };
+          // Hook processes can have different parents across phases on Windows.
+          const existing = ledger.prepared.find((one) => sameUpdate(one, update));
+          if (phase === 'aborted') {
+            if (existing && !refLocked(repo.dir) && !observed(existing)) {
+              save({ ...ledger, prepared: ledger.prepared.filter((one) => one !== existing) });
+            }
+            return { ok: true };
+          }
+          if (phase === 'committed') {
+            if (!existing) return { ok: true, receipt: ledger.updates.findLast((one) => sameUpdate(one, update)) };
+            if (!observed(existing)) throw new HttpError(409, 'Git 引用日志尚未确认本次更新');
+            return { ok: true, receipt: finish(existing) };
+          }
+          recover();
+          if (!token && fromOrigin(repo.dir, next)) return { ok: true, kind: 'remote' };
+          if (commitOf(repo.dir, main) !== old) throw new HttpError(409, '主干已变化，请重做合入验证');
+          const row = gateReview(repo, old, next);
+          if (!row) throw new HttpError(409, denied.reason);
+          const intent = token ? ledger.intents.find((one) => one.hash === tokenHash(token)) : undefined;
+          if (token && (!intent || Date.now() >= intent.expiresAt || !sameUpdate(intent, update) || intent.card !== row.card)) {
+            throw new HttpError(409, '合入凭据过期、已使用或与这次更新不符');
+          }
+          const prepared = ledger.prepared.find((one) => one.repo === repo.key);
+          if (prepared) {
+            if (prepared.transaction === transaction && sameUpdate(prepared, update) && prepared.intent === intent?.id) return allowed(row);
+            throw new HttpError(409, '这份仓库的主干更新正在确认，请稍后重试');
+          }
+          const offset = refLogSize(repo.dir);
+          if (offset === undefined) throw new HttpError(409, '主干须开启 Git 引用日志');
+          save({ ...ledger, prepared: [...ledger.prepared, { ...update, transaction, offset, card: row.card, at: Date.now(),
+            ...(intent ? { intent: intent.id } : {}) }] });
+          return allowed(row);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.merged', about: '取回本次主干更新的合入回执。成员可取回自己先前登记的合入。',
+        input: object({ ...updateFields, intent: text }, ['dir', 'old', 'new']),
+        http: ['POST', '/api/plugins/review/merged'], agent: true,
+        run({ dir, old, new: next, intent }, caller) {
+          const repo = scoped(dir, caller);
+          recover();
+          const receipt = ledger.updates.findLast((one) => sameUpdate(one, { dir: repo.dir, repo: repo.key, old, new: next })
+            && (intent === undefined || intent === one.intent));
+          if (!receipt) throw new HttpError(404, '找不到这次 Git 更新');
+          if (caller.member && receipt.by !== caller.member.id) throw new HttpError(403, '这次更新未以该成员的合入凭据登记');
+          return receipt;
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.revoke', about: '签名人或机主撤销尚未合入的复核结论。',
+        input: object({ card: text, text }, ['card', 'text']),
+        http: ['POST', '/api/plugins/review/revoke'], agent: true,
+        run({ card, text }, caller) {
+          const reason = text.trim();
+          if (!reason) throw new ArgsError('请写明撤销理由');
+          recover();
+          const row = ledger.reviews.find((one) => one.card === card);
+          if (!row) throw new HttpError(404, '找不到这项复核');
+          scoped(row.dir, caller);
+          const by = caller.member?.id ?? OWNER_ID;
+          if (by !== OWNER_ID && !cardOf(card)?.answer?.signs?.some((vote) => vote.by === by && vote.approved)) {
+            throw new HttpError(403, '只有签名人或机主能撤销');
+          }
+          if (row.revoked) return row.revoked;
+          if (status(row) === 'merged' || ledger.prepared.some((one) => one.card === card) || !approved(row)) {
+            throw new HttpError(409, '只有已批准且尚未进入合入的结论可撤销');
+          }
+          const revoked = { by, at: Date.now(), text: reason };
+          save({ ...ledger, reviews: ledger.reviews.map((one) => one === row ? { ...one, revoked } : one) });
+          ctx.runtime.emit('review.revoked', { card: row.card, dir: row.dir, commit: row.commit, plan: row.plan, ...revoked });
+          return revoked;
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'review.list', about: '按提请顺序分页查看复核记录、签名和合入回执。',
+        input: object({ after: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }),
+        http: ['GET', '/api/plugins/review/list'], agent: true,
+        run({ after, limit = 50 }, caller) {
+          return list(after, limit, caller.member ? refs(caller) : undefined);
+        },
+      }));
+    },
+  };
+}

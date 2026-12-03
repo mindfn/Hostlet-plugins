@@ -1,0 +1,30 @@
+pluginId: browser
+version: 0.1.0-alpha.1
+name: 共享浏览器
+description: 为成员提供常驻共享浏览器（Playwright MCP），按主题隔离标签页并保留登录态。
+runtime:
+  entrypoint: index.ts
+configuration:
+  - key: headless
+    kind: boolean
+    label: 无头模式
+    description: 关闭后打开可见窗口，便于手动登录或扫码。保存后下次调用生效。
+    default: true
+  - key: channel
+    kind: select
+    label: 浏览器渠道
+    default: chrome
+    options:
+      - value: chrome
+        label: 本机 Google Chrome
+      - value: chromium
+        label: Playwright Chromium
+  - key: idleTimeoutMinutes
+    kind: number
+    label: 空闲自动退出（分钟）
+    minimum: 1
+    maximum: 240
+    default: 15
+steps:
+  - text: 安装后主题默认可用 browser 工具组。在不需要的父主题停用该能力，子主题会继承。
+  - text: 手动登录时可临时关闭无头模式并调用工具打开网页。登录后改回无头模式，继续使用已保存的登录态。

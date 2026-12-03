@@ -1,0 +1,362 @@
+{
+  "ns": "github",
+  "icons": {
+    "github": "<path d=\"M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "title": "GitHub",
+      "tabBoard": "看板",
+      "tabRepos": "仓库",
+      "addRepo": "添加仓库",
+      "editRepo": "编辑仓库",
+      "repoBasic": "基础信息",
+      "pauseRepo": "暂停",
+      "resumeRepo": "恢复",
+      "deleteRepo": "删除",
+      "addTrackItem": "登记 PR / Issue",
+      "openTrackItem": "继续",
+      "itemUrl": "GitHub PR / Issue 链接",
+      "itemUrlHelp": "也可粘贴 Issue 链接，例如 https://github.com/owner/repo/issues/456。",
+      "searchBoard": "搜索编号、标题或作者…",
+      "filterRepo": "仓库",
+      "filterKind": "类型",
+      "filterState": "状态",
+      "filterTracked": "跟踪",
+      "kindPr": "PR",
+      "kindIssue": "Issue",
+      "trackedYes": "已跟踪",
+      "trackedNo": "未跟踪",
+      "emptyBoard": "暂无 PR 或 Issue。请前往「仓库」添加仓库并同步，或点击「登记 PR / Issue」直接添加。",
+      "emptyRepos": "还没有配置 GitHub 仓库，点击右上角「添加仓库」开始。",
+      "repositoryScan": "仓库扫描",
+      "trackingPoll": "已跟踪条目轮询",
+      "scheduleMissing": "未登记",
+      "openTopic": "打开主题",
+      "edit": "编辑",
+      "openGithub": "打开 GitHub",
+      "body": "正文",
+      "commentCount": "{0} 条评论",
+      "pageInfo": "第 {0}/{1} 页 · 共 {2} 条",
+      "previousPage": "上一页",
+      "nextPage": "下一页",
+      "refreshDetail": "刷新详情",
+      "trackingSection": "跟踪配置",
+      "editTracking": "编辑跟踪",
+      "retryTrack": "重试恢复",
+      "events": "观察与过滤记录",
+      "emptyEvents": "暂无事件记录",
+      "state_open": "开放",
+      "state_draft": "草稿",
+      "state_merged": "已合并",
+      "state_closed": "已关闭",
+      "ciCheck": "CI 检查",
+      "ci_unknown": "未知",
+      "ci_pending": "进行中",
+      "ci_pass": "通过",
+      "ci_fail": "失败（{0}）",
+      "mergeConflict": "冲突状态",
+      "conflicting": "有冲突",
+      "mergeable": "可合并",
+      "reviewDecision": "审查结论",
+      "reviewApproved": "已批准",
+      "reviewChanges": "请求修改",
+      "reviewPending": "待审阅",
+      "globalTopic": "GitHub（全局）",
+      "noMember": "不指定"
+    },
+    "en": {
+      "title": "GitHub",
+      "tabBoard": "Board",
+      "tabRepos": "Repositories",
+      "addRepo": "Add repository",
+      "editRepo": "Edit repository",
+      "repoBasic": "Basic information",
+      "pauseRepo": "Pause",
+      "resumeRepo": "Resume",
+      "deleteRepo": "Delete",
+      "addTrackItem": "Track PR / Issue",
+      "openTrackItem": "Continue",
+      "itemUrl": "GitHub PR / Issue URL",
+      "itemUrlHelp": "Issue links also work, for example https://github.com/owner/repo/issues/456.",
+      "searchBoard": "Search #number, title or author…",
+      "filterRepo": "Repo",
+      "filterKind": "Type",
+      "filterState": "State",
+      "filterTracked": "Tracking",
+      "kindPr": "PR",
+      "kindIssue": "Issue",
+      "trackedYes": "Tracked",
+      "trackedNo": "Untracked",
+      "emptyBoard": "No PRs or issues yet. Add and sync a repository from Repositories, or add a link with Track PR / Issue.",
+      "emptyRepos": "No repositories configured yet.",
+      "repositoryScan": "Repository scan",
+      "trackingPoll": "Tracked item polling",
+      "scheduleMissing": "Not registered",
+      "openTopic": "Open topic",
+      "edit": "Edit",
+      "openGithub": "Open on GitHub",
+      "body": "Description",
+      "commentCount": "Comments: {0}",
+      "pageInfo": "Page {0}/{1} · {2} items",
+      "previousPage": "Previous",
+      "nextPage": "Next",
+      "refreshDetail": "Refresh details",
+      "trackingSection": "Tracking settings",
+      "editTracking": "Edit tracking",
+      "retryTrack": "Retry",
+      "events": "Observation & Filter Log",
+      "emptyEvents": "No events yet",
+      "state_open": "Open",
+      "state_draft": "Draft",
+      "state_merged": "Merged",
+      "state_closed": "Closed",
+      "ciCheck": "CI checks",
+      "ci_unknown": "Unknown",
+      "ci_pending": "In progress",
+      "ci_pass": "Passed",
+      "ci_fail": "Failed ({0})",
+      "mergeConflict": "Merge conflicts",
+      "conflicting": "Conflicts",
+      "mergeable": "Mergeable",
+      "reviewDecision": "Review decision",
+      "reviewApproved": "Approved",
+      "reviewChanges": "Changes requested",
+      "reviewPending": "Review pending",
+      "globalTopic": "GitHub (Global)",
+      "noMember": "None"
+    }
+  },
+  "topicViews": [
+    { "id": "github.board", "title": "t:github.title", "icon": "github", "places": ["main", "panel"], "defaultPanel": "chat" }
+  ],
+  "requests": {
+    "board": {
+      "path": "board",
+      "invalidateOn": ["github.changed", "topic.updated", "members.changed", "schedule.changed"],
+      "query": {
+        "topicId": "host:currentTopic.id",
+        "scope": "state.scope",
+        "tab": "state.tab",
+        "repo": "state.repo",
+        "kind": "state.kind",
+        "state": "state.state",
+        "tracked": "state.tracked",
+        "q": "state.q",
+        "selected": "state.selected",
+        "page": "state.page"
+      }
+    }
+  },
+  "rows": {
+    "github.item": {
+      "layout": "two",
+      "key": "@subjectKey",
+      "title": "@titleLine",
+      "sub": {
+        "sep": " · ",
+        "parts": [
+          "@authorLabel",
+          "@repo",
+          "@stateBadge",
+          "@commentLabel",
+          { "text": "@trackingSummary", "when": "@trackingSummary" }
+        ]
+      },
+      "acts": [
+        { "icon": "chat", "label": "t:github.openTopic", "act": "openTopic", "args": { "id": "@trackingTopicId" }, "when": "@trackingTopicId" },
+        { "icon": "pen", "label": "t:github.edit", "act": "plugin:github/selectItem", "args": { "subjectKey": "@subjectKey" } }
+      ],
+      "cur": "@selected",
+      "act": "plugin:github/selectItem",
+      "args": { "subjectKey": "@subjectKey" }
+    },
+    "github.repo": {
+      "layout": "two",
+      "key": "@repo",
+      "title": "@titleLine",
+      "sub": {
+        "sep": " · ",
+        "parts": [
+          "@rulesSummary",
+          { "of": "@lastSyncedAt", "fmt": "at", "when": "@lastSyncedAt" },
+          { "text": "@lastError", "tone": "warn", "when": "@lastError" }
+        ]
+      },
+      "acts": [
+        { "icon": "pen", "label": "t:github.editRepo", "act": "plugin:github/editRepo", "args": { "repo": "@repo" } },
+        { "icon": "pause", "label": "@toggleLabel", "act": "plugin:github/toggleRepo", "args": { "repo": "@repo", "enabled": "@nextEnabled" } },
+        { "icon": "delete", "label": "t:github.deleteRepo", "act": "plugin:github/deleteRepo", "args": { "repo": "@repo" } }
+      ]
+    },
+    "github.event": {
+      "layout": "two",
+      "key": "@id",
+      "title": "@summary",
+      "sub": {
+        "sep": " · ",
+        "parts": [
+          "@actor",
+          "@deliveryLabel",
+          { "of": "@createdAt", "fmt": "at" }
+        ]
+      }
+    }
+  },
+  "views": {
+    "github.board": {
+      "vm": "plugin:github/workbench",
+      "blocks": [
+        {
+          "type": "toolbar",
+          "when": "!$.detailOpen",
+          "items": [
+            {
+              "type": "seg",
+              "value": "$.tab",
+              "act": "plugSet",
+              "args": { "k": "tab" },
+              "options": [
+                { "v": "board", "label": "$.tabBoardLabel" },
+                { "v": "repos", "label": "$.tabReposLabel" }
+              ]
+            },
+            { "type": "grow" },
+            {
+              "type": "button",
+              "label": "t:github.addTrackItem",
+              "act": "plugin:github/openRegisterDialog",
+              "when": "!$.showRepos"
+            },
+            {
+              "type": "button",
+              "label": "t:github.addRepo",
+              "primary": true,
+              "act": "plugin:github/addRepo",
+              "when": "$.showRepos"
+            }
+          ]
+        },
+        {
+          "type": "notice",
+          "when": "$.banner",
+          "tone": "$.bannerTone",
+          "text": "$.banner"
+        },
+        {
+          "type": "component",
+          "use": "labelSearch",
+          "props": "$.search",
+          "when": ["!$.detailOpen", "!$.showRepos"]
+        },
+        {
+          "type": "list",
+          "id": "gh-board-items",
+          "scroll": true,
+          "groups": "$.groups",
+          "row": "github.item",
+          "empty": "t:github.emptyBoard",
+          "when": ["!$.detailOpen", "!$.showRepos"]
+        },
+        {
+          "type": "toolbar",
+          "when": ["!$.detailOpen", "!$.showRepos", "$.pageInfo"],
+          "items": [
+            { "type": "grow" },
+            { "type": "button", "label": "t:github.previousPage", "act": "plugin:github/pageTo", "args": { "page": "$.previousPage" }, "when": "$.previousPage" },
+            { "type": "text", "variant": "meta", "text": "$.pageInfo" },
+            { "type": "button", "label": "t:github.nextPage", "act": "plugin:github/pageTo", "args": { "page": "$.nextPage" }, "when": "$.nextPage" },
+            { "type": "grow" }
+          ]
+        },
+        {
+          "type": "view",
+          "id": "schedule.taskSettings",
+          "data": "$.management.schedule",
+          "when": ["!$.detailOpen", "$.showRepos", "$.management"]
+        },
+        {
+          "type": "view",
+          "id": "schedule.taskSettings",
+          "data": "$.management.trackingSchedule",
+          "when": ["!$.detailOpen", "$.showRepos", "$.management"]
+        },
+        {
+          "type": "list",
+          "id": "gh-repos",
+          "scroll": true,
+          "from": "$.repos",
+          "row": "github.repo",
+          "empty": "t:github.emptyRepos",
+          "when": ["!$.detailOpen", "$.showRepos"]
+        },
+        { "type": "component", "use": "breadcrumbs", "props": "$.trail", "when": "$.detailOpen" },
+        {
+          "type": "split",
+          "variant": "aside",
+          "scroll": "panes",
+          "when": "$.detail",
+          "picked": "$.detail.subjectKey",
+          "left": [
+            {
+              "type": "head",
+              "variant": "detail",
+              "title": "$.detail.titleLine",
+              "sub": "$.detail.subLine"
+            },
+            {
+              "type": "toolbar",
+              "items": [
+                { "type": "button", "label": "t:github.openGithub", "act": "openUrl", "args": { "url": "$.detail.url" } },
+                { "type": "button", "label": "t:github.refreshDetail", "act": "plugin:github/selectItem", "args": { "subjectKey": "$.detail.subjectKey", "refresh": true }, "disabled": "$.busy" }
+              ]
+            },
+            { "type": "kv", "from": "$.detail.prFacts", "when": "$.detail.prFacts" },
+            { "type": "head", "variant": "detail", "title": "t:github.body", "when": "$.detail.body" },
+            { "type": "markdown", "text": "$.detail.body", "when": "$.detail.body" }
+          ],
+          "right": [
+            { "type": "head", "variant": "detail", "title": "t:github.trackingSection" },
+            { "type": "kv", "from": "$.detail.trackingKv" },
+            {
+              "type": "toolbar",
+              "items": [
+                {
+                  "type": "button",
+                  "primary": true,
+                  "label": "t:github.editTracking",
+                  "icon": "pen",
+                  "act": "plugin:github/editItemDialog",
+                  "args": { "subjectKey": "$.detail.subjectKey" }
+                },
+                {
+                  "type": "button",
+                  "label": "t:github.openTopic",
+                  "icon": "chat",
+                  "act": "openTopic",
+                  "args": { "id": "$.detail.trackingTopicId" },
+                  "when": "$.detail.trackingTopicId"
+                },
+                {
+                  "type": "button",
+                  "label": "t:github.retryTrack",
+                  "act": "plugin:github/retryItem",
+                  "args": { "subjectKey": "$.detail.subjectKey" },
+                  "when": "$.detail.canRetry"
+                }
+              ]
+            },
+            { "type": "head", "variant": "detail", "title": "t:github.events" },
+            {
+              "type": "list",
+              "id": "gh-detail-events",
+              "from": "$.detail.events",
+              "row": "github.event",
+              "empty": "t:github.emptyEvents"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

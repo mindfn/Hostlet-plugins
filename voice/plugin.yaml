@@ -1,0 +1,152 @@
+pluginId: voice
+version: 0.1.0-alpha.3
+console: console
+name: 语音输入与朗读
+description:
+  default: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
+  translations:
+    zh: 在输入框旁录音转文字（带术语校准），在消息上朗读，也让成员调用语音转文字和文字转语音。
+    en: Dictate into the composer with glossary correction, read messages aloud, and let members transcribe and synthesise speech.
+steps:
+  - text: 在「设置 → 语音」分别管理转写、朗读和纠正。成员音色在同一面板的「成员声线」中试听和保存。
+configuration:
+  - key: asrEnabled
+    hidden: true
+    kind: boolean
+    label: 启用转写
+    default: true
+  - key: ttsEnabled
+    hidden: true
+    kind: boolean
+    label: 启用朗读
+    default: true
+  - key: correctionEnabled
+    hidden: true
+    kind: boolean
+    label: 启用纠正
+    default: true
+  - key: asrProvider
+    hidden: true
+    kind: select
+    label: 语音转文字服务
+    default: auto
+    options:
+      - { value: auto, label: 自动（本机就绪的服务） }
+      - { value: apple, label: Apple Speech }
+      - { value: qwen-asr-8bit, label: Qwen3-ASR 8bit }
+      - { value: qwen-asr-4bit, label: Qwen3-ASR 4bit }
+      - { value: whisper-base, label: faster-whisper base }
+      - { value: whisper-turbo, label: faster-whisper turbo }
+      - { value: "off", label: 关闭 }
+      - { value: whisper-cpp, label: 本机 whisper.cpp, hint: 免费，不联网；需要安装 whisper-cpp 和模型 }
+      - { value: openai, label: OpenAI 云端转写, hint: 录音会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
+      - { value: openai-live, label: OpenAI 实时转写, hint: 录音过程中会向所选服务发送音频，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
+      - { value: gemini, label: Gemini 云端转写, hint: 录音会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 Gemini API 密钥。 }
+  - key: asrModel
+    hidden: true
+    kind: string
+    label: 云端转写模型
+    description: 文件转写留空时 OpenAI 用 gpt-4o-mini-transcribe，Gemini 用 gemini-2.5-flash。OpenAI 实时转写固定用 gpt-live-transcribe。
+  - key: whisperModel
+    hidden: true
+    kind: string
+    label: whisper.cpp 模型文件
+    description: ggml 模型的绝对路径，例如 ~/models/ggml-large-v3-turbo-q5_0.bin。
+    requiredWhen: { key: asrProvider, value: whisper-cpp }
+  - key: whisperCli
+    hidden: true
+    kind: string
+    label: whisper.cpp 命令
+    default: whisper-cli
+    description: 不在 PATH 里时填完整路径。
+  - key: language
+    hidden: true
+    kind: string
+    label: 识别语言
+    default: zh
+    description: 语言代码，例如 zh、en；留空自动识别。
+  - key: glossaryRecords
+    hidden: true
+    kind: records
+    label: 术语与口述别名
+    default:
+      - { term: Hostlet, aliases: '霍斯特莱特, 获斯特莱特, 或斯特莱特, Hostlit' }
+    recordFields:
+      - { key: term, kind: string, label: 标准写法, required: true }
+      - { key: aliases, kind: string, label: 口述别名（可选，逗号分隔） }
+  - key: glossary
+    hidden: true
+    kind: boolean
+    label: 术语表校准
+    default: true
+    description: 转写后先用成员名和上面的术语纠正，并把「艾特 某某」变成 @提及。
+  - key: polish
+    hidden: true
+    kind: boolean
+    label: 模型润色
+    default: false
+    description: 术语校准后用所选模型修正同音字和标点。本机模型可离线运行。
+  - key: polishProvider
+    hidden: true
+    kind: select
+    label: 润色服务
+    default: cloud
+    options:
+      - { value: cloud, label: 云端模型润色, hint: 转写文本会发往所选服务，按用量计费。可使用「设置 → 密钥」中登记的 OpenAI、Gemini 或 Anthropic API 密钥。 }
+      - { value: qwen-polish-7b, label: Qwen2.5 7B 4bit }
+      - { value: qwen-polish-14b, label: Qwen2.5 14B 4bit }
+      - { value: qwen-polish-35b, label: Qwen3.5 35B-A3B 4bit }
+      - { value: qwen-polish-3b, label: Qwen2.5 3B }
+  - key: polishModel
+    hidden: true
+    kind: string
+    label: 润色模型
+    description: 留空时按密钥协议选：OpenAI 用 gpt-4o-mini，Anthropic 用 claude-haiku-5-5，Gemini 用 gemini-2.5-flash。
+  - key: ttsProvider
+    hidden: true
+    kind: select
+    label: 朗读服务
+    default: auto
+    options:
+      - { value: auto, label: 自动（本机就绪的服务） }
+      - { value: sapi, label: Windows 系统语音 }
+      - { value: kokoro, label: Kokoro }
+      - { value: piper, label: Piper }
+      - { value: "off", label: 关闭 }
+      - { value: system, label: macOS 系统语音, hint: 免费，不联网 }
+      - { value: openai, label: OpenAI 云端朗读, hint: 朗读文本会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
+  - key: ttsVoice
+    hidden: true
+    kind: string
+    label: 音色
+    description: 系统语音填 `say -v '?'` 里的名字，例如 Tingting；OpenAI 填 alloy、nova 等。留空用默认。
+  - key: ttsModel
+    hidden: true
+    kind: string
+    label: 云端朗读模型
+    description: 留空时用 gpt-4o-mini-tts。
+  - key: ttsRate
+    hidden: true
+    kind: number
+    label: 系统语音语速
+    description: 每分钟字数，留空用系统默认。
+  - key: memberVoices
+    hidden: true
+    kind: records
+    label: 成员朗读声线
+    default: []
+    recordFields:
+      - { key: member, kind: string, label: 成员编号, required: true }
+      - { key: provider, kind: string, label: 朗读服务, required: true }
+      - { key: voice, kind: string, label: 音色, required: true }
+  - key: autoRead
+    kind: boolean
+    label: 自动朗读成员回复
+    default: false
+    description: 打开后，当前打开的主题里成员回复到达时自动朗读它的结论，不读过程消息。
+  - key: cloudKey
+    kind: string
+    label: 云端语音 API 密钥的记录名（可选）
+    description: 本机服务可留空。使用云端时，填写「设置 → 密钥」中对应供应商的记录名。OpenAI 可用于转写、朗读或润色，Gemini 用于转写或润色，Anthropic 用于润色。
+runtime:
+  entrypoint: index.ts

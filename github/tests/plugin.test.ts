@@ -1,0 +1,415 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Ctx, ExternalPluginContext, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Services, Topic } from 'hostlet/sdk';
+import githubPlugin from '../index.ts';
+import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
+
+test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, single binding, paginated comments & explicit targets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-v2-test-'));
+  try {
+    const topicsMap = new Map<string, Topic>();
+    let seq = 1;
+    const ops = new Map<string, Op>();
+    const sentMessages: PluginMemberSend[] = [];
+    type ScheduledTask = Parameters<Services['schedule']['register']>[0];
+    const registeredSchedules: ScheduledTask[] = [];
+    const disposers: Array<() => void> = [];
+
+    const makeTopic = (input: { title: string; parentId?: string; defaultMember?: string }): Topic => {
+      const id = `top_${seq++}`;
+      const topic: Topic = {
+        id,
+        title: input.title,
+        parentId: input.parentId ?? null,
+        tags: [],
+        refs: [],
+        pinned: false,
+        caps: {},
+        view: null,
+        dir: join(dir, id),
+        createdAt: Date.now(),
+        lastActiveAt: Date.now(),
+        archivedAt: null,
+        deletedAt: null,
+      };
+      topicsMap.set(id, topic);
+      return topic;
+    };
+
+    let boardFetchRound = 0;
+    let detailLoads = 0;
+    const fakeApi = {
+      getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+      fetchRepoBoardItems: async (repo: string): Promise<{ items: RepoItemSummary[]; notModified: boolean }> => {
+        if (repo === 'acme/paged') {
+          const items: RepoItemSummary[] = Array.from({ length: 42 }, (_, index) => ({
+            repo, kind: 'pr', number: index + 1, subjectKey: `pr:${repo}#${index + 1}`,
+            title: `Paged PR ${index + 1}`, body: 'Body', url: `https://github.com/${repo}/pull/${index + 1}`,
+            author: 'alice', state: index === 0 ? 'merged' : index === 1 ? 'closed' : 'open',
+            draft: index < 3, labels: [], commentCount: index, createdAt: 1000, updatedAt: 1000 + index,
+          }));
+          return { items, notModified: false };
+        }
+        boardFetchRound++;
+        const base: RepoItemSummary[] = [
+          {
+            repo: 'acme/demo', kind: 'pr', number: 12, subjectKey: 'pr:acme/demo#12',
+            title: 'Existing PR', body: 'Initial', url: 'https://github.com/acme/demo/pull/12',
+            author: 'alice', state: 'open', draft: false, labels: [],
+            commentCount: 2, createdAt: 1000, updatedAt: 5000,
+          },
+        ];
+        if (boardFetchRound >= 2) {
+          // Newly arrived Issue (all mode -> auto-tracks in new subtopic!)
+          base.push({
+            repo: 'acme/demo', kind: 'issue', number: 20, subjectKey: 'issue:acme/demo#20',
+            title: 'New community bug', body: 'Steps to reproduce...', url: 'https://github.com/acme/demo/issues/20',
+            author: 'bob', state: 'open', draft: false, labels: ['bug'],
+            commentCount: 0, createdAt: 6000, updatedAt: 6000,
+          });
+          // Newly arrived PR WITHOUT @mindfn (PR rule is mention_only -> must NOT auto-track)
+          base.push({
+            repo: 'acme/demo', kind: 'pr', number: 21, subjectKey: 'pr:acme/demo#21',
+            title: 'Unmentioned PR', body: 'No ping here', url: 'https://github.com/acme/demo/pull/21',
+            author: 'carol', state: 'open', draft: false, labels: [],
+            commentCount: 0, createdAt: 6100, updatedAt: 6100,
+          });
+          // Newly arrived PR WITH @mindfn -> MUST auto-track!
+          base.push({
+            repo: 'acme/demo', kind: 'pr', number: 22, subjectKey: 'pr:acme/demo#22',
+            title: 'Mentioned PR', body: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22',
+            author: 'dave', state: 'open', draft: false, labels: [],
+            commentCount: 0, createdAt: 6200, updatedAt: 6200,
+          });
+          // Newly arrived Issue whose board list says open, but detail snapshot is already closed -> must NOT create an orphan topic
+          base.push({
+            repo: 'acme/demo', kind: 'issue', number: 23, subjectKey: 'issue:acme/demo#23',
+            title: 'Already closed before detail fetch', body: 'Stale open summary', url: 'https://github.com/acme/demo/issues/23',
+            author: 'eve', state: 'open', draft: false, labels: [],
+            commentCount: 0, createdAt: 6300, updatedAt: 6300,
+          });
+        }
+        return { items: base, notModified: false };
+      },
+      fetchSubjectSnapshot: async (repo: string, kind: 'pr' | 'issue', number: number): Promise<SubjectSnapshot> => {
+        if (repo === 'acme/demo' && number === 12) detailLoads++;
+        const now = Date.now();
+        const comments = number === 12
+          ? Array.from({ length: 25 }, (_, i) => ({
+              id: i + 1, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`, repo, kind, number,
+              surface: 'conversation' as const, author: 'alice', actorType: 'User', body: `comment #${i + 1}`,
+              url: `https://github.com/${repo}/issues/${number}#issuecomment-${i + 1}`,
+              path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
+              createdAt: 1000 + i * 100, updatedAt: 1000 + i * 100,
+            }))
+          : [];
+        return {
+          repo, kind, number, subjectKey: `${kind}:${repo.toLowerCase()}#${number}`,
+          title: `Item #${number}`, body: 'Body', url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+          author: 'alice', state: repo === 'acme/paged' && number === 1 ? 'merged' : (repo === 'acme/paged' && number === 2) || (repo === 'acme/demo' && number === 23) ? 'closed' : 'open', draft: false, labels: [],
+          headSha: kind === 'pr' ? '11112222' : null, mergeableState: kind === 'pr' ? 'DIRTY' : null,
+          ciStatus: kind === 'pr' ? 'pass' : 'unknown', ciBlockers: 0,
+          ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
+          reviewDecision: null, reviews: [], reviewThreads: {}, unresolvedThreads: 0,
+          conversationComments: comments, inlineComments: [], commentCount: comments.length,
+          createdAt: 1000, updatedAt: now, observedAt: now,
+        };
+      },
+    } as unknown as GitHubApiClient;
+
+    const services: Record<string, unknown> = {
+      entry: {
+        group: () => () => {},
+        op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
+        invoke: async (name: string) => {
+          assert.equal(name, 'schedule.tasks');
+          return registeredSchedules;
+        },
+      },
+      topics: {
+        get: (id: string) => topicsMap.get(id),
+        scopeIds: (id: string) => topicsMap.has(id) ? [id] : [],
+        create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
+        update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
+      },
+      members: {
+        people: () => [{ id: '@lang', name: 'lang', handle: 'lang', kind: 'person', adapter: '', options: {}, enabled: true }],
+        owner: () => ({ name: 'lang', handle: 'lang' }),
+        get: (id: string) => (id === '@agy' ? { id: '@agy', name: 'Pollux', handle: 'agy', kind: 'agent', adapter: 'agy', options: {}, enabled: true } : undefined),
+        register: (_ctx: Ctx, declaration: PluginMemberRegistration) => {
+          assert.equal(declaration.needsHandling, true);
+          return {
+            sender: { kind: 'member', id: 'github' },
+            send: (msg: PluginMemberSend) => { sentMessages.push(msg); },
+          };
+        },
+      },
+      push: { send: () => {} },
+      notices: { add: () => {} },
+      tools: {},
+      works: { link: () => {} },
+      schedule: {
+        register: (task: ScheduledTask) => {
+          registeredSchedules.push(task);
+          return () => {};
+        },
+      },
+      console: { register: () => () => {} },
+    };
+
+    const ctx = {
+      name: 'github',
+      runtime: { has: (name: string) => name in services },
+      get: (name: string) => services[name],
+      effect: (fn: () => void) => { disposers.push(fn); },
+      on: () => () => {},
+      hook: () => () => {},
+    } as unknown as Ctx;
+
+    const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
+    const ext = {
+      id: 'github', dir,
+      config: {
+        get: () => undefined,
+        all: () => ({}),
+        set: () => {},
+        declare: () => () => {},
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:github' }),
+      },
+      secrets: { get: () => undefined },
+      reload: () => {},
+      topic: () => {
+        const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github' && topic.deletedAt === null);
+        if (bound) return bound;
+        const created = (services.topics as { create(input: { title: string }): Topic }).create({ title: 'GitHub' });
+        created.plugin = 'github';
+        created.pinned = true;
+        created.view = { main: 'github.board', panel: 'chat' };
+        return created;
+      },
+    } as ExternalPluginContext;
+    const plugin = githubPlugin(home, ext, { apiClient: fakeApi, disableAutoBoardRefresh: true });
+    await plugin.start(ctx);
+    const hub = [...topicsMap.values()].find((topic) => topic.plugin === 'github');
+    assert.ok(hub, 'the hub topic comes from ext.topic()');
+
+    const agentOps = [...ops.values()].filter((op) => op.agent === true);
+    const checkDescriptions = (schema: Schema) => {
+      for (const [name, field] of Object.entries(schema.properties ?? {})) {
+        assert.ok(field.description && field.type, name);
+        checkDescriptions(field);
+      }
+    };
+    assert.equal(agentOps.length, 8);
+    for (const op of agentOps) {
+      assert.equal(op.tool, undefined, `${op.name} should be exposed via host_invoke only`);
+      checkDescriptions(op.input!);
+    }
+    const updateInput = ops.get('github.item_update')!.input!.properties!;
+    assert.deepEqual(updateInput.note?.type, ['string', 'null']);
+    assert.deepEqual(updateInput.onlyMentioned?.type, ['boolean', 'null']);
+    assert.deepEqual(updateInput.mentionAccounts?.type, ['array', 'null']);
+    assert.equal(updateInput.boardState, undefined);
+    const repoUpdate = ops.get('github.repo_update')!;
+    assert.equal(repoUpdate.agent, true);
+    const issueRuleInput = repoUpdate.input!.properties!.issueRule!.properties!;
+    assert.deepEqual(issueRuleInput.topicMode?.enum, ['linked_topic', 'new_topic']);
+
+    assert.deepEqual(registeredSchedules.map(({ key, op, args, when }) => ({ key, op, args, when })), [
+      { key: 'plugin:github:sync', op: 'github.sync', args: { scope: 'repos' }, when: { kind: 'every', minutes: 30 } },
+      { key: 'plugin:github:tracking', op: 'github.sync', args: { scope: 'tracking' }, when: { kind: 'every', minutes: 5 } },
+    ]);
+    const [scanJob, trackingJob] = registeredSchedules;
+    const sync = ops.get('github.sync')!;
+
+    const caller = {
+      topicId: 'top_1',
+      member: { id: '@agy', kind: 'agent' as const, name: 'Pollux', handle: 'agy', adapter: 'agy', options: {}, enabled: true },
+    };
+
+    // 1. Save repo with independent Issue (all + new_topic + autoReply) & PR (mention_only + linked_topic top_1) rules
+    await repoUpdate.run({
+      repo: 'acme/demo',
+      issueRule: { enabled: true, topicMode: 'new_topic', topicId: 'top_1', defaultMember: '@agy', mentionMode: 'all', notifyMode: 'immediate', autoReply: true },
+      prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_1', defaultMember: null, mentionMode: 'mention_only', notifyMode: 'digest', digestMaxItems: 1, autoReply: false },
+      ignore: { onlyMentioned: false },
+      syncNow: true,
+    }, caller);
+    // Initial sync establishes lastIssueNumber / lastPrNumber cursors -> no flood notifications
+    assert.equal(sentMessages.length, 0);
+
+    // 2. Second sync discovers Issue #20 (auto-tracked in new subtopic), PR #21 (skipped - no @mindfn), PR #22 (auto-tracked in linked topic top_1),
+    // and Issue #23 (list says open, detail says closed -> must NOT create an orphan topic or tracking row).
+    const topicsBeforeSync = topicsMap.size;
+    const scan = await sync.run(scanJob!.args, caller) as { repos: { syncedRepos: number }; tracking: null; flushedDigests: number };
+    assert.equal(scan.repos.syncedRepos, 1);
+    assert.equal(scan.tracking, null);
+    assert.equal(scan.flushedDigests, 1);
+    assert.equal(topicsMap.size, topicsBeforeSync + 1); // Only Issue #20 created a new topic
+    const q = await ops.get('github.items_query')!.run({ tracked: 'tracked' }, caller) as {
+      items: Array<{ subjectKey: string; tracking: { topicId: string; memberId: string | null; autoReply: boolean } | null }>;
+    };
+    const trackedKeys = q.items.map((i) => i.subjectKey).sort();
+    assert.deepEqual(trackedKeys, ['issue:acme/demo#20', 'pr:acme/demo#22']);
+    const issue23 = await ops.get('github.item_get')!.run({ subjectKey: 'issue:acme/demo#23' }, caller) as {
+      item: { state: string; tracking: unknown };
+    };
+    assert.equal(issue23.item.state, 'closed');
+    assert.equal(issue23.item.tracking, null);
+    const issue20 = q.items.find((i) => i.subjectKey === 'issue:acme/demo#20')!;
+    const pr22 = q.items.find((i) => i.subjectKey === 'pr:acme/demo#22')!;
+    assert.notEqual(issue20.tracking!.topicId, 'top_1'); // Created dedicated new topic!
+    assert.equal(issue20.tracking!.autoReply, true);
+    assert.equal(pr22.tracking!.topicId, 'top_1');       // Bound to PR rule linked topic!
+    assert.equal(pr22.tracking!.autoReply, false);
+    assert.equal(sentMessages.length, 2);
+    assert.deepEqual(sentMessages[0]!.targets, ['@agy']);
+    assert.equal(sentMessages[1]!.targets, undefined);
+    assert.doesNotMatch(sentMessages[1]!.content, /@agy comment text/);
+    assert.deepEqual(sentMessages[1]!.parts, [{ type: 'excerpt', title: 'acme/demo#22 Mentioned PR', author: 'dave', text: '@mindfn please review this\n@agy comment text', url: 'https://github.com/acme/demo/pull/22' }]);
+    assert.ok(sentMessages.some((m) => m.content.includes('自动回复')));
+
+    const countBeforePolling = boardFetchRound;
+    const tracking = await sync.run(trackingJob!.args, caller) as { repos: null; tracking: { polled: number } };
+    assert.equal(tracking.repos, null);
+    assert.equal(tracking.tracking.polled, 2);
+    assert.equal(boardFetchRound, countBeforePolling);
+
+    const combined = await sync.run({}, caller) as { repos: { syncedRepos: number }; tracking: { polled: number } };
+    assert.equal(combined.repos.syncedRepos, 1);
+    assert.equal(combined.tracking.polled, 2);
+    assert.equal(boardFetchRound, countBeforePolling + 1);
+
+    const boardView = ops.get('github.board_view')!;
+    const repositoryView = await boardView.run({ tab: 'repos' }, caller) as {
+      management: { task: ScheduledTask; trackingTask: ScheduledTask };
+    };
+    assert.equal(repositoryView.management.task, scanJob);
+    assert.equal(repositoryView.management.trackingTask, trackingJob);
+    const scopedKeys = async (args: { repo: string; topicId?: string }) => {
+      const result = await boardView.run({ ...args, state: 'open' }, caller) as {
+        groups: Array<{ items: Array<{ subjectKey: string }> }>;
+      };
+      return result.groups.flatMap(({ items }) => items.map(({ subjectKey }) => subjectKey)).sort();
+    };
+    assert.deepEqual(await scopedKeys({ repo: 'acme/demo' }), ['pr:acme/demo#12', 'pr:acme/demo#21', 'pr:acme/demo#22']);
+    assert.deepEqual(await scopedKeys({ repo: 'acme/demo', topicId: issue20.tracking!.topicId }), ['issue:acme/demo#20']);
+
+    // Verify repo cursors advanced to #23 (issue) and #22 (pr)
+    const reposList = await ops.get('github.repos_list')!.run({}, caller) as {
+      repos: Array<{ repo: string; lastIssueNumber: number; lastPrNumber: number }>;
+      schedule: ScheduledTask;
+      trackingSchedule: ScheduledTask;
+    };
+    assert.equal(reposList.schedule, scanJob);
+    assert.equal(reposList.trackingSchedule, trackingJob);
+    assert.equal(reposList.repos[0]!.lastIssueNumber, 23);
+    assert.equal(reposList.repos[0]!.lastPrNumber, 22);
+
+    // 3. A pasted URL resolves the kind, repository and defaults used by the shared editor.
+    const get = ops.get('github.item_get')!;
+    const update = ops.get('github.item_update')!;
+    const prByUrl = await get.run({ url: ' https://github.com/acme/demo/pull/12/files?diff=split#diff-abc ' }, caller) as {
+      item: { subjectKey: string; repoDefaults: { onlyMentioned: boolean }; mergeableState: string; ciStatus: string; commentCount: number };
+    };
+    assert.equal(prByUrl.item.subjectKey, 'pr:acme/demo#12');
+    assert.equal(prByUrl.item.repoDefaults.onlyMentioned, false);
+    assert.deepEqual([prByUrl.item.mergeableState, prByUrl.item.ciStatus, prByUrl.item.commentCount], ['DIRTY', 'pass', 25]);
+    assert.equal(detailLoads, 1);
+    await get.run({ subjectKey: prByUrl.item.subjectKey }, caller);
+    assert.equal(detailLoads, 1);
+    await get.run({ subjectKey: prByUrl.item.subjectKey, refresh: true }, caller);
+    assert.equal(detailLoads, 2);
+    await assert.rejects(async () => get.run({ url: 'https://github.com.example.org/acme/demo/pull/12' }, caller), /完整的 GitHub PR 或 Issue 链接/);
+    await assert.rejects(async () => get.run({ url: 'https://github.com/acme/demo/issues/9007199254740992' }, caller), /完整的 GitHub PR 或 Issue 链接/);
+
+    // 4. Manual item_update binds PR #12 and paginates 25 comments (10 + 10 + 5).
+    await ops.get('github.item_update')!.run({
+      subjectKey: 'pr:acme/demo#12', tracking: true, topicId: 'top_1', memberId: '@agy', note: 'manual track',
+      onlyMentioned: true, mentionAccounts: ['mindfn'], autoReply: true,
+    }, caller);
+    const p1 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10 }, caller) as { items: unknown[]; nextCursor: string | null; total: number };
+    assert.equal(p1.total, 25);
+    assert.equal(p1.items.length, 10);
+    const p2 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10, cursor: p1.nextCursor }, caller) as { items: unknown[]; nextCursor: string | null };
+    const p3 = await ops.get('github.item_comments')!.run({ subjectKey: 'pr:acme/demo#12', limit: 10, cursor: p2.nextCursor }, caller) as { items: unknown[]; nextCursor: string | null };
+    assert.equal(p2.items.length, 10);
+    assert.equal(p3.items.length, 5);
+    assert.equal(p3.nextCursor, null);
+
+    // 5. Pause and delete the repository, then register an individual Issue without adding a repository.
+    const paused = await repoUpdate.run({ repo: 'acme/demo', enabled: false, syncNow: false }, caller) as { repo: { enabled: boolean } };
+    assert.equal(paused.repo.enabled, false);
+    const del = await ops.get('github.repo_delete')!.run({ repo: 'acme/demo' }, caller) as { deleted: boolean };
+    assert.equal(del.deleted, true);
+
+    const standalone = 'https://github.com/acme/standalone/issues/31#issuecomment-42';
+    const issueByUrl = await get.run({ url: standalone }, caller) as { item: { subjectKey: string; tracking: null } };
+    assert.equal(issueByUrl.item.subjectKey, 'issue:acme/standalone#31');
+    assert.equal(issueByUrl.item.tracking, null);
+    await get.run({ url: 'https://github.com/acme/standalone/issues/32' }, caller);
+    await update.run({ url: standalone, tracking: true, topicId: 'top_1', note: 'standalone' }, caller);
+    const updated = await get.run({ subjectKey: issueByUrl.item.subjectKey }, caller) as {
+      item: { tracking: { topicId: string; note: string } };
+    };
+    assert.equal(updated.item.tracking.topicId, 'top_1');
+    assert.equal(updated.item.tracking.note, 'standalone');
+    for (const scope of ['topic', 'all']) {
+      const standaloneBoard = await ops.get('github.board_view')!.run({ scope, repo: 'acme/standalone', kind: 'issue' }, caller) as {
+        totalItems: number; repoOptions: string[];
+      };
+      assert.equal(standaloneBoard.totalItems, 1);
+      assert.ok(standaloneBoard.repoOptions.includes('acme/standalone'));
+    }
+
+    // 6. The board pages globally within the result set and the public state filter agrees.
+    await repoUpdate.run({
+      repo: 'acme/paged',
+      prRule: { enabled: false, topicMode: 'linked_topic', topicId: 'top_1' },
+    }, caller);
+    const itemsOnPages = [];
+    for (const page of [1, 2, 3]) {
+      const viewPage = await boardView.run({ scope: 'all', repo: 'acme/paged', page }, caller) as {
+        page: number; totalPages: number; totalItems: number; groups: Array<{ state: string; items: Array<{ subjectKey: string }> }>;
+      };
+      assert.deepEqual([viewPage.page, viewPage.totalPages, viewPage.totalItems], [page, 3, 42]);
+      const rows = viewPage.groups.flatMap((group) => group.items);
+      assert.equal(rows.length, page === 3 ? 2 : 20);
+      itemsOnPages.push(...rows.map((row) => row.subjectKey));
+    }
+    assert.equal(new Set(itemsOnPages).size, 42);
+    const draft = await ops.get('github.items_query')!.run({ repo: 'acme/paged', state: 'draft' }, caller) as {
+      items: Array<{ subjectKey: string; state: string; author: string; commentCount: number }>;
+    };
+    assert.deepEqual(draft.items.map((item) => [item.subjectKey, item.state, item.author, item.commentCount]), [['pr:acme/paged#3', 'draft', 'alice', 2]]);
+    const merged = await boardView.run({ scope: 'all', repo: 'acme/paged', state: 'merged', page: 3 }, caller) as {
+      page: number; totalItems: number; groups: Array<{ state: string }>;
+    };
+    assert.equal(merged.page, 1);
+    assert.equal(merged.totalItems, 1);
+    assert.equal(merged.groups[0]?.state, 'merged');
+    await update.run({ subjectKey: 'pr:acme/paged#42', tracking: true, topicId: 'top_1' }, caller);
+    assert.deepEqual(await scopedKeys({ repo: 'acme/paged' }), ['pr:acme/paged#42']);
+
+    // 7. Reject tracking on merged/closed items without creating orphan topics or tracking rows.
+    const topicsBeforeReject = topicsMap.size;
+    await assert.rejects(
+      async () => update.run({ subjectKey: 'pr:acme/paged#1', tracking: true, createTopic: true }, caller),
+      /已合并（merged），无法开启跟踪/,
+    );
+    await assert.rejects(
+      async () => update.run({ subjectKey: 'pr:acme/paged#2', tracking: true, createTopic: true }, caller),
+      /已关闭（closed），无法开启跟踪/,
+    );
+    assert.equal(topicsMap.size, topicsBeforeReject);
+    const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
+    assert.equal(closedGet.item.tracking, null);
+
+    for (const d of disposers) d();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,10 @@
+pluginId: adapter-echo
+version: 0.1.0-alpha.1
+name: 回声
+description:
+  default: 不调用模型的测试适配器，原样回话并支持 !say / !tool / !ask / !fail / !context / !key 指令，用来试用和验证宿主流程。
+  translations:
+    zh: 不调用模型的测试适配器，原样回话并支持 !say / !tool / !ask / !fail / !context / !key 指令，用来试用和验证宿主流程。
+    en: Zero-model test adapter that echoes input and supports !say / !tool / !ask / !fail / !context / !key directives for trying and testing Hostlet workflows.
+runtime:
+  entrypoint: index.ts

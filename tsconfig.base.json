@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "target": "ES2024",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "typeRoots": ["../hostlet/node_modules/@types"],
+    "types": ["node"],
+    "paths": {
+      "hostlet/sdk": ["../hostlet/dist/sdk/index.d.ts"],
+      "hostlet/adapter-kit": ["../hostlet/dist/sdk/adapter-kit.d.ts"]
+    }
+  }
+}

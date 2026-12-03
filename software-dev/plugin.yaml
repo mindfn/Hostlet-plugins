@@ -1,0 +1,12 @@
+pluginId: software-dev
+version: 0.1.0-alpha.1
+name: 协作开发
+description:
+  default: 多成员软件工程协作，提供跨系列复核签名与本地 Git 合入门禁。
+  translations:
+    zh: 多成员软件工程协作，提供跨系列复核签名与本地 Git 合入门禁。
+    en: "Multi-member software engineering: cross-family review signatures and a local Git merge gate."
+steps:
+  - text: "在要保护的仓库主工作区运行 `node <本插件目录>/scripts/hooks/review-gate.mjs install` 安装 Git 钩子，详见插件 README。"
+runtime:
+  entrypoint: index.ts

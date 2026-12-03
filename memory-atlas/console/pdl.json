@@ -1,0 +1,120 @@
+{
+  "views": {
+    "atlas.memory": {
+      "vm": "plugin:memory-atlas/view",
+      "bare": true,
+      "blocks": [{
+        "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
+        "actions": [
+          { "type": "button", "label": "打开 Atlas", "act": "plugin:memory-atlas/tab", "args": { "v": "profiles" }, "when": "!$.tab" },
+          { "type": "button", "label": "收起 Atlas", "act": "plugin:memory-atlas/tab", "args": { "v": "" }, "when": "$.tab" }
+        ],
+        "blocks": [
+          { "type": "toolbar", "when": "$.tab", "items": [
+            { "type": "seg", "variant": "tabs", "value": "$.tab", "options": "$.tabs", "act": "plugin:memory-atlas/tab" }
+          ] },
+          { "type": "notice", "tone": "danger", "text": "$.error", "when": "$.error" },
+          { "type": "view", "id": "atlas.records", "data": "@", "when": "$.showRecords" },
+          { "type": "view", "id": "atlas.graph", "data": "@", "when": "$.showGraph" },
+          { "type": "view", "id": "atlas.health", "data": "@", "when": "$.showHealth" }
+        ]
+      }]
+    },
+    "atlas.records": {
+      "bare": true,
+      "blocks": [
+        { "type": "toolbar", "items": [
+          { "type": "component", "use": "labelSearch", "props": "$.search" },
+          { "type": "grow" },
+          { "type": "button", "label": "$.addLabel", "icon": "plus", "act": "plugin:memory-atlas/edit" }
+        ] },
+        { "type": "text", "variant": "meta", "text": "正在读取记录", "when": "$.loading" },
+        { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.record", "expand": "many",
+          "empty": "当前筛选没有记录。", "when": "$.recordsLoaded" },
+        { "type": "toolbar", "when": "$.pages", "items": [
+          { "type": "text", "variant": "meta", "text": "$.pages" },
+          { "type": "grow" },
+          { "type": "button", "label": "上一页", "act": "plugin:memory-atlas/page", "args": { "v": "-1" }, "disabled": "$.firstPage" },
+          { "type": "button", "label": "下一页", "act": "plugin:memory-atlas/page", "args": { "v": "1" }, "disabled": "$.lastPage" }
+        ] }
+      ]
+    },
+    "atlas.graph": {
+      "bare": true,
+      "blocks": [
+        { "type": "notice", "text": "$.indexNotice", "when": "$.indexNotice" },
+        { "type": "toolbar", "when": "$.indexReady", "items": [
+          { "type": "component", "use": "labelSearch", "props": "$.graphSearch" },
+          { "type": "select", "id": "atlas-depth", "label": "关系范围", "value": "$.depth",
+            "options": [["1", "一跳"], ["2", "两跳"]], "change": "plugin:memory-atlas/depth" }
+        ] },
+        { "type": "text", "variant": "meta", "text": "正在读取关系", "when": "$.graphLoading" },
+        { "type": "split", "variant": "aside", "when": "$.graphVisible",
+          "left": [
+            { "type": "toolbar", "when": "$.hasNodes", "items": [
+              { "type": "button", "label": "缩小", "act": "plugin:memory-atlas/zoom", "args": { "v": "out" } },
+              { "type": "button", "label": "放大", "act": "plugin:memory-atlas/zoom", "args": { "v": "in" } },
+              { "type": "button", "label": "居中", "act": "plugin:memory-atlas/zoom", "args": { "v": "center" } }
+            ] },
+            { "type": "component", "use": "plugin:memory-atlas/nodeDragGraph", "props": "$.graph" }
+          ],
+          "right": [
+            { "type": "view", "id": "atlas.evidence", "data": "$.nodeDetail", "when": "$.nodeDetail" },
+            { "type": "text", "variant": "meta", "text": "选择节点以查看关联证据。", "when": "$.pickNode" }
+          ]
+        }
+      ]
+    },
+    "atlas.evidence": {
+      "bare": true,
+      "blocks": [
+        { "type": "label", "text": "$.title" },
+        { "type": "text", "variant": "meta", "text": "$.meta", "when": "$.meta" },
+        { "type": "markdown", "text": "$.text", "when": "$.text" },
+        { "type": "toolbar", "when": "$.controls", "items": "$.controls" },
+        { "type": "text", "variant": "meta", "text": "正在读取关联记录", "when": "$.pending" },
+        { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.evidenceRow", "expand": "many",
+          "empty": "暂无关联记录。", "when": "!$.pending" }
+      ]
+    },
+    "atlas.health": {
+      "bare": true,
+      "blocks": [
+        { "type": "notice", "text": "$.indexNotice", "when": "$.indexNotice" },
+        { "type": "section", "title": "语料覆盖", "when": "$.overview",
+          "actions": [
+            { "type": "button", "label": "重建 Atlas 索引", "icon": "refresh", "act": "plugin:memory-atlas/rebuild",
+              "when": "$.indexReady", "disabled": "$.rebuilding" }
+          ],
+          "blocks": [
+            { "type": "kv", "from": "$.metrics", "when": "$.metrics" },
+            { "type": "text", "variant": "meta", "text": "$.syncTimes", "when": "$.syncTimes" }
+          ]
+        },
+        { "type": "section", "title": "关系分布", "when": "$.relations", "blocks": [{ "type": "kv", "from": "$.relations" }] },
+        { "type": "list", "id": "atlas-health", "groups": "$.healthGroups", "row": "atlas.evidenceRow", "when": "$.healthGroups" }
+      ]
+    }
+  },
+  "rows": {
+    "atlas.record": {
+      "layout": "two", "key": "@id", "title": "@title", "sub": "@sub",
+      "acts": [
+        { "label": "打开出处", "icon": "jump", "act": "hlGo", "args": { "a": "@address" }, "when": "@address" },
+        { "label": "提及与关联记录", "icon": "search", "act": "plugin:memory-atlas/entityDetail", "args": { "id": "@id" }, "when": "@entity" },
+        { "label": "编辑", "icon": "pen", "act": "plugin:memory-atlas/edit", "args": { "id": "@id" }, "when": "@editable" },
+        { "label": "合并", "icon": "link", "act": "plugin:memory-atlas/merge", "args": { "id": "@id" }, "when": "@mergeable" },
+        { "label": "退役", "icon": "archive", "act": "plugin:memory-atlas/retire", "args": { "id": "@id" }, "when": "@editable" }
+      ],
+      "expand": [{ "type": "markdown", "text": "@body", "when": "@body" }]
+    },
+    "atlas.evidenceRow": {
+      "layout": "two", "key": "@id", "title": "@title", "sub": "@sub",
+      "acts": [
+        { "label": "打开出处", "icon": "jump", "act": "hlGo", "args": { "a": "@address" }, "when": "@address" },
+        { "label": "查看节点", "icon": "right", "act": "plugin:memory-atlas/pickNode", "args": { "id": "@node" }, "when": "@node" }
+      ],
+      "expand": [{ "type": "markdown", "text": "@body", "when": "@body" }]
+    }
+  }
+}

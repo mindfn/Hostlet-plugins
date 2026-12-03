@@ -1,0 +1,45 @@
+pluginId: github
+version: 0.1.0-alpha.1
+name: GitHub 协作
+description:
+  default: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
+  translations:
+    zh: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
+    en: Browse GitHub pull requests and issues and route updates to a tracking topic.
+topic:
+  title: GitHub
+  summary: 集中管理跟踪的 GitHub 仓库、PR / Issue 看板与唯一跟踪归属。
+  pinned: true
+  view:
+    main: github.board
+    panel: chat
+steps:
+  - text: 本机已完成 `gh auth login` 时无需填写令牌，插件自动复用 `gh` 凭据；也可在下方填入个人访问令牌（PAT）覆盖。
+  - text: 在「GitHub」主题或关联仓库的项目主题中打开「仓库」页，添加 `owner/repo` 并配置 Issue / PR 通知规则。在同一页分别设置仓库扫描和已跟踪条目轮询的周期。
+  - text: 在看板点击「登记 PR / Issue」，粘贴完整 GitHub 链接即可设置跟踪主题与负责成员。
+configuration:
+  - key: token
+    label: GitHub 访问令牌（可选）
+    kind: secret
+    required: false
+    description: 留空则自动复用本机 `gh auth token`。填写后优先使用该令牌访问 GitHub API。
+  - key: defaultIgnoreBots
+    label: 新建仓库默认忽略 Bot
+    kind: boolean
+    required: false
+    default: true
+    description: 作为添加仓库时的默认过滤项，具体仓库可在仓库编辑中独立调整。
+  - key: defaultIgnoreSelf
+    label: 新建仓库默认忽略自身回声
+    kind: boolean
+    required: false
+    default: true
+    description: 默认忽略当前认证 GitHub 账号自己发表的评论和审查。
+  - key: defaultIgnorePatterns
+    label: 新建仓库默认忽略正文正则
+    kind: string
+    required: false
+    default: "^@(codex|copilot)\\s+review$"
+    description: 按换行或逗号分隔，作为新建仓库时的默认正文忽略规则。
+runtime:
+  entrypoint: index.ts

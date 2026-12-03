@@ -1,0 +1,67 @@
+{
+  "ns": "starter",
+  "icons": {
+    "note": "<path d=\"M5 3h10l4 4v14H5z\"/><path d=\"M15 3v4h4\"/><path d=\"M8 12h8\"/><path d=\"M8 16h5\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "title": "便签",
+      "add": "添加便签",
+      "text": "便签内容",
+      "empty": "这个主题还没有便签。",
+      "loading": "正在读取便签",
+      "help": "成员也能通过 host_invoke 读写这里的便签；成员删除需要机主批准，清空只有机主能做。",
+      "remove": "删除这条便签？",
+      "delete": "删除",
+      "clear": "清空",
+      "clearAsk": "清空这个主题的全部便签？"
+    },
+    "en": {
+      "title": "Notes",
+      "add": "Add note",
+      "text": "Note",
+      "empty": "No notes in this topic yet.",
+      "loading": "Loading notes",
+      "help": "Members can read and add notes with host_invoke; a member removing one needs the owner's approval, and only the owner can clear them.",
+      "remove": "Remove this note?",
+      "delete": "Remove",
+      "clear": "Clear",
+      "clearAsk": "Clear every note in this topic?"
+    }
+  },
+  "topicViews": [
+    { "id": "starter.notes", "title": "t:starter.title", "icon": "note", "places": ["main", "panel"] }
+  ],
+  "requests": {
+    "notes": {
+      "path": "notes",
+      "invalidateOn": ["starter.changed"],
+      "query": { "topicId": "host:currentTopic.id" }
+    }
+  },
+  "views": {
+    "starter.notes": {
+      "vm": "plugin:starter/notes",
+      "blocks": [
+        {
+          "type": "section", "title": "t:starter.title", "help": "t:starter.help",
+          "actions": [
+            { "type": "button", "label": "t:starter.clear", "act": "plugin:starter/clear" },
+            { "type": "button", "label": "t:starter.add", "icon": "plus", "primary": true, "act": "plugin:starter/add" }
+          ],
+          "blocks": [
+            { "type": "text", "variant": "meta", "text": "t:starter.loading", "when": "$.loading" },
+            {
+              "type": "list", "id": "starter-notes", "from": "$.notes", "when": "!$.loading",
+              "empty": "t:starter.empty",
+              "row": {
+                "layout": "two", "key": "@id", "title": "@text", "sub": "@sub",
+                "act": "plugin:starter/remove", "args": { "id": "@id" }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

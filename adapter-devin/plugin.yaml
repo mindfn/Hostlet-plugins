@@ -1,0 +1,10 @@
+pluginId: adapter-devin
+version: 0.1.0-alpha.1
+name: Devin
+description:
+  default: 通过 devin acp 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询。
+  translations:
+    zh: 通过 devin acp 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询。
+    en: Connects the Devin CLI over ACP with mid-turn append, external session resume, isolated managed accounts, and quota probing.
+runtime:
+  entrypoint: index.ts

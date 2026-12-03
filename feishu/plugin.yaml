@@ -1,0 +1,112 @@
+pluginId: feishu
+version: 0.1.0-alpha.1
+name: 飞书 / Lark
+icon: icon.svg
+description:
+  default: 把指定的飞书会话连接到主题，以会话成员身份收发文本、图片、文件及引用回复。
+steps:
+  - text: 点「生成二维码」，用飞书或 Lark 扫码确认。在机器人单聊里发 /topics 选主题、/use 切换，或在下方「当前主题」里选择。
+  - text: 接入已有自建应用时填写 App ID 和 Secret，开启机器人，订阅 im.message.receive_v1，并授予接收、发送消息及获取与上传图片/文件资源（im:resource）的权限。
+  - text: 手填私聊和群聊按绑定表接入。机主在设置中切换这些会话的主题，群内发言需点名机器人。
+  - text: 在飞书选择长连接接收事件。
+    mode: websocket
+  - text: 将专用 HTTPS 路径 /feishu/events 转到下方本机回调端口的同一路径，然后在飞书验证 URL。
+    mode: webhook
+configuration:
+  - key: feishu_qr_login
+    label: 扫码绑定单聊
+    kind: operation
+    target: [registeredApp, appId, appSecret, region, mode]
+    status: { method: feishu.login_state }
+    actions:
+      - id: qr-generate
+        label: 生成二维码
+        render: button
+        resultRender: img
+        action: { method: feishu.qr_generate }
+        next: qr-status
+      - id: qr-status
+        label: 等待授权
+        render: polling
+        action: { method: feishu.qr_status }
+        timeout: 600
+        rollback: qr-generate
+        cancel: disconnect
+        next: disconnect
+      - id: disconnect
+        label: 断开连接
+        render: button
+        action: { method: feishu.disconnect }
+        next: qr-generate
+  - key: feishu_current_topic
+    label: 当前主题
+    kind: operation
+    target: [bindings]
+    status: { method: feishu.route_state }
+    actions:
+      - id: select-topic
+        label: 切换主题
+        render: button
+        action: { method: feishu.route_select }
+  - key: allowProactivePush
+    label: 允许成员主动 @ 推送到飞书
+    kind: boolean
+    default: true
+    description: 在当前主题点名飞书会话可向它发送可见消息。关闭后，飞书发起的楼仍可接收回复。
+  - key: region
+    label: 应用平台
+    kind: select
+    default: feishu
+    options:
+      - { value: feishu, label: 飞书 }
+      - { value: lark, label: Lark }
+  - key: appId
+    label: 自建应用 App ID（手动接入）
+    kind: string
+  - key: registeredApp
+    label: 扫码应用与单聊绑定
+    kind: secret
+    hidden: true
+  - key: appSecret
+    label: App Secret
+    kind: secret
+  - key: mode
+    label: 事件接入方式
+    kind: select
+    default: websocket
+    options:
+      - { value: websocket, label: 长连接 }
+      - { value: webhook, label: Webhook }
+  - key: verificationToken
+    label: Verification Token
+    kind: secret
+    requiredWhen: { key: mode, value: webhook }
+  - key: encryptKey
+    label: Encrypt Key（飞书启用加密时填写）
+    kind: secret
+  - key: port
+    label: 回调监听端口（127.0.0.1）
+    kind: number
+    default: 4637
+    minimum: 1024
+    maximum: 65535
+  - key: bindings
+    label: 飞书会话与主题
+    kind: records
+    default: []
+    recordFields:
+      - { key: chatId, label: 飞书 chat_id, kind: string, required: true }
+      - { key: topicId, label: Hostlet 主题编号, kind: string, required: true }
+      - { key: name, label: 会话成员姓名, kind: string, required: true }
+      - { key: target, label: 旧版手填收件人, kind: string, hidden: true }
+configurationVariants:
+  discriminator: mode
+  branches:
+    - id: websocket
+      when: { properties: { mode: { const: websocket } } }
+      fields: []
+    - id: webhook
+      when: { properties: { mode: { const: webhook } } }
+      fields: [verificationToken, encryptKey, port]
+runtime:
+  entrypoint: dist/index.mjs

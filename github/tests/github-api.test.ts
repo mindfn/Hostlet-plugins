@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { GitHubApiClient, GitHubApiError } from '../src/github-api.ts';
+import { GitHubStore } from '../src/store.ts';
+
+function jsonResponse(body: unknown, opts: { status?: number; headers?: Record<string, string> } = {}): Response {
+  return new Response(body === null ? null : JSON.stringify(body), {
+    status: opts.status ?? 200,
+    headers: { 'content-type': 'application/json', ...(opts.headers ?? {}) },
+  });
+}
+
+test('github-api: tailOnly baseline jumps straight to rel="last" page on huge comment threads', async () => {
+  const urls: string[] = [];
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith('&page=1')) {
+        return jsonResponse(
+          [{ id: 1, user: { login: 'old' }, body: 'first', created_at: '2026-01-01T00:00:00Z' }],
+          { headers: { link: '<https://api.github.com/repos/a/b/issues/1/comments?per_page=100&page=25>; rel="last"' } },
+        );
+      }
+      if (url.endsWith('&page=25')) {
+        return jsonResponse([
+          { id: 2499, user: { login: 'alice' }, body: 'recent', created_at: '2026-11-27T01:00:00Z' },
+          { id: 2500, user: { login: 'bob' }, body: 'latest', created_at: '2026-11-27T02:00:00Z' },
+        ]);
+      }
+      throw new Error(`unexpected url: ${url}`);
+    },
+  });
+
+  const res = await api.fetchCommentsBounded('/repos/a/b/issues/1/comments', 'a/b', 'pr', 1, 'conversation', { tailOnly: true });
+  assert.equal(res.pagesFetched, 2);
+  assert.equal(urls.length, 2);
+  assert.equal(res.comments.at(-1)?.id, 2500);
+});
+
+test('github-api: incremental comments enforce since=(created_at-1s), id>sinceId, and maxPages cap', async () => {
+  const urls: string[] = [];
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      urls.push(url);
+      const page = Number(/page=(\d+)/.exec(url)?.[1] ?? 1);
+      const rows = Array.from({ length: 100 }, (_, i) => ({
+        id: (page - 1) * 100 + i + 100,
+        user: { login: 'alice' },
+        body: `msg-${page}-${i}`,
+        created_at: '2026-11-27T02:00:00Z',
+      }));
+      return jsonResponse(rows);
+    },
+  });
+
+  const res = await api.fetchCommentsBounded('/repos/a/b/pulls/9/comments', 'a/b', 'pr', 9, 'inline', {
+    sinceId: 150,
+    sinceIso: '2026-11-27T02:00:05.000Z',
+    maxPages: 2,
+  });
+  assert.equal(res.pagesFetched, 2);
+  assert.equal(res.reachedEnd, false);
+  assert.ok(urls[0]!.includes('since=2026-11-27T02%3A00%3A04.000Z'));
+  assert.ok(res.comments.every((c) => c.id > 150));
+});
+
+test('github-api: the repo list includes PR state, draft, author and discussion count and honors 304', async () => {
+  const store = new GitHubStore(':memory:');
+  let call = 0;
+  let sawIfNoneMatch: string | null = null;
+  const api = new GitHubApiClient({
+    store,
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async (input, init) => {
+      assert.match(String(input), /\/issues\?state=all/);
+      call++;
+      const headers = new Headers(init?.headers);
+      if (headers.get('if-none-match')) sawIfNoneMatch = headers.get('if-none-match');
+      if (call === 1) {
+        return jsonResponse([
+          { number: 1, state: 'closed', pull_request: { merged_at: '2026-11-27T00:01:02Z' }, comments: 4, user: { login: 'alice' } },
+          { number: 2, state: 'open', pull_request: { merged_at: null }, draft: true, comments: 3, user: { login: 'bob' } },
+          { number: 3, state: 'closed', comments: 1, user: { login: 'carol' } },
+        ], { headers: { etag: 'W/"abc123"' } });
+      }
+      return new Response(null, { status: 304 });
+    },
+  });
+
+  const first = await api.fetchRepoBoardItems('a/b', { maxPages: 1 });
+  assert.equal(first.notModified, false);
+  assert.deepEqual(first.items.map(({ kind, state, draft, author, commentCount }) => [kind, state, draft, author, commentCount]), [
+    ['pr', 'merged', false, 'alice', 4],
+    ['pr', 'open', true, 'bob', 3],
+    ['issue', 'closed', false, 'carol', 1],
+  ]);
+  const second = await api.fetchRepoBoardItems('a/b', { maxPages: 1 });
+  assert.equal(second.notModified, true);
+  assert.equal(sawIfNoneMatch, 'W/"abc123"');
+  assert.equal(call, 2);
+  store.close();
+});
+
+test('github-api: classifies 401/403/404 permanent vs 403-ratelimit/429/503 transient errors', async () => {
+  const make = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    new GitHubApiClient({
+      getConfigToken: () => 'ghp_testtoken1234567890',
+      fetchImpl: async () => jsonResponse(body, { status, headers }),
+    });
+
+  await assert.rejects(
+    () => make(401, { message: 'Bad credentials' }).getJson('/user'),
+    (e: unknown) => e instanceof GitHubApiError && e.kind === 'permanent' && e.code === 'unauthorized',
+  );
+  await assert.rejects(
+    () => make(404, { message: 'Not Found' }).getJson('/repos/a/b'),
+    (e: unknown) => e instanceof GitHubApiError && e.kind === 'permanent' && e.code === 'not_found',
+  );
+  await assert.rejects(
+    () => make(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0' }).getJson('/repos/a/b'),
+    (e: unknown) => e instanceof GitHubApiError && e.kind === 'transient' && e.code === 'rate_limited',
+  );
+  await assert.rejects(
+    () => make(503, { message: 'Service Unavailable' }).getJson('/repos/a/b'),
+    (e: unknown) => e instanceof GitHubApiError && e.kind === 'transient' && e.code === 'server_error',
+  );
+});
