@@ -335,6 +335,7 @@ export default function (ui) {
         const st = stateFor(targetTopicId);
         const boundId = saved?.trip?.id || targetTripId;
         if (boundId) st.tripId = boundId;
+        if (isCreate) st.savedMapView = null;
         st.scope = 'current';
         st.boardRev = (st.boardRev || 0) + 1;
         render(true);
@@ -731,6 +732,27 @@ export default function (ui) {
     if (textEl) textEl.value = '';
   }
 
+  function currentViewportKeyFor(st) {
+    if (st.rangeStart && st.rangeEnd) return `${st.rangeStart}~${st.rangeEnd}`;
+    if (st.dayFilter && st.dayFilter !== 'all') return `day:${st.dayFilter}`;
+    return 'all';
+  }
+
+  function saveMapView(st, tripId, viewportKey, rawView) {
+    if (!rawView || typeof rawView !== 'object') return;
+    const lat = Number(rawView.center?.lat);
+    const lng = Number(rawView.center?.lng);
+    const zoom = Number(rawView.zoom);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(zoom)) return;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180 || zoom < 1 || zoom > 22) return;
+    st.savedMapView = {
+      tripId: typeof tripId === 'string' ? tripId : (st.tripId || ''),
+      viewportKey: typeof viewportKey === 'string' && viewportKey ? viewportKey : currentViewportKeyFor(st),
+      center: { lat, lng },
+      zoom,
+    };
+  }
+
   function syncRouteSelectionDom(stopId) {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
     document.querySelectorAll('.tr-route-item').forEach((el) => {
@@ -764,6 +786,13 @@ export default function (ui) {
     if (!msg || typeof msg !== 'object') return;
     const topicId = currentTopicId();
     const st = stateFor(topicId);
+    if (msg.type === 'viewportChange') {
+      saveMapView(st, msg.tripId || visibleTripIdFor(topicId), msg.viewportKey || currentViewportKeyFor(st), msg.view);
+      return;
+    }
+    if (msg.preservedView) {
+      saveMapView(st, visibleTripIdFor(topicId), currentViewportKeyFor(st), msg.preservedView);
+    }
     if (msg.type === 'selectStop' && typeof msg.stopId === 'string') {
       st.selectedStopId = msg.stopId;
       st.selectedDraftMarkerId = '';
@@ -1423,6 +1452,18 @@ export default function (ui) {
               ? activeFormalDays[0].dayIndex
               : 1;
 
+        const sv = st.savedMapView;
+        const preservedView =
+          sv &&
+          sv.tripId === activeTripId &&
+          sv.viewportKey === viewportKey &&
+          sv.center &&
+          Number.isFinite(sv.center.lat) &&
+          Number.isFinite(sv.center.lng) &&
+          Number.isFinite(sv.zoom)
+            ? { center: { lat: sv.center.lat, lng: sv.center.lng }, zoom: sv.zoom }
+            : null;
+
         return {
           load,
           pending,
@@ -1453,6 +1494,7 @@ export default function (ui) {
             defaultDayIndex,
             viewportKey,
             hasRangeFilter,
+            preservedView,
             showRoutes: showMapRoutes,
             showDrafts: showMapDrafts,
             selectedStopId,
@@ -1571,6 +1613,7 @@ export default function (ui) {
           st.rangeOpen = false;
         }
         st.dayFilter = 'all';
+        st.savedMapView = null;
         render(true);
       },
       clearDateRange() {
@@ -1581,6 +1624,7 @@ export default function (ui) {
         st.rangeStep = 0;
         st.dayFilter = 'all';
         st.rangeOpen = false;
+        st.savedMapView = null;
         render(true);
       },
       confirmDeleteCurrentPlan() {
@@ -1616,6 +1660,7 @@ export default function (ui) {
             cur.rangeStart = '';
             cur.rangeEnd = '';
             cur.dayFilter = 'all';
+            cur.savedMapView = null;
             cur.boardRev = (cur.boardRev || 0) + 1;
             render(true);
             if (typeof toast === 'function') toast(`已删除方案「${targetTitle}」`);
@@ -1892,6 +1937,7 @@ export default function (ui) {
         st.rangeOpen = false;
         st.dayFilter = 'all';
         st.syncMapProvider = '';
+        st.savedMapView = null;
         st.boardRev = (st.boardRev || 0) + 1;
         render(true);
       },
@@ -1901,6 +1947,7 @@ export default function (ui) {
         st.dayFilter = (e?.target?.value ?? 'all').trim() || 'all';
         st.rangeStart = '';
         st.rangeEnd = '';
+        st.savedMapView = null;
         render(true);
       },
     },

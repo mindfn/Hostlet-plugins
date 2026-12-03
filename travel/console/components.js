@@ -51,7 +51,7 @@
       };
       let s = line;
       // 1. Images: ![alt](src)
-      s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, url) => {
+      s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_m, alt, url) => {
         const src = safeImgSrc(url);
         if (!src) return h(_m);
         const safeAlt = h(alt || '图片');
@@ -59,8 +59,8 @@
           `<a class="tr-md-img-link" href="${h(src)}" target="_blank" rel="noopener noreferrer"><img class="tr-md-img" src="${h(src)}" alt="${safeAlt}" loading="lazy" /></a>`,
         );
       });
-      // 2. Markdown links: [label](url)
-      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+      // 2. Markdown links: [label](url) (supports balanced parentheses in URLs)
+      s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_m, label, url) => {
         const href = safeHref(url);
         if (!href) return h(label);
         return put(`<a class="tr-md-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(label)} ↗</a>`);

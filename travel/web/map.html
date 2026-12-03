@@ -393,6 +393,7 @@
         centerLng: 109.0,
         zoom: 5.0,
         fittedOnce: false,
+        pendingPreservedView: null,
         pickMode: false,
         draftCoord: null,
         pickInspect: null,
@@ -439,7 +440,91 @@
       const searchResultsEl = document.getElementById('search-results');
 
       const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-      const emitParent = (payload) => parent.postMessage({ channel: 'travel-map/v1', ...payload }, window.location.origin);
+      const VIEWPORT_CARRY_TYPES = new Set([
+        'saveStopInline',
+        'quickAddPoint',
+        'quickDraftPoint',
+        'removeStopFromMap',
+        'removeDraftMarker',
+        'removeDraftRoute',
+        'promoteDraftMarker',
+        'promoteDraftRoute',
+        'pickCoord',
+        'addSearchPoi',
+        'addDraftSearchPoi',
+        'selectStop',
+        'selectDraftMarker',
+        'selectDraftRoute',
+        'toggleMapLayer',
+      ]);
+      let viewportSyncTimer = null;
+      const sanitizePreservedView = (raw) => {
+        if (!raw || typeof raw !== 'object') return null;
+        const lat = Number(raw.center?.lat);
+        const lng = Number(raw.center?.lng);
+        const zoom = Number(raw.zoom);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(zoom)) return null;
+        if (lat < -90 || lat > 90 || lng < -180 || lng > 180 || zoom < 1 || zoom > 22) return null;
+        return { center: { lat, lng }, zoom };
+      };
+      const getPreservedViewSnapshot = () => {
+        if (!state.fittedOnce) return null;
+        if (state.engine === 'amap' && state.amapInstance) {
+          try {
+            const c = state.amapInstance.getCenter();
+            const z = Number(state.amapInstance.getZoom?.());
+            if (!c || !Number.isFinite(z)) return null;
+            const w = toWgs({ lat: c.getLat(), lng: c.getLng() }, 'gcj02');
+            if (!w) return null;
+            return {
+              center: { lat: Number(w.lat.toFixed(6)), lng: Number(w.lng.toFixed(6)) },
+              zoom: Number(z.toFixed(2)),
+            };
+          } catch {
+            return null;
+          }
+        }
+        if (state.engine === 'google' && state.googleInstance) {
+          try {
+            const c = state.googleInstance.getCenter();
+            const z = Number(state.googleInstance.getZoom?.());
+            if (!c || !Number.isFinite(z)) return null;
+            return {
+              center: { lat: Number(c.lat().toFixed(6)), lng: Number(c.lng().toFixed(6)) },
+              zoom: Number(z.toFixed(2)),
+            };
+          } catch {
+            return null;
+          }
+        }
+        if (!Number.isFinite(state.centerLat) || !Number.isFinite(state.centerLng) || !Number.isFinite(state.zoom)) return null;
+        return {
+          center: { lat: Number(state.centerLat.toFixed(6)), lng: Number(state.centerLng.toFixed(6)) },
+          zoom: Number(state.zoom.toFixed(2)),
+        };
+      };
+      const emitParent = (payload) => {
+        const msg = { channel: 'travel-map/v1', ...payload };
+        if (VIEWPORT_CARRY_TYPES.has(msg.type) && !msg.preservedView) {
+          const snap = getPreservedViewSnapshot();
+          if (snap) msg.preservedView = snap;
+        }
+        parent.postMessage(msg, window.location.origin);
+      };
+      const notifyViewportChanged = () => {
+        if (viewportSyncTimer) clearTimeout(viewportSyncTimer);
+        viewportSyncTimer = setTimeout(() => {
+          viewportSyncTimer = null;
+          const snap = getPreservedViewSnapshot();
+          if (!snap) return;
+          emitParent({
+            type: 'viewportChange',
+            tripId: state.mapData?.tripId || '',
+            viewportKey: state.lastViewportKey || 'all',
+            view: snap,
+          });
+        }, 120);
+      };
       const safeNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
       const safeStr = (v) => (typeof v === 'string' ? v : '');
       const safeHexColor = (v, fallback = DRAFT_DEFAULT_COLOR) => (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim() : fallback);
@@ -501,12 +586,12 @@
             return key;
           };
           let s = line;
-          s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, url) => {
+          s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_m, alt, url) => {
             const src = safeImgSrc(url);
             if (!src) return esc(_m);
             return put(`<a class="md-img-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer"><img class="md-img" src="${esc(src)}" alt="${esc(alt || '图片')}" loading="lazy" /></a>`);
           });
-          s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+          s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_m, label, url) => {
             const href = safeNavUrl(url);
             if (!href) return esc(label);
             return put(`<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`);
@@ -2134,7 +2219,19 @@
           document.getElementById('layer-ctrl').style.display = 'none';
           creditEl.textContent = '© 高德地图 Amap';
           if (!state.amapInstance) {
-            state.amapInstance = new AMap.Map('native-map', { zoom: 6, center: [109.0, 34.5], viewMode: '2D' });
+            const pvA = state.pendingPreservedView;
+            const initGcj = pvA ? toGcj(pvA.center, 'wgs84') : null;
+            state.amapInstance = new AMap.Map('native-map', {
+              zoom: pvA ? pvA.zoom : 6,
+              center: initGcj ? [initGcj.lng, initGcj.lat] : [109.0, 34.5],
+              viewMode: '2D',
+            });
+            if (pvA) {
+              state.pendingPreservedView = null;
+              state.fittedOnce = true;
+            }
+            state.amapInstance.on('moveend', notifyViewportChanged);
+            state.amapInstance.on('zoomend', notifyViewportChanged);
             state.amapInstance.on('hotspotclick', (ev) => {
               if (!ev?.lnglat) return;
               const lat = Number(ev.lnglat.getLat().toFixed(6));
@@ -2155,6 +2252,12 @@
               const lng = Number(ev.lnglat.getLng().toFixed(6));
               startInspectPoint({ lat, lng, crs: 'gcj02' });
             });
+          }
+          if (state.pendingPreservedView && state.amapInstance) {
+            const gPt = toGcj(state.pendingPreservedView.center, 'wgs84');
+            if (gPt) state.amapInstance.setZoomAndCenter(state.pendingPreservedView.zoom, [gPt.lng, gPt.lat]);
+            state.pendingPreservedView = null;
+            state.fittedOnce = true;
           }
           state.amapInstance.remove(state.amapOverlays);
           state.amapOverlays = [];
@@ -2297,12 +2400,18 @@
           document.getElementById('layer-ctrl').style.display = 'none';
           creditEl.textContent = '© Google Maps';
           if (!state.googleInstance) {
+            const pvG = state.pendingPreservedView;
             state.googleInstance = new gmaps.Map(nativeEl, {
-              zoom: 6,
-              center: { lat: 35.68, lng: 139.76 },
+              zoom: pvG ? pvG.zoom : 6,
+              center: pvG ? { lat: pvG.center.lat, lng: pvG.center.lng } : { lat: 35.68, lng: 139.76 },
               gestureHandling: 'greedy',
               disableDefaultUI: true,
             });
+            if (pvG) {
+              state.pendingPreservedView = null;
+              state.fittedOnce = true;
+            }
+            state.googleInstance.addListener('idle', notifyViewportChanged);
             state.googleInstance.addListener('click', (ev) => {
               if (!ev?.latLng) return;
               const lat = Number(ev.latLng.lat().toFixed(6));
@@ -2322,6 +2431,12 @@
               }
               startInspectPoint({ lat, lng, crs: 'wgs84' });
             });
+          }
+          if (state.pendingPreservedView && state.googleInstance) {
+            state.googleInstance.setCenter({ lat: state.pendingPreservedView.center.lat, lng: state.pendingPreservedView.center.lng });
+            state.googleInstance.setZoom(state.pendingPreservedView.zoom);
+            state.pendingPreservedView = null;
+            state.fittedOnce = true;
           }
           for (const ov of state.googleOverlays) ov.setMap(null);
           state.googleOverlays = [];
@@ -2514,6 +2629,10 @@
         const wasMoved = moved;
         drag = null;
         slippyWrap.classList.remove('dragging');
+        if (wasMoved) {
+          notifyViewportChanged();
+          return;
+        }
         if (!wasMoved && !e.target.closest('.pin-dot, .draft-route-pill')) {
           if (!state.pickMode && (state.selectedStopId || state.selectedDraftMarkerId || state.selectedDraftRouteId || state.selectedSearchIdx >= 0)) {
             state.selectedStopId = '';
@@ -2559,34 +2678,39 @@
         state.centerLng = xToLng(newCenterX, newZ);
         state.centerLat = Math.max(-80, Math.min(80, yToLat(newCenterY, newZ)));
         scheduleSlippyRender();
+        notifyViewportChanged();
       }, { passive: false });
 
       slippyWrap.addEventListener('dblclick', (e) => {
         if (state.pickMode || e.target.closest('.pin-dot, .draft-route-pill')) return;
         state.zoom = Math.min(17.5, state.zoom + 1.0);
         scheduleSlippyRender();
+        notifyViewportChanged();
       });
 
       document.getElementById('btn-zoom-in').addEventListener('click', () => {
         if (state.engine === 'amap' && state.amapInstance) state.amapInstance.zoomIn();
         else if (state.engine === 'google' && state.googleInstance) state.googleInstance.setZoom((state.googleInstance.getZoom() || 6) + 1);
-        else { state.zoom = Math.min(17.5, state.zoom + 0.8); scheduleSlippyRender(); }
+        else { state.zoom = Math.min(17.5, state.zoom + 0.8); scheduleSlippyRender(); notifyViewportChanged(); }
       });
       document.getElementById('btn-zoom-out').addEventListener('click', () => {
         if (state.engine === 'amap' && state.amapInstance) state.amapInstance.zoomOut();
         else if (state.engine === 'google' && state.googleInstance) state.googleInstance.setZoom((state.googleInstance.getZoom() || 6) - 1);
-        else { state.zoom = Math.max(2.0, state.zoom - 0.8); scheduleSlippyRender(); }
+        else { state.zoom = Math.max(2.0, state.zoom - 0.8); scheduleSlippyRender(); notifyViewportChanged(); }
       });
       document.getElementById('btn-fit').addEventListener('click', () => {
         state.fittedOnce = false;
+        state.pendingPreservedView = null;
         if (state.engine === 'amap' && state.amapInstance && state.amapOverlays.length) {
           state.amapInstance.setFitView(state.amapOverlays, false, [64, 48, 48, 48]);
           state.fittedOnce = true;
+          notifyViewportChanged();
         } else if (state.engine === 'google') {
           renderGoogle();
         } else {
           fitSlippyBounds([], true);
           renderSlippy();
+          notifyViewportChanged();
         }
       });
       btnToggleRoutes.addEventListener('click', () => {
@@ -2787,6 +2911,7 @@
             }
           }
           chooseAndRender();
+          notifyViewportChanged();
           return;
         }
 
@@ -2828,6 +2953,7 @@
             state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
           }
           chooseAndRender();
+          notifyViewportChanged();
           return;
         }
 
@@ -2858,6 +2984,8 @@
         if (Number.isFinite(Number(msg.defaultDayIndex)) && Number(msg.defaultDayIndex) >= 1) {
           state.defaultDayIndex = Math.floor(Number(msg.defaultDayIndex));
         }
+        const isInitialMount = !state.lastTripId && !state.lastViewportKey;
+        const pv = sanitizePreservedView(msg.preservedView);
         state.hasRangeFilter = !!msg.hasRangeFilter;
         state.mapConfig = sanitizeMapConfig(msg.mapConfig);
         state.mapData = nextData;
@@ -2869,7 +2997,14 @@
         state.selectedStopId = nextSelected;
         state.selectedDraftMarkerId = nextSelectedDraftMarker;
         state.selectedDraftRouteId = nextSelectedDraftRoute;
-        if (dayChanged || viewportKeyChanged || tripChanged || (stopSetChanged && !state.searchResults.length && !state.pickInspect)) {
+        if (pv && (isInitialMount || (!dayChanged && !viewportKeyChanged && !tripChanged))) {
+          state.centerLat = pv.center.lat;
+          state.centerLng = pv.center.lng;
+          state.zoom = pv.zoom;
+          state.pendingPreservedView = pv;
+          state.fittedOnce = true;
+        } else if (isInitialMount || dayChanged || viewportKeyChanged || tripChanged) {
+          state.pendingPreservedView = null;
           state.fittedOnce = false;
         }
         if (dayChanged || viewportKeyChanged || tripChanged) {
@@ -2877,7 +3012,7 @@
           state.pickInspect = null;
         }
         chooseAndRender();
-        if (!viewportKeyChanged && !tripChanged && !stopSetChanged) {
+        if (!pv && !isInitialMount && !viewportKeyChanged && !tripChanged && !stopSetChanged) {
           let focusWgs = null;
           let focusGcj = null;
           if (selectedChanged && state.selectedStopId) {

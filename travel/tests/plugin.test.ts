@@ -5174,7 +5174,7 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
         name: '布尔津河堤夜市',
         startTime: '20:00',
         endTime: '21:30',
-        notes: `## 必吃\n- **烤狗鱼** & 格瓦斯\n![夜市实拍](${uploaded.url})\n攻略 https://example.com/burqin\n<script>alert(1)</script>\n![bad](javascript:alert(1))`,
+        notes: `## 必吃\n- **烤狗鱼** & 格瓦斯\n![夜市实拍](${uploaded.url})\n攻略 https://example.com/burqin\n[华山](https://en.wikipedia.org/wiki/Mount_Hua_(China))\n[badlink](javascript:alert(1))\n<script>alert(1)</script>\n![bad](javascript:alert(1))`,
         references: [{ title: '旧参考链接', url: 'https://example.com/legacy' }],
         status: 'planned',
       };
@@ -5195,6 +5195,8 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
       assert.match(tlHtml, new RegExp(`<img class="tr-md-img" src="${uploaded.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`), 'pasted image renders in preview');
       assert.match(tlHtml, /<strong>烤狗鱼<\/strong>/, 'bold Markdown renders cleanly');
       assert.match(tlHtml, /href="https:\/\/example\.com\/burqin"/, 'bare URL auto-links safely');
+      assert.match(tlHtml, /href="https:\/\/en\.wikipedia\.org\/wiki\/Mount_Hua_\(China\)"/, 'URL with balanced parentheses renders cleanly');
+      assert.doesNotMatch(tlHtml, /badlink\)/, 'rejected javascript: link with parens must not leave stray closing parenthesis');
       assert.match(tlHtml, /href="https:\/\/example\.com\/legacy"/, 'legacy references remain clickable in preview');
       assert.doesNotMatch(tlHtml, /<script>alert\(1\)<\/script>/, 'raw HTML must be escaped');
       assert.doesNotMatch(tlHtml, /src="javascript:/, 'javascript: image URL must be rejected');
@@ -5266,13 +5268,39 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
       assert.equal(frameMsgs[0].url, uploaded.url);
 
       await ctrl.actions.mapMessage(
-        { type: 'saveStopInline', stopId: 'st_night', name: '布尔津河堤夜市（已改）', notes: `新说明\n${uploaded.markdown}` },
+        {
+          type: 'saveStopInline',
+          stopId: 'st_night',
+          name: '布尔津河堤夜市（已改）',
+          notes: `新说明\n${uploaded.markdown}`,
+          preservedView: { center: { lat: 47.7051, lng: 86.8622 }, zoom: 13.4 },
+        },
         fakeFrame,
       );
       assert.equal(reqs[1]!.path, '/api/plugins/travel/stop');
       assert.equal(reqs[1]!.body.name, '布尔津河堤夜市（已改）');
       assert.ok(reqs[1]!.body.notes.includes(uploaded.markdown));
       assert.equal(frameMsgs[1].type, 'travel-inline-saved');
+
+      // Preserved viewport survives map writes (and clears on date filter / plan switch)
+      const wbAfterSave = ctrl.models.workbench();
+      assert.deepEqual(wbAfterSave.mapPayload.preservedView, { center: { lat: 47.7051, lng: 86.8622 }, zoom: 13.4 });
+
+      await ctrl.actions.mapMessage(
+        { type: 'viewportChange', tripId: 'trip_xj', viewportKey: 'all', view: { center: { lat: 43.802, lng: 87.618 }, zoom: 14.2 } },
+        fakeFrame,
+      );
+      assert.deepEqual(ctrl.models.workbench().mapPayload.preservedView, { center: { lat: 43.802, lng: 87.618 }, zoom: 14.2 });
+
+      await ctrl.actions.mapMessage(
+        { type: 'removeStopFromMap', stopId: 'st_night', preservedView: { center: { lat: 43.81, lng: 87.62 }, zoom: 13.8 } },
+        fakeFrame,
+      );
+      assert.equal(reqs[2]!.path, '/api/plugins/travel/stop-remove');
+      assert.deepEqual(ctrl.models.workbench().mapPayload.preservedView, { center: { lat: 43.81, lng: 87.62 }, zoom: 13.8 });
+
+      ctrl.actions.clearDateRange();
+      assert.equal(ctrl.models.workbench().mapPayload.preservedView, null, 'date filter reset clears preservedView for clean re-fit');
     } finally {
       g.S = prev.S;
       g.HL = prev.HL;
