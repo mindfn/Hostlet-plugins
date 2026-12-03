@@ -10,6 +10,9 @@
     "noEmit": true,
     "typeRoots": ["../hostlet/node_modules/@types"],
     "types": ["node"],
-    "paths": { "hostlet/sdk": ["../hostlet/dist/sdk/index.d.ts"] }
+    "paths": {
+      "hostlet/sdk": ["../hostlet/dist/sdk/index.d.ts"],
+      "hostlet/adapter-kit": ["../hostlet/dist/sdk/adapter-kit.d.ts"]
+    }
   }
 }
