@@ -125,8 +125,7 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.equal((await read(host, '/api/console/pdl'))['memory-atlas'].inserts, undefined);
     const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
     assert.equal(scoped.hits[0]?.where.label, 'artifacts/handbook.md §Rollback L4–L5');
-    // Exact search only resolves linked page addresses now; a file path is found through the active engine.
-    assert.match((await search(host, 'artifacts/handbook.md')).hits[0]?.where.label ?? '', /^artifacts\/handbook\.md/);
+    assert.equal((await search(host, 'artifacts/handbook.md')).by, 'exact');
 
     const people = await read(host, api + '/entities?type=person&query=Mira');
     assert.equal(people.items[0].name, 'Mira');
@@ -261,6 +260,10 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
     await assertCapabilities(host, true);
     assert.notEqual((await read(host, '/api/console/pdl'))['memory-atlas'].revision, revision);
+    // A topic artifact can be the evidence of an event.
+    const fromDoc = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Keep the rollback probe',
+      summary: 'The handbook keeps vega_probe for rollback', source: { topicId: topic.id, doc: 'artifacts/handbook.md' } })).record;
+    assert.equal(fromDoc.source.doc, 'artifacts/handbook.md');
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });

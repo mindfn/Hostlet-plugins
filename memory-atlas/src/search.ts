@@ -28,7 +28,7 @@ function exact(query: string): { sql: string; value: string } | undefined {
   if (/^(?:msg|note|atlas_profile|atlas_event)_[\w-]+$/.test(query) || /^(topic|page|file):/.test(query)) return { sql: 'm.id = ?', value: query };
   if (/^plan_[\w-]+$/.test(query)) return { sql: "? IN (SELECT value FROM json_each(json_extract(m.doc,'$.meta.rowIds')))", value: query };
   const value = query.replace(/^\.\//, '');
-  if (/^files\/[^/]+\.(md|txt)$/i.test(value)) return { sql: "m.family='corpus' AND json_extract(m.doc,'$.meta.relPath') = ?", value };
+  if (/^artifacts\/[^/]+\.(md|txt)$/i.test(value)) return { sql: "m.family='corpus' AND json_extract(m.doc,'$.meta.relPath') = ?", value };
   return undefined;
 }
 

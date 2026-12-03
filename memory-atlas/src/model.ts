@@ -21,7 +21,7 @@ export type Edge = { source: string; target: string; kind: EdgeKind };
 export type Mention = { docId: string; entityId: string; line: number; endLine: number; heading?: string; excerpt: string; source: Source };
 
 const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
-const identifiers = /files\/[^\s/\x60<>"#?\[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
+const identifiers = /artifacts\/[^\s/\x60<>"#?\[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
 const stopwords = new Set('a an and are as at be by for from how i in is it of on or the to was were with you 的 了 与 和 把 是 在 我 你 请 什么 怎么 如何'.split(' '));
 export const normalized = (text: string) => text.normalize('NFC').toLowerCase().trim().replace(/\s+/g, ' ');
 export const uniqueNames = (names: string[]) => [...new Map(names.filter((name) => name.trim()).map((name) => [normalized(name), name.trim()])).values()];
@@ -95,7 +95,7 @@ export function seed(type: EntityType, key: string, name: string, aliases: strin
 
 export const unregisteredPerson = (name: string) => seed('person', 'name:' + name, name);
 
-export const artifactPath = (doc?: string) => doc?.match(/^files\/[^/]+?\.(?:md|txt)(?=$|\s)/i)?.[0];
+export const artifactPath = (doc?: string) => doc?.match(/^artifacts\/[^/]+?\.(?:md|txt)(?=$|\s)/i)?.[0];
 export function sourceOf(doc: MemoryDoc): Source | undefined {
   if (doc.meta?.source?.topicId) return { ...doc.meta.source, topicId: doc.meta.source.topicId };
   if (!doc.topicId) return undefined;

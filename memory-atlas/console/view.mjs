@@ -23,7 +23,7 @@ function addressOf(source, heading) {
   if (!source?.topicId) return '';
   const base = '#chat-' + source.topicId;
   if (source.messageId) return base + '/' + source.messageId;
-  const file = source.doc?.match(/^(files\/[^/]+?\.(?:md|txt)|summary\.md)(?=$|\s)/i)?.[0];
+  const file = source.doc?.match(/^(artifacts\/[^/]+?\.(?:md|txt)|summary\.md)(?=$|\s)/i)?.[0];
   if (!file) return base;
   const resource = 'res:topic/' + source.topicId + '/' + file.split('/').map(encodeURIComponent).join('/');
   return hlSelectionAddress(source.topicId, { resource, ...(heading ? { locator: { text: heading } } : {}) });
@@ -291,7 +291,7 @@ export default function (ui) {
   const sourceFields = (source) => [
     field('source-topic', '出处主题编号', source?.topicId, required),
     field('source-message', '出处消息编号', source?.messageId, { placeholder: 'msg_…' }),
-    field('source-doc', '出处文件路径', source?.doc, { placeholder: 'files/手册.md 或 summary.md' }),
+    field('source-doc', '出处文件路径', source?.doc, { placeholder: 'artifacts/手册.md 或 summary.md' }),
   ];
   const sourceValue = () => {
     const messageId = entered('source-message'), doc = entered('source-doc');
