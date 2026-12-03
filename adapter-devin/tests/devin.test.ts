@@ -1,0 +1,346 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { inspect } from 'node:util';
+import type { QuotaWindow } from 'hostlet/sdk';
+import { testHost } from '../../../hostlet/tests/helpers.ts';
+import { devinQuota, devinQuotaWindows, parseDevinCredentials } from '../quota.ts';
+
+const pkg = realpathSync(new URL('..', import.meta.url));
+const userStatusPath = '/exa.seat_management_pb.SeatManagementService/GetUserStatus';
+const unavailable = 'Devin 暂时无法读取账号额度';
+
+function payload(planStatus: Record<string, unknown>) {
+  return { userStatus: { planStatus } };
+}
+
+function credentialToml(url: string, apiKey: string) {
+  return `windsurf_api_key = "${apiKey}"\napi_server_url = "${url}"\n`;
+}
+
+function writeCredentials(dir: string, content: string) {
+  const target = join(dir, 'data', 'devin');
+  mkdirSync(target, { recursive: true });
+  const file = join(target, 'credentials.toml');
+  writeFileSync(file, content, { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
+async function installedHost(t: TestContext) {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const before = await entry.invoke('host.plugins', {}) as { name: string; external?: boolean }[];
+  const wasBuiltin = before.some((one) => one.name === 'adapter-devin' && !one.external);
+  await entry.invoke('host.plugin_install', {
+    source: { kind: 'local-directory', path: pkg },
+    ...(wasBuiltin ? { replace: true } : {}),
+  });
+  const plugins = await entry.invoke('host.plugins', {}) as { name: string; state: string; external?: boolean }[];
+  const installed = plugins.find((one) => one.name === 'adapter-devin');
+  assert.equal(installed?.state, 'started');
+  assert.equal(installed?.external, true);
+  return { h, entry, wasBuiltin };
+}
+
+async function quotaServer(t: TestContext, respond: (apiKey: string, count: number) => { status?: number; body?: unknown }) {
+  const requests: { apiKey?: string; path?: string }[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      let apiKey: string | undefined;
+      try {
+        apiKey = (JSON.parse(Buffer.concat(chunks).toString()) as { metadata?: { apiKey?: string } }).metadata?.apiKey;
+      } catch {}
+      requests.push({ apiKey, path: request.url });
+      const result = respond(apiKey ?? '', requests.length);
+      response.statusCode = result.status ?? 200;
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify(result.body ?? payload({ weeklyQuotaRemainingPercent: 50, weeklyQuotaResetAtUnix: '1796544000' })));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    await once(server, 'close').catch(() => {});
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return { server, requests, url: `http://127.0.0.1:${address.port}` };
+}
+
+function accountDir(t: TestContext, name: string) {
+  const dir = mkdtempSync(join(tmpdir(), `hostlet-devin-${name}-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function quotaEnv(dir: string) {
+  return {
+    HOME: dir, USERPROFILE: dir, XDG_CONFIG_HOME: join(dir, 'config'), XDG_DATA_HOME: join(dir, 'data'),
+    XDG_CACHE_HOME: join(dir, 'cache'), XDG_STATE_HOME: join(dir, 'state'), WINDSURF_API_KEY: undefined,
+  };
+}
+
+test('devinQuotaWindows reads Devin Max weekly quota and hides the daily window', () => {
+  assert.deepEqual(devinQuotaWindows(payload({
+    planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA', hideDailyQuota: true },
+    dailyQuotaRemainingPercent: 100,
+    dailyQuotaResetAtUnix: '1796457600',
+    weeklyQuotaRemainingPercent: 99,
+    weeklyQuotaResetAtUnix: '1796544000',
+  })), [{ label: '每周', usedPercent: 1, resetsAt: 1796544000000 }]);
+});
+
+test('devinQuotaWindows orders weekly before daily, parses timestamps and clamps percentages', () => {
+  assert.deepEqual(devinQuotaWindows(payload({
+    planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA' },
+    dailyQuotaRemainingPercent: 150,
+    dailyQuotaResetAtUnix: 1796457600,
+    weeklyQuotaRemainingPercent: -20,
+    weeklyQuotaResetAtUnix: '1796544000',
+  })), [
+    { label: '每周', usedPercent: 100, resetsAt: 1796544000000 },
+    { label: '每日', usedPercent: 0, resetsAt: 1796457600000 },
+  ]);
+});
+
+test('devinQuotaWindows handles proto3 zero values without inventing percentages for non-quota billing', () => {
+  assert.deepEqual(devinQuotaWindows(payload({
+    planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA' },
+    dailyQuotaRemainingPercent: 0,
+    dailyQuotaResetAtUnix: '1796457600',
+    weeklyQuotaResetAtUnix: '1796544000',
+  })), [
+    { label: '每周', usedPercent: 100, resetsAt: 1796544000000 },
+    { label: '每日', usedPercent: 100, resetsAt: 1796457600000 },
+  ]);
+  assert.deepEqual(devinQuotaWindows(payload({
+    planInfo: { billingStrategy: 'BILLING_STRATEGY_SEAT' },
+    weeklyQuotaResetAtUnix: '1796544000',
+  })), [{ label: '每周', resetsAt: 1796544000000 }]);
+});
+
+test('devinQuotaWindows falls back to legacy prompt credits only without quota windows', () => {
+  const planEnd = '2026-12-31T00:00:00.000Z';
+  assert.deepEqual(devinQuotaWindows(payload({
+    availablePromptCredits: 500,
+    usedPromptCredits: 125,
+    planEnd,
+  })), [{ label: '月度额度', usedPercent: 25, resetsAt: Date.parse(planEnd) }]);
+  assert.deepEqual(devinQuotaWindows(payload({ availablePromptCredits: 500, planEnd })), [
+    { label: '月度额度', usedPercent: 0, resetsAt: Date.parse(planEnd) },
+  ]);
+  assert.deepEqual(devinQuotaWindows(payload({
+    availablePromptCredits: 500,
+    usedPromptCredits: 125,
+    weeklyQuotaResetAtUnix: '1796544000',
+  })), [{ label: '每周', resetsAt: 1796544000000 }]);
+});
+
+test('devinQuotaWindows returns no windows for plans without quota or positive credits', () => {
+  assert.deepEqual(devinQuotaWindows(payload({ availablePromptCredits: -1 })), []);
+  assert.deepEqual(devinQuotaWindows({ userStatus: {} }), []);
+  assert.throws(() => devinQuotaWindows({}), new Error(unavailable));
+});
+
+test('parseDevinCredentials parses strings, escapes and comments before the first section', () => {
+  assert.deepEqual(parseDevinCredentials([
+    '# comment',
+    '',
+    'windsurf_api_key = "devin-key\\nwith\\"escapes" # trailing comment',
+    "api_server_url = 'https://server.example/path'",
+    '[other]',
+    'windsurf_api_key = "ignored"',
+  ].join('\n')), { apiKey: 'devin-key\nwith"escapes', apiServerUrl: 'https://server.example/path' });
+  assert.deepEqual(parseDevinCredentials('other = "x"\nwindsurf_api_key = unquoted\napi_server_url = ""\n'), {});
+});
+
+test('devinQuota keeps managed accounts isolated and shares only matching in-flight queries', async (t) => {
+  const responses: Record<string, QuotaWindow[]> = {
+    'key-a': [{ label: '每周', usedPercent: 11, resetsAt: 1796544000000 }],
+    'key-b': [{ label: '每周', usedPercent: 22, resetsAt: 1796544000000 }],
+  };
+  const upstream = await quotaServer(t, (apiKey) => ({
+    body: payload({
+      planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA', hideDailyQuota: true },
+      weeklyQuotaRemainingPercent: 100 - (responses[apiKey]?.[0]?.usedPercent ?? 0),
+      weeklyQuotaResetAtUnix: '1796544000',
+    }),
+  }));
+  const a = accountDir(t, 'a');
+  const b = accountDir(t, 'b');
+  writeCredentials(a, credentialToml(upstream.url, 'key-a'));
+  writeCredentials(b, credentialToml(upstream.url, 'key-b'));
+  const envA = quotaEnv(a);
+  const envB = quotaEnv(b);
+
+  const first = devinQuota({ env: envA });
+  const duplicate = devinQuota({ env: envA });
+  const second = devinQuota({ env: envB });
+  assert.deepEqual(await Promise.all([first, duplicate, second]), [responses['key-a'], responses['key-a'], responses['key-b']]);
+  assert.equal(upstream.requests.length, 2);
+  assert.deepEqual(upstream.requests.map((request) => request.apiKey).sort(), ['key-a', 'key-b']);
+  assert.ok(upstream.requests.every((request) => request.path === userStatusPath));
+
+  assert.deepEqual(await devinQuota({ env: envA }), responses['key-a']);
+  assert.equal(upstream.requests.filter((request) => request.apiKey === 'key-a').length, 2);
+});
+
+test('devinQuota masks process env for managed accounts but uses it for unmanaged local login', async (t) => {
+  const before = process.env.WINDSURF_API_KEY;
+  process.env.WINDSURF_API_KEY = 'global-env-key';
+  t.after(() => {
+    if (before === undefined) delete process.env.WINDSURF_API_KEY;
+    else process.env.WINDSURF_API_KEY = before;
+  });
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+    calls.push((JSON.parse(String(init?.body)) as { metadata: { apiKey: string } }).metadata.apiKey);
+    return new Response(JSON.stringify(payload({ weeklyQuotaRemainingPercent: 75, weeklyQuotaResetAtUnix: '1796544000' })), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+
+  const isolated = accountDir(t, 'masked');
+  assert.deepEqual(await devinQuota({ env: quotaEnv(isolated) }), []);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await devinQuota(), [{ label: '每周', usedPercent: 25, resetsAt: 1796544000000 }]);
+  assert.deepEqual(calls, ['global-env-key']);
+});
+
+test('devinQuota skips API-key contexts and missing credentials files without HTTP requests', async (t) => {
+  let count = 0;
+  const upstream = await quotaServer(t, () => {
+    count++;
+    return {};
+  });
+  const isolated = accountDir(t, 'missing');
+  assert.deepEqual(await devinQuota({ key: { protocol: 'openai', apiKey: 'fixture' } }), []);
+  assert.deepEqual(await devinQuota({ env: quotaEnv(isolated) }), []);
+  assert.equal(count, 0);
+  assert.equal(upstream.requests.length, 0);
+});
+
+test('devinQuota rejects missing keys and non-loopback insecure server URLs as unavailable', async (t) => {
+  for (const content of [
+    'api_server_url = "https://server.codeium.com"\n',
+    'windsurf_api_key = "fixture"\napi_server_url = "http://example.com"\n',
+  ]) {
+    const dir = accountDir(t, 'invalid');
+    writeCredentials(dir, content);
+    await assert.rejects(devinQuota({ env: quotaEnv(dir) }), new Error(unavailable));
+  }
+});
+
+test('devinQuota redacts account secrets echoed by upstream error responses', async (t) => {
+  const secret = 'fixture-secret-devin-key';
+  const upstream = await quotaServer(t, () => ({ status: 401, body: { error: `bad credentials: ${secret}` } }));
+  const dir = accountDir(t, 'redacted');
+  writeCredentials(dir, credentialToml(upstream.url, secret));
+  await assert.rejects(devinQuota({ env: quotaEnv(dir) }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'Devin 额度查询失败（HTTP 401）');
+    assert.ok(!inspect(error).includes(secret));
+    return true;
+  });
+});
+
+test('external adapter-devin registers capabilities, exposes isolated managed account quota, and cleans up on uninstall', async (t) => {
+  const windows: Record<string, QuotaWindow[]> = {
+    'north-secret': [{ label: '每周', usedPercent: 33, resetsAt: 1796544000000 }],
+    'south-secret': [{ label: '每周', usedPercent: 66, resetsAt: 1796544000000 }],
+  };
+  const fixture = await quotaServer(t, (apiKey) => {
+    if (apiKey === 'error-secret') {
+      return { status: 500, body: { error: `failure mentioning ${apiKey}` } };
+    }
+    return {
+      body: payload({
+        planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA', hideDailyQuota: true },
+        weeklyQuotaRemainingPercent: 100 - (windows[apiKey]?.[0]?.usedPercent ?? 0),
+        weeklyQuotaResetAtUnix: '1796544000',
+      }),
+    };
+  });
+  const { h, entry, wasBuiltin } = await installedHost(t);
+  const adapters = await (await fetch(`${h.host.url}/api/adapters`)).json() as {
+    name: string; icon?: string;
+    memberTemplate?: { name: string; avatarPath?: string; options?: Record<string, unknown> };
+    capabilities: { quota: boolean; sessions: boolean; append: boolean };
+  }[];
+  const devin = adapters.find((adapter) => adapter.name === 'devin');
+  assert.ok(devin);
+  assert.equal(devin.capabilities.quota, true);
+  assert.equal(devin.capabilities.sessions, true);
+  assert.equal(devin.capabilities.append, true);
+  assert.equal(devin.icon, '/clients/devin.svg');
+  assert.equal(devin.memberTemplate?.name, 'Cog');
+  assert.equal(devin.memberTemplate?.options?.handoffAt, 0.85);
+
+  const post = async (path: string, body: object) => {
+    const response = await fetch(h.host.url + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result as { id: string; dir: string };
+  };
+  const north = await post('/api/keys/accounts', { name: 'North', adapter: 'devin' });
+  const south = await post('/api/keys/accounts', { name: 'South', adapter: 'devin' });
+  const failing = await post('/api/keys/accounts', { name: 'Failing', adapter: 'devin' });
+  writeCredentials(north.dir, credentialToml(fixture.url, 'north-secret'));
+  writeCredentials(south.dir, credentialToml(fixture.url, 'south-secret'));
+  writeCredentials(failing.dir, credentialToml(fixture.url, 'error-secret'));
+  const northMember = h.members.save({ name: 'North Devin', adapter: 'devin', key: north.id });
+  const southMember = h.members.save({ name: 'South Devin', adapter: 'devin', key: south.id });
+
+  const getQuota = async (query: string) => {
+    const response = await fetch(`${h.host.url}/api/adapters/devin/quota?${query}`);
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result as QuotaWindow[];
+  };
+  assert.deepEqual(await getQuota(`key=${north.id}`), windows['north-secret']);
+  assert.deepEqual(await getQuota(`member=${encodeURIComponent('@' + northMember.handle)}`), windows['north-secret']);
+  assert.deepEqual(await getQuota(`key=${south.id}`), windows['south-secret']);
+  assert.deepEqual(await getQuota(`member=${encodeURIComponent('@' + southMember.handle)}`), windows['south-secret']);
+
+  const failingResponse = await fetch(`${h.host.url}/api/adapters/devin/quota?key=${failing.id}`);
+  assert.equal(failingResponse.status, 400);
+  const upstreamError = JSON.stringify(await failingResponse.json());
+  assert.match(upstreamError, /HTTP 500/);
+  assert.ok(!upstreamError.includes('error-secret'));
+
+  assert.deepEqual(await entry.invoke('members.adapter_quota', { name: 'devin', member: '@' + northMember.handle }), windows['north-secret']);
+
+  await entry.invoke('host.plugin_uninstall', { name: 'adapter-devin' });
+  const afterPlugins = await entry.invoke('host.plugins', {}) as { name: string; external?: boolean }[];
+  const remaining = afterPlugins.find((one) => one.name === 'adapter-devin');
+  if (wasBuiltin) {
+    assert.ok(remaining && !remaining.external);
+  } else {
+    assert.equal(remaining, undefined);
+    const after = await (await fetch(`${h.host.url}/api/adapters`)).json() as { name: string }[];
+    assert.equal(after.some((adapter) => adapter.name === 'devin'), false);
+  }
+});
+
+test('host reports a logged-out managed Devin account as a login failure', async (t) => {
+  const { h } = await installedHost(t);
+  const response = await fetch(h.host.url + '/api/keys/accounts', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Logged out', adapter: 'devin' }),
+  });
+  assert.equal(response.status, 200);
+  const account = await response.json() as { id: string };
+  const quota = await fetch(`${h.host.url}/api/adapters/devin/quota?key=${account.id}`);
+  assert.notEqual(quota.status, 200);
+  assert.match(JSON.stringify(await quota.json()), /未登录或登录已失效/);
+});

@@ -1,0 +1,15 @@
+{
+  "name": "@hostlet-plugins/adapter-devin",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "files": ["plugin.yaml", "index.ts", "quota.ts", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
+    "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=30000 tests/*.test.ts"
+  }
+}
