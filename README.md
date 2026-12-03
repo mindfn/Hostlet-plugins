@@ -34,6 +34,8 @@
 
 也可以让你的 AI CLI 来装：把本仓库地址交给它，让它读完对应插件的 README，再调用 Hostlet 的 `host.plugin_install`。这个操作需要你在审批卡上批准。
 
+支持 npm 插件来源的宿主可以在「能力扩展」输入 `@hostlet-plugins/<id>`，也可以从插件目录选包。目录只收录已发布到 npm 的包。发版时由 **Build the official plugin catalog** 工作流生成 `plugins.json` 并附在 Release 上。如果先发 GitHub Release，再发 npm 包，可在 npm 发布完成后手动重跑该工作流，填入对应标签。
+
 ## 写自己的插件
 
 - [`templates/plugin-starter`](templates/plugin-starter/)：最小但完整的起始模板。包含 `plugin.yaml`、`start(ctx)`、配置表单、成员可调用的操作、PDL 主题视图、随包 Skill，还有会把插件装进临时宿主再跑的测试。
