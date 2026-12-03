@@ -1,0 +1,14 @@
+{
+  "name": "hostlet-plugin-software-dev",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": ["plugin.yaml", "index.ts", "src", "scripts", "README.md"],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
+    "test": "node --conditions=source --test --test-timeout=300000 tests/*.test.ts"
+  }
+}

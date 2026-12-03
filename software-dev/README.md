@@ -1,0 +1,42 @@
+# 协作开发（software-dev）
+
+面向多成员软件工程协作的外部插件。当前提供跨系列复核签名，以及本地 Git 合入门禁。启用后，成员可调用 `review.*` 操作。门禁的 HTTP 接口位于 `/api/plugins/review/`。
+
+插件把账本保存在 `data/software-dev/reviews.json`。宿主 SDK 定义了可选的 `review` 服务契约，`model-profiles` 通过它读取复核记录；未安装本插件时，`model-profiles` 跳过复核来源。
+
+插件支持按主题开关。关闭后，该主题的成员看不到 `review.*` 操作。Git 钩子不经过主题调用，不受主题开关影响。
+
+## 安装门禁
+
+门禁需要 Node 24、支持 `merge-tree --write-tree` 的 Git，以及已启用本插件的宿主。在宿主旁，从要保护的仓库主工作区运行：
+
+~~~sh
+node <插件目录>/scripts/hooks/review-gate.mjs install
+~~~
+
+安装程序把核验代码存入仓库的 Git 元数据目录（`.git/hostlet-review-*`），并使用当前生效的钩子目录。若已有同名钩子，由仓库维护者先核对其职责。脚本默认连接本机 4170；隔离环境可为 Git 和脚本进程设置 `HOSTLET_REVIEW_URL`。
+
+## 提请和合入
+
+仓库自带的合入脚本（例如 hostlet 的 `scripts/merge-loop.sh`）从**本机已安装的插件副本**加载 `scripts/hooks/review-gate.mjs`：默认为 `${HOSTLET_HOME:-~/.hostlet}/plugins/software-dev`，也可以用 `HOSTLET_DEV_PLUGIN` 显式指定插件目录。Windows 下从 Git Bash 运行。
+
+1. 作者调用 `review.request`，传引用仓库、目标分支、候选提交、规划编号和点名的复核者。卡片冻结候选提交的完整 SHA。
+2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。
+3. 复核者运行 `merge-loop.sh --prepare <候选 SHA>`。脚本先查询已签提交，在临时工作区合入并跑验证，最后查验实际准备的 old → new，输出 `review.intent` 所需的参数和验证文件路径。
+4. 复核者在自己的成员回合调用 `review.intent`，传入 dir、old 和 new。在同次合入的进程环境中设置 `HOSTLET_REVIEW_TOKEN`，再运行 `merge-loop.sh --apply <验证文件>`。凭据有效期十分钟。
+5. 钩子确认 Git 实际更新后，脚本挂上 `refs/notes/review`，连同 main 一次推送。需要回查时用 `review.merged`。
+
+如果验证期间 main 前进了，就重新运行准备阶段。如果 Git 已更新而推送失败，可以沿用同一份验证文件和凭据重跑 apply。
+
+## 停机与急救
+
+origin/main 已包含目标提交时，Git 可以独立通过门禁。新的本地主干更新需要宿主查验复核。宿主停机、且机主必须急救时，可以为单次 Git 命令临时指定 `git -c core.hooksPath=/dev/null …`，并在原规划记下实际更新和原因。此命令只供机主急救使用。
+
+## 开发
+
+本仓与 `hostlet` 放在同一父目录。测试通过同级宿主仓的 `tests/helpers.ts` 启动测试宿主，并以外部插件方式安装本包。
+
+~~~sh
+npm run typecheck
+npm test
+~~~
