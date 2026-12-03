@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-test('native geometry, unique windows, partial execution and cross-process lock release', { skip: process.platform !== 'darwin' }, async t => {
+test('native permission requests, geometry, unique windows, partial execution and cross-process lock release', { skip: process.platform !== 'darwin' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-desktop-check-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'checks');
-  execFileSync('xcrun', ['swiftc', '-parse-as-library', 'native/Windows.swift', 'native/Input.swift', 'tests/NativeChecks.swift', '-o', bin]);
+  execFileSync('xcrun', ['swiftc', '-parse-as-library', 'native/Permissions.swift', 'native/Windows.swift', 'native/Capture.swift', 'native/Input.swift', 'tests/NativeChecks.swift', '-o', bin]);
   const run = (mode: string) => execFileSync(bin, [mode], { encoding: 'utf8' }).trim();
+  run('permissions');
   run('geometry');
   assert.match(run('partial'), /已完成 1\/2 步，第 2 步未完成.*失焦/);
   const holder = spawn(bin, ['hold']);

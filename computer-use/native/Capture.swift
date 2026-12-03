@@ -3,8 +3,9 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-func screenshot(displayID: CGDirectDisplayID?, windowID: CGWindowID?, output: String) async throws -> JSON {
-    guard CGPreflightScreenCaptureAccess() else { throw DesktopError(recordingHelp) }
+func screenshot(displayID: CGDirectDisplayID?, windowID: CGWindowID?, output: String,
+                access: SystemPermission = .screenRecording) async throws -> JSON {
+    guard access.available(requestIfMissing: true) else { throw DesktopError(recordingRequested) }
     let content: SCShareableContent
     do { content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
     catch { throw DesktopError("无法读取可截取内容。\(error.localizedDescription) \(recordingHelp)") }

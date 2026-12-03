@@ -87,7 +87,11 @@ func mouse(_ type: CGEventType, at point: CGPoint, count: Int64 = 0) throws {
     event.post(tap: .cghidEventTap)
 }
 
-func perform(_ action: Action, on target: Target) throws {
+func performApproved(_ action: Action, pid: pid_t, windowID: CGWindowID,
+                     accessibility: SystemPermission = .accessibility, posting: SystemPermission = .postEvents) throws {
+    guard accessibility.available(requestIfMissing: true),
+          posting.available(requestIfMissing: true) else { throw DesktopError(accessRequested) }
+    let target = try Target(pid: pid, id: windowID)
     if action.kind == "focus_window" { try target.focus(); return }
     try target.requireFocus()
     switch action.kind {

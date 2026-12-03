@@ -8,9 +8,6 @@ struct DesktopError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-let recordingHelp = "请打开「系统设置 → 隐私与安全性 → 屏幕与系统音频录制（屏幕录制）」，给系统列出的承载进程授权后重试。"
-let accessHelp = "请打开「系统设置 → 隐私与安全性 → 辅助功能」，给系统列出的承载进程授权后重试。"
-
 extension CGRect {
     var fields: JSON { ["x": minX, "y": minY, "width": width, "height": height] }
     func matches(_ other: CGRect) -> Bool {
@@ -124,14 +121,14 @@ func treeOf(_ window: AXUIElement) -> JSON {
     return ["root": root, "truncated": truncated]
 }
 
-func inspect(tree: Bool) throws -> JSON {
+func inspect(tree: Bool, access: SystemPermission = .accessibility) throws -> JSON {
     guard let front = NSWorkspace.shared.frontmostApplication else { throw DesktopError("当前登录会话没有前台应用") }
     let pid = front.processIdentifier
     var result: JSON = ["app": front.localizedName ?? "", "pid": pid]
     let siblings = try visibleWindows().filter { $0.pid == pid }
-    guard AXIsProcessTrusted() else {
+    guard access.available(requestIfMissing: tree) else {
         if siblings.count == 1 { result["window"] = siblings[0].fields }
-        result["notice"] = "读取聚焦窗口和辅助功能树需要辅助功能权限。" + accessHelp
+        result["notice"] = tree ? accessRequested : "读取聚焦窗口和辅助功能树需要辅助功能权限。" + accessHelp
         return result
     }
     let app = AXUIElementCreateApplication(pid)

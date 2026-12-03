@@ -24,8 +24,7 @@ struct Desktop {
                 result = try runBatch(actions, progress: { count in
                     FileHandle.standardError.write(Data("completed=\(count)\n".utf8))
                 }) { action in
-                    guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { throw DesktopError(accessHelp) }
-                    try perform(action, on: Target(pid: pid, id: id))
+                    try performApproved(action, pid: pid, windowID: id)
                 }
             default: throw DesktopError("未知桌面操作")
             }
