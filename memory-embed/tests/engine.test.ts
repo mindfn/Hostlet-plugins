@@ -185,7 +185,7 @@ test('embed and fts-tree reconcile edits made while each saved index was inactiv
   });
   const discarded = t.messages.publish({ topicId: topic.id, from: owner, content: 'dropbefore' });
   const discardedWhileEmbed = t.messages.publish({ topicId: topic.id, from: owner, content: 'droptreebefore' });
-  const filename = join(topic.dir, 'files', 'decision.md');
+  const filename = join(topic.dir, 'artifacts', 'decision.md');
   writeFileSync(filename, '# Initial\nfilebefore');
   const note = await memory.saveNote({ topicId: topic.id, who: 'Editor', text: 'notebefore' });
   await selectMemory(t, 'embed');

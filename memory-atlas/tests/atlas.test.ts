@@ -110,7 +110,7 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     const person = runtime.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
     const servers = async () => (await runtime.serial('session.mcp', { topicId: topic.id, member: person })).flat();
     assert.ok(!(await servers()).some(({ name }) => name === 'memory-atlas'));
-    const file = join(topic.dir, 'files', 'handbook.md');
+    const file = join(topic.dir, 'artifacts', 'handbook.md');
     writeFileSync(file, '# Intro\nOther context\n\n## Rollback\nUse `vega_probe` to check Vega.\n');
     const stamp = await memory.saveNote({ topicId: topic.id, who: 'Tester', text: 'notebefore' });
 
@@ -124,8 +124,9 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.match(pdl.components.js[0], /plugin:memory-atlas\/nodeDragGraph/);
     assert.equal((await read(host, '/api/console/pdl'))['memory-atlas'].inserts, undefined);
     const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
-    assert.equal(scoped.hits[0]?.where.label, 'files/handbook.md §Rollback L4–L5');
-    assert.equal((await search(host, 'files/handbook.md')).by, 'exact');
+    assert.equal(scoped.hits[0]?.where.label, 'artifacts/handbook.md §Rollback L4–L5');
+    // Exact search only resolves linked page addresses now; a file path is found through the active engine.
+    assert.match((await search(host, 'artifacts/handbook.md')).hits[0]?.where.label ?? '', /^artifacts\/handbook\.md/);
 
     const people = await read(host, api + '/entities?type=person&query=Mira');
     assert.equal(people.items[0].name, 'Mira');
