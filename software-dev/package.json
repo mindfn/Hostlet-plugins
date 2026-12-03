@@ -2,6 +2,7 @@
   "name": "hostlet-plugin-software-dev",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "files": ["plugin.yaml", "index.ts", "src", "scripts", "README.md"],
   "engines": {

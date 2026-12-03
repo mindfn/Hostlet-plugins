@@ -2,6 +2,7 @@
   "name": "hostlet-plugin-computer-use",
   "version": "0.1.1",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "files": ["plugin.yaml", "index.ts", "actions.ts", "bin/desktop", "skills", "README.md"],
   "engines": { "node": ">=24" },

@@ -2,6 +2,7 @@
   "name": "hostlet-plugin-voice",
   "version": "0.4.2",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts/convert-0.1-glossary.mjs", "README.md"],
   "engines": {
