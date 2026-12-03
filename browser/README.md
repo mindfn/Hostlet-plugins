@@ -12,4 +12,4 @@
 
 ## 开发验证
 
-从同级的 `tools-mount` 宿主工作区运行 `npm run build` 生成 SDK 类型，再在本仓执行 `npm run typecheck` 与 `npm test`。测试以替身覆盖标签页和子进程生命周期，可以在无 Chrome 环境运行。
+在同级的 `hostlet` 源码目录运行 `npm run build` 生成 SDK 类型，再在本仓执行 `npm run typecheck` 与 `npm test`。测试以替身覆盖标签页和子进程生命周期，可以在无 Chrome 环境运行。

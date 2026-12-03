@@ -72,7 +72,6 @@ configuration:
     label: 术语与口述别名
     default:
       - { term: Hostlet, aliases: '霍斯特莱特, 获斯特莱特, 或斯特莱特, Hostlit' }
-      - { term: Vela, aliases: '维拉' }
     recordFields:
       - { key: term, kind: string, label: 标准写法, required: true }
       - { key: aliases, kind: string, label: 口述别名（可选，逗号分隔） }
