@@ -2,6 +2,7 @@ pluginId: memory-embed
 version: 0.1.3
 name: 本地语义检索
 description: 在设备上运行嵌入模型，为记忆提供语义和混合检索。
+topicSwitch: false
 configuration:
   - key: model
     kind: string
