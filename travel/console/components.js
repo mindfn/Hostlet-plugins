@@ -268,7 +268,8 @@
   };
 
   /**
-   * Tab 2: 日程安排 — 24-Hour Horizontal Axis × Day Vertical Axis + Auto-Collapsed Gaps + Overlapping Lanes + Compact Detail Card
+   * Tab 2: 日程安排 — 24-Hour Wide Zoomable Horizontal Axis × Roomy Day Rows
+   * Exact-duration proportional bars + Gantt outside labels for short spans + anti-crowding multi-row staggering
    */
   PDL_COMPONENTS['plugin:travel/scheduleTimeline'] = (props) => {
     const bundle = props?.bundle;
@@ -276,13 +277,29 @@
     const { stops = [] } = bundle;
     const selectedStopId = props?.selectedStopId || '';
     const detailStop = props?.detailStop || null;
+    const hourPx = Math.max(40, Math.min(300, Number(props?.hourPx) || 100));
+    const trackPx = hourPx * 24;
+    const canvasWidthPx = trackPx + 88;
+    const LANE_STEP = 36;
+    const TOP_PAD = 10;
+    const MIN_TRACK_HEIGHT = 76;
+
+    const estimateTextPx = (text) => {
+      let px = 0;
+      for (const ch of String(text || '')) {
+        px += ch.charCodeAt(0) > 0x7f ? 12.5 : 7;
+      }
+      return Math.min(168, Math.max(24, px));
+    };
 
     // Sort visible days using canonical shared ordering (dated chronological, undated preserving dayIndex slot)
     const rawDays = sortDaysCanonical(props?.visibleDays || bundle.days || []);
 
-    const hourTicks = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
+    const hourStep = hourPx >= 60 ? 1 : 2;
+    const hourTicks = [];
+    for (let hr = 0; hr <= 24; hr += hourStep) hourTicks.push(hr);
     const rulerHtml = hourTicks
-      .map((hr) => `<span class="tr-tl-tick" style="left:${(hr / 24) * 100}%">${String(hr).padStart(2, '0')}</span>`)
+      .map((hr) => `<span class="tr-tl-tick" style="left:${(hr / 24) * 100}%">${String(hr).padStart(2, '0')}:00</span>`)
       .join('');
     const gridLinesHtml = hourTicks
       .slice(1, -1)
@@ -291,6 +308,7 @@
 
     const rowsParts = [];
     let prevDated = null;
+    let earliestStartMin = null;
 
     for (const day of rawDays) {
       const dayStops = stops.filter((s) => s.dayIndex === day.dayIndex && s.status !== 'skipped');
@@ -316,18 +334,41 @@
       for (const s of dayStops) {
         const startMin = parseClockMin(s.startTime);
         if (startMin != null) {
+          if (earliestStartMin == null || startMin < earliestStartMin) earliestStartMin = startMin;
           const rawEndMin = parseClockMin(s.endTime);
           const isInstant =
             rawEndMin === startMin ||
             (rawEndMin == null && !s.stayMinutes && s.kind === 'prep');
+          const textPx = estimateTextPx(s.name);
           if (isInstant) {
-            timed.push({ stop: s, startMin, endMin: startMin, isInstant: true, laneReserveEnd: Math.min(1440, startMin + 200) });
+            const pillPx = Math.min(168, textPx + 28);
+            const reserveMin = Math.ceil((pillPx / hourPx) * 60);
+            timed.push({
+              stop: s,
+              startMin,
+              endMin: startMin,
+              isInstant: true,
+              labelOutside: false,
+              laneReserveEnd: Math.min(1440, startMin + reserveMin),
+            });
           } else {
             let endMin = rawEndMin;
             if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
             else if (endMin < startMin) endMin = 1440; // genuine cross-midnight span
             endMin = Math.min(1440, endMin);
-            timed.push({ stop: s, startMin, endMin, isInstant: false, laneReserveEnd: endMin });
+            const durMin = Math.max(0, endMin - startMin);
+            const barPx = (durMin / 60) * hourPx;
+            const labelOutside = barPx < textPx + 14;
+            const visualPx = labelOutside ? barPx + 6 + textPx + 14 : barPx + 10;
+            const reserveMin = Math.ceil((visualPx / hourPx) * 60);
+            timed.push({
+              stop: s,
+              startMin,
+              endMin,
+              isInstant: false,
+              labelOutside,
+              laneReserveEnd: Math.min(1440, Math.max(endMin, startMin + reserveMin)),
+            });
           }
         } else {
           untimed.push(s);
@@ -335,7 +376,9 @@
       }
       timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
 
-      // Greedy lane packing so overlapping time windows (or instant-node labels) stack cleanly
+      // Visual-footprint-aware lane packing: exact bar width always reflects real duration,
+      // while closely spaced / short activities stagger naturally onto sub-rows inside the Day
+      // so every activity title stays completely readable instead of crushed onto one cramped line.
       const laneEnds = [];
       const placed = timed.map((item) => {
         let lane = laneEnds.findIndex((end) => end <= item.startMin);
@@ -348,11 +391,12 @@
         return { ...item, lane };
       });
       const laneCount = Math.max(1, laneEnds.length);
-      const trackHeight = laneCount * 30 + 10;
+      const trackHeight = Math.max(MIN_TRACK_HEIGHT, laneCount * LANE_STEP + TOP_PAD * 2);
 
       const barsHtml = placed
-        .map(({ stop, startMin, endMin, isInstant, lane }) => {
+        .map(({ stop, startMin, endMin, isInstant, labelOutside, lane }) => {
           const leftPct = (startMin / 1440) * 100;
+          const laneTop = lane * LANE_STEP + TOP_PAD;
           const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
           const selected = stop.id === selectedStopId;
           const tip = isInstant
@@ -366,20 +410,42 @@
                 data-stop-id="${h(stop.id)}"
                 data-instant="true"
                 title="${h(tip)}"
-                style="left:${leftPct.toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
+                style="left:${leftPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
                 <span class="tr-tl-node-dot" style="background:${bg}"></span>
                 <span class="tr-tl-bar-t">${h(stop.name)}</span>
               </button>`;
           }
           const rawWidthPct = ((endMin - startMin) / 1440) * 100;
           const widthPct = Math.min(rawWidthPct, 100 - leftPct);
+          if (labelOutside) {
+            const placeLeft = leftPct + widthPct > 86;
+            const labelPosStyle = placeLeft
+              ? `right:calc(${(100 - leftPct).toFixed(2)}% + 5px);`
+              : `left:calc(${(leftPct + widthPct).toFixed(2)}% + 5px);`;
+            return `
+              <button type="button"
+                class="tr-tl-bar short ${selected ? 'selected' : ''}"
+                data-act="plugin:travel/selectScheduleStop"
+                data-stop-id="${h(stop.id)}"
+                title="${h(tip)}"
+                style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
+              </button>
+              <button type="button"
+                class="tr-tl-side-label ${placeLeft ? 'left' : 'right'} ${selected ? 'selected' : ''}"
+                data-act="plugin:travel/selectScheduleStop"
+                data-stop-id="${h(stop.id)}"
+                title="${h(tip)}"
+                style="${labelPosStyle}top:${laneTop}px;--bar-c:${bg}">
+                ${h(stop.name)}
+              </button>`;
+          }
           return `
             <button type="button"
               class="tr-tl-bar ${selected ? 'selected' : ''}"
               data-act="plugin:travel/selectScheduleStop"
               data-stop-id="${h(stop.id)}"
               title="${h(tip)}"
-              style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${lane * 30 + 6}px;--bar-c:${bg}">
+              style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
               <span class="tr-tl-bar-t">${h(stop.name)}</span>
             </button>`;
         })
@@ -491,15 +557,26 @@
         </aside>`;
     }
 
+    const initialScrollPx =
+      earliestStartMin != null ? Math.max(0, Math.floor(((Math.max(0, earliestStartMin - 45)) / 60) * hourPx)) : 0;
+    const zoomTag = hourPx === 100 ? '1x' : `${(hourPx / 100).toFixed(1).replace(/\.0$/, '')}x`;
+
     return `
       <div class="tr-tl-page">
         <div class="tr-panel-bar">
           ${renderRangePicker(props?.rangePicker)}
-          <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openAddActivityDialog">＋ 添加活动</button>
+          <div class="tr-tl-bar-actions">
+            <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放">
+              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度" aria-label="缩小时间刻度" ${hourPx <= 60 ? 'disabled' : ''}>－</button>
+              <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复默认刻度">${h(zoomTag)}</button>
+              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineIn" title="放大时间刻度" aria-label="放大时间刻度" ${hourPx >= 240 ? 'disabled' : ''}>＋</button>
+            </div>
+            <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openAddActivityDialog">＋ 添加活动</button>
+          </div>
         </div>
         <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
-          <div class="tr-tl-main">
-            <div class="tr-tl-canvas">
+          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}">
+            <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
               <div class="tr-tl-ruler-row">
                 <div class="tr-tl-day-corner">Day</div>
                 <div class="tr-tl-ruler">${rulerHtml}</div>

@@ -235,6 +235,8 @@
         mapConfig: {},
         mapData: null,
         lastTripId: '',
+        lastViewportKey: '',
+        lastStopSig: '',
         dayFilter: 'all',
         selectedStopId: '',
         centerLat: 34.5,
@@ -403,10 +405,14 @@
           for (const s of filteredStops()) {
             if (s.wgs84) pts.push([s.wgs84.lat, s.wgs84.lng]);
           }
-          if (state.mapData?.origin?.wgs84) pts.push([state.mapData.origin.wgs84.lat, state.mapData.origin.wgs84.lng]);
-          if (state.mapData?.returnPoint?.wgs84) pts.push([state.mapData.returnPoint.wgs84.lat, state.mapData.returnPoint.wgs84.lng]);
           for (const l of filteredLegs()) {
             for (const p of l.wgs84 || []) pts.push(p);
+          }
+          // Fall back to trip origin/returnPoint ONLY when no filtered stops/legs exist
+          // (so selecting a single day/range zooms tightly into that day instead of pulling in distant Day 1/last-day anchors!)
+          if (!pts.length) {
+            if (state.mapData?.origin?.wgs84) pts.push([state.mapData.origin.wgs84.lat, state.mapData.origin.wgs84.lng]);
+            if (state.mapData?.returnPoint?.wgs84) pts.push([state.mapData.returnPoint.wgs84.lat, state.mapData.returnPoint.wgs84.lng]);
           }
         }
         if (pts.length === 0) {
@@ -424,15 +430,20 @@
         }
         state.centerLat = (minLat + maxLat) / 2;
         state.centerLng = (minLng + maxLng) / 2;
+        if (Math.abs(maxLat - minLat) < 1e-5 && Math.abs(maxLng - minLng) < 1e-5) {
+          state.zoom = 14.5;
+          state.fittedOnce = true;
+          return;
+        }
         const w = Math.max(240, slippyWrap.clientWidth - 90);
         const h = Math.max(200, slippyWrap.clientHeight - 110);
-        let bestZ = 13.5;
-        for (let z = 15; z >= 2; z -= 0.5) {
+        let bestZ = 14.5;
+        for (let z = 16; z >= 2; z -= 0.25) {
           const dx = Math.abs(lngToX(maxLng, z) - lngToX(minLng, z));
           const dy = Math.abs(latToY(minLat, z) - latToY(maxLat, z));
           if (dx <= w && dy <= h) { bestZ = z; break; }
         }
-        state.zoom = Math.max(2.5, Math.min(14.5, bestZ));
+        state.zoom = Math.max(2.5, Math.min(16, bestZ));
         state.fittedOnce = true;
       }
 
@@ -1231,27 +1242,45 @@
 
         if (msg.type !== 'travel-map-state') return;
         const nextDay = typeof msg.dayFilter === 'string' ? msg.dayFilter : 'all';
+        const nextViewportKey = typeof msg.viewportKey === 'string' ? msg.viewportKey : nextDay;
         const nextData = sanitizeMapData(msg.mapData);
+        const nextStopSig = (nextData?.stops || [])
+          .map((s) => `${s.id}:${s.wgs84 ? s.wgs84.lat.toFixed(5) + ',' + s.wgs84.lng.toFixed(5) : ''}`)
+          .join('|');
+        const nextSelected = typeof msg.selectedStopId === 'string' ? msg.selectedStopId : '';
         const dayChanged = nextDay !== state.dayFilter;
+        const viewportKeyChanged = nextViewportKey !== state.lastViewportKey;
+        const stopSetChanged = nextStopSig !== state.lastStopSig;
         const tripChanged = (nextData?.tripId || '') !== state.lastTripId;
+        const selectedChanged = nextSelected !== state.selectedStopId;
         state.mapConfig = sanitizeMapConfig(msg.mapConfig);
         state.mapData = nextData;
         state.lastTripId = nextData?.tripId || '';
+        state.lastViewportKey = nextViewportKey;
+        state.lastStopSig = nextStopSig;
         state.dayFilter = nextDay;
-        state.selectedStopId = typeof msg.selectedStopId === 'string' ? msg.selectedStopId : '';
-        if (dayChanged || tripChanged) {
+        state.selectedStopId = nextSelected;
+        if (dayChanged || viewportKeyChanged || stopSetChanged || tripChanged) {
           state.fittedOnce = false;
+        }
+        if (dayChanged || viewportKeyChanged || tripChanged) {
           state.draftCoord = null;
         }
-        if (state.selectedStopId && state.engine === 'slippy') {
+        chooseAndRender();
+        if (!viewportKeyChanged && !tripChanged && !stopSetChanged && selectedChanged && state.selectedStopId) {
           const hit = (state.mapData?.stops || []).find((s) => s.id === state.selectedStopId);
-          if (hit?.wgs84) {
+          if (hit?.wgs84 && state.engine === 'slippy') {
             state.centerLat = hit.wgs84.lat;
             state.centerLng = hit.wgs84.lng;
-            if (state.zoom < 10) state.zoom = 11.5;
+            if (state.zoom < 12.5) state.zoom = 13.5;
+            renderSlippy();
+          } else if (hit?.gcj02 && state.engine === 'amap' && state.amapInstance) {
+            state.amapInstance.setZoomAndCenter(Math.max(13, state.amapInstance.getZoom?.() || 13), [hit.gcj02.lng, hit.gcj02.lat]);
+          } else if (hit?.wgs84 && state.engine === 'google' && state.googleInstance) {
+            state.googleInstance.panTo({ lat: hit.wgs84.lat, lng: hit.wgs84.lng });
+            if ((state.googleInstance.getZoom?.() || 0) < 13) state.googleInstance.setZoom(13);
           }
         }
-        chooseAndRender();
       });
 
       parent.postMessage({ type: 'pdl-frame-ready' }, window.location.origin);

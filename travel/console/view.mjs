@@ -779,16 +779,49 @@ export default function (ui) {
         const hasRangeFilter = Boolean((st.rangeStart && st.rangeEnd) || (st.dayFilter && st.dayFilter !== 'all'));
 
         // Filter mapData cleanly by selected date range (skip non-spatial pre-trip prep activities)
+        // When filtering by date/range, keep only legs whose BOTH endpoints fall within the visible stops
+        // so inter-day legs from distant unselected days never pull the map viewport out of the selected day!
         const baseMapData = board.mapData || { tripId: bundle.trip.id, stops: [], legs: [] };
+        const visibleMapStops = (baseMapData.stops || []).filter(
+          (s) => s.kind !== 'prep' && s.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(s.dayIndex)),
+        );
+        const visibleMapStopIds = new Set(visibleMapStops.map((s) => s.id));
         const filteredMapData = {
           ...baseMapData,
-          stops: (baseMapData.stops || []).filter(
-            (s) => s.kind !== 'prep' && s.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(s.dayIndex)),
-          ),
+          stops: visibleMapStops,
           legs: (baseMapData.legs || []).filter(
-            (l) => l.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(l.dayIndex)),
+            (l) =>
+              l.dayIndex >= 1 &&
+              (!hasRangeFilter ||
+                (visibleDaySet.has(l.dayIndex) &&
+                  visibleMapStopIds.has(l.fromStopId) &&
+                  visibleMapStopIds.has(l.toStopId))),
           ),
         };
+        const viewportKey = hasRangeFilter
+          ? st.rangeStart && st.rangeEnd
+            ? `${st.rangeStart}~${st.rangeEnd}`
+            : `day:${st.dayFilter}`
+          : 'all';
+
+        const TL_ZOOM_LEVELS = [60, 100, 150, 240];
+        const tlHourPx = TL_ZOOM_LEVELS.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
+
+        // Auto-scroll timeline horizontally to active morning hours once per trip/zoom when entering schedule tab
+        if (typeof document !== 'undefined' && scope === 'current' && tab === 'schedule') {
+          const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}`;
+          if (st._tlScrolledKey !== scrollKey) {
+            st._tlScrolledKey = scrollKey;
+            const applyScroll = () => {
+              const el = document.querySelector('.tr-tl-main');
+              if (!el) return;
+              const target = Number(el.getAttribute('data-initial-scroll-px') || '0');
+              if (Number.isFinite(target) && target > 0) el.scrollLeft = target;
+            };
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyScroll);
+            else setTimeout(applyScroll, 0);
+          }
+        }
 
         const stops = bundle.stops || [];
         let selectedStopId = st.selectedStopId || '';
@@ -837,6 +870,7 @@ export default function (ui) {
             type: 'travel-map-state',
             topicId,
             dayFilter: 'all',
+            viewportKey,
             selectedStopId,
             mapConfig: board.mapConfig,
             mapData: filteredMapData,
@@ -855,6 +889,7 @@ export default function (ui) {
             selectedStopId: scheduleDetailStop?.id || '',
             detailStop: scheduleDetailStop,
             rangePicker,
+            hourPx: tlHourPx,
           },
           checklistProps: {
             bundle,
@@ -1058,6 +1093,27 @@ export default function (ui) {
         const topicId = currentTopicId();
         const st = stateFor(topicId);
         st.scheduleStopId = st.scheduleStopId === stopId ? '' : (stopId || '');
+        render(true);
+      },
+      zoomTimelineIn() {
+        const levels = [60, 100, 150, 240];
+        const st = stateFor(currentTopicId());
+        const cur = levels.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
+        const idx = levels.indexOf(cur);
+        st.tlHourPx = levels[Math.min(levels.length - 1, idx + 1)];
+        render(true);
+      },
+      zoomTimelineOut() {
+        const levels = [60, 100, 150, 240];
+        const st = stateFor(currentTopicId());
+        const cur = levels.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
+        const idx = levels.indexOf(cur);
+        st.tlHourPx = levels[Math.max(0, idx - 1)];
+        render(true);
+      },
+      resetTimelineZoom() {
+        const st = stateFor(currentTopicId());
+        st.tlHourPx = 100;
         render(true);
       },
       closeScheduleDetail() {

@@ -3037,10 +3037,10 @@ test('travel 0.3.0 r3 regressions: prep on departure/return keeps anchors, real 
         },
         visibleDays: [{ dayIndex: 1, date: '2026-12-31', title: 'D1' }],
       });
-      assert.match(tlHtml, /left:43\.75%;width:0\.07%;top:6px;/, '10:30-10:31 must render at exact 0.07% width on lane 0');
-      assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:6px;/, '10:31-10:32 must render at exact 0.07% width on same lane 0 (no 5-min inflation or lane split)');
+      assert.match(tlHtml, /left:43\.75%;width:0\.07%;top:10px;/, '10:30-10:31 must render at exact 0.07% width on lane 0');
+      assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:46px;/, '10:31-10:32 keeps exact 0.07% bar width and staggers onto lane 1 so both outside labels stay readable');
       assert.doesNotMatch(tlHtml, /width:0\.35%/, '1-minute span must NOT be inflated to 5 minutes (0.35%)');
-      assert.doesNotMatch(tlHtml, /top:36px;/, 'adjacent non-overlapping 1-minute spans must NOT split into lane 1');
+      assert.match(tlHtml, /class="tr-tl-side-label[\s\S]*?1分钟甲[\s\S]*?class="tr-tl-side-label[\s\S]*?1分钟乙/, 'short spans render readable side labels');
       assert.match(cssCode, /\.tr-tl-bar\s*\{[^}]*min-width:\s*0;[^}]*padding:\s*0;[^}]*border:\s*0;/s, 'CSS .tr-tl-bar must not enforce padding/border min-width floor');
 
       const routeHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/routePanel']({
@@ -3457,5 +3457,152 @@ test('travel 0.3.0 r5 regressions: reschedule prunes obsolete auto legs before d
     assert.ok(!/<name>甲游客中心 → 乙观景台 \(/.test(recomputedKml), 'post-recompute KML must not include obsolete backward manual leg');
   } finally {
     h.cleanup();
+  }
+});
+
+test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short bars + map viewportKey & intra-range leg filtering for date-range auto-fit', async () => {
+  const prevPDL = (globalThis as any).PDL_COMPONENTS;
+  const prevH = (globalThis as any).h;
+  (globalThis as any).PDL_COMPONENTS = {};
+  (globalThis as any).h = undefined;
+  try {
+    const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+    const mapHtml = readFileSync(new URL('../web/map.html', import.meta.url), 'utf8');
+    new Function(compCode)();
+
+    // 1. Dense Huashan-like day: 100px/h default (2488px canvas), roomy track (>=76px), exact proportional bar widths,
+    // outside labels for short spans, staggered multi-row layout instead of crushing all into 1 row, and zoom buttons!
+    const denseHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+      bundle: {
+        trip: { id: 'trip_huashan', title: '华山方案 B' },
+        days: [{ dayIndex: 2, date: '2027-01-02', title: '登山日' }],
+        stops: [
+          { id: 's1', dayIndex: 2, kind: 'food', name: '华山玉泉宾馆 · 早餐', startTime: '07:20', endTime: '08:00', status: 'planned' },
+          { id: 's2', dayIndex: 2, kind: 'sight', name: '玉泉院 · 古道起点', startTime: '08:10', endTime: '08:15', status: 'planned' },
+          { id: 's3', dayIndex: 2, kind: 'transit_hub', name: '华山门 · 徒步检票', startTime: '08:30', endTime: '08:40', status: 'planned' },
+          { id: 's4', dayIndex: 2, kind: 'sight', name: '北峰（云台峰）深度游览', startTime: '13:00', endTime: '16:00', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 2, date: '2027-01-02', title: '登山日' }],
+      hourPx: 100,
+    });
+    assert.match(denseHtml, /width:2488px;min-width:2488px/, 'default 100px/h canvas must be 2488px wide');
+    assert.match(denseHtml, /data-initial-scroll-px="\d+"/, 'timeline main must expose initial horizontal scroll target');
+    assert.match(denseHtml, /data-act="plugin:travel\/zoomTimelineIn"/);
+    assert.match(denseHtml, /data-act="plugin:travel\/zoomTimelineOut"/);
+    assert.match(denseHtml, /left:34\.03%;width:0\.35%;top:46px;/, '5-min stop keeps exact 0.35% bar width and staggers onto lane 1');
+    assert.match(denseHtml, /left:35\.42%;width:0\.69%;top:82px;/, '10-min stop keeps exact 0.69% bar width and staggers onto lane 2');
+    assert.match(denseHtml, /class="tr-tl-side-label[\s\S]*?玉泉院 · 古道起点/, 'short stop renders readable side label');
+    assert.match(denseHtml, /left:54\.17%;width:12\.50%;top:10px;[\s\S]*?北峰（云台峰）深度游览/, 'wide 3h stop renders title inside exact 12.50% bar on lane 0');
+    assert.match(denseHtml, /class="tr-tl-track" style="height:128px"/, '3 staggered lanes expand Day row height cleanly to 128px');
+
+    // 2. Verify map.html auto-fit rules: only falls back to origin/return when filtered stops/legs are empty, and tracks viewportKey + stop signature
+    assert.match(mapHtml, /if \(!pts\.length\) \{\s*if \(state\.mapData\?\.origin\?\.wgs84\)/s, 'fitSlippyBounds must NOT pull distant origin/return when filtered stops exist');
+    assert.match(mapHtml, /lastViewportKey/, 'map.html must track viewportKey changes to re-fit');
+    assert.match(mapHtml, /lastStopSig/, 'map.html must track visible stop signature changes to re-fit');
+  } finally {
+    (globalThis as any).PDL_COMPONENTS = prevPDL;
+    (globalThis as any).h = prevH;
+  }
+
+  // 3. Verify view.mjs mapPayload viewportKey, intra-range leg filtering, and timeline zoom actions!
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prevS = g.S;
+  const prevHL = g.HL;
+  const prevVM = g.VM;
+  const prevRender = g.render;
+  const prevWin = g.window;
+  const prevDoc = g.document;
+  try {
+    g.S = { plug: {} };
+    g.HL = { topic: { id: 'top_031_ui', title: '华山测试' } };
+    g.VM = {};
+    g.render = () => {};
+    g.window = undefined;
+    g.document = undefined;
+
+    const bindings = viewMod({
+      signal: new AbortController().signal,
+      request: async () => ({}),
+      dialog: () => {},
+    });
+    const board = {
+      hasTrip: true,
+      activeTripId: 'trip_hs',
+      topicPlans: [{ id: 'trip_hs', title: '华山', isActive: true }],
+      trips: [],
+      mapConfig: {},
+      bundle: {
+        trip: { id: 'trip_hs', title: '华山', region: 'cn', defaultProvider: 'amap' },
+        days: [
+          { dayIndex: 1, date: '2027-01-01', title: '出发' },
+          { dayIndex: 2, date: '2027-01-02', title: '登华山' },
+        ],
+        stops: [
+          { id: 'st_sz', dayIndex: 1, kind: 'origin', name: '深圳北站', status: 'planned' },
+          { id: 'st_hs1', dayIndex: 2, kind: 'sight', name: '玉泉院', status: 'planned' },
+          { id: 'st_hs2', dayIndex: 2, kind: 'sight', name: '北峰', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      mapData: {
+        tripId: 'trip_hs',
+        region: 'cn',
+        origin: { name: '深圳北站', wgs84: { lat: 22.61, lng: 114.03 } },
+        stops: [
+          { id: 'st_sz', dayIndex: 1, kind: 'origin', name: '深圳北站', wgs84: { lat: 22.61, lng: 114.03 } },
+          { id: 'st_hs1', dayIndex: 2, kind: 'sight', name: '玉泉院', wgs84: { lat: 34.525, lng: 110.083 } },
+          { id: 'st_hs2', dayIndex: 2, kind: 'sight', name: '北峰', wgs84: { lat: 34.492, lng: 110.087 } },
+        ],
+        legs: [
+          { id: 'leg_cross', dayIndex: 2, fromStopId: 'st_sz', toStopId: 'st_hs1', wgs84: [[22.61, 114.03], [34.525, 110.083]] },
+          { id: 'leg_local', dayIndex: 2, fromStopId: 'st_hs1', toStopId: 'st_hs2', wgs84: [[34.525, 110.083], [34.492, 110.087]] },
+        ],
+      },
+    };
+    g.VM = {
+      plugin: () => ({ board, load: false, pending: false }),
+    };
+    const mAll = bindings.models.workbench();
+    assert.equal(mAll.mapPayload.viewportKey, 'all');
+    assert.equal(mAll.mapPayload.mapData.legs.length, 2, 'all-days view keeps cross-day leg');
+    assert.equal(mAll.scheduleProps.hourPx, 100);
+
+    // Filter to 2027-01-02 only: viewportKey updates & cross-city leg from unselected Day 1 is excluded!
+    g.S.plug.travel.top_031_ui.rangeStart = '2027-01-02';
+    g.S.plug.travel.top_031_ui.rangeEnd = '2027-01-02';
+    const mDay2 = bindings.models.workbench();
+    assert.equal(mDay2.mapPayload.viewportKey, '2027-01-02~2027-01-02');
+    assert.deepEqual(
+      mDay2.mapPayload.mapData.stops.map((s: any) => s.id),
+      ['st_hs1', 'st_hs2'],
+    );
+    assert.deepEqual(
+      mDay2.mapPayload.mapData.legs.map((l: any) => l.id),
+      ['leg_local'],
+      'filtered single-day map MUST drop cross-city leg starting from unselected Day 1',
+    );
+
+    // Timeline zoom actions step across [60, 100, 150, 240]
+    bindings.actions.zoomTimelineIn();
+    assert.equal(bindings.models.workbench().scheduleProps.hourPx, 150);
+    bindings.actions.zoomTimelineIn();
+    assert.equal(bindings.models.workbench().scheduleProps.hourPx, 240);
+    bindings.actions.resetTimelineZoom();
+    assert.equal(bindings.models.workbench().scheduleProps.hourPx, 100);
+    bindings.actions.zoomTimelineOut();
+    assert.equal(bindings.models.workbench().scheduleProps.hourPx, 60);
+  } finally {
+    g.S = prevS;
+    g.HL = prevHL;
+    g.VM = prevVM;
+    g.render = prevRender;
+    g.window = prevWin;
+    g.document = prevDoc;
   }
 });
