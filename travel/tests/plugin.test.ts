@@ -4213,6 +4213,233 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
     assert.equal(afterRecomputeFail.legs.length, 0, 'failed default recompute write MUST NOT leave partial formal legs');
     assert.equal(afterRecomputeFail.draftRoutes.length, 1, 'failed default recompute write MUST preserve original draft route');
     assert.equal(afterRecomputeFail.draftRoutes[0].id, bikeDraft.route.id);
+
+    // 7. Promoting to a brand-new Day 2 MUST compute and write the cross-day opening leg (Day 1 last -> Day 2 first)!
+    const created3 = await callOp('travel.trip_upsert', {
+      topicId,
+      createNew: true,
+      title: '跨日新建衔接验证',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '华阴', city: '渭南', timezone: 'Asia/Shanghai' },
+      startDate: '2027-01-01',
+    });
+    const tripId3 = created3.trip.id;
+    await callOp('travel.stop_upsert', {
+      topicId,
+      tripId: tripId3,
+      dayIndex: 1,
+      kind: 'sight',
+      name: '西门',
+      timezone: 'Asia/Shanghai',
+      coord: west,
+    });
+    const d2Draft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId: tripId3,
+      name: '次日河畔步行',
+      mode: 'walk',
+      waypoints: [
+        { name: '河畔绕行点', coord: river },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 2,
+      autoRoute: false,
+    });
+    const promotedNewDay = await callOp('travel.draft_route_promote', {
+      topicId,
+      tripId: tripId3,
+      routeId: d2Draft.route.id,
+      dayIndex: 2,
+    });
+    const nameById3 = new Map(promotedNewDay.bundle.stops.map((s: any) => [s.id, s.name]));
+    const d2Edges = promotedNewDay.bundle.legs
+      .filter((l: any) => l.dayIndex === 2)
+      .map((l: any) => [nameById3.get(l.fromStopId), nameById3.get(l.toStopId), l.mode]);
+    assert.deepEqual(
+      d2Edges,
+      [
+        ['西门', '河畔绕行点', 'drive'],
+        ['河畔绕行点', '东门', 'walk'],
+      ],
+      'promoting into a brand-new Day 2 MUST include the cross-day opening leg (Day 1 last -> Day 2 first) immediately',
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('travel 0.4.0 r4 concurrency: mid-flight candidate deletion or edit rejects stale promotion with 409 and preserves latest state', async () => {
+  let releaseRoute: (() => void) | null = null;
+  let routeStarted: (() => void) | null = null;
+  const resetBarrier = () => {
+    let resolveStart!: () => void;
+    const started = new Promise<void>((r) => { resolveStart = r; });
+    routeStarted = resolveStart;
+    const gate = new Promise<void>((r) => { releaseRoute = r; });
+    return { started, gate };
+  };
+  let currentGate: Promise<void> = Promise.resolve();
+
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes('/v5/direction/')) {
+      routeStarted?.();
+      routeStarted = null;
+      await currentGate;
+      return new Response(
+        JSON.stringify({
+          status: '1',
+          route: {
+            paths: [
+              {
+                distance: '2100',
+                cost: { duration: '600', tolls: '0' },
+                steps: [{ polyline: '110.08,34.503;110.105,34.493' }],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ status: '1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+
+  const h = createHarness({ secrets: { amapKey: 'test-amap-key' }, fetchImpl: fakeFetch });
+  const topicId = h.topic.id;
+  const caller = { topicId };
+  const callOp = (name: string, args: any) => h.ops.get(name)!.run(args, caller);
+  try {
+    const west = { lat: 34.503, lng: 110.08, crs: 'wgs84' as const };
+    const river = { lat: 34.493, lng: 110.105, crs: 'wgs84' as const };
+    const east = { lat: 34.519, lng: 110.111, crs: 'wgs84' as const };
+
+    // Case 1: Draft marker deleted while promoteDraftMarker is paused in routing -> MUST reject 409 and NOT add stop!
+    const t1 = await callOp('travel.trip_upsert', {
+      topicId,
+      title: '并发删点验证',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '华阴', city: '渭南', timezone: 'Asia/Shanghai' },
+    });
+    const trip1 = t1.trip.id;
+    await callOp('travel.stop_upsert', {
+      topicId,
+      tripId: trip1,
+      dayIndex: 1,
+      kind: 'sight',
+      name: '西门',
+      timezone: 'Asia/Shanghai',
+      coord: west,
+    });
+    const dm = await callOp('travel.draft_marker_upsert', {
+      topicId,
+      tripId: trip1,
+      name: '河畔预标记',
+      coord: river,
+      suggestedDay: 1,
+    });
+
+    const b1 = resetBarrier();
+    currentGate = b1.gate;
+    const promoteMarkerPromise = callOp('travel.draft_marker_promote', {
+      topicId,
+      tripId: trip1,
+      markerId: dm.marker.id,
+      dayIndex: 1,
+    });
+    await b1.started;
+    await callOp('travel.draft_marker_remove', { topicId, tripId: trip1, markerId: dm.marker.id });
+    releaseRoute!();
+
+    await assert.rejects(
+      () => promoteMarkerPromise,
+      (err: any) => err?.status === 409,
+      'stale marker promotion MUST reject 409 when marker was removed mid-flight',
+    );
+    const after1 = await callOp('travel.trip_get', { topicId, tripId: trip1 });
+    assert.deepEqual(
+      after1.stops.map((s: any) => s.name),
+      ['西门'],
+      'removed draft marker MUST NOT enter formal stops',
+    );
+    assert.equal(after1.draftMarkers.length, 0);
+
+    // Case 2: Draft route mode updated (walk -> bike) while promoteDraftRoute is paused in routing
+    // -> MUST reject 409, preserve latest bike candidate, and leave formal drive leg untouched!
+    const t2 = await callOp('travel.trip_upsert', {
+      topicId,
+      createNew: true,
+      title: '并发改线验证',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '华阴', city: '渭南', timezone: 'Asia/Shanghai' },
+    });
+    const trip2 = t2.trip.id;
+    const sW = await callOp('travel.stop_upsert', { topicId, tripId: trip2, dayIndex: 1, kind: 'sight', name: '西门', timezone: 'Asia/Shanghai', coord: west });
+    const sE = await callOp('travel.stop_upsert', { topicId, tripId: trip2, dayIndex: 1, kind: 'sight', name: '东门', timezone: 'Asia/Shanghai', coord: east });
+    await callOp('travel.leg_upsert', {
+      topicId,
+      tripId: trip2,
+      dayIndex: 1,
+      fromStopId: sW.stop.id,
+      toStopId: sE.stop.id,
+      mode: 'drive',
+      manualOverride: true,
+    });
+    const dr = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId: trip2,
+      name: '西门到东门备选',
+      mode: 'walk',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 1,
+      autoRoute: false,
+    });
+
+    const b2 = resetBarrier();
+    currentGate = b2.gate;
+    const promoteRoutePromise = callOp('travel.draft_route_promote', {
+      topicId,
+      tripId: trip2,
+      routeId: dr.route.id,
+      dayIndex: 1,
+    });
+    await b2.started;
+    await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId: trip2,
+      id: dr.route.id,
+      name: '西门到东门备选',
+      mode: 'bike',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 1,
+      autoRoute: false,
+    });
+    releaseRoute!();
+
+    await assert.rejects(
+      () => promoteRoutePromise,
+      (err: any) => err?.status === 409,
+      'stale route promotion MUST reject 409 when candidate route was updated mid-flight',
+    );
+    const after2 = await callOp('travel.trip_get', { topicId, tripId: trip2 });
+    assert.equal(after2.draftRoutes.length, 1, 'updated bike candidate MUST be preserved');
+    assert.equal(after2.draftRoutes[0].mode, 'bike', 'updated bike mode MUST remain intact');
+    assert.equal(after2.legs[0].mode, 'drive', 'formal drive leg MUST remain untouched on 409 conflict');
   } finally {
     h.cleanup();
   }

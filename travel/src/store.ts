@@ -279,6 +279,21 @@ export class TravelStore {
     }
   }
 
+  /** Execute a synchronous dry-run plan inside a SQLite SAVEPOINT that ALWAYS rolls back before returning. */
+  runDrySavepoint<T>(fn: () => T): T {
+    const sp = `sp_dry_${++this.savepointSeq}_${Date.now().toString(36)}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      return fn();
+    } finally {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
+      } catch {
+        // ignore rollback error if connection closed
+      }
+    }
+  }
+
   private migrate(): void {
     // Fail fast BEFORE touching any table if opened against an unmigrated 0.1.x DB —
     // never disable foreign keys or rebuild tables on plugin startup.
