@@ -433,6 +433,8 @@
         fittedOnce: false,
         pendingPreservedView: null,
         pickMode: false,
+        pinDragging: false,
+        pendingInspectMsg: null,
         draftCoord: null,
         pickInspect: null,
         editingStopId: '',
@@ -1240,7 +1242,7 @@
         }
         return {
           poi: null,
-          coord: pi.data?.coord || pi.coord,
+          coord: pi.coord,
           wgs84: pi.wgs84,
           gcj02: pi.gcj02,
           name: (pi.customName || pi.data?.name || pi.hintName || `地图选点 (${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)})`).trim(),
@@ -1341,6 +1343,33 @@
           if (pois.length > 0) {
             const list = document.createElement('div');
             list.className = 'pick-poi-list';
+            const makeRawRow = () => {
+              const rawRow = document.createElement('button');
+              rawRow.type = 'button';
+              rawRow.className = 'pick-poi-item' + (pi.selectedPoiIdx === -1 ? ' active' : '');
+              rawRow.setAttribute('data-pick-poi-idx', '-1');
+              const rawLeft = document.createElement('span');
+              rawLeft.className = 'pick-poi-left';
+              const rawKind = document.createElement('span');
+              rawKind.className = 'pick-poi-kind';
+              rawKind.textContent = '坐标';
+              const rawName = document.createElement('span');
+              rawName.className = 'pick-poi-name';
+              rawName.textContent = pi.data?.name || `图钉位置 (${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)})`;
+              rawLeft.appendChild(rawKind);
+              rawLeft.appendChild(rawName);
+              rawRow.appendChild(rawLeft);
+              rawRow.addEventListener('click', () => {
+                if (!state.pickInspect) return;
+                state.pickInspect.selectedPoiIdx = -1;
+                state.pickInspect.customName = pi.data?.name || '';
+                state.draftCoord = pi.wgs84;
+                chooseAndRender();
+                renderPopup();
+              });
+              return rawRow;
+            };
+            if (pi.fromPinMode) list.appendChild(makeRawRow());
             pois.forEach((p, idx) => {
               const row = document.createElement('button');
               row.type = 'button';
@@ -1373,31 +1402,7 @@
               });
               list.appendChild(row);
             });
-            // Option to pin the exact raw clicked coordinate instead of a nearby POI
-            const rawRow = document.createElement('button');
-            rawRow.type = 'button';
-            rawRow.className = 'pick-poi-item' + (pi.selectedPoiIdx === -1 ? ' active' : '');
-            rawRow.setAttribute('data-pick-poi-idx', '-1');
-            const rawLeft = document.createElement('span');
-            rawLeft.className = 'pick-poi-left';
-            const rawKind = document.createElement('span');
-            rawKind.className = 'pick-poi-kind';
-            rawKind.textContent = '坐标';
-            const rawName = document.createElement('span');
-            rawName.className = 'pick-poi-name';
-            rawName.textContent = pi.data?.name || `所选位置 (${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)})`;
-            rawLeft.appendChild(rawKind);
-            rawLeft.appendChild(rawName);
-            rawRow.appendChild(rawLeft);
-            rawRow.addEventListener('click', () => {
-              if (!state.pickInspect) return;
-              state.pickInspect.selectedPoiIdx = -1;
-              state.pickInspect.customName = pi.data?.name || '';
-              state.draftCoord = pi.wgs84;
-              chooseAndRender();
-              renderPopup();
-            });
-            list.appendChild(rawRow);
+            if (!pi.fromPinMode) list.appendChild(makeRawRow());
             popupEl.appendChild(list);
           }
 
@@ -1989,6 +1994,7 @@
       }
 
       function renderSlippy() {
+        if (state.pinDragging) return;
         nativeEl.style.display = 'none';
         slippyWrap.style.display = 'block';
         document.getElementById('layer-ctrl').style.display = 'inline-flex';
@@ -2245,6 +2251,10 @@
           pinWrap.addEventListener('pointerdown', (ev) => {
             ev.stopPropagation();
             ev.preventDefault();
+            if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
+            lastPickClickRollback = null;
+            state.pinDragging = true;
+            state.pendingInspectMsg = null;
             const wrapRect = slippyWrap.getBoundingClientRect();
             const tipX = wrapRect.left + parseFloat(pinWrap.style.left || '0');
             const tipY = wrapRect.top + parseFloat(pinWrap.style.top || '0');
@@ -2262,7 +2272,12 @@
           pinWrap.addEventListener('pointermove', (ev) => {
             if (!pinDrag || ev.pointerId !== pinDrag.pointerId) return;
             ev.stopPropagation();
-            if (Math.hypot(ev.clientX - pinDrag.startX, ev.clientY - pinDrag.startY) > 2) pinDrag.moved = true;
+            if (!pinDrag.moved && Math.hypot(ev.clientX - pinDrag.startX, ev.clientY - pinDrag.startY) > 2) {
+              pinDrag.moved = true;
+              // Invalidate any stale in-flight inspect response once user actively drags the pushpin
+              ++inspectSeq;
+              state.pendingInspectMsg = null;
+            }
             const rect = slippyWrap.getBoundingClientRect();
             const mx = Math.max(8, Math.min(rect.width - 8, ev.clientX - pinDrag.offsetX - rect.left));
             const my = Math.max(8, Math.min(rect.height - 8, ev.clientY - pinDrag.offsetY - rect.top));
@@ -2273,6 +2288,12 @@
             const nextLat = Number(Math.max(-80, Math.min(80, yToLat(curY, state.zoom))).toFixed(6));
             const nextLng = Number(xToLng(curX, state.zoom).toFixed(6));
             state.draftCoord = { lat: nextLat, lng: nextLng };
+            if (state.pickInspect) {
+              state.pickInspect.coord = { lat: nextLat, lng: nextLng, crs: 'wgs84' };
+              state.pickInspect.wgs84 = { lat: nextLat, lng: nextLng };
+              state.pickInspect.gcj02 = toGcj({ lat: nextLat, lng: nextLng }, 'wgs84') || { lat: nextLat, lng: nextLng };
+              state.pickInspect.selectedPoiIdx = -1;
+            }
             const liveEl = document.getElementById('pick-coord-live');
             if (liveEl) liveEl.textContent = `坐标 ${nextLat.toFixed(5)}, ${nextLng.toFixed(5)}`;
           });
@@ -2281,10 +2302,16 @@
             ev.stopPropagation();
             const didMove = pinDrag.moved;
             pinDrag = null;
+            state.pinDragging = false;
             pinWrap.classList.remove('dragging');
             try { pinWrap.releasePointerCapture(ev.pointerId); } catch {}
             if (didMove && state.draftCoord) {
+              state.pendingInspectMsg = null;
               startInspectPoint({ lat: state.draftCoord.lat, lng: state.draftCoord.lng, crs: 'wgs84' }, { fromPinMode: true });
+            } else if (state.pendingInspectMsg) {
+              const queued = state.pendingInspectMsg;
+              state.pendingInspectMsg = null;
+              applyInspectResult(queued);
             }
           };
           pinWrap.addEventListener('pointerup', finishPinDrag);
@@ -2317,6 +2344,7 @@
       }
 
       async function renderAmap() {
+        if (state.pinDragging) return;
         try {
           const AMap = await loadAmapSdk(state.mapConfig.amapJsKey, state.mapConfig.hasAmapProxy);
           slippyWrap.style.display = 'none';
@@ -2345,7 +2373,7 @@
               startInspectPoint({ lat, lng, crs: 'gcj02' }, { name: ev.name || '', poiId: ev.id || '', fromPinMode: state.pickMode });
             });
             state.amapInstance.on('dblclick', () => {
-              if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
+              cancelOrRollbackPinModeClick();
             });
             state.amapInstance.on('click', (ev) => {
               if (!ev?.lnglat) return;
@@ -2364,11 +2392,7 @@
               }
               const lat = Number(ev.lnglat.getLat().toFixed(6));
               const lng = Number(ev.lnglat.getLng().toFixed(6));
-              if (pickClickTimer) clearTimeout(pickClickTimer);
-              pickClickTimer = setTimeout(() => {
-                pickClickTimer = null;
-                if (state.pickMode) startInspectPoint({ lat, lng, crs: 'gcj02' }, { fromPinMode: true });
-              }, 220);
+              schedulePinModeClickMove({ lat, lng, crs: 'gcj02' });
             });
           }
           if (state.pendingPreservedView && state.amapInstance) {
@@ -2487,7 +2511,13 @@
                   '</svg></div>',
                 offset: new AMap.Pixel(-16, -42),
               });
+              dragPin.on('dragstart', () => {
+                state.pinDragging = true;
+                ++inspectSeq;
+                state.pendingInspectMsg = null;
+              });
               dragPin.on('dragend', (ev) => {
+                state.pinDragging = false;
                 const pos = ev?.lnglat || dragPin.getPosition?.();
                 if (!pos) return;
                 const lat = Number(pos.getLat().toFixed(6));
@@ -2527,6 +2557,7 @@
       }
 
       async function renderGoogle() {
+        if (state.pinDragging) return;
         try {
           const gmaps = await loadGoogleSdk(state.mapConfig.googleMapsJsKey);
           slippyWrap.style.display = 'none';
@@ -2547,7 +2578,7 @@
             }
             state.googleInstance.addListener('idle', notifyViewportChanged);
             state.googleInstance.addListener('dblclick', () => {
-              if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
+              cancelOrRollbackPinModeClick();
             });
             state.googleInstance.addListener('click', (ev) => {
               if (!ev?.latLng) return;
@@ -2572,11 +2603,7 @@
                 }
                 return;
               }
-              if (pickClickTimer) clearTimeout(pickClickTimer);
-              pickClickTimer = setTimeout(() => {
-                pickClickTimer = null;
-                if (state.pickMode) startInspectPoint({ lat, lng, crs: 'wgs84' }, { fromPinMode: true });
-              }, 220);
+              schedulePinModeClickMove({ lat, lng, crs: 'wgs84' });
             });
           }
           if (state.pendingPreservedView && state.googleInstance) {
@@ -2667,7 +2694,13 @@
               title: state.pickInspect?.customName || '拖动图钉调整位置',
               draggable: true,
             });
+            gPin.addListener('dragstart', () => {
+              state.pinDragging = true;
+              ++inspectSeq;
+              state.pendingInspectMsg = null;
+            });
             gPin.addListener('dragend', (ev) => {
+              state.pinDragging = false;
               if (!ev?.latLng) return;
               const lat = Number(ev.latLng.lat().toFixed(6));
               const lng = Number(ev.latLng.lng().toFixed(6));
@@ -2704,6 +2737,37 @@
       }
 
       let pickClickTimer = null;
+      let lastPickClickRollback = null;
+
+      function schedulePinModeClickMove(coord) {
+        if (pickClickTimer) clearTimeout(pickClickTimer);
+        const prevDraft = state.draftCoord ? { ...state.draftCoord } : null;
+        const prevInspect = state.pickInspect ? { ...state.pickInspect } : null;
+        const clickedAt = Date.now();
+        pickClickTimer = setTimeout(() => {
+          pickClickTimer = null;
+          if (!state.pickMode || state.pinDragging) return;
+          lastPickClickRollback = { prevDraft, prevInspect, at: clickedAt };
+          startInspectPoint(coord, { fromPinMode: true });
+        }, 450);
+      }
+
+      function cancelOrRollbackPinModeClick() {
+        if (pickClickTimer) {
+          clearTimeout(pickClickTimer);
+          pickClickTimer = null;
+        }
+        if (lastPickClickRollback && Date.now() - lastPickClickRollback.at < 800) {
+          const snap = lastPickClickRollback;
+          lastPickClickRollback = null;
+          ++inspectSeq;
+          state.pendingInspectMsg = null;
+          state.draftCoord = snap.prevDraft;
+          state.pickInspect = snap.prevInspect;
+          chooseAndRender();
+          renderPopup();
+        }
+      }
 
       function setPickMode(on) {
         const next = !!on;
@@ -2817,7 +2881,7 @@
           }
           return;
         }
-        // Pushpin mode: delay slightly so double-click still zooms cleanly without moving the pin
+        // Pushpin mode: delay + rollback on dblclick so double-click at any OS cadence (even 314ms~550ms) never moves the pin
         const rect = slippyWrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
@@ -2825,11 +2889,7 @@
         const y = latToY(state.centerLat, state.zoom) + (my - rect.height / 2);
         const lat = Number(Math.max(-80, Math.min(80, yToLat(y, state.zoom))).toFixed(6));
         const lng = Number(xToLng(x, state.zoom).toFixed(6));
-        if (pickClickTimer) clearTimeout(pickClickTimer);
-        pickClickTimer = setTimeout(() => {
-          pickClickTimer = null;
-          if (state.pickMode) startInspectPoint({ lat, lng, crs: 'wgs84' }, { fromPinMode: true });
-        }, 220);
+        schedulePinModeClickMove({ lat, lng, crs: 'wgs84' });
       });
       slippyWrap.addEventListener('pointercancel', () => { drag = null; slippyWrap.classList.remove('dragging'); });
 
@@ -2861,10 +2921,7 @@
 
       slippyWrap.addEventListener('dblclick', (e) => {
         if (e.target.closest('.pin-dot, .draft-route-pill, .draft-pin-wrap')) return;
-        if (pickClickTimer) {
-          clearTimeout(pickClickTimer);
-          pickClickTimer = null;
-        }
+        cancelOrRollbackPinModeClick();
         const rect = slippyWrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
@@ -2940,6 +2997,74 @@
         if (state.engine === 'slippy') scheduleSlippyRender();
       });
 
+      function applyInspectResult(msg) {
+        if (!state.pickInspect || msg.reqId !== state.pickInspect.reqId) return;
+        const raw = msg.result && typeof msg.result === 'object' ? msg.result : null;
+        const nearbyPois = Array.isArray(raw?.nearbyPois)
+          ? raw.nearbyPois.map((r) => {
+              const pt = safePoint(r.coord);
+              const crs = r.coord?.crs === 'gcj02' ? 'gcj02' : 'wgs84';
+              return {
+                provider: safeStr(r.provider),
+                poiId: safeStr(r.poiId),
+                name: safeStr(r.name),
+                city: safeStr(r.city),
+                address: safeStr(r.address),
+                category: safeStr(r.category),
+                suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, r.suggestedKind) ? r.suggestedKind : 'sight',
+                distanceMeters: safeNum(r.distanceMeters),
+                phone: safeStr(r.phone),
+                url: safeNavUrl(r.url),
+                coord: pt ? { ...pt, crs } : null,
+                wgs84: safePoint(r.wgs84) || toWgs(pt, crs),
+                gcj02: safePoint(r.gcj02) || toGcj(pt, crs),
+              };
+            })
+          : [];
+        state.pickInspect.loading = false;
+        state.pickInspect.error = safeStr(msg.error || raw?.note);
+        state.pickInspect.data = raw
+          ? {
+              provider: safeStr(raw.provider),
+              coord: safePoint(raw.coord) ? { ...safePoint(raw.coord), crs: raw.coord.crs === 'gcj02' ? 'gcj02' : 'wgs84' } : state.pickInspect.coord,
+              name: safeStr(raw.name),
+              city: safeStr(raw.city),
+              district: safeStr(raw.district),
+              address: safeStr(raw.address),
+              suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, raw.suggestedKind) ? raw.suggestedKind : 'sight',
+              nearbyPois,
+            }
+          : {
+              provider: 'manual',
+              coord: state.pickInspect.coord,
+              name: state.pickInspect.hintName || `地图选点 (${state.pickInspect.wgs84.lat.toFixed(4)}, ${state.pickInspect.wgs84.lng.toFixed(4)})`,
+              address: `坐标 ${state.pickInspect.wgs84.lat.toFixed(5)}, ${state.pickInspect.wgs84.lng.toFixed(5)}`,
+              suggestedKind: 'sight',
+              nearbyPois: [],
+            };
+        // In coordinate pushpin mode (fromPinMode === true), ALWAYS default to the user's exact pushpin coordinate (-1)
+        // and never silently snap to a nearby POI; nearby POIs remain optional choices below.
+        // Only auto-select a matching hotspot POI when the user explicitly clicked a basemap hotspot (!fromPinMode).
+        let autoIdx = -1;
+        if (!state.pickInspect.fromPinMode) {
+          if (state.pickInspect.hintPoiId) {
+            autoIdx = nearbyPois.findIndex((p) => p.poiId === state.pickInspect.hintPoiId);
+          }
+          if (autoIdx === -1 && nearbyPois.length > 0 && (nearbyPois[0].distanceMeters ?? 999) <= 60) {
+            autoIdx = 0;
+          }
+        }
+        state.pickInspect.selectedPoiIdx = autoIdx;
+        if (autoIdx >= 0 && nearbyPois[autoIdx]) {
+          state.pickInspect.customName = nearbyPois[autoIdx].name;
+          if (nearbyPois[autoIdx].wgs84) state.draftCoord = nearbyPois[autoIdx].wgs84;
+        } else {
+          state.pickInspect.customName = state.pickInspect.hintName || state.pickInspect.data.name;
+        }
+        chooseAndRender();
+        renderPopup();
+      }
+
       // Strict trust boundary: only accept messages from the parent Hostlet window on same origin
       window.addEventListener('message', (e) => {
         if (e.source !== window.parent || e.origin !== window.location.origin) return;
@@ -2987,66 +3112,11 @@
 
         if (msg.type === 'travel-inspect-result') {
           if (!state.pickInspect || msg.reqId !== state.pickInspect.reqId) return;
-          const raw = msg.result && typeof msg.result === 'object' ? msg.result : null;
-          const nearbyPois = Array.isArray(raw?.nearbyPois)
-            ? raw.nearbyPois.map((r) => {
-                const pt = safePoint(r.coord);
-                const crs = r.coord?.crs === 'gcj02' ? 'gcj02' : 'wgs84';
-                return {
-                  provider: safeStr(r.provider),
-                  poiId: safeStr(r.poiId),
-                  name: safeStr(r.name),
-                  city: safeStr(r.city),
-                  address: safeStr(r.address),
-                  category: safeStr(r.category),
-                  suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, r.suggestedKind) ? r.suggestedKind : 'sight',
-                  distanceMeters: safeNum(r.distanceMeters),
-                  phone: safeStr(r.phone),
-                  url: safeNavUrl(r.url),
-                  coord: pt ? { ...pt, crs } : null,
-                  wgs84: safePoint(r.wgs84) || toWgs(pt, crs),
-                  gcj02: safePoint(r.gcj02) || toGcj(pt, crs),
-                };
-              })
-            : [];
-          state.pickInspect.loading = false;
-          state.pickInspect.error = safeStr(msg.error || raw?.note);
-          state.pickInspect.data = raw
-            ? {
-                provider: safeStr(raw.provider),
-                coord: safePoint(raw.coord) ? { ...safePoint(raw.coord), crs: raw.coord.crs === 'gcj02' ? 'gcj02' : 'wgs84' } : state.pickInspect.coord,
-                name: safeStr(raw.name),
-                city: safeStr(raw.city),
-                district: safeStr(raw.district),
-                address: safeStr(raw.address),
-                suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, raw.suggestedKind) ? raw.suggestedKind : 'sight',
-                nearbyPois,
-              }
-            : {
-                provider: 'manual',
-                coord: state.pickInspect.coord,
-                name: state.pickInspect.hintName || `地图选点 (${state.pickInspect.wgs84.lat.toFixed(4)}, ${state.pickInspect.wgs84.lng.toFixed(4)})`,
-                address: `坐标 ${state.pickInspect.wgs84.lat.toFixed(5)}, ${state.pickInspect.wgs84.lng.toFixed(5)}`,
-                suggestedKind: 'sight',
-                nearbyPois: [],
-              };
-          // Auto-select matching hotspot POI or nearest POI within 60m so user gets exact real place in 1 click!
-          let autoIdx = -1;
-          if (state.pickInspect.hintPoiId) {
-            autoIdx = nearbyPois.findIndex((p) => p.poiId === state.pickInspect.hintPoiId);
+          if (state.pinDragging) {
+            state.pendingInspectMsg = msg;
+            return;
           }
-          if (autoIdx === -1 && nearbyPois.length > 0 && (nearbyPois[0].distanceMeters ?? 999) <= 60) {
-            autoIdx = 0;
-          }
-          state.pickInspect.selectedPoiIdx = autoIdx;
-          if (autoIdx >= 0 && nearbyPois[autoIdx]) {
-            state.pickInspect.customName = nearbyPois[autoIdx].name;
-            if (nearbyPois[autoIdx].wgs84) state.draftCoord = nearbyPois[autoIdx].wgs84;
-          } else {
-            state.pickInspect.customName = state.pickInspect.hintName || state.pickInspect.data.name;
-          }
-          chooseAndRender();
-          renderPopup();
+          applyInspectResult(msg);
           return;
         }
 

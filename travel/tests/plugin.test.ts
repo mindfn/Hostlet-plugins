@@ -5208,6 +5208,9 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
       assert.match(mapHtml, /id = 'draft-pin-marker'/, 'coordinate pushpin renders draggable marker element');
       assert.match(mapHtml, /draggable: true/, 'native Amap/Google coordinate pushpins must be draggable');
       assert.match(mapHtml, /if \(!state\.pickMode\) \{[\s\S]*?return;/, 'normal browsing mode must not drop a pin on blank map click');
+      assert.match(mapHtml, /if \(state\.pinDragging\) return;/, 'active pushpin drag must never be interrupted by re-render');
+      assert.match(mapHtml, /if \(!state\.pickInspect\.fromPinMode\)/, 'coordinate pushpin mode must not auto-snap to nearby POIs');
+      assert.match(mapHtml, /cancelOrRollbackPinModeClick/, 'double-click in pin mode must cancel or roll back single-click move');
     } finally {
       (globalThis as any).PDL_COMPONENTS = prevPDL;
       (globalThis as any).h = prevH;
