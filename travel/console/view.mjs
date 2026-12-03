@@ -807,20 +807,52 @@ export default function (ui) {
         const TL_ZOOM_LEVELS = [60, 100, 150, 240];
         const tlHourPx = TL_ZOOM_LEVELS.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
 
-        // Auto-scroll timeline horizontally to active morning hours once per trip/zoom when entering schedule tab
+        // Preserve or initialize horizontal scroll position whenever `.tr-tl-main` mounts or trip/zoom/filter changes.
+        // Because switching tabs (Schedule -> Map -> Schedule) remounts `.tr-tl-main` at scrollLeft=0,
+        // track applied state on the actual DOM node and restore the user's last browse window (or initial active hours).
         if (typeof document !== 'undefined' && scope === 'current' && tab === 'schedule') {
           const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}`;
-          if (st._tlScrolledKey !== scrollKey) {
-            st._tlScrolledKey = scrollKey;
-            const applyScroll = () => {
-              const el = document.querySelector('.tr-tl-main');
-              if (!el) return;
-              const target = Number(el.getAttribute('data-initial-scroll-px') || '0');
-              if (Number.isFinite(target) && target > 0) el.scrollLeft = target;
-            };
-            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyScroll);
-            else setTimeout(applyScroll, 0);
-          }
+          const applyScroll = () => {
+            const el = document.querySelector('.tr-tl-main');
+            if (!el) return;
+            el._trScrollMeta = { key: scrollKey, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+            if (!el._trScrollBound) {
+              el._trScrollBound = true;
+              el.addEventListener(
+                'scroll',
+                () => {
+                  const meta = el._trScrollMeta;
+                  if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
+                    st._tlSavedScroll = { ...meta, left: el.scrollLeft };
+                  }
+                },
+                { passive: true },
+              );
+            }
+            if (el.getAttribute('data-tr-applied-key') !== scrollKey) {
+              let targetLeft;
+              if (st._tlSavedScroll && st._tlSavedScroll.key === scrollKey && Number.isFinite(st._tlSavedScroll.left)) {
+                targetLeft = st._tlSavedScroll.left;
+              } else if (
+                st._tlSavedScroll &&
+                st._tlSavedScroll.tripId === bundle.trip.id &&
+                st._tlSavedScroll.viewportKey === viewportKey &&
+                st._tlSavedScroll.hourPx > 0 &&
+                Number.isFinite(st._tlSavedScroll.left)
+              ) {
+                targetLeft = Math.round((st._tlSavedScroll.left / st._tlSavedScroll.hourPx) * tlHourPx);
+              } else {
+                targetLeft = Number(el.getAttribute('data-initial-scroll-px') || '0');
+              }
+              if (Number.isFinite(targetLeft) && targetLeft >= 0) {
+                el.scrollLeft = targetLeft;
+              }
+              el.setAttribute('data-tr-applied-key', scrollKey);
+              st._tlSavedScroll = { key: scrollKey, left: el.scrollLeft, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+            }
+          };
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyScroll);
+          else setTimeout(applyScroll, 0);
         }
 
         const stops = bundle.stops || [];

@@ -3498,6 +3498,26 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
     assert.match(denseHtml, /left:54\.17%;width:12\.50%;top:10px;[\s\S]*?北峰（云台峰）深度游览/, 'wide 3h stop renders title inside exact 12.50% bar on lane 0');
     assert.match(denseHtml, /class="tr-tl-track" style="height:128px"/, '3 staggered lanes expand Day row height cleanly to 128px');
 
+    // 1b. Late-evening short stop (21:08-21:12, left-placed label!) after 18:30-21:00 long bar MUST move to lane 1 (top:46px)
+    // so the left-extending title NEVER covers the earlier bar, while keeping exact 0.28% (4-min) bar width!
+    const lateHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+      bundle: {
+        trip: { id: 'trip_late', title: '晚间错轨' },
+        days: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
+        stops: [
+          { id: 'l1', dayIndex: 1, kind: 'food', name: '晚间长活动测试', startTime: '18:30', endTime: '21:00', status: 'planned' },
+          { id: 'l2', dayIndex: 1, kind: 'sight', name: '晚间短活动左侧标题', startTime: '21:08', endTime: '21:12', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
+      hourPx: 100,
+    });
+    assert.match(lateHtml, /left:77\.08%;width:10\.42%;top:10px;/, '18:30-21:00 stays on lane 0');
+    assert.match(lateHtml, /left:88\.06%;width:0\.28%;top:46px;/, '21:08-21:12 keeps exact 4-min width (0.28%) and moves to lane 1 so its left label does not cover 18:30-21:00');
+    assert.match(lateHtml, /class="tr-tl-side-label left[^"]*"[\s\S]*?top:46px;[\s\S]*?晚间短活动左侧标题/, 'left-placed label sits on lane 1 with its bar');
+
     // 2. Verify map.html auto-fit rules: only falls back to origin/return when filtered stops/legs are empty, and tracks viewportKey + stop signature
     assert.match(mapHtml, /if \(!pts\.length\) \{\s*if \(state\.mapData\?\.origin\?\.wgs84\)/s, 'fitSlippyBounds must NOT pull distant origin/return when filtered stops exist');
     assert.match(mapHtml, /lastViewportKey/, 'map.html must track viewportKey changes to re-fit');
@@ -3597,6 +3617,42 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
     assert.equal(bindings.models.workbench().scheduleProps.hourPx, 100);
     bindings.actions.zoomTimelineOut();
     assert.equal(bindings.models.workbench().scheduleProps.hourPx, 60);
+
+    // Tab switch remounting `.tr-tl-main` MUST restore previous browse scrollLeft instead of resetting to 0!
+    bindings.actions.resetTimelineZoom();
+    g.S.plug.travel.top_031_ui.rangeStart = '';
+    g.S.plug.travel.top_031_ui.rangeEnd = '';
+    g.S.plug.travel.top_031_ui.tab = 'schedule';
+    const makeMockTlEl = (initialPx: number) => {
+      const attrs = new Map<string, string>([['data-initial-scroll-px', String(initialPx)]]);
+      const listeners: Record<string, (() => void)[]> = {};
+      return {
+        scrollLeft: 0,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        addEventListener: (ev: string, fn: () => void) => { (listeners[ev] ||= []).push(fn); },
+        triggerScroll(left: number) { this.scrollLeft = left; (listeners.scroll || []).forEach((fn) => fn()); },
+      };
+    };
+    const prevRaf = g.requestAnimationFrame;
+    let activeEl = makeMockTlEl(658);
+    g.document = { querySelector: (sel: string) => (sel === '.tr-tl-main' ? activeEl : null) };
+    g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+    try {
+      bindings.models.workbench();
+      assert.equal(activeEl.scrollLeft, 658, 'initial schedule open scrolls to active morning hours');
+      activeEl.triggerScroll(1240);
+
+      // Leave schedule -> map, then return to schedule with a brand-new DOM node at scrollLeft=0!
+      g.S.plug.travel.top_031_ui.tab = 'map';
+      bindings.models.workbench();
+      activeEl = makeMockTlEl(658);
+      g.S.plug.travel.top_031_ui.tab = 'schedule';
+      bindings.models.workbench();
+      assert.equal(activeEl.scrollLeft, 1240, 'returning to schedule MUST restore previous browse scrollLeft (never reset to 00:00)');
+    } finally {
+      g.requestAnimationFrame = prevRaf;
+    }
   } finally {
     g.S = prevS;
     g.HL = prevHL;

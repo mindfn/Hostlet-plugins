@@ -464,7 +464,7 @@
   display: grid;
   grid-template-columns: 88px minmax(0, 1fr);
   border-bottom: 1px solid var(--line);
-  background: var(--bg, var(--bg-field));
+  background: var(--bg-nav, var(--bg-group, #f2eee7));
   flex-shrink: 0;
 }
 
@@ -472,7 +472,7 @@
   position: sticky;
   left: 0;
   z-index: 6;
-  background: var(--bg, var(--bg-field));
+  background: var(--bg-nav, var(--bg-group, #f2eee7));
   padding: 6px 10px;
   font-size: 11px;
   font-weight: 600;
@@ -552,7 +552,7 @@
   justify-content: space-between;
   padding: 12px 6px 12px 10px;
   border-right: 1px solid var(--line);
-  background: var(--bg, var(--bg-group));
+  background: var(--bg-group, #fefaf3);
   box-shadow: 2px 0 6px -2px rgba(0, 0, 0, 0.08);
 }
 

@@ -340,16 +340,20 @@
             rawEndMin === startMin ||
             (rawEndMin == null && !s.stayMinutes && s.kind === 'prep');
           const textPx = estimateTextPx(s.name);
+          const leftPct = (startMin / 1440) * 100;
           if (isInstant) {
-            const pillPx = Math.min(168, textPx + 28);
+            const pillPx = Math.min(172, textPx + 30);
             const reserveMin = Math.ceil((pillPx / hourPx) * 60);
+            const placeLeft = leftPct > 86;
             timed.push({
               stop: s,
               startMin,
               endMin: startMin,
               isInstant: true,
               labelOutside: false,
-              laneReserveEnd: Math.min(1440, startMin + reserveMin),
+              placeLeft,
+              laneReserveStart: placeLeft ? Math.max(0, startMin - reserveMin) : startMin,
+              laneReserveEnd: placeLeft ? Math.min(1440, startMin + Math.ceil((10 / hourPx) * 60)) : Math.min(1440, startMin + reserveMin),
             });
           } else {
             let endMin = rawEndMin;
@@ -358,16 +362,27 @@
             endMin = Math.min(1440, endMin);
             const durMin = Math.max(0, endMin - startMin);
             const barPx = (durMin / 60) * hourPx;
+            const rawWidthPct = (durMin / 1440) * 100;
+            const widthPct = Math.min(rawWidthPct, 100 - leftPct);
             const labelOutside = barPx < textPx + 14;
-            const visualPx = labelOutside ? barPx + 6 + textPx + 14 : barPx + 10;
-            const reserveMin = Math.ceil((visualPx / hourPx) * 60);
+            const placeLeft = labelOutside && leftPct + widthPct > 86;
+            const labelSpanMin = Math.ceil(((Math.min(172, textPx + 16) + 10) / hourPx) * 60);
+            const padMin = Math.ceil((8 / hourPx) * 60);
+            const laneReserveStart = placeLeft ? Math.max(0, startMin - labelSpanMin) : startMin;
+            const laneReserveEnd = labelOutside
+              ? placeLeft
+                ? Math.min(1440, endMin + padMin)
+                : Math.min(1440, endMin + labelSpanMin)
+              : Math.min(1440, endMin + padMin);
             timed.push({
               stop: s,
               startMin,
               endMin,
               isInstant: false,
               labelOutside,
-              laneReserveEnd: Math.min(1440, Math.max(endMin, startMin + reserveMin)),
+              placeLeft,
+              laneReserveStart,
+              laneReserveEnd,
             });
           }
         } else {
@@ -376,25 +391,27 @@
       }
       timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
 
-      // Visual-footprint-aware lane packing: exact bar width always reflects real duration,
-      // while closely spaced / short activities stagger naturally onto sub-rows inside the Day
-      // so every activity title stays completely readable instead of crushed onto one cramped line.
-      const laneEnds = [];
+      // Two-sided visual-interval lane packing: exact bar width always reflects real duration,
+      // while both left-extending (late evening) and right-extending outside titles reserve their
+      // true horizontal footprint so labels NEVER overlap adjacent bars or each other.
+      const laneIntervals = [];
       const placed = timed.map((item) => {
-        let lane = laneEnds.findIndex((end) => end <= item.startMin);
+        let lane = laneIntervals.findIndex((intervals) =>
+          intervals.every(([s, e]) => e <= item.laneReserveStart || s >= item.laneReserveEnd),
+        );
         if (lane === -1) {
-          lane = laneEnds.length;
-          laneEnds.push(item.laneReserveEnd);
+          lane = laneIntervals.length;
+          laneIntervals.push([[item.laneReserveStart, item.laneReserveEnd]]);
         } else {
-          laneEnds[lane] = item.laneReserveEnd;
+          laneIntervals[lane].push([item.laneReserveStart, item.laneReserveEnd]);
         }
         return { ...item, lane };
       });
-      const laneCount = Math.max(1, laneEnds.length);
+      const laneCount = Math.max(1, laneIntervals.length);
       const trackHeight = Math.max(MIN_TRACK_HEIGHT, laneCount * LANE_STEP + TOP_PAD * 2);
 
       const barsHtml = placed
-        .map(({ stop, startMin, endMin, isInstant, labelOutside, lane }) => {
+        .map(({ stop, startMin, endMin, isInstant, labelOutside, placeLeft, lane }) => {
           const leftPct = (startMin / 1440) * 100;
           const laneTop = lane * LANE_STEP + TOP_PAD;
           const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
@@ -403,6 +420,9 @@
             ? `${stop.name} (${stop.startTime || ''})`
             : `${stop.name} (${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''})`;
           if (isInstant) {
+            const instPosStyle = placeLeft
+              ? `right:${(100 - leftPct).toFixed(2)}%;`
+              : `left:${leftPct.toFixed(2)}%;`;
             return `
               <button type="button"
                 class="tr-tl-bar instant ${selected ? 'selected' : ''}"
@@ -410,7 +430,7 @@
                 data-stop-id="${h(stop.id)}"
                 data-instant="true"
                 title="${h(tip)}"
-                style="left:${leftPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
+                style="${instPosStyle}top:${laneTop}px;--bar-c:${bg}">
                 <span class="tr-tl-node-dot" style="background:${bg}"></span>
                 <span class="tr-tl-bar-t">${h(stop.name)}</span>
               </button>`;
@@ -418,7 +438,6 @@
           const rawWidthPct = ((endMin - startMin) / 1440) * 100;
           const widthPct = Math.min(rawWidthPct, 100 - leftPct);
           if (labelOutside) {
-            const placeLeft = leftPct + widthPct > 86;
             const labelPosStyle = placeLeft
               ? `right:calc(${(100 - leftPct).toFixed(2)}% + 5px);`
               : `left:calc(${(leftPct + widthPct).toFixed(2)}% + 5px);`;
