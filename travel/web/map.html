@@ -75,9 +75,43 @@
     }
     .search-results.show { display: flex; }
     .search-head {
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
       padding: 6px 10px; font-size: 11px; color: #475569;
       border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+    }
+    .search-head-acts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .search-dist { font-size: 10px; font-weight: 500; color: #64748b; margin-left: 4px; }
+    .pick-name-input {
+      flex: 1 1 auto; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.45);
+      border-radius: 6px; padding: 3px 7px; font-size: 13px; font-weight: 600;
+      font-family: inherit; color: #0f172a; background: rgba(255, 255, 255, 0.85); outline: none;
+    }
+    .pick-name-input:focus { border-color: #2563eb; }
+    .pick-poi-list {
+      display: flex; flex-direction: column; gap: 3px;
+      max-height: 132px; overflow-y: auto; margin-top: 6px; padding-top: 6px;
+      border-top: 1px solid rgba(148, 163, 184, 0.24);
+    }
+    .pick-poi-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      width: 100%; border: 1px solid transparent; border-radius: 6px;
+      background: transparent; color: inherit; padding: 4px 6px;
+      font-family: inherit; font-size: 11px; text-align: left; cursor: pointer;
+    }
+    .pick-poi-item:hover { background: rgba(37, 99, 235, 0.08); }
+    .pick-poi-item.active {
+      background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.45); font-weight: 600;
+    }
+    .pick-poi-left { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1 1 auto; }
+    .pick-poi-kind {
+      font-size: 10px; padding: 1px 5px; border-radius: 999px; flex-shrink: 0;
+      background: rgba(100, 116, 139, 0.14); color: #475569;
+    }
+    .pick-poi-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pick-poi-dist { font-size: 10px; color: #64748b; flex-shrink: 0; }
+    .pick-day-sel {
+      border: 1px solid rgba(148, 163, 184, 0.45); background: #fff; color: #0f172a;
+      border-radius: 7px; padding: 3px 6px; font-size: 11px; font-family: inherit; max-width: 118px;
     }
     .search-item {
       display: flex; justify-content: space-between; align-items: center; gap: 8px;
@@ -192,11 +226,47 @@
     .pin-dot:hover .pin-float-tip, .pin-dot.sel .pin-float-tip { opacity: 1; }
 
     .popup {
-      position: absolute; bottom: 12px; left: 10px; z-index: 28; max-width: min(320px, calc(100% - 86px));
+      position: absolute; bottom: 12px; left: 10px; z-index: 28;
+      width: min(340px, calc(100% - 86px)); max-height: calc(100% - 76px); overflow-y: auto;
       background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(10px);
       border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 10px; padding: 10px 12px;
       box-shadow: 0 6px 22px rgba(15, 23, 42, 0.2); font-size: 12px;
     }
+    .popup-md {
+      display: flex; flex-direction: column; gap: 3px;
+      margin-top: 5px; line-height: 1.5; color: #1e293b; word-break: break-word;
+    }
+    .popup-md .md-h { font-weight: 600; font-size: 12.5px; }
+    .popup-md .md-li { display: flex; align-items: flex-start; gap: 5px; }
+    .popup-md .md-bullet { color: #64748b; flex-shrink: 0; }
+    .popup-md .md-gap { height: 4px; }
+    .popup-md .md-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      padding: 1px 4px; border-radius: 4px; background: rgba(148, 163, 184, 0.22);
+    }
+    .popup-md .md-link { color: #2563eb; text-decoration: none; word-break: break-all; }
+    .popup-md .md-link:hover { text-decoration: underline; }
+    .popup-md .md-img-link { display: inline-block; margin-top: 3px; }
+    .popup-md .md-img {
+      display: block; max-width: 100%; max-height: 150px;
+      border-radius: 6px; border: 1px solid rgba(148, 163, 184, 0.35); object-fit: cover;
+    }
+    .popup-md .md-refs {
+      display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; margin-top: 2px;
+      border-top: 1px dashed rgba(148, 163, 184, 0.35);
+    }
+    .popup-edit-ta {
+      width: 100%; box-sizing: border-box; margin-top: 6px; padding: 6px 8px;
+      border-radius: 7px; border: 1px solid rgba(148, 163, 184, 0.45);
+      background: rgba(255, 255, 255, 0.9); color: #0f172a;
+      font-family: inherit; font-size: 12px; line-height: 1.45; resize: vertical; outline: none;
+    }
+    .popup-edit-ta:focus { border-color: #2563eb; }
+    .popup-edit-preview {
+      margin-top: 6px; padding: 6px 8px; border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.28); background: rgba(248, 250, 252, 0.8);
+    }
+    .popup-edit-preview.empty { display: none; }
     .popup-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 4px; }
     .popup h4 { margin: 0; font-size: 13px; line-height: 1.3; }
     .popup-close {
@@ -228,6 +298,15 @@
       .map-search-input { color: #f1f5f9; }
       .map-search-input::placeholder { color: #94a3b8; }
       .hud-btn { background: rgba(30, 41, 59, 0.92); border-color: rgba(148, 163, 184, 0.32); color: #e2e8f0; }
+      .pick-name-input, .pick-day-sel { background: rgba(30, 41, 59, 0.92); border-color: rgba(148, 163, 184, 0.35); color: #f1f5f9; }
+      .popup-md { color: #e2e8f0; }
+      .popup-md .md-link { color: #60a5fa; }
+      .popup-edit-ta { background: rgba(30, 41, 59, 0.92); border-color: rgba(148, 163, 184, 0.35); color: #f1f5f9; }
+      .popup-edit-preview { background: rgba(30, 41, 59, 0.6); border-color: rgba(148, 163, 184, 0.28); }
+      .pick-poi-kind { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+      .pick-poi-dist, .search-dist { color: #94a3b8; }
+      .pick-poi-item:hover { background: rgba(59, 130, 246, 0.16); }
+      .pick-poi-item.active { background: rgba(59, 130, 246, 0.24); border-color: rgba(96, 165, 250, 0.5); }
       .search-head, .search-item-addr, .popup .sub, .engine-tag { color: #94a3b8; }
       .search-item-name { color: #f1f5f9; }
       .search-item:hover { background: rgba(59, 130, 246, 0.16); }
@@ -244,17 +323,17 @@
       <div id="tile-layer"></div>
       <svg id="vector-layer" width="100%" height="100%"></svg>
       <div id="marker-layer"></div>
-      <div class="empty-msg" id="empty-msg">可直接上方搜索地点或点「标点」落图，或在对话里让成员生成路线</div>
+      <div class="empty-msg" id="empty-msg">直接点击地图任意位置即可选点标记，或在上方搜索当前视野内地点</div>
     </div>
 
     <div class="map-top-bar">
       <div class="map-search-row">
-        <input id="map-search-input" class="map-search-input" type="search" placeholder="搜索地点并标点（如 华山北站、西峰索道）…" autocomplete="off" />
+        <input id="map-search-input" class="map-search-input" type="search" placeholder="在当前地图视野内搜索（如 加油站、华山北站）…" autocomplete="off" />
         <button class="hud-btn" id="btn-search" type="button">搜索</button>
-        <button class="hud-btn" id="btn-pick" type="button" title="在地图上点击任意位置添加点位">📍 标点</button>
+        <button class="hud-btn" id="btn-pick" type="button" title="直接点击地图即可选点；点此进入连续标点模式">📍 标点</button>
       </div>
       <div class="pick-banner" id="pick-banner">
-        <span>点击地图任意位置即可标记点位</span>
+        <span>点击地图任意位置直接选点或挑选附近地点</span>
         <button type="button" id="btn-pick-cancel">退出</button>
       </div>
       <div class="search-results" id="search-results"></div>
@@ -306,6 +385,7 @@
         lastViewportKey: '',
         lastStopSig: '',
         dayFilter: 'all',
+        defaultDayIndex: 1,
         selectedStopId: '',
         selectedDraftMarkerId: '',
         selectedDraftRouteId: '',
@@ -315,15 +395,28 @@
         fittedOnce: false,
         pickMode: false,
         draftCoord: null,
+        pickInspect: null,
+        editingStopId: '',
+        editingName: '',
+        editingNotes: '',
+        uploadingImg: false,
         searchResults: [],
         selectedSearchIdx: -1,
         searching: false,
         searchError: '',
+        searchScope: '',
+        searchRadiusMeters: 0,
+        searchRegionLabel: '',
+        searchExpandLevel: 0,
+        lastSearchQuery: '',
         amapInstance: null,
         amapOverlays: [],
         googleInstance: null,
         googleOverlays: [],
       };
+      let inspectSeq = 0;
+      let uploadSeq = 0;
+      const pendingUploads = new Map();
 
       const nativeEl = document.getElementById('native-map');
       const slippyWrap = document.getElementById('slippy-wrap');
@@ -387,9 +480,155 @@
           return '';
         }
       };
+      const safeImgSrc = (raw) => {
+        if (typeof raw !== 'string' || !raw.trim()) return '';
+        const t = raw.trim();
+        if (/^\/api\/plugins\/travel\/media\/[A-Za-z0-9_%-]+\/img_[a-z0-9]+_[a-f0-9]+\.(png|jpg|webp|gif)$/.test(t)) return t;
+        try {
+          const u = new URL(t);
+          return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+        } catch {
+          return '';
+        }
+      };
+      const renderRichNotes = (rawText, refs = []) => {
+        const text = String(rawText ?? '').replace(/\r\n/g, '\n');
+        const fmtInline = (line) => {
+          const tokens = [];
+          const put = (html) => {
+            const key = `\x00TOK${tokens.length}\x00`;
+            tokens.push(html);
+            return key;
+          };
+          let s = line;
+          s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, url) => {
+            const src = safeImgSrc(url);
+            if (!src) return esc(_m);
+            return put(`<a class="md-img-link" href="${esc(src)}" target="_blank" rel="noopener noreferrer"><img class="md-img" src="${esc(src)}" alt="${esc(alt || '图片')}" loading="lazy" /></a>`);
+          });
+          s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+            const href = safeNavUrl(url);
+            if (!href) return esc(label);
+            return put(`<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`);
+          });
+          s = s.replace(/`([^`\n]+)`/g, (_m, code) => put(`<code class="md-code">${esc(code)}</code>`));
+          s = s.replace(/(https?:\/\/[^\s<>"'`)\]]+)/g, (rawUrl) => {
+            const href = safeNavUrl(rawUrl);
+            if (!href) return esc(rawUrl);
+            return put(`<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(rawUrl)} ↗</a>`);
+          });
+          let escaped = esc(s);
+          escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+          return escaped.replace(/\x00TOK(\d+)\x00/g, (_m, idx) => tokens[Number(idx)] || '');
+        };
+        const parts = [];
+        for (const rawLine of text.split('\n')) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) {
+            if (parts.length && parts[parts.length - 1] !== '<div class="md-gap"></div>') parts.push('<div class="md-gap"></div>');
+            continue;
+          }
+          const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+          if (hMatch) { parts.push(`<div class="md-h">${fmtInline(hMatch[2])}</div>`); continue; }
+          const liMatch = /^[-*•]\s+(.+)$/.exec(trimmed);
+          if (liMatch) { parts.push(`<div class="md-li"><span class="md-bullet">•</span><span>${fmtInline(liMatch[1])}</span></div>`); continue; }
+          parts.push(`<div>${fmtInline(trimmed)}</div>`);
+        }
+        const refLinks = (Array.isArray(refs) ? refs : [])
+          .map((r) => {
+            const href = safeNavUrl(r?.url);
+            if (!href) return '';
+            return `<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(r.title || href)} ↗</a>`;
+          })
+          .filter(Boolean);
+        if (refLinks.length) parts.push(`<div class="md-refs">${refLinks.join('')}</div>`);
+        return parts.join('');
+      };
+      const uploadImageViaParent = (file) => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const reqId = ++uploadSeq;
+          pendingUploads.set(reqId, { resolve, reject });
+          emitParent({
+            type: 'uploadNoteImage',
+            reqId,
+            mimeType: file.type || '',
+            dataBase64: String(reader.result || ''),
+            filename: file.name || '图片',
+          });
+        };
+        reader.onerror = () => reject(new Error('读取图片失败'));
+        reader.readAsDataURL(file);
+      });
       const dayColor = (dayIndex) => {
         const idx = Math.max(1, Math.floor(Number(dayIndex) || 1));
         return DAY_COLORS[(idx - 1) % DAY_COLORS.length];
+      };
+      const GEO_PI = Math.PI, GEO_A = 6378245.0, GEO_EE = 0.00669342162296594323;
+      const outOfChina = (lat, lng) => lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
+      const geoDelta = (lat, lng) => {
+        const x = lng - 105, y = lat - 35;
+        let dLat = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
+          + ((20 * Math.sin(6 * x * GEO_PI) + 20 * Math.sin(2 * x * GEO_PI)) * 2) / 3
+          + ((20 * Math.sin(y * GEO_PI) + 40 * Math.sin((y / 3) * GEO_PI)) * 2) / 3
+          + ((160 * Math.sin((y / 12) * GEO_PI) + 320 * Math.sin((y * GEO_PI) / 30)) * 2) / 3;
+        let dLng = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
+          + ((20 * Math.sin(6 * x * GEO_PI) + 20 * Math.sin(2 * x * GEO_PI)) * 2) / 3
+          + ((20 * Math.sin(x * GEO_PI) + 40 * Math.sin((x / 3) * GEO_PI)) * 2) / 3
+          + ((150 * Math.sin((x / 12) * GEO_PI) + 300 * Math.sin((x / 30) * GEO_PI)) * 2) / 3;
+        const radLat = (lat / 180) * GEO_PI;
+        let magic = Math.sin(radLat);
+        magic = 1 - GEO_EE * magic * magic;
+        const sqrtM = Math.sqrt(magic);
+        dLat = (dLat * 180) / (((GEO_A * (1 - GEO_EE)) / (magic * sqrtM)) * GEO_PI);
+        dLng = (dLng * 180) / ((GEO_A / sqrtM) * Math.cos(radLat) * GEO_PI);
+        return { dLat, dLng };
+      };
+      const toWgs = (pt, crs) => {
+        if (!pt) return null;
+        if (crs !== 'gcj02' || outOfChina(pt.lat, pt.lng)) return { lat: pt.lat, lng: pt.lng };
+        const { dLat, dLng } = geoDelta(pt.lat, pt.lng);
+        return { lat: pt.lat - dLat, lng: pt.lng - dLng };
+      };
+      const toGcj = (pt, crs) => {
+        if (!pt) return null;
+        if (crs === 'gcj02' || outOfChina(pt.lat, pt.lng)) return { lat: pt.lat, lng: pt.lng };
+        const { dLat, dLng } = geoDelta(pt.lat, pt.lng);
+        return { lat: pt.lat + dLat, lng: pt.lng + dLng };
+      };
+      const haversineMeters = (a, b) => {
+        if (!a || !b) return 0;
+        const R = 6371000;
+        const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+        const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+        const la1 = (a.lat * Math.PI) / 180;
+        const la2 = (b.lat * Math.PI) / 180;
+        const h = Math.sin(dLat / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin(dLng / 2) ** 2;
+        return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+      };
+      const hasBoundTrip = () => Boolean(state.mapData?.tripId);
+      const getDayOptions = () => {
+        const rawDays = Array.isArray(state.mapData?.days) ? state.mapData.days : [];
+        const maxDay = Math.max(
+          1,
+          state.defaultDayIndex || 1,
+          ...rawDays.map((d) => Number(d.dayIndex) || 1),
+        );
+        const out = [];
+        for (let d = 1; d <= maxDay + 1; d++) {
+          const hit = rawDays.find((x) => x.dayIndex === d);
+          out.push({
+            dayIndex: d,
+            label: hit?.date ? `Day ${d} · ${hit.date.slice(5)}` : `Day ${d}`,
+          });
+        }
+        return out;
+      };
+      const defaultPickDay = () => {
+        if (state.dayFilter && state.dayFilter !== 'all' && Number(state.dayFilter) >= 1) {
+          return Math.floor(Number(state.dayFilter));
+        }
+        return Math.max(1, Math.floor(Number(state.defaultDayIndex) || 1));
       };
 
       function sanitizeAnchor(raw) {
@@ -430,6 +669,12 @@
                 riskNote: safeStr(s.riskNote),
                 bookingNote: safeStr(s.bookingNote),
                 notes: safeStr(s.notes),
+                references: Array.isArray(s.references)
+                  ? s.references
+                      .filter((r) => r && typeof r.url === 'string')
+                      .map((r) => ({ title: safeStr(r.title), url: safeNavUrl(r.url) }))
+                      .filter((r) => r.url)
+                  : [],
                 wgs84: safePoint(s.wgs84),
                 gcj02: safePoint(s.gcj02),
                 amapNavUrl: safeNavUrl(s.amapNavUrl),
@@ -481,11 +726,21 @@
                 gcj02: safePath(r.gcj02),
               }))
           : [];
+        const days = Array.isArray(raw.days)
+          ? raw.days
+              .filter((d) => d && typeof d === 'object' && Number.isFinite(Number(d.dayIndex)))
+              .map((d) => ({
+                dayIndex: Math.max(1, Math.floor(Number(d.dayIndex))),
+                date: safeStr(d.date),
+                title: safeStr(d.title),
+              }))
+          : [];
         return {
           tripId: safeStr(raw.tripId),
           tripTitle: safeStr(raw.tripTitle),
           region,
           defaultProvider: safeStr(raw.defaultProvider),
+          days,
           origin: sanitizeAnchor(raw.origin),
           returnPoint: sanitizeAnchor(raw.returnPoint),
           stops,
@@ -610,10 +865,46 @@
         });
       }
 
+      function getCurrentViewport() {
+        if (state.engine === 'amap' && state.amapInstance) {
+          try {
+            const c = state.amapInstance.getCenter();
+            const b = state.amapInstance.getBounds();
+            const center = { lat: Number(c.getLat().toFixed(6)), lng: Number(c.getLng().toFixed(6)), crs: 'gcj02' };
+            const ne = b?.getNorthEast ? { lat: b.getNorthEast().getLat(), lng: b.getNorthEast().getLng() } : null;
+            const radiusMeters = ne ? Math.min(500000, Math.max(1000, Math.round(haversineMeters(center, ne)))) : 15000;
+            return { center, radiusMeters, zoom: Number(state.amapInstance.getZoom?.() || 10) };
+          } catch {
+            // fallback to slippy state
+          }
+        }
+        if (state.engine === 'google' && state.googleInstance) {
+          try {
+            const c = state.googleInstance.getCenter();
+            const b = state.googleInstance.getBounds();
+            const center = { lat: Number(c.lat().toFixed(6)), lng: Number(c.lng().toFixed(6)), crs: 'wgs84' };
+            const ne = b?.getNorthEast ? { lat: b.getNorthEast().lat(), lng: b.getNorthEast().lng() } : null;
+            const radiusMeters = ne ? Math.min(500000, Math.max(1000, Math.round(haversineMeters(center, ne)))) : 15000;
+            return { center, radiusMeters, zoom: Number(state.googleInstance.getZoom?.() || 10) };
+          } catch {
+            // fallback to slippy state
+          }
+        }
+        const w = Math.max(240, slippyWrap.clientWidth || 600);
+        const h = Math.max(200, slippyWrap.clientHeight || 420);
+        const z = state.zoom;
+        const cx = lngToX(state.centerLng, z);
+        const cy = latToY(state.centerLat, z);
+        const center = { lat: Number(state.centerLat.toFixed(6)), lng: Number(state.centerLng.toFixed(6)), crs: 'wgs84' };
+        const corner = { lat: Math.max(-85, Math.min(85, yToLat(cy - h / 2, z))), lng: xToLng(cx + w / 2, z) };
+        const radiusMeters = Math.min(500000, Math.max(1000, Math.round(haversineMeters(center, corner))));
+        return { center, radiusMeters, zoom: Number(z.toFixed(2)) };
+      }
+
       function renderSearchResults() {
         if (state.searching) {
           searchResultsEl.classList.add('show');
-          searchResultsEl.innerHTML = '<div class="search-head"><span>正在搜索真实地图 POI…</span></div>';
+          searchResultsEl.innerHTML = '<div class="search-head"><span>正在按当前地图视野搜索…</span></div>';
           return;
         }
         if (state.searchError) {
@@ -628,37 +919,83 @@
           return;
         }
         searchResultsEl.classList.add('show');
+        const scopeLabel =
+          state.searchScope === 'viewport'
+            ? '当前视野内'
+            : state.searchScope === 'expanded' && state.searchRadiusMeters
+              ? `周边 ${fmtDist(state.searchRadiusMeters)}`
+              : state.searchScope === 'city'
+                ? `${state.searchRegionLabel || '当前城市'}内`
+                : '全国范围';
+        const canExpand = state.searchScope && state.searchScope !== 'global' && Boolean(state.lastSearchQuery);
+        const expandText = state.searchScope === 'city' || (state.searchScope === 'expanded' && state.searchRadiusMeters >= 50000) ? '全国搜索' : '扩大范围';
         const rows = state.searchResults.map((p, idx) => `
           <div class="search-item" data-sidx="${idx}">
             <div class="search-item-main">
-              <div class="search-item-name">★ ${esc(p.name)}</div>
+              <div class="search-item-name">★ ${esc(p.name)}${p.distanceMeters ? `<span class="search-dist">${esc(fmtDist(p.distanceMeters))}</span>` : ''}</div>
               <div class="search-item-addr">${esc([p.city, p.address].filter(Boolean).join(' · ') || '点击地图查看位置')}</div>
             </div>
             <div class="search-item-acts">
-              <button type="button" class="hud-btn" data-draft-sidx="${idx}" title="先作为候选预标记落图">预标</button>
-              <button type="button" class="hud-btn on" data-add-sidx="${idx}">＋ 加入</button>
+              <button type="button" class="hud-btn" data-draft-sidx="${idx}" title="一键添加为候选预标记">预标</button>
+              <button type="button" class="hud-btn on" data-add-sidx="${idx}" title="一键加入当前行程">＋ 加入</button>
             </div>
           </div>
         `).join('');
         searchResultsEl.innerHTML = `
           <div class="search-head">
-            <span>找到 ${state.searchResults.length} 个地点（已在地图标注 ★）</span>
-            <button type="button" class="popup-close" id="btn-clear-search" title="关闭搜索结果">×</button>
+            <span>${esc(scopeLabel)} · 找到 ${state.searchResults.length} 个</span>
+            <div class="search-head-acts">
+              ${canExpand ? `<button type="button" class="hud-btn" id="btn-expand-search">${esc(expandText)}</button>` : ''}
+              <button type="button" class="popup-close" id="btn-clear-search" title="关闭搜索结果">×</button>
+            </div>
           </div>
           ${rows}`;
         document.getElementById('btn-clear-search')?.addEventListener('click', clearSearch);
+        document.getElementById('btn-expand-search')?.addEventListener('click', () => {
+          triggerSearch({ expandLevel: (state.searchExpandLevel || 0) + 1 });
+        });
         searchResultsEl.querySelectorAll('[data-draft-sidx]').forEach((btn) => {
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const poi = state.searchResults[Number(btn.dataset.draftSidx)];
-            if (poi) emitParent({ type: 'addDraftSearchPoi', poi });
+            if (!poi) return;
+            if (hasBoundTrip() && poi.coord) {
+              emitParent({
+                type: 'quickDraftPoint',
+                coord: poi.coord,
+                name: poi.name,
+                kind: poi.suggestedKind || 'sight',
+                city: poi.city,
+                address: poi.address,
+                dayIndex: defaultPickDay(),
+                poi,
+                fromSearch: true,
+              });
+            } else {
+              emitParent({ type: 'addDraftSearchPoi', poi });
+            }
           });
         });
         searchResultsEl.querySelectorAll('[data-add-sidx]').forEach((btn) => {
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const poi = state.searchResults[Number(btn.dataset.addSidx)];
-            if (poi) emitParent({ type: 'addSearchPoi', poi });
+            if (!poi) return;
+            if (hasBoundTrip() && poi.coord) {
+              emitParent({
+                type: 'quickAddPoint',
+                coord: poi.coord,
+                name: poi.name,
+                kind: poi.suggestedKind || 'sight',
+                city: poi.city,
+                address: poi.address,
+                dayIndex: defaultPickDay(),
+                poi,
+                fromSearch: true,
+              });
+            } else {
+              emitParent({ type: 'addSearchPoi', poi });
+            }
           });
         });
         searchResultsEl.querySelectorAll('[data-sidx]').forEach((row) => {
@@ -666,6 +1003,8 @@
             const idx = Number(row.dataset.sidx);
             const poi = state.searchResults[idx];
             if (!poi) return;
+            state.pickInspect = null;
+            state.draftCoord = null;
             state.selectedSearchIdx = idx;
             state.selectedStopId = '';
             state.selectedDraftMarkerId = '';
@@ -681,10 +1020,110 @@
         state.selectedSearchIdx = -1;
         state.searchError = '';
         state.searching = false;
+        state.searchScope = '';
+        state.searchRadiusMeters = 0;
+        state.searchRegionLabel = '';
+        state.searchExpandLevel = 0;
+        state.lastSearchQuery = '';
         searchInput.value = '';
         renderSearchResults();
         renderPopup();
         chooseAndRender();
+      }
+
+      function fitSearchResults() {
+        if (!state.searchResults.length) return;
+        if (state.engine === 'slippy') {
+          const pts = state.searchResults.map((r) => r.wgs84).filter(Boolean).map((p) => [p.lat, p.lng]);
+          if (pts.length) fitSlippyBounds(pts);
+        } else if (state.engine === 'amap' && state.amapInstance) {
+          const first = state.searchResults[0]?.gcj02;
+          if (first) state.amapInstance.setZoomAndCenter(state.searchResults.length === 1 ? 14 : 12, [first.lng, first.lat]);
+        } else if (state.engine === 'google' && state.googleInstance && window.google?.maps) {
+          const b = new window.google.maps.LatLngBounds();
+          let count = 0;
+          for (const r of state.searchResults) {
+            if (r.wgs84) { b.extend({ lat: r.wgs84.lat, lng: r.wgs84.lng }); count++; }
+          }
+          if (count === 1 && state.searchResults[0]?.wgs84) {
+            state.googleInstance.setCenter({ lat: state.searchResults[0].wgs84.lat, lng: state.searchResults[0].wgs84.lng });
+            state.googleInstance.setZoom(14);
+          } else if (count > 1) {
+            state.googleInstance.fitBounds(b);
+          }
+        }
+      }
+
+      function startInspectPoint(coord, hint = {}) {
+        const wgs84 = toWgs(coord, coord.crs);
+        const gcj02 = toGcj(coord, coord.crs);
+        if (!wgs84) return;
+        const reqId = ++inspectSeq;
+        state.selectedStopId = '';
+        state.selectedDraftMarkerId = '';
+        state.selectedDraftRouteId = '';
+        state.selectedSearchIdx = -1;
+        state.draftCoord = wgs84;
+        state.pickInspect = {
+          reqId,
+          loading: true,
+          coord,
+          wgs84,
+          gcj02: gcj02 || wgs84,
+          hintName: safeStr(hint.name),
+          hintPoiId: safeStr(hint.poiId),
+          data: null,
+          selectedPoiIdx: -1,
+          customName: safeStr(hint.name),
+          dayIndex: defaultPickDay(),
+          error: '',
+        };
+        if (state.pickMode) {
+          state.pickMode = false;
+          btnPick.classList.remove('on');
+          pickBanner.classList.remove('show');
+          slippyWrap.classList.remove('picking');
+          nativeEl.classList.remove('picking');
+        }
+        chooseAndRender();
+        renderPopup();
+        emitParent({ type: 'inspectPoint', reqId, coord });
+      }
+
+      function dismissPickInspect() {
+        state.pickInspect = null;
+        state.draftCoord = null;
+        renderPopup();
+        chooseAndRender();
+      }
+
+      function activePickSelection() {
+        const pi = state.pickInspect;
+        if (!pi) return null;
+        const pois = pi.data?.nearbyPois || [];
+        const pickedPoi = pi.selectedPoiIdx >= 0 && pois[pi.selectedPoiIdx] ? pois[pi.selectedPoiIdx] : null;
+        if (pickedPoi) {
+          return {
+            poi: pickedPoi,
+            coord: pickedPoi.coord,
+            wgs84: pickedPoi.wgs84 || pi.wgs84,
+            gcj02: pickedPoi.gcj02 || pi.gcj02,
+            name: (pi.customName || pickedPoi.name || '').trim(),
+            kind: pickedPoi.suggestedKind || 'sight',
+            city: pickedPoi.city || pi.data?.city || '',
+            address: pickedPoi.address || pi.data?.address || '',
+          };
+        }
+        return {
+          poi: null,
+          coord: pi.data?.coord || pi.coord,
+          wgs84: pi.wgs84,
+          gcj02: pi.gcj02,
+          name: (pi.customName || pi.data?.name || pi.hintName || `地图选点 (${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)})`).trim(),
+          kind: pi.data?.suggestedKind || 'sight',
+          city: pi.data?.city || '',
+          address: pi.data?.address || `坐标 ${pi.wgs84.lat.toFixed(5)}, ${pi.wgs84.lng.toFixed(5)}`,
+        };
       }
 
       function focusPoi(poi) {
@@ -704,9 +1143,258 @@
       }
 
       function renderPopup() {
+        // 0. Direct map-click place picker card (1-click pin without modal form!)
+        if (state.pickInspect) {
+          const pi = state.pickInspect;
+          popupEl.innerHTML = '';
+          const badge = document.createElement('span');
+          badge.className = 'popup-badge';
+          badge.textContent = pi.loading ? '正在识别位置…' : (pi.data?.nearbyPois?.length ? '地图选点 · 可切换附近地点' : '地图选点');
+          popupEl.appendChild(badge);
+
+          const head = document.createElement('div');
+          head.className = 'popup-head';
+          if (pi.loading) {
+            const title = document.createElement('h4');
+            title.textContent = pi.hintName || `坐标 ${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)}`;
+            head.appendChild(title);
+          } else {
+            const sel = activePickSelection();
+            const nameInput = document.createElement('input');
+            nameInput.id = 'pick-name-input';
+            nameInput.className = 'pick-name-input';
+            nameInput.type = 'text';
+            nameInput.value = sel?.name || '';
+            nameInput.placeholder = '地点名称';
+            nameInput.addEventListener('input', () => {
+              if (state.pickInspect) state.pickInspect.customName = nameInput.value;
+            });
+            head.appendChild(nameInput);
+          }
+          const closeBtn = document.createElement('button');
+          closeBtn.type = 'button';
+          closeBtn.className = 'popup-close';
+          closeBtn.textContent = '×';
+          closeBtn.addEventListener('click', dismissPickInspect);
+          head.appendChild(closeBtn);
+          popupEl.appendChild(head);
+
+          if (pi.loading) {
+            const sub = document.createElement('div');
+            sub.className = 'sub';
+            sub.textContent = '正在获取该位置地名与周边真实地点…';
+            popupEl.appendChild(sub);
+            popupEl.style.display = 'block';
+            return;
+          }
+
+          const sel = activePickSelection();
+          if (sel?.address || sel?.city) {
+            const sub = document.createElement('div');
+            sub.className = 'sub';
+            sub.textContent = [sel.city, sel.address].filter((v, idx, arr) => v && (idx === 0 || !v.includes(arr[0]))).join(' · ');
+            popupEl.appendChild(sub);
+          }
+          if (pi.error) {
+            const errEl = document.createElement('div');
+            errEl.className = 'sub';
+            errEl.textContent = pi.error;
+            popupEl.appendChild(errEl);
+          }
+
+          const pois = pi.data?.nearbyPois || [];
+          if (pois.length > 0) {
+            const list = document.createElement('div');
+            list.className = 'pick-poi-list';
+            pois.forEach((p, idx) => {
+              const row = document.createElement('button');
+              row.type = 'button';
+              row.className = 'pick-poi-item' + (idx === pi.selectedPoiIdx ? ' active' : '');
+              row.setAttribute('data-pick-poi-idx', String(idx));
+              const left = document.createElement('span');
+              left.className = 'pick-poi-left';
+              const kBadge = document.createElement('span');
+              kBadge.className = 'pick-poi-kind';
+              kBadge.textContent = KIND_LABEL[p.suggestedKind] || '地点';
+              const nSpan = document.createElement('span');
+              nSpan.className = 'pick-poi-name';
+              nSpan.textContent = p.name;
+              left.appendChild(kBadge);
+              left.appendChild(nSpan);
+              row.appendChild(left);
+              if (p.distanceMeters != null) {
+                const dist = document.createElement('span');
+                dist.className = 'pick-poi-dist';
+                dist.textContent = fmtDist(p.distanceMeters);
+                row.appendChild(dist);
+              }
+              row.addEventListener('click', () => {
+                if (!state.pickInspect) return;
+                state.pickInspect.selectedPoiIdx = idx;
+                state.pickInspect.customName = p.name;
+                if (p.wgs84) state.draftCoord = p.wgs84;
+                chooseAndRender();
+                renderPopup();
+              });
+              list.appendChild(row);
+            });
+            // Option to pin the exact raw clicked coordinate instead of a nearby POI
+            const rawRow = document.createElement('button');
+            rawRow.type = 'button';
+            rawRow.className = 'pick-poi-item' + (pi.selectedPoiIdx === -1 ? ' active' : '');
+            rawRow.setAttribute('data-pick-poi-idx', '-1');
+            const rawLeft = document.createElement('span');
+            rawLeft.className = 'pick-poi-left';
+            const rawKind = document.createElement('span');
+            rawKind.className = 'pick-poi-kind';
+            rawKind.textContent = '坐标';
+            const rawName = document.createElement('span');
+            rawName.className = 'pick-poi-name';
+            rawName.textContent = pi.data?.name || `所选位置 (${pi.wgs84.lat.toFixed(4)}, ${pi.wgs84.lng.toFixed(4)})`;
+            rawLeft.appendChild(rawKind);
+            rawLeft.appendChild(rawName);
+            rawRow.appendChild(rawLeft);
+            rawRow.addEventListener('click', () => {
+              if (!state.pickInspect) return;
+              state.pickInspect.selectedPoiIdx = -1;
+              state.pickInspect.customName = pi.data?.name || '';
+              state.draftCoord = pi.wgs84;
+              chooseAndRender();
+              renderPopup();
+            });
+            list.appendChild(rawRow);
+            popupEl.appendChild(list);
+          }
+
+          const acts = document.createElement('div');
+          acts.className = 'popup-actions';
+          const bound = hasBoundTrip();
+          if (bound) {
+            const daySel = document.createElement('select');
+            daySel.className = 'pick-day-sel';
+            daySel.setAttribute('aria-label', '选择天数');
+            for (const opt of getDayOptions()) {
+              const o = document.createElement('option');
+              o.value = String(opt.dayIndex);
+              o.textContent = opt.label;
+              if (opt.dayIndex === pi.dayIndex) o.selected = true;
+              daySel.appendChild(o);
+            }
+            daySel.addEventListener('change', () => {
+              if (state.pickInspect) state.pickInspect.dayIndex = Math.max(1, Number(daySel.value) || 1);
+            });
+            acts.appendChild(daySel);
+
+            const addBtn = document.createElement('button');
+            addBtn.type = 'button';
+            addBtn.className = 'hud-btn on';
+            addBtn.setAttribute('data-pick-act', 'add');
+            addBtn.textContent = '＋ 加入行程';
+            addBtn.addEventListener('click', () => {
+              const cur = activePickSelection();
+              if (!cur) return;
+              emitParent({
+                type: 'quickAddPoint',
+                coord: cur.coord,
+                name: cur.name,
+                kind: cur.kind,
+                city: cur.city,
+                address: cur.address,
+                dayIndex: state.pickInspect?.dayIndex || defaultPickDay(),
+                poi: cur.poi,
+              });
+            });
+            acts.appendChild(addBtn);
+
+            const draftBtn = document.createElement('button');
+            draftBtn.type = 'button';
+            draftBtn.className = 'hud-btn';
+            draftBtn.setAttribute('data-pick-act', 'draft');
+            draftBtn.textContent = '◇ 预标记';
+            draftBtn.addEventListener('click', () => {
+              const cur = activePickSelection();
+              if (!cur) return;
+              emitParent({
+                type: 'quickDraftPoint',
+                coord: cur.coord,
+                name: cur.name,
+                kind: cur.kind,
+                city: cur.city,
+                address: cur.address,
+                dayIndex: state.pickInspect?.dayIndex || defaultPickDay(),
+                poi: cur.poi,
+              });
+            });
+            acts.appendChild(draftBtn);
+
+            const moreBtn = document.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.className = 'hud-btn icon-only';
+            moreBtn.title = '展开详细表单（可设起止时间、备注）';
+            moreBtn.textContent = '✎';
+            moreBtn.addEventListener('click', () => {
+              const cur = activePickSelection();
+              if (!cur) return;
+              emitParent({
+                type: 'pickCoord',
+                coord: cur.coord,
+                name: cur.name,
+                kind: cur.kind,
+                poi: cur.poi,
+                dayIndex: state.pickInspect?.dayIndex || defaultPickDay(),
+              });
+            });
+            acts.appendChild(moreBtn);
+          } else {
+            const initAddBtn = document.createElement('button');
+            initAddBtn.type = 'button';
+            initAddBtn.className = 'hud-btn on';
+            initAddBtn.setAttribute('data-pick-act', 'add');
+            initAddBtn.textContent = '建方案并加入';
+            initAddBtn.addEventListener('click', () => {
+              const cur = activePickSelection();
+              if (!cur) return;
+              emitParent({
+                type: 'quickAddPoint',
+                coord: cur.coord,
+                name: cur.name,
+                kind: cur.kind,
+                city: cur.city,
+                address: cur.address,
+                poi: cur.poi,
+              });
+            });
+            acts.appendChild(initAddBtn);
+
+            const initDraftBtn = document.createElement('button');
+            initDraftBtn.type = 'button';
+            initDraftBtn.className = 'hud-btn';
+            initDraftBtn.setAttribute('data-pick-act', 'draft');
+            initDraftBtn.textContent = '建方案并预标';
+            initDraftBtn.addEventListener('click', () => {
+              const cur = activePickSelection();
+              if (!cur) return;
+              emitParent({
+                type: 'quickDraftPoint',
+                coord: cur.coord,
+                name: cur.name,
+                kind: cur.kind,
+                city: cur.city,
+                address: cur.address,
+                poi: cur.poi,
+              });
+            });
+            acts.appendChild(initDraftBtn);
+          }
+          popupEl.appendChild(acts);
+          popupEl.style.display = 'block';
+          return;
+        }
+
         // Show selected search POI popup first if active
         if (state.selectedSearchIdx >= 0 && state.searchResults[state.selectedSearchIdx]) {
           const poi = state.searchResults[state.selectedSearchIdx];
+          let selectedDay = defaultPickDay();
           popupEl.innerHTML = '';
           const head = document.createElement('div');
           head.className = 'popup-head';
@@ -720,30 +1408,86 @@
           head.appendChild(title);
           head.appendChild(closeBtn);
           popupEl.appendChild(head);
-          if (poi.address || poi.city) {
+          if (poi.address || poi.city || poi.distanceMeters) {
             const sub = document.createElement('div');
             sub.className = 'sub';
-            sub.textContent = [poi.city, poi.address].filter(Boolean).join(' · ');
+            sub.textContent = [poi.city, poi.address, poi.distanceMeters ? `距视野中心 ${fmtDist(poi.distanceMeters)}` : ''].filter(Boolean).join(' · ');
             popupEl.appendChild(sub);
           }
           const acts = document.createElement('div');
           acts.className = 'popup-actions';
+          const bound = hasBoundTrip();
+          if (bound) {
+            const daySel = document.createElement('select');
+            daySel.className = 'pick-day-sel';
+            daySel.setAttribute('aria-label', '选择天数');
+            for (const opt of getDayOptions()) {
+              const o = document.createElement('option');
+              o.value = String(opt.dayIndex);
+              o.textContent = opt.label;
+              if (opt.dayIndex === selectedDay) o.selected = true;
+              daySel.appendChild(o);
+            }
+            daySel.addEventListener('change', () => {
+              selectedDay = Math.max(1, Number(daySel.value) || 1);
+            });
+            acts.appendChild(daySel);
+          }
           const addBtn = document.createElement('button');
           addBtn.type = 'button';
           addBtn.className = 'hud-btn on';
-          addBtn.textContent = '＋ 加入当前行程';
+          addBtn.textContent = bound ? '＋ 加入行程' : '建方案并加入';
           addBtn.addEventListener('click', () => {
-            emitParent({ type: 'addSearchPoi', poi });
+            if (bound && poi.coord) {
+              emitParent({
+                type: 'quickAddPoint',
+                coord: poi.coord,
+                name: poi.name,
+                kind: poi.suggestedKind || 'sight',
+                city: poi.city,
+                address: poi.address,
+                dayIndex: selectedDay,
+                poi,
+                fromSearch: true,
+              });
+            } else {
+              emitParent({ type: 'addSearchPoi', poi, dayIndex: selectedDay });
+            }
           });
           acts.appendChild(addBtn);
           const draftBtn = document.createElement('button');
           draftBtn.type = 'button';
           draftBtn.className = 'hud-btn';
-          draftBtn.textContent = '◇ 先预标记';
+          draftBtn.textContent = '◇ 预标记';
           draftBtn.addEventListener('click', () => {
-            emitParent({ type: 'addDraftSearchPoi', poi });
+            if (bound && poi.coord) {
+              emitParent({
+                type: 'quickDraftPoint',
+                coord: poi.coord,
+                name: poi.name,
+                kind: poi.suggestedKind || 'sight',
+                city: poi.city,
+                address: poi.address,
+                dayIndex: selectedDay,
+                poi,
+                fromSearch: true,
+              });
+            } else {
+              emitParent({ type: 'addDraftSearchPoi', poi, dayIndex: selectedDay });
+            }
           });
           acts.appendChild(draftBtn);
+          if (bound) {
+            const moreBtn = document.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.className = 'hud-btn icon-only';
+            moreBtn.title = '展开详细表单';
+            moreBtn.textContent = '✎';
+            moreBtn.addEventListener('click', () => {
+              emitParent({ type: 'addSearchPoi', poi, dayIndex: selectedDay });
+            });
+            acts.appendChild(moreBtn);
+          }
           popupEl.appendChild(acts);
           popupEl.style.display = 'block';
           return;
@@ -873,10 +1617,155 @@
 
         const s = (state.mapData?.stops || []).find((x) => x.id === state.selectedStopId);
         if (!s) {
+          state.editingStopId = '';
           popupEl.style.display = 'none';
           return;
         }
+        const isEditing = state.editingStopId === s.id;
+        if (isEditing && popupEl.dataset.editingStopId === s.id && document.getElementById('popup-edit-notes')) {
+          popupEl.style.display = 'block';
+          return;
+        }
+        delete popupEl.dataset.editingStopId;
         popupEl.innerHTML = '';
+
+        if (isEditing) {
+          popupEl.dataset.editingStopId = s.id;
+          const head = document.createElement('div');
+          head.className = 'popup-head';
+          const nameInput = document.createElement('input');
+          nameInput.id = 'popup-edit-name';
+          nameInput.className = 'pick-name-input';
+          nameInput.type = 'text';
+          nameInput.value = state.editingName;
+          nameInput.placeholder = '点位名称';
+          nameInput.addEventListener('input', () => { state.editingName = nameInput.value; });
+          const closeBtn = document.createElement('button');
+          closeBtn.type = 'button';
+          closeBtn.className = 'popup-close';
+          closeBtn.textContent = '×';
+          closeBtn.addEventListener('click', () => {
+            state.editingStopId = '';
+            renderPopup();
+          });
+          head.appendChild(nameInput);
+          head.appendChild(closeBtn);
+          popupEl.appendChild(head);
+
+          const ta = document.createElement('textarea');
+          ta.id = 'popup-edit-notes';
+          ta.className = 'popup-edit-ta';
+          ta.rows = 4;
+          ta.value = state.editingNotes;
+          ta.placeholder = '直接打字、贴网址，或直接粘贴截图…';
+          const previewBox = document.createElement('div');
+          previewBox.id = 'popup-edit-preview';
+          previewBox.className = 'popup-edit-preview popup-md';
+          const syncPreview = () => {
+            const html = renderRichNotes(ta.value, s.references);
+            previewBox.innerHTML = html;
+            previewBox.classList.toggle('empty', !html);
+          };
+          syncPreview();
+
+          const insertSnippet = (snippet) => {
+            const v = ta.value || '';
+            const stPos = typeof ta.selectionStart === 'number' ? ta.selectionStart : v.length;
+            const enPos = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : stPos;
+            const pre = stPos > 0 && v[stPos - 1] !== '\n' ? '\n' : '';
+            const suf = enPos < v.length && v[enPos] !== '\n' ? '\n' : '';
+            ta.value = v.slice(0, stPos) + pre + snippet + suf + v.slice(enPos);
+            state.editingNotes = ta.value;
+            syncPreview();
+          };
+          const handleImgFile = async (file) => {
+            if (!file) return;
+            state.uploadingImg = true;
+            imgBtn.textContent = '上传中…';
+            imgBtn.disabled = true;
+            try {
+              const res = await uploadImageViaParent(file);
+              if (res?.markdown) insertSnippet(res.markdown);
+            } catch (err) {
+              const errDiv = document.createElement('div');
+              errDiv.className = 'warn';
+              errDiv.textContent = err?.message || '图片上传失败';
+              popupEl.appendChild(errDiv);
+            } finally {
+              state.uploadingImg = false;
+              imgBtn.textContent = '🖼 贴图';
+              imgBtn.disabled = false;
+            }
+          };
+
+          ta.addEventListener('input', () => {
+            state.editingNotes = ta.value;
+            syncPreview();
+          });
+          ta.addEventListener('paste', (ev) => {
+            const items = Array.from(ev.clipboardData?.items || []);
+            const imgItem = items.find((it) => it.kind === 'file' && typeof it.type === 'string' && it.type.startsWith('image/'));
+            if (!imgItem) return;
+            const file = imgItem.getAsFile?.();
+            if (!file) return;
+            ev.preventDefault();
+            handleImgFile(file);
+          });
+          popupEl.appendChild(ta);
+          popupEl.appendChild(previewBox);
+
+          const fileInput = document.createElement('input');
+          fileInput.id = 'popup-edit-file';
+          fileInput.type = 'file';
+          fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+          fileInput.hidden = true;
+          fileInput.addEventListener('change', () => {
+            const file = fileInput.files?.[0];
+            fileInput.value = '';
+            if (file) handleImgFile(file);
+          });
+          popupEl.appendChild(fileInput);
+
+          const acts = document.createElement('div');
+          acts.className = 'popup-actions';
+          const saveBtn = document.createElement('button');
+          saveBtn.type = 'button';
+          saveBtn.className = 'hud-btn on';
+          saveBtn.setAttribute('data-popup-act', 'save');
+          saveBtn.textContent = '保存';
+          saveBtn.addEventListener('click', () => {
+            emitParent({
+              type: 'saveStopInline',
+              stopId: s.id,
+              name: (state.editingName || s.name).trim(),
+              notes: state.editingNotes,
+            });
+          });
+          acts.appendChild(saveBtn);
+
+          const imgBtn = document.createElement('button');
+          imgBtn.type = 'button';
+          imgBtn.className = 'hud-btn';
+          imgBtn.setAttribute('data-popup-act', 'image');
+          imgBtn.textContent = '🖼 贴图';
+          imgBtn.addEventListener('click', () => fileInput.click());
+          acts.appendChild(imgBtn);
+
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'hud-btn';
+          cancelBtn.textContent = '取消';
+          cancelBtn.addEventListener('click', () => {
+            state.editingStopId = '';
+            renderPopup();
+          });
+          acts.appendChild(cancelBtn);
+
+          popupEl.appendChild(acts);
+          popupEl.style.display = 'block';
+          return;
+        }
+
         const head = document.createElement('div');
         head.className = 'popup-head';
         const title = document.createElement('h4');
@@ -887,6 +1776,7 @@
         closeBtn.textContent = '×';
         closeBtn.addEventListener('click', () => {
           state.selectedStopId = '';
+          state.editingStopId = '';
           renderPopup();
           if (state.engine === 'slippy') renderSlippy();
         });
@@ -895,7 +1785,7 @@
         popupEl.appendChild(head);
 
         const timeParts = [s.startTime, s.endTime].filter(Boolean).join('–');
-        const metaText = [KIND_LABEL[s.kind] || s.kind, timeParts, s.timezone, s.elevationM != null ? `${s.elevationM}m` : ''].filter(Boolean).join(' · ');
+        const metaText = [KIND_LABEL[s.kind] || s.kind, timeParts, s.elevationM != null ? `${s.elevationM}m` : ''].filter(Boolean).join(' · ');
         if (metaText) {
           const d = document.createElement('div');
           d.className = 'sub';
@@ -905,16 +1795,18 @@
         if (s.address) {
           const d = document.createElement('div');
           d.className = 'sub';
-          d.textContent = `地址：${s.address}`;
+          d.textContent = s.address;
           popupEl.appendChild(d);
         }
-        if (s.notes || s.bookingNote) {
+        const combinedNotes = s.notes || [s.bookingNote, s.riskNote].filter(Boolean).join('\n');
+        const richHtml = renderRichNotes(combinedNotes, s.references);
+        if (richHtml) {
           const d = document.createElement('div');
-          d.className = 'sub';
-          d.textContent = [s.bookingNote, s.notes].filter(Boolean).join(' · ');
+          d.className = 'popup-md';
+          d.innerHTML = richHtml;
           popupEl.appendChild(d);
         }
-        if (s.riskNote) {
+        if (s.riskNote && s.notes && !s.notes.includes(s.riskNote)) {
           const d = document.createElement('div');
           d.className = 'warn';
           d.textContent = `⚠️ ${s.riskNote}`;
@@ -925,18 +1817,33 @@
         acts.className = 'popup-actions';
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
-        editBtn.className = 'hud-btn';
-        editBtn.textContent = '查看/编辑详情';
+        editBtn.className = 'hud-btn on';
+        editBtn.setAttribute('data-popup-act', 'edit');
+        editBtn.textContent = '✎ 编辑';
         editBtn.addEventListener('click', () => {
-          emitParent({ type: 'openStopDetail', stopId: s.id });
+          state.editingStopId = s.id;
+          state.editingName = s.name;
+          state.editingNotes = combinedNotes;
+          renderPopup();
         });
         acts.appendChild(editBtn);
+
+        if (s.kind !== 'origin' && s.kind !== 'return') {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'hud-btn danger';
+          delBtn.textContent = '删除';
+          delBtn.addEventListener('click', () => {
+            emitParent({ type: 'removeStopFromMap', stopId: s.id });
+          });
+          acts.appendChild(delBtn);
+        }
 
         if (s.amapNavUrl) {
           const navBtn = document.createElement('button');
           navBtn.type = 'button';
           navBtn.className = 'hud-btn';
-          navBtn.textContent = '在地图打开 ↗';
+          navBtn.textContent = '导航 ↗';
           navBtn.addEventListener('click', () => {
             emitParent({ type: 'openUrl', url: s.amapNavUrl });
           });
@@ -1047,7 +1954,7 @@
         const stops = filteredStops();
         const draftMarkers = visibleDraftMarkers();
         emptyMsg.style.display =
-          stops.length === 0 && draftMarkers.length === 0 && draftRoutes.length === 0 && !state.searchResults.length
+          stops.length === 0 && draftMarkers.length === 0 && draftRoutes.length === 0 && !state.searchResults.length && !state.pickInspect
             ? 'block'
             : 'none';
 
@@ -1073,6 +1980,8 @@
 
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            state.pickInspect = null;
+            state.draftCoord = null;
             state.selectedSearchIdx = -1;
             state.selectedDraftMarkerId = '';
             state.selectedDraftRouteId = '';
@@ -1105,6 +2014,8 @@
           pill.textContent = `◇ ${r.name}`;
           pill.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            state.pickInspect = null;
+            state.draftCoord = null;
             state.selectedSearchIdx = -1;
             state.selectedStopId = '';
             state.selectedDraftMarkerId = '';
@@ -1137,6 +2048,8 @@
           btn.appendChild(tip);
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            state.pickInspect = null;
+            state.draftCoord = null;
             state.selectedSearchIdx = -1;
             state.selectedStopId = '';
             state.selectedDraftRouteId = '';
@@ -1167,6 +2080,8 @@
           btn.appendChild(tip);
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            state.pickInspect = null;
+            state.draftCoord = null;
             state.selectedSearchIdx = idx;
             state.selectedStopId = '';
             renderPopup();
@@ -1220,12 +2135,25 @@
           creditEl.textContent = '© 高德地图 Amap';
           if (!state.amapInstance) {
             state.amapInstance = new AMap.Map('native-map', { zoom: 6, center: [109.0, 34.5], viewMode: '2D' });
-            state.amapInstance.on('click', (ev) => {
-              if (!state.pickMode || !ev?.lnglat) return;
+            state.amapInstance.on('hotspotclick', (ev) => {
+              if (!ev?.lnglat) return;
               const lat = Number(ev.lnglat.getLat().toFixed(6));
               const lng = Number(ev.lnglat.getLng().toFixed(6));
-              setPickMode(false);
-              emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'gcj02' } });
+              startInspectPoint({ lat, lng, crs: 'gcj02' }, { name: ev.name || '', poiId: ev.id || '' });
+            });
+            state.amapInstance.on('click', (ev) => {
+              if (!ev?.lnglat) return;
+              if (!state.pickMode && (state.selectedStopId || state.selectedDraftMarkerId || state.selectedDraftRouteId || state.selectedSearchIdx >= 0)) {
+                state.selectedStopId = '';
+                state.selectedDraftMarkerId = '';
+                state.selectedDraftRouteId = '';
+                state.selectedSearchIdx = -1;
+                renderPopup();
+                return;
+              }
+              const lat = Number(ev.lnglat.getLat().toFixed(6));
+              const lng = Number(ev.lnglat.getLng().toFixed(6));
+              startInspectPoint({ lat, lng, crs: 'gcj02' });
             });
           }
           state.amapInstance.remove(state.amapOverlays);
@@ -1321,6 +2249,18 @@
             state.amapOverlays.push(marker);
           });
 
+          if (state.draftCoord) {
+            const gPt = toGcj(state.draftCoord, 'wgs84');
+            if (gPt) {
+              state.amapOverlays.push(new AMap.Marker({
+                position: [gPt.lng, gPt.lat],
+                title: state.pickInspect?.customName || '地图选点',
+                content: '<div style="width:26px;height:26px;border-radius:50%;background:#ef4444;color:#fff;border:2px solid #fff;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(239,68,68,.45)">📍</div>',
+                offset: new AMap.Pixel(-13, -13),
+              }));
+            }
+          }
+
           if (state.amapOverlays.length) {
             state.amapInstance.add(state.amapOverlays);
             if (!state.fittedOnce) {
@@ -1364,11 +2304,23 @@
               disableDefaultUI: true,
             });
             state.googleInstance.addListener('click', (ev) => {
-              if (!state.pickMode || !ev?.latLng) return;
+              if (!ev?.latLng) return;
               const lat = Number(ev.latLng.lat().toFixed(6));
               const lng = Number(ev.latLng.lng().toFixed(6));
-              setPickMode(false);
-              emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } });
+              if (ev.placeId) {
+                if (typeof ev.stop === 'function') ev.stop();
+                startInspectPoint({ lat, lng, crs: 'wgs84' }, { poiId: ev.placeId });
+                return;
+              }
+              if (!state.pickMode && (state.selectedStopId || state.selectedDraftMarkerId || state.selectedDraftRouteId || state.selectedSearchIdx >= 0)) {
+                state.selectedStopId = '';
+                state.selectedDraftMarkerId = '';
+                state.selectedDraftRouteId = '';
+                state.selectedSearchIdx = -1;
+                renderPopup();
+                return;
+              }
+              startInspectPoint({ lat, lng, crs: 'wgs84' });
             });
           }
           for (const ov of state.googleOverlays) ov.setMap(null);
@@ -1446,6 +2398,14 @@
             });
             state.googleOverlays.push(marker);
           });
+          if (state.draftCoord) {
+            state.googleOverlays.push(new gmaps.Marker({
+              position: { lat: state.draftCoord.lat, lng: state.draftCoord.lng },
+              map: state.googleInstance,
+              title: state.pickInspect?.customName || '地图选点',
+              label: '＋',
+            }));
+          }
           if (!bounds.isEmpty() && !state.fittedOnce) {
             state.googleInstance.fitBounds(bounds);
             state.fittedOnce = true;
@@ -1480,29 +2440,39 @@
         pickBanner.classList.toggle('show', state.pickMode);
         slippyWrap.classList.toggle('picking', state.pickMode);
         nativeEl.classList.toggle('picking', state.pickMode);
-        if (!state.pickMode && state.draftCoord) {
+        if (!state.pickMode && !state.pickInspect && state.draftCoord) {
           state.draftCoord = null;
           if (state.engine === 'slippy') renderSlippy();
         }
       }
 
-      function triggerSearch() {
-        const q = (searchInput.value || '').trim();
+      function triggerSearch(opts = {}) {
+        const q = (opts.query ?? searchInput.value ?? '').trim();
         if (!q) {
           clearSearch();
           return;
         }
+        const expandLevel = Number.isFinite(Number(opts.expandLevel)) ? Math.max(0, Number(opts.expandLevel)) : 0;
+        const vp = getCurrentViewport();
+        state.lastSearchQuery = q;
+        state.searchExpandLevel = expandLevel;
         state.searching = true;
         state.searchError = '';
         renderSearchResults();
-        emitParent({ type: 'searchPoi', query: q });
+        emitParent({
+          type: 'searchPoi',
+          query: q,
+          viewport: vp,
+          expandLevel,
+          prevRadiusMeters: expandLevel > 0 ? (state.searchRadiusMeters || vp.radiusMeters) : vp.radiusMeters,
+        });
       }
 
-      btnSearch.addEventListener('click', triggerSearch);
+      btnSearch.addEventListener('click', () => triggerSearch({ expandLevel: 0 }));
       searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.isComposing) {
           e.preventDefault();
-          triggerSearch();
+          triggerSearch({ expandLevel: 0 });
         }
       });
       searchInput.addEventListener('search', () => {
@@ -1512,12 +2482,13 @@
       btnPickCancel.addEventListener('click', () => setPickMode(false));
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-          if (state.pickMode) setPickMode(false);
+          if (state.pickInspect) dismissPickInspect();
+          else if (state.pickMode) setPickMode(false);
           else if (state.searchResults.length) clearSearch();
         }
       });
 
-      // Smooth pointer pan + click-to-pin on slippy map
+      // Smooth pointer pan + direct click-to-inspect & 1-click pin on slippy map
       let drag = null;
       let moved = false;
       slippyWrap.addEventListener('pointerdown', (e) => {
@@ -1543,7 +2514,16 @@
         const wasMoved = moved;
         drag = null;
         slippyWrap.classList.remove('dragging');
-        if (!wasMoved && state.pickMode && !e.target.closest('.pin-dot, .draft-route-pill')) {
+        if (!wasMoved && !e.target.closest('.pin-dot, .draft-route-pill')) {
+          if (!state.pickMode && (state.selectedStopId || state.selectedDraftMarkerId || state.selectedDraftRouteId || state.selectedSearchIdx >= 0)) {
+            state.selectedStopId = '';
+            state.selectedDraftMarkerId = '';
+            state.selectedDraftRouteId = '';
+            state.selectedSearchIdx = -1;
+            renderPopup();
+            renderSlippy();
+            return;
+          }
           const rect = slippyWrap.getBoundingClientRect();
           const mx = e.clientX - rect.left;
           const my = e.clientY - rect.top;
@@ -1551,11 +2531,7 @@
           const y = latToY(state.centerLat, state.zoom) + (my - rect.height / 2);
           const lat = Number(Math.max(-80, Math.min(80, yToLat(y, state.zoom))).toFixed(6));
           const lng = Number(xToLng(x, state.zoom).toFixed(6));
-          state.draftCoord = { lat, lng };
-          setPickMode(false);
-          state.draftCoord = { lat, lng };
-          renderSlippy();
-          emitParent({ type: 'pickCoord', coord: { lat, lng, crs: 'wgs84' } });
+          startInspectPoint({ lat, lng, crs: 'wgs84' });
         }
       });
       slippyWrap.addEventListener('pointercancel', () => { drag = null; slippyWrap.classList.remove('dragging'); });
@@ -1651,41 +2627,13 @@
         if (!msg || typeof msg !== 'object') return;
 
         if (msg.type === 'travel-search-results') {
-          const PI = Math.PI, A = 6378245.0, EE = 0.00669342162296594323;
-          const outOfChina = (lat, lng) => lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
-          const tLat = (x, y) => -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
-            + ((20 * Math.sin(6 * x * PI) + 20 * Math.sin(2 * x * PI)) * 2) / 3
-            + ((20 * Math.sin(y * PI) + 40 * Math.sin((y / 3) * PI)) * 2) / 3
-            + ((160 * Math.sin((y / 12) * PI) + 320 * Math.sin((y * PI) / 30)) * 2) / 3;
-          const tLng = (x, y) => 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
-            + ((20 * Math.sin(6 * x * PI) + 20 * Math.sin(2 * x * PI)) * 2) / 3
-            + ((20 * Math.sin(x * PI) + 40 * Math.sin((x / 3) * PI)) * 2) / 3
-            + ((150 * Math.sin((x / 12) * PI) + 300 * Math.sin((x / 30) * PI)) * 2) / 3;
-          const delta = (lat, lng) => {
-            let dLat = tLat(lng - 105, lat - 35), dLng = tLng(lng - 105, lat - 35);
-            const radLat = (lat / 180) * PI;
-            let magic = Math.sin(radLat);
-            magic = 1 - EE * magic * magic;
-            const sqrtM = Math.sqrt(magic);
-            dLat = (dLat * 180) / (((A * (1 - EE)) / (magic * sqrtM)) * PI);
-            dLng = (dLng * 180) / ((A / sqrtM) * Math.cos(radLat) * PI);
-            return { dLat, dLng };
-          };
-          const toWgs = (pt, crs) => {
-            if (!pt) return null;
-            if (crs !== 'gcj02' || outOfChina(pt.lat, pt.lng)) return pt;
-            const { dLat, dLng } = delta(pt.lat, pt.lng);
-            return { lat: pt.lat - dLat, lng: pt.lng - dLng };
-          };
-          const toGcj = (pt, crs) => {
-            if (!pt) return null;
-            if (crs === 'gcj02' || outOfChina(pt.lat, pt.lng)) return pt;
-            const { dLat, dLng } = delta(pt.lat, pt.lng);
-            return { lat: pt.lat + dLat, lng: pt.lng + dLng };
-          };
-
           state.searching = false;
           state.searchError = safeStr(msg.error);
+          state.searchScope = safeStr(msg.scope);
+          state.searchRadiusMeters = safeNum(msg.radiusMeters) || 0;
+          state.searchRegionLabel = safeStr(msg.regionLabel);
+          state.pickInspect = null;
+          state.draftCoord = null;
           state.searchResults = Array.isArray(msg.results)
             ? msg.results.map((r) => {
                 const pt = safePoint(r.coord);
@@ -1696,6 +2644,9 @@
                   name: safeStr(r.name),
                   city: safeStr(r.city),
                   address: safeStr(r.address),
+                  category: safeStr(r.category),
+                  suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, r.suggestedKind) ? r.suggestedKind : 'sight',
+                  distanceMeters: safeNum(r.distanceMeters),
                   openingHours: safeStr(r.openingHours),
                   phone: safeStr(r.phone),
                   url: safeNavUrl(r.url),
@@ -1707,20 +2658,135 @@
             : [];
           state.selectedSearchIdx = state.searchResults.length ? 0 : -1;
           renderSearchResults();
-          if (state.searchResults.length && state.engine === 'slippy') {
-            const pts = state.searchResults.map((r) => r.wgs84).filter(Boolean).map((p) => [p.lat, p.lng]);
-            if (pts.length) fitSlippyBounds(pts);
+          if (state.searchResults.length) {
+            fitSearchResults();
           }
           chooseAndRender();
           return;
         }
 
+        if (msg.type === 'travel-inspect-result') {
+          if (!state.pickInspect || msg.reqId !== state.pickInspect.reqId) return;
+          const raw = msg.result && typeof msg.result === 'object' ? msg.result : null;
+          const nearbyPois = Array.isArray(raw?.nearbyPois)
+            ? raw.nearbyPois.map((r) => {
+                const pt = safePoint(r.coord);
+                const crs = r.coord?.crs === 'gcj02' ? 'gcj02' : 'wgs84';
+                return {
+                  provider: safeStr(r.provider),
+                  poiId: safeStr(r.poiId),
+                  name: safeStr(r.name),
+                  city: safeStr(r.city),
+                  address: safeStr(r.address),
+                  category: safeStr(r.category),
+                  suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, r.suggestedKind) ? r.suggestedKind : 'sight',
+                  distanceMeters: safeNum(r.distanceMeters),
+                  phone: safeStr(r.phone),
+                  url: safeNavUrl(r.url),
+                  coord: pt ? { ...pt, crs } : null,
+                  wgs84: safePoint(r.wgs84) || toWgs(pt, crs),
+                  gcj02: safePoint(r.gcj02) || toGcj(pt, crs),
+                };
+              })
+            : [];
+          state.pickInspect.loading = false;
+          state.pickInspect.error = safeStr(msg.error || raw?.note);
+          state.pickInspect.data = raw
+            ? {
+                provider: safeStr(raw.provider),
+                coord: safePoint(raw.coord) ? { ...safePoint(raw.coord), crs: raw.coord.crs === 'gcj02' ? 'gcj02' : 'wgs84' } : state.pickInspect.coord,
+                name: safeStr(raw.name),
+                city: safeStr(raw.city),
+                district: safeStr(raw.district),
+                address: safeStr(raw.address),
+                suggestedKind: Object.prototype.hasOwnProperty.call(KIND_LABEL, raw.suggestedKind) ? raw.suggestedKind : 'sight',
+                nearbyPois,
+              }
+            : {
+                provider: 'manual',
+                coord: state.pickInspect.coord,
+                name: state.pickInspect.hintName || `地图选点 (${state.pickInspect.wgs84.lat.toFixed(4)}, ${state.pickInspect.wgs84.lng.toFixed(4)})`,
+                address: `坐标 ${state.pickInspect.wgs84.lat.toFixed(5)}, ${state.pickInspect.wgs84.lng.toFixed(5)}`,
+                suggestedKind: 'sight',
+                nearbyPois: [],
+              };
+          // Auto-select matching hotspot POI or nearest POI within 60m so user gets exact real place in 1 click!
+          let autoIdx = -1;
+          if (state.pickInspect.hintPoiId) {
+            autoIdx = nearbyPois.findIndex((p) => p.poiId === state.pickInspect.hintPoiId);
+          }
+          if (autoIdx === -1 && nearbyPois.length > 0 && (nearbyPois[0].distanceMeters ?? 999) <= 60) {
+            autoIdx = 0;
+          }
+          state.pickInspect.selectedPoiIdx = autoIdx;
+          if (autoIdx >= 0 && nearbyPois[autoIdx]) {
+            state.pickInspect.customName = nearbyPois[autoIdx].name;
+            if (nearbyPois[autoIdx].wgs84) state.draftCoord = nearbyPois[autoIdx].wgs84;
+          } else {
+            state.pickInspect.customName = state.pickInspect.hintName || state.pickInspect.data.name;
+          }
+          chooseAndRender();
+          renderPopup();
+          return;
+        }
+
         if (msg.type === 'travel-clear-draft') {
           state.draftCoord = null;
-          state.searchResults = [];
+          state.pickInspect = null;
+          if (!msg.keepSearch) {
+            state.searchResults = [];
+            state.selectedSearchIdx = -1;
+            state.searchScope = '';
+            state.searchRadiusMeters = 0;
+            state.searchRegionLabel = '';
+            renderSearchResults();
+          }
+          chooseAndRender();
+          return;
+        }
+
+        if (msg.type === 'travel-upload-result') {
+          const p = pendingUploads.get(msg.reqId);
+          if (p) {
+            pendingUploads.delete(msg.reqId);
+            if (msg.error) p.reject(new Error(safeStr(msg.error)));
+            else p.resolve({ url: safeStr(msg.url), markdown: safeStr(msg.markdown) });
+          }
+          return;
+        }
+
+        if (msg.type === 'travel-inline-saved') {
+          if (state.editingStopId === msg.stopId) {
+            state.editingStopId = '';
+            renderPopup();
+          }
+          return;
+        }
+
+        if (msg.type === 'travel-focus-stop') {
+          const nextId = typeof msg.stopId === 'string' ? msg.stopId : '';
           state.selectedSearchIdx = -1;
-          renderSearchResults();
-          if (state.engine === 'slippy') renderSlippy();
+          state.selectedDraftMarkerId = '';
+          state.selectedDraftRouteId = '';
+          state.draftCoord = null;
+          state.pickInspect = null;
+          state.editingStopId = '';
+          state.selectedStopId = nextId;
+          if (nextId) {
+            const hit = (state.mapData?.stops || []).find((s) => s.id === nextId);
+            const focusWgs = hit?.wgs84 || null;
+            const focusGcj = hit?.gcj02 || null;
+            // Pan only — never override the user's current zoom level!
+            if (focusWgs && state.engine === 'slippy') {
+              state.centerLat = focusWgs.lat;
+              state.centerLng = focusWgs.lng;
+            } else if (focusGcj && state.engine === 'amap' && state.amapInstance) {
+              state.amapInstance.setCenter([focusGcj.lng, focusGcj.lat]);
+            } else if (focusWgs && state.engine === 'google' && state.googleInstance) {
+              state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
+            }
+          }
+          chooseAndRender();
           return;
         }
 
@@ -1728,6 +2794,7 @@
           state.showDrafts = true;
           state.selectedSearchIdx = -1;
           state.selectedStopId = '';
+          state.editingStopId = '';
           let focusWgs = null;
           let focusGcj = null;
           if (msg.kind === 'marker' && typeof msg.id === 'string') {
@@ -1751,12 +2818,12 @@
               focusGcj = { lat: mid[0], lng: mid[1] };
             }
           }
+          // Pan only — never override the user's current zoom level!
           if (focusWgs && state.engine === 'slippy') {
             state.centerLat = focusWgs.lat;
             state.centerLng = focusWgs.lng;
-            if (state.zoom < 12.0) state.zoom = 12.5;
           } else if (focusGcj && state.engine === 'amap' && state.amapInstance) {
-            state.amapInstance.setZoomAndCenter(Math.max(12, state.amapInstance.getZoom?.() || 12), [focusGcj.lng, focusGcj.lat]);
+            state.amapInstance.setCenter([focusGcj.lng, focusGcj.lat]);
           } else if (focusWgs && state.engine === 'google' && state.googleInstance) {
             state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
           }
@@ -1788,6 +2855,9 @@
         const draftRouteSelectedChanged = nextSelectedDraftRoute !== state.selectedDraftRouteId;
         if (typeof msg.showRoutes === 'boolean') state.showRoutes = msg.showRoutes;
         if (typeof msg.showDrafts === 'boolean') state.showDrafts = msg.showDrafts;
+        if (Number.isFinite(Number(msg.defaultDayIndex)) && Number(msg.defaultDayIndex) >= 1) {
+          state.defaultDayIndex = Math.floor(Number(msg.defaultDayIndex));
+        }
         state.hasRangeFilter = !!msg.hasRangeFilter;
         state.mapConfig = sanitizeMapConfig(msg.mapConfig);
         state.mapData = nextData;
@@ -1795,14 +2865,16 @@
         state.lastViewportKey = nextViewportKey;
         state.lastStopSig = nextStopSig;
         state.dayFilter = nextDay;
+        if (selectedChanged) state.editingStopId = '';
         state.selectedStopId = nextSelected;
         state.selectedDraftMarkerId = nextSelectedDraftMarker;
         state.selectedDraftRouteId = nextSelectedDraftRoute;
-        if (dayChanged || viewportKeyChanged || stopSetChanged || tripChanged) {
+        if (dayChanged || viewportKeyChanged || tripChanged || (stopSetChanged && !state.searchResults.length && !state.pickInspect)) {
           state.fittedOnce = false;
         }
         if (dayChanged || viewportKeyChanged || tripChanged) {
           state.draftCoord = null;
+          state.pickInspect = null;
         }
         chooseAndRender();
         if (!viewportKeyChanged && !tripChanged && !stopSetChanged) {
@@ -1823,16 +2895,15 @@
             if (midW) focusWgs = { lat: midW[0], lng: midW[1] };
             if (midG) focusGcj = { lat: midG[0], lng: midG[1] };
           }
+          // Pan to center selected stop/draft WITHOUT changing current zoom level!
           if (focusWgs && state.engine === 'slippy') {
             state.centerLat = focusWgs.lat;
             state.centerLng = focusWgs.lng;
-            if (state.zoom < 12.5) state.zoom = 13.5;
             renderSlippy();
           } else if (focusGcj && state.engine === 'amap' && state.amapInstance) {
-            state.amapInstance.setZoomAndCenter(Math.max(13, state.amapInstance.getZoom?.() || 13), [focusGcj.lng, focusGcj.lat]);
+            state.amapInstance.setCenter([focusGcj.lng, focusGcj.lat]);
           } else if (focusWgs && state.engine === 'google' && state.googleInstance) {
             state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
-            if ((state.googleInstance.getZoom?.() || 0) < 13) state.googleInstance.setZoom(13);
           }
         }
       });

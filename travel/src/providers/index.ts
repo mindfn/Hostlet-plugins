@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { convertPoint, encodePolyline, haversineMeters, outOfChina, type GeoPoint } from '../geo.ts';
 import type {
+  InspectPointResult,
   MapProviderId,
   PoiCandidate,
   RoutePlanResult,
+  SearchPoiScope,
   TransportMode,
   WeatherQueryResult,
 } from '../model.ts';
@@ -92,7 +94,17 @@ export class MapRouter {
     radiusMeters?: number;
     limit?: number;
     provider?: MapProviderId | 'auto';
-  }): Promise<{ provider: MapProviderId; candidates: PoiCandidate[]; note?: string }> {
+    autoExpand?: boolean;
+    forceGlobal?: boolean;
+  }): Promise<{
+    provider: MapProviderId;
+    candidates: PoiCandidate[];
+    note?: string;
+    scope?: SearchPoiScope;
+    radiusMeters?: number;
+    regionLabel?: string;
+  }> {
+    const effectiveNear = input.forceGlobal ? undefined : input.near;
     const provider = this.resolveProvider(input.provider, input.near);
     if (provider === 'manual') {
       return {
@@ -101,19 +113,148 @@ export class MapRouter {
         note: '当前未配置高德或 Google API Key，无法联网检索 POI；请先在插件设置中填入高德 Web服务 Key 或 Google Maps Key，或手工传入经纬度坐标。',
       };
     }
-    const ck = hashKey(`poi:${provider}`, {
-      q: input.query.trim(),
-      city: input.city?.trim() ?? '',
-      near: input.near ? `${input.near.lat.toFixed(4)},${input.near.lng.toFixed(4)}` : '',
-      r: input.radiusMeters ?? 5000,
-      l: input.limit ?? 8,
-    });
-    const cached = this.store.getCache<PoiCandidate[]>(ck);
-    if (cached) return { provider, candidates: cached };
 
-    const candidates = provider === 'amap' ? await this.amap.searchPoi(input) : await this.google.searchPoi(input);
-    this.store.setCache(ck, candidates, POI_TTL_MS);
-    return { provider, candidates };
+    const runSingle = async (opts: {
+      city?: string;
+      cityLimit?: boolean;
+      near?: GeoPoint;
+      radiusMeters?: number;
+    }): Promise<PoiCandidate[]> => {
+      const ck = hashKey(`poi:${provider}`, {
+        q: input.query.trim(),
+        city: opts.city?.trim() ?? '',
+        cl: opts.cityLimit ? 1 : 0,
+        near: opts.near ? `${opts.near.lat.toFixed(4)},${opts.near.lng.toFixed(4)}` : '',
+        r: opts.near ? Math.min(50000, Math.max(200, Math.round(opts.radiusMeters ?? 5000))) : 0,
+        l: input.limit ?? 8,
+      });
+      const cached = this.store.getCache<PoiCandidate[]>(ck);
+      if (cached) return cached;
+      const res =
+        provider === 'amap'
+          ? await this.amap.searchPoi({
+              query: input.query,
+              city: opts.city,
+              cityLimit: opts.cityLimit,
+              near: opts.near,
+              radiusMeters: opts.radiusMeters,
+              limit: input.limit,
+            })
+          : await this.google.searchPoi({
+              query: input.query,
+              city: opts.city,
+              near: opts.near,
+              radiusMeters: opts.radiusMeters,
+              limit: input.limit,
+            });
+      this.store.setCache(ck, res, POI_TTL_MS);
+      return res;
+    };
+
+    // Viewport-first progressive expansion when searching from interactive map
+    if (input.autoExpand && effectiveNear && !input.city?.trim()) {
+      const r1 = Math.min(50000, Math.max(1500, Math.round(input.radiusMeters ?? 5000)));
+      const first = await runSingle({ near: effectiveNear, radiusMeters: r1 });
+      if (first.length > 0) {
+        if (provider === 'google') {
+          const minDist = Math.min(...first.map((c) => c.distanceMeters ?? haversineMeters(effectiveNear, c.coord)));
+          const inViewport = minDist <= r1 * 1.35;
+          return {
+            provider,
+            candidates: first,
+            scope: inViewport ? 'viewport' : 'expanded',
+            radiusMeters: r1,
+          };
+        }
+        return { provider, candidates: first, scope: 'viewport', radiusMeters: r1 };
+      }
+
+      // Step 2: Progressively expand search radius up to 50 km
+      const expandRadii: number[] = [];
+      if (r1 < 15000) expandRadii.push(Math.min(50000, Math.max(r1 * 4, 15000)));
+      const lastR = expandRadii[expandRadii.length - 1] ?? r1;
+      if (lastR < 50000) expandRadii.push(50000);
+      for (const r of expandRadii) {
+        const expanded = await runSingle({ near: effectiveNear, radiusMeters: r });
+        if (expanded.length > 0) {
+          return { provider, candidates: expanded, scope: 'expanded', radiusMeters: r };
+        }
+      }
+
+      // Step 3 (Amap): City-level text search anchored to viewport center's administrative region
+      if (provider === 'amap') {
+        try {
+          const geo = await this.amap.reverseGeocodeAdcode(effectiveNear);
+          const regionKey = geo.adcode || geo.city;
+          if (regionKey) {
+            const inCity = await runSingle({ city: regionKey, cityLimit: true });
+            if (inCity.length > 0) {
+              return { provider, candidates: inCity, scope: 'city', regionLabel: geo.city || regionKey };
+            }
+          }
+        } catch {
+          // Best-effort city fallback; continue to nationwide search
+        }
+      }
+
+      // Step 4: Global / nationwide text fallback so distant named landmarks still resolve
+      const globalHits = await runSingle({});
+      return { provider, candidates: globalHits, scope: 'global' };
+    }
+
+    const candidates = await runSingle({
+      city: input.city,
+      near: effectiveNear,
+      radiusMeters: input.radiusMeters,
+    });
+    return {
+      provider,
+      candidates,
+      scope: input.forceGlobal ? 'global' : effectiveNear ? 'viewport' : input.city ? 'city' : 'global',
+      radiusMeters: effectiveNear ? Math.min(50000, Math.max(200, Math.round(input.radiusMeters ?? 5000))) : undefined,
+    };
+  }
+
+  async inspectPoint(input: {
+    coord: GeoPoint;
+    radiusMeters?: number;
+    limit?: number;
+    provider?: MapProviderId | 'auto';
+  }): Promise<InspectPointResult> {
+    const provider = this.resolveProvider(input.provider, input.coord);
+    const w = convertPoint(input.coord, 'wgs84');
+    const g = convertPoint(input.coord, 'gcj02');
+    if (provider === 'manual') {
+      return {
+        provider: 'manual',
+        coord: input.coord,
+        wgs84: { lat: w.lat, lng: w.lng },
+        gcj02: { lat: g.lat, lng: g.lng },
+        name: `地图选点 (${w.lat.toFixed(4)}, ${w.lng.toFixed(4)})`,
+        address: `坐标 ${w.lat.toFixed(5)}, ${w.lng.toFixed(5)}`,
+        suggestedKind: 'sight',
+        nearbyPois: [],
+        note: '未配置地图 API Key，已使用坐标选点（可直接修改名称后标点）。',
+      };
+    }
+
+    const radius = Math.min(3000, Math.max(100, Math.round(input.radiusMeters ?? 500)));
+    const limit = Math.min(12, Math.max(1, input.limit ?? 6));
+    const ck = hashKey(`inspect:${provider}`, {
+      lat: w.lat.toFixed(4),
+      lng: w.lng.toFixed(4),
+      r: radius,
+      l: limit,
+    });
+    const cached = this.store.getCache<InspectPointResult>(ck);
+    if (cached) return cached;
+
+    const result =
+      provider === 'amap'
+        ? await this.amap.inspectPoint(input.coord, { radiusMeters: radius, limit })
+        : await this.google.inspectPoint(input.coord, { radiusMeters: radius, limit });
+    this.store.setCache(ck, result, ROUTE_TTL_MS);
+    return result;
   }
 
   async planRoute(input: {

@@ -4713,3 +4713,576 @@ test('travel 0.4.1: inline schedule bar labels, dynamic shortLabel persistence/v
     h.cleanup();
   }
 });
+
+test('travel 0.1.0-alpha.2: viewport-first POI search with progressive expansion, inspect_point reverse geocode/nearby POIs, and 1-click map pinning', async () => {
+  const fetchedUrls: string[] = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    fetchedUrls.push(url);
+    const u = new URL(url);
+
+    // Amap around search
+    if (u.pathname.endsWith('/v5/place/around')) {
+      const kw = u.searchParams.get('keywords') || '';
+      const r = Number(u.searchParams.get('radius') || '0');
+      if (kw === '加油站' && r >= 5000) {
+        return new Response(
+          JSON.stringify({
+            status: '1',
+            pois: [
+              {
+                id: 'B0URUMQI01',
+                name: '中国石油加油站(乌鲁木齐天山站)',
+                cityname: '乌鲁木齐市',
+                adname: '天山区',
+                adcode: '650102',
+                address: '解放南路88号',
+                location: '87.6190,43.8260',
+                distance: '420',
+                type: '汽车服务;加油站;中国石油',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (kw === '荒漠驿站' && r >= 15000) {
+        return new Response(
+          JSON.stringify({
+            status: '1',
+            pois: [
+              {
+                id: 'B0EXP01',
+                name: '吐乌大高速服务区',
+                cityname: '乌鲁木齐市',
+                adname: '达坂城区',
+                address: 'G30连霍高速',
+                location: '87.7500,43.8200',
+                distance: '11200',
+                type: '交通设施服务;高速服务区;服务区',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ status: '1', pois: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    // Amap text search
+    if (u.pathname.endsWith('/v5/place/text')) {
+      const kw = u.searchParams.get('keywords') || '';
+      const cityLimit = u.searchParams.get('city_limit');
+      if (kw === '华山北站' && !cityLimit) {
+        return new Response(
+          JSON.stringify({
+            status: '1',
+            pois: [
+              {
+                id: 'B0HUASHAN01',
+                name: '华山北站',
+                cityname: '渭南市',
+                adname: '华阴市',
+                address: '华岳大道北段',
+                location: '110.0986,34.5817',
+                type: '交通设施服务;火车站;高铁站',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ status: '1', pois: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    // Amap reverse geocode (both base for city fallback & extensions=all for inspect_point)
+    if (u.pathname.endsWith('/v3/geocode/regeo')) {
+      return new Response(
+        JSON.stringify({
+          status: '1',
+          regeocode: {
+            formatted_address: '新疆维吾尔自治区乌鲁木齐市天山区解放南路510号',
+            addressComponent: {
+              province: '新疆维吾尔自治区',
+              city: '乌鲁木齐市',
+              district: '天山区',
+              township: '二道桥街道',
+              adcode: '650102',
+              streetNumber: { street: '解放南路', number: '510号' },
+            },
+            aois: [{ id: 'AOI_BAZAAR', name: '新疆国际大巴扎', adcode: '650102', location: '87.614,43.776', distance: '0' }],
+            pois: [
+              {
+                id: 'B0POI_NEAR1',
+                name: '新疆国际大巴扎美食广场',
+                type: '餐饮服务;中餐厅;新疆菜',
+                address: '解放南路510号',
+                location: '87.6142,43.7762',
+                distance: '32',
+              },
+              {
+                id: 'B0POI_NEAR2',
+                name: '中国石油加油站(二道桥站)',
+                type: '汽车服务;加油站;中国石油',
+                address: '团结路12号',
+                location: '87.6160,43.7775',
+                distance: '185',
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    // Google Places Nearby for overseas inspect_point
+    if (u.pathname.endsWith('/places:searchNearby')) {
+      const parsedBody = JSON.parse(String(init?.body || '{}'));
+      assert.equal(parsedBody.rankPreference, 'DISTANCE');
+      return new Response(
+        JSON.stringify({
+          places: [
+            {
+              id: 'G_SHINJUKU_FUEL',
+              displayName: { text: 'ENEOS 新宿加油站' },
+              formattedAddress: 'Shinjuku, Tokyo, Japan',
+              location: { latitude: 35.6901, longitude: 139.7005 },
+              primaryType: 'gas_station',
+              primaryTypeDisplayName: { text: '加油站' },
+              googleMapsUri: 'https://maps.google.com/?cid=123',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+
+    return new Response(JSON.stringify({ status: '1' }), { status: 200 });
+  }) as typeof fetch;
+
+  const h = createHarness({
+    secrets: { amapKey: 'test-amap-key', googleMapsKey: 'test-google-key' },
+    fetchImpl: fakeFetch,
+  });
+  const topicId = h.topic.id;
+  const caller = { topicId };
+  const callOp = (name: string, args: any) => h.ops.get(name)!.run(args, caller);
+
+  try {
+    const urumqi = { lat: 43.8256, lng: 87.6168, crs: 'wgs84' as const };
+
+    // 1. Viewport-first search in Urumqi for "加油站" stays in Urumqi via /v5/place/around (never nationwide Beijing!)
+    const gasRes = await callOp('travel.search_poi', {
+      query: '加油站',
+      near: urumqi,
+      radiusMeters: 8000,
+      autoExpand: true,
+    });
+    assert.equal(gasRes.scope, 'viewport', 'hits inside viewport must report scope=viewport');
+    assert.equal(gasRes.candidates.length, 1);
+    assert.equal(gasRes.candidates[0].city, '乌鲁木齐市');
+    assert.equal(gasRes.candidates[0].suggestedKind, 'supply', 'gas station must auto-infer supply kind');
+    assert.equal(gasRes.candidates[0].distanceMeters, 420);
+    assert.ok(fetchedUrls.every((u) => !u.includes('/v5/place/text')), 'viewport hit must not trigger nationwide text search');
+
+    // 2. Tight 2km viewport with 0 local hits auto-expands radius to 15km and finds nearby highway service area
+    const expRes = await callOp('travel.search_poi', {
+      query: '荒漠驿站',
+      near: urumqi,
+      radiusMeters: 2000,
+      autoExpand: true,
+    });
+    assert.equal(expRes.scope, 'expanded', 'empty tight viewport must auto-expand radius');
+    assert.equal(expRes.radiusMeters, 15000);
+    assert.equal(expRes.candidates[0].name, '吐乌大高速服务区');
+    assert.equal(expRes.candidates[0].suggestedKind, 'supply');
+
+    // 3. Searching a distant named landmark ("华山北站") while focused on Urumqi progressively expands to nationwide text search
+    const farRes = await callOp('travel.search_poi', {
+      query: '华山北站',
+      near: urumqi,
+      radiusMeters: 8000,
+      autoExpand: true,
+    });
+    assert.equal(farRes.scope, 'global', 'distant landmark must fall back to nationwide text search');
+    assert.equal(farRes.candidates[0].name, '华山北站');
+    assert.equal(farRes.candidates[0].suggestedKind, 'transit_hub');
+    assert.ok(fetchedUrls.some((u) => u.includes('/v5/place/text') && u.includes('city_limit=true')), 'must try city-level fallback before global');
+
+    // 4. forceGlobal skips near restriction directly
+    const beforeGlobal = fetchedUrls.length;
+    const forceRes = await callOp('travel.search_poi', {
+      query: '华山北站',
+      near: urumqi,
+      forceGlobal: true,
+    });
+    assert.equal(forceRes.scope, 'global');
+    assert.equal(forceRes.candidates[0].name, '华山北站');
+    assert.ok(
+      fetchedUrls.slice(beforeGlobal).every((u) => !u.includes('/v5/place/around')),
+      'forceGlobal must skip /v5/place/around',
+    );
+
+    // 5. inspect_point in China uses Amap /v3/geocode/regeo?extensions=all and returns resolved name + nearby POIs with inferred kinds
+    const inspectedCn = await callOp('travel.inspect_point', {
+      coord: { lat: 43.776, lng: 87.614, crs: 'gcj02' },
+    });
+    assert.equal(inspectedCn.provider, 'amap');
+    assert.equal(inspectedCn.city, '乌鲁木齐市');
+    assert.equal(inspectedCn.name, '新疆国际大巴扎美食广场', 'nearest POI within 60m becomes default name');
+    assert.equal(inspectedCn.suggestedKind, 'food');
+    assert.equal(inspectedCn.nearbyPois.length, 2);
+    assert.equal(inspectedCn.nearbyPois[1].suggestedKind, 'supply');
+
+    // 6. inspect_point overseas uses Google Places searchNearby
+    const inspectedJp = await callOp('travel.inspect_point', {
+      coord: { lat: 35.69, lng: 139.70, crs: 'wgs84' },
+    });
+    assert.equal(inspectedJp.provider, 'google');
+    assert.equal(inspectedJp.name, 'ENEOS 新宿加油站');
+    assert.equal(inspectedJp.suggestedKind, 'supply');
+
+    // 7. Verify view.mjs bridges viewport search, inspectPoint, and 1-click quickAddPoint/quickDraftPoint (no modal when trip exists; modal on empty topic!)
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const g = globalThis as any;
+    const prev = { S: g.S, HL: g.HL, VM: g.VM, render: g.render, toast: g.toast, window: g.window, document: g.document };
+    const reqs: { method: string; path: string; body: any }[] = [];
+    const frameMsgs: any[] = [];
+    const openedDlgs: any[] = [];
+    const fakeFrame = { contentWindow: { postMessage: (m: any) => frameMsgs.push(m) } };
+    try {
+      g.S = { plug: { travel: {} } };
+      g.HL = { topic: { id: topicId, title: '新疆自驾' } };
+      g.render = () => {};
+      g.toast = () => {};
+      g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+      g.document = { addEventListener: () => {}, querySelectorAll: () => [], querySelector: () => null };
+      let boardState: any = {
+        hasTrip: true,
+        activeTripId: 'trip_xj',
+        topicPlans: [{ id: 'trip_xj', title: '乌鲁木齐自驾' }],
+        trips: [],
+        bundle: {
+          trip: { id: 'trip_xj', title: '乌鲁木齐自驾', region: 'cn', homeTimezone: 'Asia/Shanghai' },
+          days: [{ dayIndex: 1, date: '2027-05-01', title: 'D1' }, { dayIndex: 2, date: '2027-05-02', title: 'D2' }],
+          stops: [],
+          legs: [],
+          prepItems: [],
+          draftMarkers: [],
+          draftRoutes: [],
+        },
+      };
+      g.VM = { plugin: () => ({ board: boardState, load: false, pending: false }) };
+
+      const ctrl = viewMod({
+        signal: new AbortController().signal,
+        request: async (method: string, path: string, body: any) => {
+          reqs.push({ method, path, body });
+          if (path.endsWith('/search-poi')) {
+            return {
+              candidates: [{ provider: 'amap', poiId: 'B0URUMQI01', name: '中石油乌鲁木齐站', city: '乌鲁木齐市', coord: urumqi, suggestedKind: 'supply' }],
+              scope: body.forceGlobal ? 'global' : 'viewport',
+              radiusMeters: body.radiusMeters || 0,
+            };
+          }
+          if (path.endsWith('/inspect-point')) {
+            return { provider: 'amap', coord: urumqi, wgs84: urumqi, gcj02: urumqi, name: '国际大巴扎', city: '乌鲁木齐市', suggestedKind: 'sight', nearbyPois: [] };
+          }
+          if (path.endsWith('/draft-marker')) return { marker: { id: 'dm_quick1' } };
+          if (path.endsWith('/stop')) return { stop: { id: 'stop_quick1' } };
+          return { ok: true };
+        },
+        dialog: (d: any) => openedDlgs.push(d),
+      });
+      ctrl.models.workbench();
+
+      // Viewport search forwards near, radiusMeters, autoExpand
+      await ctrl.actions.mapMessage(
+        { type: 'searchPoi', query: '加油站', viewport: { center: urumqi, radiusMeters: 6500, zoom: 12 }, expandLevel: 0 },
+        fakeFrame,
+      );
+      assert.equal(reqs[0]!.body.autoExpand, true);
+      assert.equal(reqs[0]!.body.radiusMeters, 6500);
+      assert.equal(reqs[0]!.body.near.lat, urumqi.lat);
+      assert.equal(frameMsgs[0].scope, 'viewport');
+
+      // Expand level 1 expands radius; expand level 2 forces global
+      await ctrl.actions.mapMessage(
+        { type: 'searchPoi', query: '加油站', viewport: { center: urumqi, radiusMeters: 6500 }, expandLevel: 1, prevRadiusMeters: 6500 },
+        fakeFrame,
+      );
+      assert.equal(reqs[1]!.body.radiusMeters, 26000);
+      await ctrl.actions.mapMessage(
+        { type: 'searchPoi', query: '加油站', viewport: { center: urumqi, radiusMeters: 6500 }, expandLevel: 2, prevRadiusMeters: 50000 },
+        fakeFrame,
+      );
+      assert.equal(reqs[2]!.body.forceGlobal, true);
+
+      // inspectPoint relays travel-inspect-result with matching reqId
+      await ctrl.actions.mapMessage({ type: 'inspectPoint', reqId: 7, coord: urumqi }, fakeFrame);
+      assert.equal(frameMsgs[3].type, 'travel-inspect-result');
+      assert.equal(frameMsgs[3].reqId, 7);
+      assert.equal(frameMsgs[3].result.name, '国际大巴扎');
+
+      // 1-click quickDraftPoint & quickAddPoint on existing trip MUST NOT open any modal dialog!
+      await ctrl.actions.mapMessage(
+        {
+          type: 'quickDraftPoint',
+          coord: urumqi,
+          name: '中石油乌鲁木齐站',
+          kind: 'supply',
+          city: '乌鲁木齐市',
+          dayIndex: 2,
+          fromSearch: true,
+        },
+        fakeFrame,
+      );
+      assert.equal(openedDlgs.length, 0, '1-click quickDraftPoint on existing trip must not open modal dialog');
+      assert.equal(reqs[4]!.path, '/api/plugins/travel/draft-marker');
+      assert.equal(reqs[4]!.body.kind, 'supply');
+      assert.equal(reqs[4]!.body.suggestedDay, 2);
+      assert.equal(frameMsgs[4].keepSearch, true, 'pinning from search keeps search results open');
+
+      await ctrl.actions.mapMessage(
+        {
+          type: 'quickAddPoint',
+          coord: urumqi,
+          name: '新疆国际大巴扎',
+          kind: 'sight',
+          city: '乌鲁木齐市',
+          dayIndex: 2,
+        },
+        fakeFrame,
+      );
+      assert.equal(openedDlgs.length, 0, '1-click quickAddPoint on existing trip must not open modal dialog');
+      assert.equal(reqs[5]!.path, '/api/plugins/travel/stop');
+      assert.equal(reqs[5]!.body.dayIndex, 2);
+      assert.equal(reqs[5]!.body.recomputeAdjacent, true);
+
+      // On empty topic (no trip yet), quickAddPoint still opens first-trip setup dialog to require explicit origin & IANA timezone
+      boardState = { hasTrip: false, activeTripId: '', topicPlans: [], trips: [], mapConfig: {} };
+      ctrl.models.workbench();
+      await ctrl.actions.mapMessage(
+        { type: 'quickAddPoint', coord: urumqi, name: '新疆国际大巴扎', kind: 'sight', city: '乌鲁木齐市' },
+        fakeFrame,
+      );
+      assert.equal(openedDlgs.length, 1, 'empty topic must still prompt for explicit origin and timezone');
+      assert.ok(openedDlgs[0].fields.some((f: any) => f.id === 'tr-init-origin-name' && f.req === true));
+    } finally {
+      g.S = prev.S;
+      g.HL = prev.HL;
+      g.VM = prev.VM;
+      g.render = prev.render;
+      g.toast = prev.toast;
+      g.window = prev.window;
+      g.document = prev.document;
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/serving, and inline Markdown/image notes', async () => {
+  const h = createHarness({});
+  const topicId = h.topic.id;
+  try {
+    // 1. Safe image upload & media serving route
+    const uploadHandler = h.routes.get('POST /api/plugins/travel/upload-image');
+    const mediaHandler = h.routes.get('GET /api/plugins/travel/media/:topicId/:file');
+    assert.ok(uploadHandler && mediaHandler, 'upload-image and media serving routes must be registered');
+
+    // Valid 1x1 PNG
+    const pngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=';
+    const uploaded = (await uploadHandler!({
+      body: { topicId, mimeType: 'image/png', dataBase64: `data:image/png;base64,${pngB64}`, filename: '布尔津夜市.png' },
+    })) as any;
+    assert.match(uploaded.url, new RegExp(`^/api/plugins/travel/media/${topicId}/img_[a-z0-9]+_[a-f0-9]+\\.png$`));
+    assert.equal(uploaded.markdown, `![布尔津夜市](${uploaded.url})`);
+
+    // Serve back uploaded PNG with safe headers
+    let servedStatus = 0;
+    let servedHeaders: Record<string, string> = {};
+    let servedBuf: Buffer | null = null;
+    await mediaHandler!({
+      params: { topicId, file: uploaded.filename },
+      res: {
+        writeHead: (code: number, headers: Record<string, string>) => {
+          servedStatus = code;
+          servedHeaders = headers;
+        },
+        end: (buf: Buffer) => {
+          servedBuf = buf;
+        },
+      },
+    });
+    assert.equal(servedStatus, 200);
+    assert.equal(servedHeaders['content-type'], 'image/png');
+    assert.equal(servedHeaders['x-content-type-options'], 'nosniff');
+    assert.equal(servedBuf!.toString('base64'), pngB64);
+
+    // Reject SVG (XSS vector), mismatched magic bytes, and path traversal
+    assert.throws(
+      () => uploadHandler!({ body: { topicId, mimeType: 'image/svg+xml', dataBase64: Buffer.from('<svg/>').toString('base64') } }),
+      /仅支持 PNG/,
+    );
+    assert.throws(
+      () => uploadHandler!({ body: { topicId, mimeType: 'image/png', dataBase64: Buffer.from('not-a-png-file').toString('base64') } }),
+      /文件头/,
+    );
+    assert.throws(
+      () => mediaHandler!({ params: { topicId, file: '../topic.json' }, res: {} }),
+      /无效的图片路径/,
+    );
+
+    // 2. routePanel dedupe & scheduleTimeline unified Markdown/image preview (no .tr-route-expand or .tr-ref-add!)
+    const prevPDL = (globalThis as any).PDL_COMPONENTS;
+    const prevH = (globalThis as any).h;
+    (globalThis as any).PDL_COMPONENTS = {};
+    (globalThis as any).h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      const mapHtml = readFileSync(new URL('../web/map.html', import.meta.url), 'utf8');
+      new Function(compCode)();
+
+      const rpHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/routePanel']({
+        bundle: {
+          trip: { id: 't1', title: '新疆' },
+          days: [{ dayIndex: 3, date: '2026-09-30', title: 'D3' }],
+          stops: [{ id: 'st_night', dayIndex: 3, kind: 'food', name: '布尔津河堤夜市', notes: '烤狗鱼与格瓦斯', status: 'planned' }],
+          legs: [],
+          draftMarkers: [],
+          draftRoutes: [],
+        },
+        visibleDays: [{ dayIndex: 3, date: '2026-09-30', title: 'D3' }],
+        selectedStopId: 'st_night',
+      });
+      assert.match(rpHtml, /class="tr-route-item selected"/, 'clicked stop highlights cleanly in right route list');
+      assert.doesNotMatch(rpHtml, /tr-route-expand|<textarea/, 'right route list must not duplicate map popup notes editor');
+
+      const detailStop = {
+        id: 'st_night',
+        dayIndex: 3,
+        kind: 'food',
+        name: '布尔津河堤夜市',
+        startTime: '20:00',
+        endTime: '21:30',
+        notes: `## 必吃\n- **烤狗鱼** & 格瓦斯\n![夜市实拍](${uploaded.url})\n攻略 https://example.com/burqin\n<script>alert(1)</script>\n![bad](javascript:alert(1))`,
+        references: [{ title: '旧参考链接', url: 'https://example.com/legacy' }],
+        status: 'planned',
+      };
+      const tlHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: {
+          trip: { id: 't1', title: '新疆' },
+          days: [{ dayIndex: 3, date: '2026-09-30', title: 'D3' }],
+          stops: [detailStop],
+          legs: [],
+          prepItems: [],
+        },
+        visibleDays: [{ dayIndex: 3, date: '2026-09-30', title: 'D3' }],
+        selectedStopId: 'st_night',
+        detailStop,
+      });
+      assert.doesNotMatch(tlHtml, /tr-ref-add|tr-ref-list/, 'schedule detail card must not show standalone reference form');
+      assert.match(tlHtml, /data-act="plugin:travel\/pickScheduleImage"/, 'schedule detail card exposes image picker button');
+      assert.match(tlHtml, new RegExp(`<img class="tr-md-img" src="${uploaded.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`), 'pasted image renders in preview');
+      assert.match(tlHtml, /<strong>烤狗鱼<\/strong>/, 'bold Markdown renders cleanly');
+      assert.match(tlHtml, /href="https:\/\/example\.com\/burqin"/, 'bare URL auto-links safely');
+      assert.match(tlHtml, /href="https:\/\/example\.com\/legacy"/, 'legacy references remain clickable in preview');
+      assert.doesNotMatch(tlHtml, /<script>alert\(1\)<\/script>/, 'raw HTML must be escaped');
+      assert.doesNotMatch(tlHtml, /src="javascript:/, 'javascript: image URL must be rejected');
+
+      // 3. Verify map.html preserves zoom on stop/draft focus (no forced zoom jump!)
+      assert.doesNotMatch(mapHtml, /if \(state\.zoom < 12\.5\) state\.zoom = 13\.5/, 'focusing stop must not forcibly change zoom level');
+      assert.doesNotMatch(mapHtml, /if \(state\.zoom < 12\.0\) state\.zoom = 12\.5/, 'focusing draft must not forcibly change zoom level');
+      assert.match(mapHtml, /data-popup-act', 'edit'/, 'map popup supports direct inline editing');
+    } finally {
+      (globalThis as any).PDL_COMPONENTS = prevPDL;
+      (globalThis as any).h = prevH;
+    }
+
+    // 4. Verify view.mjs bridges uploadNoteImage & saveStopInline directly
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const g = globalThis as any;
+    const prev = { S: g.S, HL: g.HL, VM: g.VM, render: g.render, toast: g.toast, window: g.window, document: g.document };
+    const reqs: { method: string; path: string; body: any }[] = [];
+    const frameMsgs: any[] = [];
+    const fakeFrame = { contentWindow: { postMessage: (m: any) => frameMsgs.push(m) } };
+    try {
+      g.S = { plug: { travel: {} } };
+      g.HL = { topic: { id: topicId, title: '新疆' } };
+      g.render = () => {};
+      g.toast = () => {};
+      g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+      g.document = { addEventListener: () => {}, querySelectorAll: () => [], querySelector: () => null };
+      g.VM = {
+        plugin: () => ({
+          board: {
+            hasTrip: true,
+            activeTripId: 'trip_xj',
+            topicPlans: [{ id: 'trip_xj', title: '新疆' }],
+            trips: [],
+            bundle: {
+              trip: { id: 'trip_xj', title: '新疆', region: 'cn', homeTimezone: 'Asia/Shanghai' },
+              days: [{ dayIndex: 3, date: '2026-09-30', title: 'D3' }],
+              stops: [{ id: 'st_night', tripId: 'trip_xj', dayIndex: 3, kind: 'food', name: '布尔津河堤夜市', notes: '旧说明' }],
+              legs: [],
+              prepItems: [],
+              draftMarkers: [],
+              draftRoutes: [],
+            },
+          },
+          load: false,
+          pending: false,
+        }),
+      };
+      const ctrl = viewMod({
+        signal: new AbortController().signal,
+        request: async (method: string, path: string, body: any) => {
+          reqs.push({ method, path, body });
+          if (path.endsWith('/upload-image')) return { url: uploaded.url, markdown: uploaded.markdown };
+          return { ok: true };
+        },
+        dialog: () => {
+          throw new Error('inline map edit must never open a modal dialog');
+        },
+      });
+      ctrl.models.workbench();
+
+      await ctrl.actions.mapMessage(
+        { type: 'uploadNoteImage', reqId: 3, mimeType: 'image/png', dataBase64: pngB64, filename: 'night.png' },
+        fakeFrame,
+      );
+      assert.equal(frameMsgs[0].type, 'travel-upload-result');
+      assert.equal(frameMsgs[0].reqId, 3);
+      assert.equal(frameMsgs[0].url, uploaded.url);
+
+      await ctrl.actions.mapMessage(
+        { type: 'saveStopInline', stopId: 'st_night', name: '布尔津河堤夜市（已改）', notes: `新说明\n${uploaded.markdown}` },
+        fakeFrame,
+      );
+      assert.equal(reqs[1]!.path, '/api/plugins/travel/stop');
+      assert.equal(reqs[1]!.body.name, '布尔津河堤夜市（已改）');
+      assert.ok(reqs[1]!.body.notes.includes(uploaded.markdown));
+      assert.equal(frameMsgs[1].type, 'travel-inline-saved');
+    } finally {
+      g.S = prev.S;
+      g.HL = prev.HL;
+      g.VM = prev.VM;
+      g.render = prev.render;
+      g.toast = prev.toast;
+      g.window = prev.window;
+      g.document = prev.document;
+    }
+  } finally {
+    h.cleanup();
+  }
+});

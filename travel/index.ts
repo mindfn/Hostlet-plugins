@@ -1,4 +1,6 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   HANDLED,
@@ -462,6 +464,123 @@ export default function travelPlugin(
         }),
       );
 
+      // Safe topic-scoped image upload & serving for inline trip notes (PNG / JPEG / WebP / GIF only, max 8 MiB)
+      const IMAGE_MIME_MAP: Record<string, { ext: string; check: (b: Buffer) => boolean }> = {
+        'image/png': {
+          ext: 'png',
+          check: (b) => b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
+        },
+        'image/jpeg': {
+          ext: 'jpg',
+          check: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+        },
+        'image/webp': {
+          ext: 'webp',
+          check: (b) =>
+            b.length >= 12 &&
+            b.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            b.subarray(8, 12).toString('ascii') === 'WEBP',
+        },
+        'image/gif': {
+          ext: 'gif',
+          check: (b) => {
+            const sig = b.subarray(0, 6).toString('ascii');
+            return b.length >= 6 && (sig === 'GIF87a' || sig === 'GIF89a');
+          },
+        },
+      };
+      const EXT_MIME_MAP: Record<string, string> = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        webp: 'image/webp',
+        gif: 'image/gif',
+      };
+      const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+      const SAFE_MEDIA_FILE_RE = /^img_[a-z0-9]+_[a-f0-9]+\.(png|jpg|webp|gif)$/;
+
+      ctx.effect(
+        entry.route('POST', `${API}/upload-image`, ({ body }) => {
+          const payload = (body && typeof body === 'object' ? body : {}) as {
+            topicId?: string;
+            mimeType?: string;
+            dataBase64?: string;
+            filename?: string;
+          };
+          const topicId = (payload.topicId || '').trim();
+          if (!topicId) throw new HttpError(400, '缺少 topicId');
+          const topic = topics.get(topicId);
+          if (!topic || topic.deletedAt !== null) throw new HttpError(404, `主题不存在: ${topicId}`);
+
+          let mime = (payload.mimeType || '').trim().toLowerCase();
+          let rawB64 = (payload.dataBase64 || '').trim();
+          const dataUrlMatch = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(rawB64);
+          if (dataUrlMatch) {
+            if (!mime) mime = dataUrlMatch[1]!.toLowerCase();
+            rawB64 = dataUrlMatch[2]!;
+          }
+          if (mime === 'image/jpg') mime = 'image/jpeg';
+          const spec = IMAGE_MIME_MAP[mime];
+          if (!spec) {
+            throw new HttpError(400, '仅支持 PNG / JPEG / WebP / GIF 图片格式');
+          }
+          if (!rawB64) throw new HttpError(400, '图片内容为空');
+          const cleanedB64 = rawB64.replace(/\s+/g, '');
+          if (cleanedB64.length > Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 16) {
+            throw new HttpError(413, '图片大小不能超过 8 MB');
+          }
+          const buf = Buffer.from(cleanedB64, 'base64');
+          if (!buf.length || buf.length > MAX_UPLOAD_BYTES) {
+            throw new HttpError(413, '图片大小超出限制（最大 8 MB）');
+          }
+          if (!spec.check(buf)) {
+            throw new HttpError(400, '图片文件头与声明类型不匹配');
+          }
+
+          const mediaDir = join(topic.dir, 'attachments', 'travel');
+          mkdirSync(mediaDir, { recursive: true });
+          const fileName = `img_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}.${spec.ext}`;
+          writeFileSync(join(mediaDir, fileName), buf);
+          const safeAlt = (payload.filename || '图片')
+            .replace(/\.[^.]+$/, '')
+            .replace(/[\[\]()\r\n]+/g, ' ')
+            .trim()
+            .slice(0, 32) || '图片';
+          const url = `${API}/media/${encodeURIComponent(topicId)}/${fileName}`;
+          return {
+            url,
+            markdown: `![${safeAlt}](${url})`,
+            filename: fileName,
+            mimeType: mime,
+            size: buf.length,
+          };
+        }),
+      );
+
+      ctx.effect(
+        entry.route('GET', `${API}/media/:topicId/:file`, ({ params, res }) => {
+          const topicId = (params.topicId || '').trim();
+          const file = (params.file || '').trim();
+          if (!topicId || !SAFE_MEDIA_FILE_RE.test(file)) {
+            throw new HttpError(400, '无效的图片路径');
+          }
+          const topic = topics.get(topicId);
+          if (!topic || topic.deletedAt !== null) throw new HttpError(404, '主题不存在');
+          const fullPath = join(topic.dir, 'attachments', 'travel', file);
+          if (!existsSync(fullPath)) throw new HttpError(404, '图片不存在');
+          const ext = file.slice(file.lastIndexOf('.') + 1);
+          const contentType = EXT_MIME_MAP[ext] || 'application/octet-stream';
+          const data = readFileSync(fullPath);
+          res.writeHead(200, {
+            'content-type': contentType,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "default-src 'none'",
+            'cache-control': 'private, max-age=86400',
+          });
+          res.end(data);
+          return HANDLED;
+        }),
+      );
+
       // Register travel operation group & 13 agent-accessible operations
       ctx.effect(entry.group('travel', '旅行与地图规划：POI 检索、多模态算路、天气海拔、结构化行程真源与手机地图同步'));
 
@@ -515,6 +634,8 @@ export default function travelPlugin(
             radiusMeters: describe(integer, '周边检索半径（米），默认 5000'),
             limit: describe(integer, '返回数量上限（1-20），默认 8'),
             provider: describe(enumeration(['auto', 'amap', 'google']), '指定服务商，默认 auto'),
+            autoExpand: describe(boolean, '开启视野优先检索：先在 near/radiusMeters 范围内查，无结果时自动逐步扩大半径并回退城市/全国检索'),
+            forceGlobal: describe(boolean, '强制忽略 near 限制，按全国/全局范围检索'),
           },
           ['query'],
         ),
@@ -525,7 +646,32 @@ export default function travelPlugin(
           radiusMeters?: number;
           limit?: number;
           provider?: 'auto' | 'amap' | 'google';
+          autoExpand?: boolean;
+          forceGlobal?: boolean;
         }) => router.searchPoi(args),
+      });
+
+      // 1b. Inspect clicked map point (reverse geocode + nearby real POIs for 1-click pinning)
+      op({
+        short: 'inspect_point',
+        about: '根据地图点击坐标做逆地理编码并列出周边真实 POI，支持在地图上直接选点标记。',
+        http: ['POST', `${API}/inspect-point`],
+        agent: true,
+        input: object(
+          {
+            coord: describe(geoPointSchema, '地图点击坐标'),
+            radiusMeters: describe(integer, '周边 POI 检索半径（米，100-3000），默认 500'),
+            limit: describe(integer, '周边 POI 返回数量上限（1-12），默认 6'),
+            provider: describe(enumeration(['auto', 'amap', 'google']), '指定服务商，默认 auto'),
+          },
+          ['coord'],
+        ),
+        run: (args: {
+          coord: { lat: number; lng: number; crs: 'gcj02' | 'wgs84' };
+          radiusMeters?: number;
+          limit?: number;
+          provider?: 'auto' | 'amap' | 'google';
+        }) => router.inspectPoint(args),
       });
 
       // 2. Route planning

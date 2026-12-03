@@ -2,16 +2,19 @@ import { createHash } from 'node:crypto';
 import {
   convertPoint,
   encodePolyline,
+  haversineMeters,
   parseAmapPolyline,
   simplifyPoints,
   type GeoPoint,
 } from '../geo.ts';
-import type {
-  PoiCandidate,
-  RoutePlanResult,
-  TransportMode,
-  WeatherForecastDay,
-  WeatherQueryResult,
+import {
+  inferStopKindFromCategory,
+  type InspectPointResult,
+  type PoiCandidate,
+  type RoutePlanResult,
+  type TransportMode,
+  type WeatherForecastDay,
+  type WeatherQueryResult,
 } from '../model.ts';
 
 export type FetchLike = typeof fetch;
@@ -132,6 +135,7 @@ export class AmapClient {
   async searchPoi(input: {
     query: string;
     city?: string;
+    cityLimit?: boolean;
     near?: GeoPoint;
     radiusMeters?: number;
     limit?: number;
@@ -145,6 +149,7 @@ export class AmapClient {
       adcode?: string;
       address?: string;
       location?: string;
+      distance?: string;
       type?: string;
       business?: { opentime_today?: string; opentime_week?: string; rating?: string; tel?: string };
     }
@@ -154,7 +159,7 @@ export class AmapClient {
       const data = await this.requestJson<{ pois?: AmapPoi[] }>('/v5/place/around', {
         keywords: input.query,
         location: `${g.lng},${g.lat}`,
-        radius: String(Math.min(50000, Math.max(200, input.radiusMeters ?? 5000))),
+        radius: String(Math.min(50000, Math.max(200, Math.round(input.radiusMeters ?? 5000)))),
         show_fields: 'business',
         page_size: pageSize,
       });
@@ -163,6 +168,7 @@ export class AmapClient {
       const data = await this.requestJson<{ pois?: AmapPoi[] }>('/v5/place/text', {
         keywords: input.query,
         region: input.city,
+        city_limit: input.city && input.cityLimit ? 'true' : undefined,
         show_fields: 'business',
         page_size: pageSize,
       });
@@ -176,14 +182,23 @@ export class AmapClient {
       const lat = Number(latStr);
       if (!p.id || !p.name || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
       const ratingNum = p.business?.rating ? Number(p.business.rating) : undefined;
+      const coord: GeoPoint = { lat, lng, crs: 'gcj02' };
+      const parsedDist = p.distance !== undefined && p.distance !== '' ? Number(p.distance) : NaN;
+      const distanceMeters = Number.isFinite(parsedDist)
+        ? Math.round(parsedDist)
+        : input.near
+          ? Math.round(haversineMeters(input.near, coord))
+          : undefined;
       out.push({
         provider: 'amap',
         poiId: p.id,
         name: p.name,
         city: p.cityname || input.city,
         address: [p.cityname, p.adname, p.address].filter(Boolean).join(' '),
-        coord: { lat, lng, crs: 'gcj02' },
+        coord,
         category: p.type,
+        suggestedKind: inferStopKindFromCategory(p.type, p.name),
+        distanceMeters,
         openingHours: p.business?.opentime_week || p.business?.opentime_today || undefined,
         rating: ratingNum && Number.isFinite(ratingNum) ? ratingNum : undefined,
         phone: p.business?.tel || undefined,
@@ -192,6 +207,115 @@ export class AmapClient {
       });
     }
     return out;
+  }
+
+  async inspectPoint(
+    coord: GeoPoint,
+    opts?: { radiusMeters?: number; limit?: number },
+  ): Promise<InspectPointResult> {
+    const g = convertPoint(coord, 'gcj02');
+    const w = convertPoint(coord, 'wgs84');
+    const radius = Math.min(3000, Math.max(100, Math.round(opts?.radiusMeters ?? 500)));
+    const limit = Math.min(12, Math.max(1, opts?.limit ?? 6));
+    const data = await this.requestJson<{
+      regeocode?: {
+        formatted_address?: string;
+        addressComponent?: {
+          province?: string;
+          city?: string | string[];
+          district?: string | string[];
+          township?: string | string[];
+          adcode?: string;
+          streetNumber?: { street?: string | string[]; number?: string | string[] };
+        };
+        aois?: { id?: string; name?: string; adcode?: string; location?: string; distance?: string }[];
+        pois?: {
+          id?: string;
+          name?: string;
+          type?: string;
+          address?: string | string[];
+          location?: string;
+          distance?: string;
+          tel?: string | string[];
+        }[];
+      };
+    }>('/v3/geocode/regeo', {
+      location: `${g.lng},${g.lat}`,
+      extensions: 'all',
+      radius: String(radius),
+      roadlevel: '0',
+    });
+
+    const regeo = data.regeocode;
+    const comp = regeo?.addressComponent;
+    const strOrUndef = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const province = strOrUndef(comp?.province);
+    const city = strOrUndef(comp?.city) ?? province;
+    const district = strOrUndef(comp?.district);
+    const township = strOrUndef(comp?.township);
+    const adcode = strOrUndef(comp?.adcode);
+    const street = strOrUndef(comp?.streetNumber?.street);
+    const streetNum = strOrUndef(comp?.streetNumber?.number);
+    const formattedAddress = strOrUndef(regeo?.formatted_address);
+
+    const nearbyPois: PoiCandidate[] = [];
+    for (const p of regeo?.pois ?? []) {
+      const [lngStr, latStr] = (p.location ?? '').split(',');
+      const lng = Number(lngStr);
+      const lat = Number(latStr);
+      if (!p.id || !p.name || !Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const pCoord: GeoPoint = { lat, lng, crs: 'gcj02' };
+      const parsedDist = p.distance !== undefined && p.distance !== '' ? Number(p.distance) : NaN;
+      const distanceMeters = Number.isFinite(parsedDist)
+        ? Math.round(parsedDist)
+        : Math.round(haversineMeters(g, pCoord));
+      const rawAddr = strOrUndef(p.address);
+      nearbyPois.push({
+        provider: 'amap',
+        poiId: p.id,
+        name: p.name.trim(),
+        city,
+        address: [city, district, rawAddr].filter(Boolean).join(' ') || formattedAddress,
+        coord: pCoord,
+        category: p.type,
+        suggestedKind: inferStopKindFromCategory(p.type, p.name),
+        distanceMeters,
+        phone: strOrUndef(p.tel),
+        adcode,
+        url: `https://uri.amap.com/marker?position=${lng},${lat}&name=${encodeURIComponent(p.name.trim())}&coordinate=gaode&callnative=1`,
+      });
+    }
+    nearbyPois.sort((a, b) => (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999));
+    const sliced = nearbyPois.slice(0, limit);
+
+    const aoiName = strOrUndef(regeo?.aois?.[0]?.name);
+    const streetLabel = street ? `${street}${streetNum || ''}` : undefined;
+    const nearest = sliced[0];
+    const bestName =
+      (nearest && (nearest.distanceMeters ?? 999) <= 60 ? nearest.name : undefined) ||
+      aoiName ||
+      streetLabel ||
+      township ||
+      district ||
+      formattedAddress ||
+      `${g.lat.toFixed(4)}, ${g.lng.toFixed(4)}`;
+
+    return {
+      provider: 'amap',
+      coord: g,
+      wgs84: { lat: w.lat, lng: w.lng },
+      gcj02: { lat: g.lat, lng: g.lng },
+      name: bestName,
+      city,
+      district,
+      address: formattedAddress || [city, district, streetLabel].filter(Boolean).join(' ') || undefined,
+      adcode,
+      suggestedKind:
+        nearest && (nearest.distanceMeters ?? 999) <= 60
+          ? nearest.suggestedKind ?? 'sight'
+          : inferStopKindFromCategory(undefined, bestName),
+      nearbyPois: sliced,
+    };
   }
 
   async reverseGeocodeAdcode(coord: GeoPoint): Promise<{ adcode?: string; city?: string }> {

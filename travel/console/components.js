@@ -23,6 +23,99 @@
     return '';
   };
 
+  const safeImgSrc = (raw) => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (/^\/api\/plugins\/travel\/media\/[A-Za-z0-9_%-]+\/img_[a-z0-9]+_[a-f0-9]+\.(png|jpg|webp|gif)$/.test(trimmed)) {
+      return trimmed;
+    }
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'https:' || u.protocol === 'http:') return u.toString();
+    } catch {
+      return '';
+    }
+    return '';
+  };
+
+  /** Safe lightweight Markdown + pasted image + auto-link renderer (HTML-escaped first). */
+  const renderRichNotes = (rawText, legacyRefs = []) => {
+    const text = String(rawText ?? '').replace(/\r\n/g, '\n');
+    const formatInline = (line) => {
+      const tokens = [];
+      const put = (html) => {
+        const key = `\x00TOK${tokens.length}\x00`;
+        tokens.push(html);
+        return key;
+      };
+      let s = line;
+      // 1. Images: ![alt](src)
+      s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, url) => {
+        const src = safeImgSrc(url);
+        if (!src) return h(_m);
+        const safeAlt = h(alt || '图片');
+        return put(
+          `<a class="tr-md-img-link" href="${h(src)}" target="_blank" rel="noopener noreferrer"><img class="tr-md-img" src="${h(src)}" alt="${safeAlt}" loading="lazy" /></a>`,
+        );
+      });
+      // 2. Markdown links: [label](url)
+      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+        const href = safeHref(url);
+        if (!href) return h(label);
+        return put(`<a class="tr-md-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(label)} ↗</a>`);
+      });
+      // 3. Inline code: `code`
+      s = s.replace(/`([^`\n]+)`/g, (_m, code) => put(`<code class="tr-md-code">${h(code)}</code>`));
+      // 4. Bare http/https URLs
+      s = s.replace(/(https?:\/\/[^\s<>"'`)\]]+)/g, (rawUrl) => {
+        const href = safeHref(rawUrl);
+        if (!href) return h(rawUrl);
+        return put(`<a class="tr-md-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(rawUrl)} ↗</a>`);
+      });
+      // Escape remaining plain text, then apply simple bold
+      let escaped = h(s);
+      escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      return escaped.replace(/\x00TOK(\d+)\x00/g, (_m, idx) => tokens[Number(idx)] || '');
+    };
+
+    const parts = [];
+    const lines = text.split('\n');
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        if (parts.length && parts[parts.length - 1] !== '<div class="tr-md-gap"></div>') {
+          parts.push('<div class="tr-md-gap"></div>');
+        }
+        continue;
+      }
+      const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+      if (hMatch) {
+        parts.push(`<div class="tr-md-h">${formatInline(hMatch[2])}</div>`);
+        continue;
+      }
+      const liMatch = /^[-*•]\s+(.+)$/.exec(trimmed);
+      if (liMatch) {
+        parts.push(`<div class="tr-md-li"><span class="tr-md-bullet">•</span><span>${formatInline(liMatch[1])}</span></div>`);
+        continue;
+      }
+      parts.push(`<div class="tr-md-p">${formatInline(trimmed)}</div>`);
+    }
+
+    const refLinks = (Array.isArray(legacyRefs) ? legacyRefs : [])
+      .map((r) => {
+        const href = safeHref(r?.url);
+        if (!href) return '';
+        return `<a class="tr-md-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(r.title || href)} ↗</a>`;
+      })
+      .filter(Boolean);
+    if (refLinks.length) {
+      parts.push(`<div class="tr-md-refs">${refLinks.join('')}</div>`);
+    }
+    return parts.join('');
+  };
+  globalThis.__travelRenderRichNotes = renderRichNotes;
+
   /** Shared canonical day order (identical to model.ts sortTripDaysCanonical). */
   const sortDaysCanonical = (days) => {
     const list = Array.isArray(days) ? days : [];
@@ -195,7 +288,7 @@
     if (!bundle) return '';
     const { stops = [], legs = [] } = bundle;
     const visibleDays = sortDaysCanonical((props?.visibleDays || bundle.days || []).filter((d) => d.dayIndex >= 1));
-    const expandedStopId = props?.expandedStopId || '';
+    const selectedStopId = props?.selectedStopId || '';
     const legByPair = new Map();
     for (const l of legs) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
     const orderedRouteStops = [];
@@ -219,37 +312,18 @@
           .map((stop, idx) => {
             const nextId = nextStopById.get(stop.id);
             const leg = nextId ? legByPair.get(`${stop.id}->${nextId}`) : undefined;
-            const isExpanded = stop.id === expandedStopId;
+            const isSelected = stop.id === selectedStopId;
             const badgeText = stop.kind === 'origin' ? '起' : stop.kind === 'return' ? '终' : String(idx + 1);
             const legInfo = leg
               ? [MODE_LABELS[leg.mode] || leg.mode, fmtDist(leg.distanceMeters), fmtDur(leg.durationSeconds)].filter(Boolean).join(' · ')
               : '';
-            const addr = stop.poi?.address || stop.city || '';
-            const detailNotes = stop.notes || [stop.bookingNote, stop.riskNote].filter(Boolean).join('\n');
 
             return `
-              <div class="tr-route-item ${isExpanded ? 'expanded' : ''}">
+              <div class="tr-route-item ${isSelected ? 'selected' : ''}" data-stop-id="${h(stop.id)}">
                 <button type="button" class="tr-route-row" data-act="plugin:travel/toggleRouteStop" data-stop-id="${h(stop.id)}">
                   <span class="tr-route-dot" style="background:${color}">${h(badgeText)}</span>
                   <span class="tr-route-name">${h(stop.name)}</span>
-                  <span class="tr-route-chev">${isExpanded ? '▴' : '▾'}</span>
                 </button>
-                ${
-                  isExpanded
-                    ? `<div class="tr-route-expand">
-                        ${addr ? `<div class="tr-route-addr">${h(addr)}</div>` : ''}
-                        <textarea id="tr-rn-${h(stop.id)}" class="tr-route-note" rows="3" placeholder="写备注或详细信息…">${h(detailNotes)}</textarea>
-                        <div class="tr-route-expand-acts">
-                          <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/saveRouteStopNote" data-stop-id="${h(stop.id)}">保存</button>
-                          ${
-                            stop.kind !== 'origin' && stop.kind !== 'return'
-                              ? `<button type="button" class="tr-mini-btn danger" data-act="plugin:travel/removeStop" data-stop-id="${h(stop.id)}">删除</button>`
-                              : ''
-                          }
-                        </div>
-                      </div>`
-                    : ''
-                }
               </div>
               ${legInfo ? `<div class="tr-route-leg">↓ ${h(legInfo)}</div>` : ''}`;
           })
@@ -587,7 +661,7 @@
         </div>`);
     }
 
-    // Minimal right detail card (ONLY Title, Time, Notes/Bullets, References — zero prev/next leg or map-app clutter!)
+    // Minimal right detail card (Title, Short Label, Time, and unified typing + image-paste + Markdown preview notes)
     let detailHtml = '';
     if (detailStop) {
       const detailDay = (bundle.days || []).find((d) => d.dayIndex === detailStop.dayIndex);
@@ -597,24 +671,12 @@
           ? `${detailStop.startTime || '—'} ~ ${detailStop.endTime || '—'}`
           : '未设时段';
       const combinedNotes = detailStop.notes || [detailStop.bookingNote, detailStop.riskNote].filter(Boolean).join('\n');
-      const refs = Array.isArray(detailStop.references) ? detailStop.references : [];
+      const legacyRefs = Array.isArray(detailStop.references) ? detailStop.references : [];
       const poiHref = detailStop.poi?.url ? safeHref(detailStop.poi.url) : '';
-      const allRefRows = refs
-        .map((r, idx) => {
-          const href = safeHref(r.url);
-          if (!href) return '';
-          return `
-            <div class="tr-ref-row">
-              <a class="tr-ref-link" href="${h(href)}" target="_blank" rel="noopener noreferrer">${h(r.title || href)} ↗</a>
-              <button type="button" class="tr-ref-del" data-act="plugin:travel/removeScheduleRef" data-stop-id="${h(detailStop.id)}" data-ref-index="${idx}" aria-label="移除参考">×</button>
-            </div>`;
-        })
-        .filter(Boolean)
-        .join('');
-      const poiRefRow =
-        poiHref && !refs.some((r) => r.url === poiHref)
-          ? `<div class="tr-ref-row"><a class="tr-ref-link" href="${h(poiHref)}" target="_blank" rel="noopener noreferrer">参考页 ↗</a></div>`
-          : '';
+      const extraRefs = poiHref && !legacyRefs.some((r) => r.url === poiHref)
+        ? [...legacyRefs, { title: '参考页', url: poiHref }]
+        : legacyRefs;
+      const previewHtml = renderRichNotes(combinedNotes, extraRefs);
 
       detailHtml = `
         <aside class="tr-tl-detail" aria-label="活动详情">
@@ -640,20 +702,13 @@
           </div>
 
           <div class="tr-sd-field">
-            <span class="tr-sd-label">说明</span>
-            <textarea id="tr-sd-notes" class="tr-sd-textarea" rows="6" placeholder="A 干嘛&#10;B 干嘛&#10;说明：...">${h(combinedNotes)}</textarea>
-          </div>
-
-          <div class="tr-sd-field">
-            <span class="tr-sd-label">参考</span>
-            <div class="tr-ref-list">
-              ${allRefRows}${poiRefRow}
+            <div class="tr-sd-field-bar">
+              <span class="tr-sd-label">说明与贴图</span>
+              <button type="button" class="tr-mini-btn" data-act="plugin:travel/pickScheduleImage" title="选择或直接粘贴图片到说明中">🖼 贴图</button>
+              <input id="tr-sd-img-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
             </div>
-            <div class="tr-ref-add">
-              <input id="tr-sd-ref-title" class="tr-input" type="text" placeholder="名称" />
-              <input id="tr-sd-ref-url" class="tr-input" type="url" placeholder="https://..." />
-              <button type="button" class="tr-icon-btn" data-act="plugin:travel/addScheduleRef" data-stop-id="${h(detailStop.id)}" title="添加参考链接">＋</button>
-            </div>
+            <textarea id="tr-sd-notes" class="tr-sd-textarea" rows="5" placeholder="直接打字、贴网址，或直接粘贴截图…">${h(combinedNotes)}</textarea>
+            <div id="tr-sd-notes-preview" class="tr-md-preview ${previewHtml ? '' : 'empty'}">${previewHtml}</div>
           </div>
 
           <div class="tr-sd-foot">

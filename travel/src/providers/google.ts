@@ -1,5 +1,11 @@
-import { convertPoint, type GeoPoint } from '../geo.ts';
-import type { PoiCandidate, RoutePlanResult, TransportMode } from '../model.ts';
+import { convertPoint, haversineMeters, type GeoPoint } from '../geo.ts';
+import {
+  inferStopKindFromCategory,
+  type InspectPointResult,
+  type PoiCandidate,
+  type RoutePlanResult,
+  type TransportMode,
+} from '../model.ts';
 import type { FetchLike } from './amap.ts';
 
 export interface GoogleMapsClientOptions {
@@ -136,20 +142,114 @@ export class GoogleMapsClient {
       const lng = p.location?.longitude;
       const name = p.displayName?.text;
       if (!p.id || !name || typeof lat !== 'number' || typeof lng !== 'number') continue;
+      const coord: GeoPoint = { lat, lng, crs: 'wgs84' };
+      const category = p.primaryTypeDisplayName?.text;
       out.push({
         provider: 'google',
         poiId: p.id,
         name,
         city: input.city,
         address: p.formattedAddress,
-        coord: { lat, lng, crs: 'wgs84' },
-        category: p.primaryTypeDisplayName?.text,
+        coord,
+        category,
+        suggestedKind: inferStopKindFromCategory(category, name),
+        distanceMeters: input.near ? Math.round(haversineMeters(input.near, coord)) : undefined,
         openingHours: p.regularOpeningHours?.weekdayDescriptions?.slice(0, 2).join('; '),
         rating: typeof p.rating === 'number' ? p.rating : undefined,
         url: p.googleMapsUri,
       });
     }
     return out;
+  }
+
+  async inspectPoint(
+    coord: GeoPoint,
+    opts?: { radiusMeters?: number; limit?: number },
+  ): Promise<InspectPointResult> {
+    const key = this.getKey()?.trim();
+    if (!key) throw new Error('未配置 Google Maps API Key（googleMapsKey）');
+    const w = convertPoint(coord, 'wgs84');
+    const g = convertPoint(coord, 'gcj02');
+    const radius = Math.min(3000, Math.max(100, Math.round(opts?.radiusMeters ?? 500)));
+    const maxResultCount = Math.min(10, Math.max(1, opts?.limit ?? 6));
+    const fieldMask = [
+      'places.id',
+      'places.displayName',
+      'places.formattedAddress',
+      'places.location',
+      'places.rating',
+      'places.googleMapsUri',
+      'places.primaryType',
+      'places.primaryTypeDisplayName',
+    ].join(',');
+    const res = await this.fetchImpl(`${this.placesBaseUrl}/places:searchNearby`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': key,
+        'X-Goog-FieldMask': fieldMask,
+      },
+      body: JSON.stringify({
+        maxResultCount,
+        languageCode: 'zh-CN',
+        rankPreference: 'DISTANCE',
+        locationRestriction: {
+          circle: {
+            center: { latitude: w.lat, longitude: w.lng },
+            radius,
+          },
+        },
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Google Places Nearby HTTP ${res.status}: ${errText.slice(0, 160)}`);
+    }
+    const data = (await res.json()) as {
+      places?: {
+        id?: string;
+        displayName?: { text?: string };
+        formattedAddress?: string;
+        location?: { latitude?: number; longitude?: number };
+        rating?: number;
+        googleMapsUri?: string;
+        primaryType?: string;
+        primaryTypeDisplayName?: { text?: string };
+      }[];
+    };
+    const nearbyPois: PoiCandidate[] = [];
+    for (const p of data.places ?? []) {
+      const lat = p.location?.latitude;
+      const lng = p.location?.longitude;
+      const name = p.displayName?.text;
+      if (!p.id || !name || typeof lat !== 'number' || typeof lng !== 'number') continue;
+      const pCoord: GeoPoint = { lat, lng, crs: 'wgs84' };
+      const category = p.primaryTypeDisplayName?.text || p.primaryType;
+      nearbyPois.push({
+        provider: 'google',
+        poiId: p.id,
+        name,
+        address: p.formattedAddress,
+        coord: pCoord,
+        category,
+        suggestedKind: inferStopKindFromCategory(`${p.primaryType ?? ''} ${category ?? ''}`, name),
+        distanceMeters: Math.round(haversineMeters(w, pCoord)),
+        rating: typeof p.rating === 'number' ? p.rating : undefined,
+        url: p.googleMapsUri,
+      });
+    }
+    nearbyPois.sort((a, b) => (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999));
+    const nearest = nearbyPois[0];
+    return {
+      provider: 'google',
+      coord: w,
+      wgs84: { lat: w.lat, lng: w.lng },
+      gcj02: { lat: g.lat, lng: g.lng },
+      name: nearest?.name || `${w.lat.toFixed(4)}, ${w.lng.toFixed(4)}`,
+      address: nearest?.address,
+      suggestedKind: nearest?.suggestedKind ?? 'sight',
+      nearbyPois,
+    };
   }
 
   async planRoute(input: {

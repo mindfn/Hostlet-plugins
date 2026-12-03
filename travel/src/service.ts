@@ -13,6 +13,7 @@ import {
   describeTimezoneShift,
   isLegActiveInOrder,
   orderTravelDayIndexes,
+  sortTripDaysCanonical,
   type DraftMarker,
   type DraftRoute,
   type DraftRouteWaypoint,
@@ -1787,6 +1788,7 @@ export class TravelService {
         riskNote: s.riskNote ?? '',
         bookingNote: s.bookingNote ?? '',
         notes: s.notes ?? '',
+        references: s.references ?? [],
         wgs84: convertPoint(s.coord!, 'wgs84'),
         gcj02: convertPoint(s.coord!, 'gcj02'),
         amapNavUrl: s.poi?.url ?? '',
@@ -1887,6 +1889,11 @@ export class TravelService {
         tripTitle: bundle.trip.title,
         region: bundle.trip.region,
         defaultProvider: bundle.trip.defaultProvider,
+        days: sortTripDaysCanonical(bundle.days.filter((d) => d.dayIndex >= 1)).map((d) => ({
+          dayIndex: d.dayIndex,
+          date: d.date ?? '',
+          title: d.title ?? '',
+        })),
         origin: bundle.trip.origin.coord
           ? {
               name: bundle.trip.origin.name,

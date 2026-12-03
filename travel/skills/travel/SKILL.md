@@ -56,7 +56,8 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 
 | `host_invoke` 操作 | 用途 |
 | --- | --- |
-| `travel.search_poi` | 查真实 POI、坐标与 `poiId` |
+| `travel.search_poi` | 查真实 POI、坐标与 `poiId`（支持按当前地图视野优先检索并自动外扩） |
+| `travel.inspect_point` | 逆地理编码地图坐标并列出周边真实 POI |
 | `travel.plan_route` | 算真实多模态里程、耗时、折线与导航链接 |
 | `travel.weather` | 查 16 天天气预报与海拔（Open-Meteo / 高德） |
 | `travel.trip_list` / `travel.trip_get` | 查全部行程或读取当前方案真源、`plans` 候选列表、核对提示与行前清单 |

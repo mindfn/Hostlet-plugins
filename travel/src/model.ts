@@ -303,6 +303,8 @@ export interface ChecklistItem {
   issues: string[];
 }
 
+export type SearchPoiScope = 'viewport' | 'expanded' | 'city' | 'global';
+
 export interface PoiCandidate {
   provider: MapProviderId;
   poiId: string;
@@ -311,11 +313,46 @@ export interface PoiCandidate {
   address?: string;
   coord: GeoPoint;
   category?: string;
+  suggestedKind?: StopKind;
+  distanceMeters?: number;
   openingHours?: string;
   rating?: number;
   phone?: string;
   url?: string;
   adcode?: string;
+}
+
+export interface InspectPointResult {
+  provider: MapProviderId;
+  coord: GeoPoint;
+  wgs84: { lat: number; lng: number };
+  gcj02: { lat: number; lng: number };
+  name: string;
+  city?: string;
+  district?: string;
+  address?: string;
+  adcode?: string;
+  suggestedKind: StopKind;
+  nearbyPois: PoiCandidate[];
+  note?: string;
+}
+
+/** Infer a sensible StopKind from provider category / place name for 1-click map pinning. */
+export function inferStopKindFromCategory(category?: string, name?: string): StopKind {
+  const hay = `${category ?? ''} ${name ?? ''}`.toLowerCase();
+  if (/(加油|加气|充电|服务区|汽修|补给|超市|便利店|药店|医院|gas_station|fuel|charging|supermarket|convenience|pharmacy|rest_stop)/.test(hay)) {
+    return 'supply';
+  }
+  if (/(酒店|宾馆|民宿|客栈|旅馆|青旅|露营|营地|度假村|住宿|lodging|hotel|hostel|motel|campground|resort)/.test(hay)) {
+    return 'lodging';
+  }
+  if (/(餐饮|餐厅|饭店|美食|小吃|火锅|面馆|烧烤|咖啡|茶馆|早餐|午餐|晚餐|restaurant|cafe|food|bakery|bar|meal)/.test(hay)) {
+    return 'food';
+  }
+  if (/(火车站|高铁站|机场|航站楼|汽车站|客运站|地铁|轻轨|港口|码头|轮渡|停车场|交通枢纽|airport|train_station|transit_station|bus_station|subway|ferry|parking)/.test(hay)) {
+    return 'transit_hub';
+  }
+  return 'sight';
 }
 
 export interface RoutePlanResult {
