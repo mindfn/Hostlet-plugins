@@ -4036,9 +4036,11 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
     await callOp('travel.draft_route_remove', { topicId, tripId, routeId: ambigRoute.route.id });
 
     // 3. Mode-only replacement between existing adjacent formal stops (北门 -> 南门 drive => walk)
+    //    with recomputeAdjacent: false MUST clear old tollYuan & car navUrl (and exclude them from synced itinerary.md)!
     await callOp('travel.day_upsert', { topicId, tripId, dayIndex: 2, date: '2027-01-02', title: 'Day 2', timezone: 'Asia/Shanghai' });
     const sNorth = await callOp('travel.stop_upsert', { topicId, tripId, dayIndex: 2, kind: 'sight', name: '北门', timezone: 'Asia/Shanghai', coord: north });
     const sSouth = await callOp('travel.stop_upsert', { topicId, tripId, dayIndex: 2, kind: 'sight', name: '南门', timezone: 'Asia/Shanghai', coord: south });
+    const oldCarNav = 'https://uri.amap.com/navigation?mode=car&from=110.07,34.54&to=110.09,34.47';
     await callOp('travel.leg_upsert', {
       topicId,
       tripId,
@@ -4046,6 +4048,9 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
       fromStopId: sNorth.stop.id,
       toStopId: sSouth.stop.id,
       mode: 'drive',
+      tollYuan: 24,
+      navUrl: oldCarNav,
+      routeSummary: '旧高速驾车段',
       manualOverride: true,
     });
     const modeOnlyDraft = await callOp('travel.draft_route_upsert', {
@@ -4065,11 +4070,17 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
       tripId,
       routeId: modeOnlyDraft.route.id,
       dayIndex: 2,
-      recomputeAdjacent: true,
+      recomputeAdjacent: false,
     });
     assert.equal(promotedModeOnly.addedStops.length, 0);
     const modeLeg = promotedModeOnly.bundle.legs.find((l: any) => l.fromStopId === sNorth.stop.id && l.toStopId === sSouth.stop.id);
     assert.equal(modeLeg?.mode, 'walk', 'endpoint-only draft route promotion MUST switch formal leg mode to walk');
+    assert.equal(modeLeg?.tollYuan, undefined, 'switching mode to walk MUST clear stale car tollYuan');
+    assert.equal(modeLeg?.navUrl, undefined, 'switching mode to walk MUST clear stale car navUrl');
+    const syncedAfterWalk = await callOp('travel.sync_phone', { topicId, tripId });
+    const itineraryPath = join(h.topic.dir, syncedAfterWalk.sync.itineraryFile);
+    const itineraryMd = readFileSync(itineraryPath, 'utf8');
+    assert.ok(!itineraryMd.includes(oldCarNav), 'synced itinerary.md MUST NOT contain stale car navUrl after switching leg to walk');
 
     // 4. Updating draft route endpoint with autoRoute: false MUST clear stale polyline, duration, summary & refresh map path!
     const editableDraft = await callOp('travel.draft_route_upsert', {
@@ -4148,6 +4159,60 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
       'failed batch promotion MUST roll back first stop cleanly',
     );
     assert.equal(afterFail.draftRoutes.length, 1, 'failed batch promotion MUST retain original draft route');
+    await callOp('travel.draft_route_remove', { topicId, tripId, routeId: atomicDraft.route.id });
+
+    // 6. Default promotion (recomputeAdjacent omitted -> true): failure while writing recomputed leg polyline
+    //    MUST roll back ALL formal stops AND retain the original candidate route!
+    const created2 = await callOp('travel.trip_upsert', {
+      topicId,
+      createNew: true,
+      title: '默认转注重算失败回滚验证',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '华阴', city: '渭南', timezone: 'Asia/Shanghai' },
+      startDate: '2027-01-01',
+      endDate: '2027-01-02',
+    });
+    const tripId2 = created2.trip.id;
+    const bikeDraft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId: tripId2,
+      name: '骑行备选',
+      mode: 'bike',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 1,
+    });
+    const db2 = new DatabaseSync(join(h.dir, 'data/travel/travel.db'));
+    try {
+      db2.exec(`
+        CREATE TRIGGER fail_recompute_polyline_ins BEFORE INSERT ON trip_legs
+        WHEN NEW.trip_id = '${tripId2}' AND NEW.polyline IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'review failure writing recomputed polyline');
+        END;
+        CREATE TRIGGER fail_recompute_polyline_upd BEFORE UPDATE ON trip_legs
+        WHEN NEW.trip_id = '${tripId2}' AND NEW.polyline IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'review failure writing recomputed polyline');
+        END;
+      `);
+    } finally {
+      db2.close();
+    }
+    await assert.rejects(
+      () => callOp('travel.draft_route_promote', { topicId, tripId: tripId2, routeId: bikeDraft.route.id, dayIndex: 1 }),
+      /review failure writing recomputed polyline/,
+    );
+    const afterRecomputeFail = await callOp('travel.trip_get', { topicId, tripId: tripId2 });
+    assert.equal(afterRecomputeFail.stops.length, 0, 'failed default recompute write MUST NOT leave newly promoted formal stops');
+    assert.equal(afterRecomputeFail.legs.length, 0, 'failed default recompute write MUST NOT leave partial formal legs');
+    assert.equal(afterRecomputeFail.draftRoutes.length, 1, 'failed default recompute write MUST preserve original draft route');
+    assert.equal(afterRecomputeFail.draftRoutes[0].id, bikeDraft.route.id);
   } finally {
     h.cleanup();
   }

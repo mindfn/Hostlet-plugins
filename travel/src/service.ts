@@ -694,6 +694,106 @@ export class TravelService {
     return { deleted, bundle: this.requireBundle(topicId, trip.id) };
   }
 
+  private legPlanCacheKey(fromCoord: GeoPoint, toCoord: GeoPoint, mode: TransportMode, avoidHighways: boolean): string {
+    return `${fromCoord.crs}:${fromCoord.lat.toFixed(6)},${fromCoord.lng.toFixed(6)}->${toCoord.crs}:${toCoord.lat.toFixed(6)},${toCoord.lng.toFixed(6)}:${mode}:${avoidHighways ? 1 : 0}`;
+  }
+
+  private async precomputeRoutePlans(
+    trip: Trip,
+    specs: {
+      fromCoord?: GeoPoint;
+      toCoord?: GeoPoint;
+      fromName: string;
+      toName: string;
+      mode: TransportMode;
+      avoidHighways: boolean;
+    }[],
+  ): Promise<Map<string, Awaited<ReturnType<MapRouter['planRoute']>>>> {
+    const out = new Map<string, Awaited<ReturnType<MapRouter['planRoute']>>>();
+    const providerPref: MapProviderId | 'auto' = trip.defaultProvider === 'baidu' ? 'auto' : trip.defaultProvider;
+    for (const spec of specs) {
+      if (!spec.fromCoord || !spec.toCoord) continue;
+      const key = this.legPlanCacheKey(spec.fromCoord, spec.toCoord, spec.mode, spec.avoidHighways);
+      if (out.has(key)) continue;
+      const planned = await this.router.planRoute({
+        origin: spec.fromCoord,
+        destination: spec.toCoord,
+        mode: spec.mode,
+        avoidHighways: spec.avoidHighways,
+        provider: providerPref,
+        originName: spec.fromName,
+        destinationName: spec.toName,
+      });
+      out.set(key, planned);
+    }
+    return out;
+  }
+
+  private applyPrecomputedLegsForDays(
+    trip: Trip,
+    dayIndexes: number[],
+    plannedByKey: Map<string, Awaited<ReturnType<MapRouter['planRoute']>>>,
+    forcedLegOptions: Map<string, { mode: TransportMode; avoidHighways: boolean }> = new Map(),
+  ): void {
+    for (const dayIndex of dayIndexes) {
+      const currentDay = this.store.getDay(trip.id, dayIndex);
+      const pairs = this.computeExpectedPairsForDay(trip.id, dayIndex);
+      for (const [from, to] of pairs) {
+        const pairKey = `${from.id}->${to.id}`;
+        const forced = forcedLegOptions.get(pairKey);
+        const existing = this.store.getLegBetween(trip.id, from.id, to.id);
+        if (existing?.manualOverride && !forced) continue;
+        if (!from.coord || !to.coord) {
+          if (existing) this.store.invalidateAutoLegById(trip.id, existing.id, !!forced);
+          continue;
+        }
+        const mode: TransportMode = forced?.mode ?? existing?.mode ?? trip.primaryMode;
+        const avoidHighways = forced ? forced.avoidHighways : existing ? !!existing.avoidHighways : mode === 'motorcycle';
+        const planned = plannedByKey.get(this.legPlanCacheKey(from.coord, to.coord, mode, avoidHighways));
+        if (!planned) continue;
+
+        const warnings = [...planned.warnings];
+        const shift = describeTimezoneShift(from.timezone, to.timezone, {
+          departureLocal: forced ? undefined : existing?.departureLocalTime,
+          arrivalLocal: forced ? undefined : existing?.arrivalLocalTime,
+          fallbackDate: currentDay?.date || trip.startDate,
+        });
+        if (shift) warnings.push(shift);
+
+        this.store.upsertLeg({
+          tripId: trip.id,
+          dayIndex,
+          fromStopId: from.id,
+          toStopId: to.id,
+          mode,
+          provider: planned.provider,
+          avoidHighways,
+          ...(forced
+            ? {
+                departureLocalTime: null,
+                arrivalLocalTime: null,
+                transferBufferMinutes: null,
+                transitDetails: null,
+              }
+            : {}),
+          departureTimezone: from.timezone,
+          arrivalTimezone: to.timezone,
+          distanceMeters: planned.distanceMeters,
+          durationSeconds: planned.durationSeconds,
+          tollYuan: planned.tollYuan ?? null,
+          routeSummary: planned.routeSummary,
+          polyline: planned.polyline ?? null,
+          polylineCrs: planned.polyline ? (planned.polylineCrs ?? null) : null,
+          warnings,
+          navUrl: planned.navUrl ?? null,
+          manualOverride: false,
+        });
+      }
+      const keep = new Set(pairs.map(([a, b]) => `${a.id}->${b.id}`));
+      this.store.deleteStaleAutoLegs(trip.id, dayIndex, keep);
+    }
+  }
+
   async promoteDraftMarker(
     topicId: string,
     input: {
@@ -717,18 +817,84 @@ export class TravelService {
       throw new TravelInputError(`候选预标记点位不存在: ${input.markerId}`, 404);
     }
     const targetDayIndex = input.date ? input.dayIndex : (input.dayIndex ?? marker.suggestedDay ?? 1);
+    const wantRecompute = input.recomputeAdjacent ?? true;
 
-    const { stop, affectedDays } = this.store.runInSavepoint(() => {
-      const prevOrder = this.getOrderedTravelDayIndexes(trip.id);
+    // Phase 1: Pre-compute adjacent route plans BEFORE opening the atomic SAVEPOINT so any DB error rolls back 100%
+    const plannedSpecs: Parameters<TravelService['precomputeRoutePlans']>[1] = [];
+    if (wantRecompute && marker.coord) {
+      const targetDayRecord = input.date
+        ? this.store.listDays(trip.id).find((d) => d.date === input.date)
+        : this.store.listDays(trip.id).find((d) => d.dayIndex === targetDayIndex);
+      const dayNum = targetDayRecord?.dayIndex ?? targetDayIndex ?? 1;
+      const existingOnDay = targetDayRecord
+        ? this.store
+            .listStops(trip.id, dayNum)
+            .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
+            .sort((a, b) => a.orderIndex - b.orderIndex)
+        : [];
+      const insertPos =
+        input.orderIndex !== undefined
+          ? Math.max(0, Math.min(existingOnDay.length, input.orderIndex))
+          : existingOnDay.length > 0 && existingOnDay[existingOnDay.length - 1]!.kind === 'return'
+            ? existingOnDay.length - 1
+            : existingOnDay.length;
+      const virtualMarker = { name: (input.name ?? marker.name).trim(), coord: marker.coord };
+      const simStops = [...existingOnDay.slice(0, insertPos), virtualMarker, ...existingOnDay.slice(insertPos)];
+      const orderedDays = this.getOrderedTravelDayIndexes(trip.id);
+      const posInDays = orderedDays.indexOf(dayNum);
+      const prevDayStops =
+        posInDays > 0
+          ? this.store
+              .listStops(trip.id, orderedDays[posInDays - 1]!)
+              .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
+              .sort((a, b) => a.orderIndex - b.orderIndex)
+          : [];
+      const nextDayStops =
+        posInDays >= 0 && posInDays + 1 < orderedDays.length
+          ? this.store
+              .listStops(trip.id, orderedDays[posInDays + 1]!)
+              .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
+              .sort((a, b) => a.orderIndex - b.orderIndex)
+          : [];
+      const defaultMode = trip.primaryMode;
+      const defaultAvoid = defaultMode === 'motorcycle';
+      if (prevDayStops.length > 0 && simStops.length > 0) {
+        const a = prevDayStops[prevDayStops.length - 1]!;
+        const b = simStops[0]!;
+        plannedSpecs.push({ fromCoord: a.coord, toCoord: b.coord, fromName: a.name, toName: b.name, mode: defaultMode, avoidHighways: defaultAvoid });
+      }
+      for (let i = 0; i < simStops.length - 1; i++) {
+        const a = simStops[i]!;
+        const b = simStops[i + 1]!;
+        plannedSpecs.push({ fromCoord: a.coord, toCoord: b.coord, fromName: a.name, toName: b.name, mode: defaultMode, avoidHighways: defaultAvoid });
+      }
+      if (simStops.length > 0 && nextDayStops.length > 0) {
+        const a = simStops[simStops.length - 1]!;
+        const b = nextDayStops[0]!;
+        plannedSpecs.push({ fromCoord: a.coord, toCoord: b.coord, fromName: a.name, toName: b.name, mode: defaultMode, avoidHighways: defaultAvoid });
+      } else if (simStops.length > 0 && !existingOnDay.some((s) => s.kind === 'return')) {
+        const retAnchor = trip.returnPoint ?? trip.origin;
+        if (retAnchor?.coord) {
+          const last = simStops[simStops.length - 1]!;
+          plannedSpecs.push({ fromCoord: last.coord, toCoord: retAnchor.coord, fromName: last.name, toName: retAnchor.name, mode: defaultMode, avoidHighways: defaultAvoid });
+        }
+      }
+    }
+    const plannedByKey = wantRecompute ? await this.precomputeRoutePlans(trip, plannedSpecs) : new Map();
+
+    // Phase 2: Commit stop insert, anchor sync, recomputed legs, and draft removal atomically inside ONE SAVEPOINT
+    const { stop } = this.store.runInSavepoint(() => {
+      const freshTrip = this.store.getTripById(trip.id) ?? trip;
+      const prevOrder = this.getOrderedTravelDayIndexes(freshTrip.id);
       const inserted = this.store.upsertStop({
-        tripId: trip.id,
+        tripId: freshTrip.id,
         ...(targetDayIndex !== undefined ? { dayIndex: targetDayIndex } : {}),
         ...(input.date ? { date: input.date } : {}),
         ...(input.orderIndex !== undefined ? { orderIndex: input.orderIndex } : {}),
         kind: input.kind ?? marker.kind ?? 'sight',
         name: (input.name ?? marker.name).trim(),
         city: marker.city ?? null,
-        timezone: marker.timezone ?? trip.homeTimezone,
+        timezone: marker.timezone ?? freshTrip.homeTimezone,
         startTime: input.startTime ?? null,
         endTime: input.endTime ?? null,
         coord: marker.coord,
@@ -736,28 +902,24 @@ export class TravelService {
         references: marker.references ?? null,
         notes: input.notes === undefined ? (marker.note ?? null) : input.notes,
       });
-      this.syncAnchorStops(trip);
-      const nextOrder = this.getOrderedTravelDayIndexes(trip.id);
+      this.syncAnchorStops(freshTrip);
+      const nextOrder = this.getOrderedTravelDayIndexes(freshTrip.id);
       const orderChanged =
         prevOrder.length !== nextOrder.length || prevOrder.some((d, i) => d !== nextOrder[i]);
-      const affected = this.expandWithFollowingDays(trip.id, [inserted.dayIndex]);
-      if (orderChanged) {
+      const affected = this.expandWithFollowingDays(freshTrip.id, [inserted.dayIndex]);
+      if (wantRecompute) {
+        this.applyPrecomputedLegsForDays(freshTrip, affected, plannedByKey);
+      } else if (orderChanged) {
         for (const d of new Set<number>([...prevOrder, ...nextOrder, ...affected])) {
-          const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
-          this.store.deleteStaleAutoLegs(trip.id, d, keep);
+          const keep = new Set(this.computeExpectedPairsForDay(freshTrip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+          this.store.deleteStaleAutoLegs(freshTrip.id, d, keep);
         }
       }
-      this.store.removeDraftMarker(trip.id, marker.id);
-      return { stop: inserted, affectedDays: affected };
+      this.store.removeDraftMarker(freshTrip.id, marker.id);
+      return { stop: inserted };
     });
 
-    if (input.recomputeAdjacent ?? true) {
-      for (const d of affectedDays) {
-        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
-      }
-    } else {
-      this.onChanged?.(topicId);
-    }
+    this.onChanged?.(topicId);
     return { stop: this.store.getStop(stop.id) ?? stop, bundle: this.requireBundle(topicId, trip.id) };
   }
 
@@ -916,15 +1078,14 @@ export class TravelService {
       throw new TravelInputError('候选路线至少需要 2 个点位才能纳入正式行程');
     }
 
-    const wantRecompute = input.recomputeAdjacent ?? true;
-    const { addedStops, skippedWaypoints, resolvedDayIndex } = this.store.runInSavepoint(() => {
-      const targetDayIndex = input.date ? input.dayIndex : (input.dayIndex ?? route.suggestedDay ?? 1);
+    const resolveInsertionPlan = (freshTrip: Trip, freshRoute: DraftRoute) => {
+      const targetDayIndex = input.date ? input.dayIndex : (input.dayIndex ?? freshRoute.suggestedDay ?? 1);
       const targetDayRecord = input.date
-        ? this.store.listDays(trip.id).find((d) => d.date === input.date)
-        : this.store.listDays(trip.id).find((d) => d.dayIndex === targetDayIndex);
+        ? this.store.listDays(freshTrip.id).find((d) => d.date === input.date)
+        : this.store.listDays(freshTrip.id).find((d) => d.dayIndex === targetDayIndex);
       const existingOnDay = targetDayRecord
         ? this.store
-            .listStops(trip.id, targetDayRecord.dayIndex)
+            .listStops(freshTrip.id, targetDayRecord.dayIndex)
             .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
             .sort((a, b) => a.orderIndex - b.orderIndex)
         : [];
@@ -940,9 +1101,9 @@ export class TravelService {
         return out;
       };
 
-      const startWp = route.waypoints[0]!;
-      const endWp = route.waypoints[route.waypoints.length - 1]!;
-      const midWps = route.waypoints.slice(1, -1);
+      const startWp = freshRoute.waypoints[0]!;
+      const endWp = freshRoute.waypoints[freshRoute.waypoints.length - 1]!;
+      const midWps = freshRoute.waypoints.slice(1, -1);
 
       for (const mwp of midWps) {
         if (findMatches(mwp).length > 0) {
@@ -955,10 +1116,11 @@ export class TravelService {
       const startMatches = findMatches(startWp);
       const endMatches = findMatches(endWp);
 
-      let insertAt = existingOnDay.length > 0 && existingOnDay[existingOnDay.length - 1]!.kind === 'return'
-        ? existingOnDay.length - 1
-        : existingOnDay.length;
-      let toInsertWps: DraftRouteWaypoint[] = route.waypoints.slice();
+      let insertAt =
+        existingOnDay.length > 0 && existingOnDay[existingOnDay.length - 1]!.kind === 'return'
+          ? existingOnDay.length - 1
+          : existingOnDay.length;
+      let toInsertWps: DraftRouteWaypoint[] = freshRoute.waypoints.slice();
       let skipped: string[] = [];
       let anchorStart: TripStop | null = null;
       let anchorEnd: TripStop | null = null;
@@ -995,7 +1157,7 @@ export class TravelService {
         }
         const a = validStarts[0]!;
         insertAt = a + 1;
-        toInsertWps = route.waypoints.slice(1);
+        toInsertWps = freshRoute.waypoints.slice(1);
         skipped = [startWp.name];
         anchorStart = existingOnDay[a]!;
       } else if (endMatches.length > 0) {
@@ -1011,14 +1173,102 @@ export class TravelService {
         }
         const b = validEnds[0]!;
         insertAt = b;
-        toInsertWps = route.waypoints.slice(0, -1);
+        toInsertWps = freshRoute.waypoints.slice(0, -1);
         skipped = [endWp.name];
         anchorEnd = existingOnDay[b]!;
       }
 
-      const prevOrder = this.getOrderedTravelDayIndexes(trip.id);
+      return { targetDayIndex, targetDayRecord, existingOnDay, insertAt, toInsertWps, skipped, anchorStart, anchorEnd };
+    };
+
+    const wantRecompute = input.recomputeAdjacent ?? true;
+
+    // Phase 1: Validate insertion plan & pre-compute all needed route polylines BEFORE any DB mutation
+    // so if writing ANY stop or ANY recomputed polyline fails, SQLite rolls back the entire promotion!
+    const dryPlan = resolveInsertionPlan(trip, route);
+    const plannedSpecs: Parameters<TravelService['precomputeRoutePlans']>[1] = [];
+    if (wantRecompute) {
+      const simChain: { id?: string; name: string; coord?: GeoPoint }[] = [
+        ...(dryPlan.anchorStart ? [{ id: dryPlan.anchorStart.id, name: dryPlan.anchorStart.name, coord: dryPlan.anchorStart.coord }] : []),
+        ...dryPlan.toInsertWps.map((wp) => ({ name: wp.name, coord: wp.coord })),
+        ...(dryPlan.anchorEnd ? [{ id: dryPlan.anchorEnd.id, name: dryPlan.anchorEnd.name, coord: dryPlan.anchorEnd.coord }] : []),
+      ];
+      for (let i = 0; i < simChain.length - 1; i++) {
+        plannedSpecs.push({
+          fromCoord: simChain[i]!.coord,
+          toCoord: simChain[i + 1]!.coord,
+          fromName: simChain[i]!.name,
+          toName: simChain[i + 1]!.name,
+          mode: route.mode,
+          avoidHighways: !!route.avoidHighways,
+        });
+      }
+      const simDayStops: { id?: string; name: string; coord?: GeoPoint }[] = [
+        ...dryPlan.existingOnDay.slice(0, dryPlan.insertAt).map((s) => ({ id: s.id, name: s.name, coord: s.coord })),
+        ...dryPlan.toInsertWps.map((wp) => ({ name: wp.name, coord: wp.coord })),
+        ...dryPlan.existingOnDay.slice(dryPlan.insertAt).map((s) => ({ id: s.id, name: s.name, coord: s.coord })),
+      ];
+      const dayNum = dryPlan.targetDayRecord?.dayIndex ?? dryPlan.targetDayIndex ?? 1;
+      const orderedDays = this.getOrderedTravelDayIndexes(trip.id);
+      const posInDays = orderedDays.indexOf(dayNum);
+      const prevDayStops =
+        posInDays > 0
+          ? this.store
+              .listStops(trip.id, orderedDays[posInDays - 1]!)
+              .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
+              .sort((a, b) => a.orderIndex - b.orderIndex)
+          : [];
+      const nextDayStops =
+        posInDays >= 0 && posInDays + 1 < orderedDays.length
+          ? this.store
+              .listStops(trip.id, orderedDays[posInDays + 1]!)
+              .filter((s) => s.status !== 'skipped' && s.kind !== 'prep')
+              .sort((a, b) => a.orderIndex - b.orderIndex)
+          : [];
+
+      const pushExistingOrDefaultSpec = (
+        a: { id?: string; name: string; coord?: GeoPoint },
+        b: { id?: string; name: string; coord?: GeoPoint },
+      ) => {
+        const existingLeg = a.id && b.id ? this.store.getLegBetween(trip.id, a.id, b.id) : undefined;
+        if (existingLeg?.manualOverride) return;
+        const m = existingLeg?.mode ?? trip.primaryMode;
+        const avoid = existingLeg ? !!existingLeg.avoidHighways : m === 'motorcycle';
+        plannedSpecs.push({ fromCoord: a.coord, toCoord: b.coord, fromName: a.name, toName: b.name, mode: m, avoidHighways: avoid });
+      };
+
+      if (prevDayStops.length > 0 && simDayStops.length > 0) {
+        pushExistingOrDefaultSpec(prevDayStops[prevDayStops.length - 1]!, simDayStops[0]!);
+      }
+      for (let i = 0; i < simDayStops.length - 1; i++) {
+        pushExistingOrDefaultSpec(simDayStops[i]!, simDayStops[i + 1]!);
+      }
+      if (simDayStops.length > 0 && nextDayStops.length > 0) {
+        pushExistingOrDefaultSpec(simDayStops[simDayStops.length - 1]!, nextDayStops[0]!);
+      } else if (simDayStops.length > 0 && !dryPlan.existingOnDay.some((s) => s.kind === 'return')) {
+        const retAnchor = trip.returnPoint ?? trip.origin;
+        if (retAnchor?.coord) {
+          pushExistingOrDefaultSpec(simDayStops[simDayStops.length - 1]!, { name: retAnchor.name, coord: retAnchor.coord });
+        }
+      }
+    }
+    const plannedByKey = wantRecompute ? await this.precomputeRoutePlans(trip, plannedSpecs) : new Map();
+
+    // Phase 2: Execute ALL formal writes, recomputed leg writes, and draft removals inside ONE atomic SAVEPOINT!
+    const { addedStops, skippedWaypoints } = this.store.runInSavepoint(() => {
+      const freshTrip = this.store.getTripById(trip.id);
+      if (!freshTrip) throw new TravelInputError('当前主题方案已不存在。', 404);
+      const freshRoute = this.store.getDraftRoute(route.id);
+      if (!freshRoute || freshRoute.tripId !== freshTrip.id) {
+        throw new TravelInputError(`候选路线不存在: ${route.id}`, 404);
+      }
+
+      const { targetDayIndex, targetDayRecord, existingOnDay, insertAt, toInsertWps, skipped, anchorStart, anchorEnd } =
+        resolveInsertionPlan(freshTrip, freshRoute);
+
+      const prevOrder = this.getOrderedTravelDayIndexes(freshTrip.id);
       const linkedMarkerIds = new Set<string>();
-      for (const wp of route.waypoints) {
+      for (const wp of freshRoute.waypoints) {
         if (wp.markerId) linkedMarkerIds.add(wp.markerId);
       }
 
@@ -1028,24 +1278,24 @@ export class TravelService {
       for (const wp of toInsertWps) {
         const linked = wp.markerId ? this.store.getDraftMarker(wp.markerId) : undefined;
         const createdStop = this.store.upsertStop({
-          tripId: trip.id,
+          tripId: freshTrip.id,
           ...(targetDayIndex !== undefined ? { dayIndex: targetDayIndex } : {}),
           ...(input.date ? { date: input.date } : {}),
           kind: wp.kind ?? linked?.kind ?? 'sight',
           name: wp.name,
           city: wp.city ?? linked?.city ?? null,
-          timezone: linked?.timezone ?? targetDayRecord?.timezone ?? trip.homeTimezone,
+          timezone: linked?.timezone ?? targetDayRecord?.timezone ?? freshTrip.homeTimezone,
           coord: wp.coord,
           poi: linked?.poi ?? (wp.address ? { provider: 'manual', address: wp.address } : null),
           references: linked?.references ?? null,
-          notes: linked?.note ?? route.note ?? null,
+          notes: linked?.note ?? freshRoute.note ?? null,
         });
         added.push(createdStop);
         dayNum = createdStop.dayIndex;
       }
 
       if (added.length > 0) {
-        const allStopsOnDay = this.store.listStops(trip.id, dayNum);
+        const allStopsOnDay = this.store.listStops(freshTrip.id, dayNum);
         const spatialIds = new Set<string>([...existingOnDay.map((s) => s.id), ...added.map((s) => s.id)]);
         const nonSpatialStops = allStopsOnDay.filter((s) => !spatialIds.has(s.id));
         const orderedSpatial = [...existingOnDay.slice(0, insertAt), ...added, ...existingOnDay.slice(insertAt)];
@@ -1054,71 +1304,83 @@ export class TravelService {
           dayIndex: dayNum,
           orderIndex: idx,
         }));
-        this.store.reorderStops(trip.id, reorderPayload);
+        this.store.reorderStops(freshTrip.id, reorderPayload);
       }
 
-      this.syncAnchorStops(trip);
+      this.syncAnchorStops(freshTrip);
 
       // Remove obsolete direct leg when inserting intermediate detour waypoints between existing endpoints
       if (anchorStart && anchorEnd && added.length > 0) {
-        this.store.deleteLegBetween(trip.id, anchorStart.id, anchorEnd.id);
+        this.store.deleteLegBetween(freshTrip.id, anchorStart.id, anchorEnd.id);
       }
 
-      // Preserve candidate route's transport mode & avoidHighways along every promoted segment
+      // Preserve candidate route's transport mode & avoidHighways along every promoted segment,
+      // explicitly clearing stale tollYuan / navUrl / transitDetails / warnings from any replaced leg!
       const promotedChain: TripStop[] = [
         ...(anchorStart ? [anchorStart] : []),
         ...added,
         ...(anchorEnd ? [anchorEnd] : []),
       ];
-      const reuseSingleLegMetrics = !wantRecompute && promotedChain.length === 2 && route.waypoints.length === 2;
+      const forcedLegOptions = new Map<string, { mode: TransportMode; avoidHighways: boolean }>();
+      const reuseSingleLegMetrics = !wantRecompute && promotedChain.length === 2 && freshRoute.waypoints.length === 2;
       for (let i = 0; i < promotedChain.length - 1; i++) {
         const fromStop = promotedChain[i]!;
         const toStop = promotedChain[i + 1]!;
-        this.store.upsertLeg({
-          tripId: trip.id,
-          dayIndex: dayNum,
-          fromStopId: fromStop.id,
-          toStopId: toStop.id,
-          mode: route.mode,
-          provider: trip.defaultProvider === 'google' ? 'google' : trip.defaultProvider === 'amap' ? 'amap' : 'manual',
-          avoidHighways: !!route.avoidHighways,
-          departureTimezone: fromStop.timezone,
-          arrivalTimezone: toStop.timezone,
-          distanceMeters: reuseSingleLegMetrics ? (route.distanceMeters ?? null) : null,
-          durationSeconds: reuseSingleLegMetrics ? (route.durationSeconds ?? null) : null,
-          routeSummary: reuseSingleLegMetrics ? (route.routeSummary ?? null) : null,
-          polyline: reuseSingleLegMetrics ? (route.polyline ?? null) : null,
-          polylineCrs: reuseSingleLegMetrics ? (route.polylineCrs ?? null) : null,
-          manualOverride: false,
+        forcedLegOptions.set(`${fromStop.id}->${toStop.id}`, {
+          mode: freshRoute.mode,
+          avoidHighways: !!freshRoute.avoidHighways,
         });
-      }
-
-      const nextOrder = this.getOrderedTravelDayIndexes(trip.id);
-      const pruneDays = new Set<number>([...prevOrder, ...nextOrder, ...this.expandWithFollowingDays(trip.id, [dayNum])]);
-      for (const d of pruneDays) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, d, keep);
-      }
-
-      this.store.removeDraftRoute(trip.id, route.id);
-      if (input.removeLinkedMarkers !== false) {
-        for (const mid of linkedMarkerIds) {
-          this.store.removeDraftMarker(trip.id, mid);
+        if (!wantRecompute) {
+          this.store.upsertLeg({
+            tripId: freshTrip.id,
+            dayIndex: dayNum,
+            fromStopId: fromStop.id,
+            toStopId: toStop.id,
+            mode: freshRoute.mode,
+            provider: freshTrip.defaultProvider === 'google' ? 'google' : freshTrip.defaultProvider === 'amap' ? 'amap' : 'manual',
+            avoidHighways: !!freshRoute.avoidHighways,
+            departureLocalTime: null,
+            departureTimezone: fromStop.timezone,
+            arrivalLocalTime: null,
+            arrivalTimezone: toStop.timezone,
+            distanceMeters: reuseSingleLegMetrics ? (freshRoute.distanceMeters ?? null) : null,
+            durationSeconds: reuseSingleLegMetrics ? (freshRoute.durationSeconds ?? null) : null,
+            tollYuan: null,
+            transferBufferMinutes: null,
+            transitDetails: null,
+            routeSummary: reuseSingleLegMetrics ? (freshRoute.routeSummary ?? null) : null,
+            polyline: reuseSingleLegMetrics ? (freshRoute.polyline ?? null) : null,
+            polylineCrs: reuseSingleLegMetrics && freshRoute.polyline ? (freshRoute.polylineCrs ?? null) : null,
+            warnings: [],
+            navUrl: null,
+            manualOverride: false,
+          });
         }
       }
 
-      return { addedStops: added, skippedWaypoints: skipped, resolvedDayIndex: dayNum };
+      const affectedDays = this.expandWithFollowingDays(freshTrip.id, [dayNum]);
+      if (wantRecompute) {
+        this.applyPrecomputedLegsForDays(freshTrip, affectedDays, plannedByKey, forcedLegOptions);
+      }
+
+      const nextOrder = this.getOrderedTravelDayIndexes(freshTrip.id);
+      const pruneDays = new Set<number>([...prevOrder, ...nextOrder, ...affectedDays]);
+      for (const d of pruneDays) {
+        const keep = new Set(this.computeExpectedPairsForDay(freshTrip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+        this.store.deleteStaleAutoLegs(freshTrip.id, d, keep);
+      }
+
+      this.store.removeDraftRoute(freshTrip.id, freshRoute.id);
+      if (input.removeLinkedMarkers !== false) {
+        for (const mid of linkedMarkerIds) {
+          this.store.removeDraftMarker(freshTrip.id, mid);
+        }
+      }
+
+      return { addedStops: added, skippedWaypoints: skipped };
     });
 
-    if (wantRecompute) {
-      const affected = this.expandWithFollowingDays(trip.id, [resolvedDayIndex]);
-      for (const d of affected) {
-        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
-      }
-    } else {
-      this.onChanged?.(topicId);
-    }
-
+    this.onChanged?.(topicId);
     return { addedStops, skippedWaypoints, bundle: this.requireBundle(topicId, trip.id) };
   }
 
