@@ -33,7 +33,7 @@ import {
   type TripRegion,
 } from './src/model.ts';
 import { MapRouter, type MapRouterOptions } from './src/providers/index.ts';
-import { TravelService, type AtomicFsOps } from './src/service.ts';
+import { TravelInputError, TravelService, type AtomicFsOps } from './src/service.ts';
 import { TravelStore } from './src/store.ts';
 
 const API = '/api/plugins/travel';
@@ -473,9 +473,32 @@ export default function travelPlugin(
         return id;
       };
 
+      const wrapOpError = (err: unknown): never => {
+        if (err instanceof TravelInputError) {
+          throw new HttpError(err.status, err.message);
+        }
+        throw err;
+      };
+
       const op = (decl: Omit<Op, 'name'> & { short: string }) => {
-        const { short, ...rest } = decl;
-        ctx.effect(entry.op({ name: `travel.${short}`, ...rest }));
+        const { short, run, ...rest } = decl;
+        ctx.effect(
+          entry.op({
+            name: `travel.${short}`,
+            ...rest,
+            run: (args: any, caller: Caller) => {
+              try {
+                const out = run(args, caller);
+                if (out && typeof (out as PromiseLike<unknown>).then === 'function') {
+                  return (out as Promise<unknown>).catch(wrapOpError);
+                }
+                return out;
+              } catch (err) {
+                wrapOpError(err);
+              }
+            },
+          }),
+        );
       };
 
       // 1. POI search

@@ -255,8 +255,8 @@
       .filter(Boolean)
       .join('');
 
-    const draftMarkers = bundle.draftMarkers || [];
-    const draftRoutes = bundle.draftRoutes || [];
+    const draftMarkers = Array.isArray(props?.visibleDraftMarkers) ? props.visibleDraftMarkers : (bundle.draftMarkers || []);
+    const draftRoutes = Array.isArray(props?.visibleDraftRoutes) ? props.visibleDraftRoutes : (bundle.draftRoutes || []);
     const selectedDraftMarkerId = props?.selectedDraftMarkerId || '';
     const selectedDraftRouteId = props?.selectedDraftRouteId || '';
     const draftTotal = draftMarkers.length + draftRoutes.length;

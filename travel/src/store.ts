@@ -239,6 +239,7 @@ export interface UpsertDraftRouteInput {
 
 export class TravelStore {
   private readonly db: DatabaseSync;
+  private savepointSeq = 0;
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -258,6 +259,24 @@ export class TravelStore {
 
   close(): void {
     this.db.close();
+  }
+
+  /** Execute a synchronous batch of store mutations atomically inside a nested-safe SQLite SAVEPOINT. */
+  runInSavepoint<T>(fn: () => T): T {
+    const sp = `sp_batch_${++this.savepointSeq}_${Date.now().toString(36)}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
+      } catch {
+        // ignore rollback error if connection closed
+      }
+      throw err;
+    }
   }
 
   private migrate(): void {
@@ -1246,8 +1265,7 @@ export class TravelStore {
   ): { stops: TripStop[]; touchedDays: number[] } {
     const now = Date.now();
     const touchedDays = new Set<number>();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.runInSavepoint(() => {
       const update = this.db.prepare(
         'UPDATE trip_stops SET day_index = ?, order_index = ?, updated_at = ? WHERE id = ? AND trip_id = ?',
       );
@@ -1264,11 +1282,7 @@ export class TravelStore {
       }
       for (const d of touchedDays) this.normalizeDayOrder(tripId, d);
       this.bumpVersion(tripId, now);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
     return { stops: this.listStops(tripId), touchedDays: [...touchedDays].sort((a, b) => a - b) };
   }
 
@@ -1495,6 +1509,15 @@ export class TravelStore {
 
   deleteAutoLegsForDay(tripId: string, dayIndex: number): void {
     this.db.prepare('DELETE FROM trip_legs WHERE trip_id = ? AND day_index = ? AND manual_override = 0').run(tripId, dayIndex);
+  }
+
+  deleteLegBetween(tripId: string, fromStopId: string, toStopId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM trip_legs WHERE trip_id = ? AND from_stop_id = ? AND to_stop_id = ?')
+      .run(tripId, fromStopId, toStopId);
+    const removed = Number(res.changes) > 0;
+    if (removed) this.bumpVersion(tripId);
+    return removed;
   }
 
   private sanitizeHexColor(raw?: string | null): string | undefined {
@@ -1727,6 +1750,37 @@ export class TravelStore {
     }
 
     if (prev) {
+      const nextMode = input.mode ?? prev.mode;
+      const nextAvoid = Boolean(input.avoidHighways ?? prev.avoidHighways);
+      const geometryChanged =
+        nextMode !== prev.mode ||
+        nextAvoid !== Boolean(prev.avoidHighways) ||
+        cleanWaypoints.length !== prev.waypoints.length ||
+        cleanWaypoints.some((wp, idx) => {
+          const old = prev.waypoints[idx];
+          if (!old) return true;
+          return (
+            old.coord.crs !== wp.coord.crs ||
+            Math.abs(old.coord.lat - wp.coord.lat) > 1e-6 ||
+            Math.abs(old.coord.lng - wp.coord.lng) > 1e-6
+          );
+        });
+      // When waypoints or routing mode/options change, NEVER carry over stale computed polyline/metrics from prev!
+      const nextDistance =
+        input.distanceMeters !== undefined ? input.distanceMeters : geometryChanged ? null : (prev.distanceMeters ?? null);
+      const nextDuration =
+        input.durationSeconds !== undefined ? input.durationSeconds : geometryChanged ? null : (prev.durationSeconds ?? null);
+      const nextSummary =
+        input.routeSummary !== undefined
+          ? (input.routeSummary?.trim() || null)
+          : geometryChanged
+            ? null
+            : (prev.routeSummary ?? null);
+      const nextPolyline =
+        input.polyline !== undefined ? input.polyline : geometryChanged ? null : (prev.polyline ?? null);
+      const nextPolylineCrs =
+        input.polylineCrs !== undefined ? input.polylineCrs : geometryChanged ? null : (prev.polylineCrs ?? null);
+
       this.db
         .prepare(
           `UPDATE trip_draft_routes SET
@@ -1737,14 +1791,14 @@ export class TravelStore {
         )
         .run(
           name,
-          input.mode ?? prev.mode,
-          (input.avoidHighways ?? prev.avoidHighways) ? 1 : 0,
+          nextMode,
+          nextAvoid ? 1 : 0,
           JSON.stringify(cleanWaypoints),
-          input.distanceMeters === undefined ? prev.distanceMeters ?? null : input.distanceMeters,
-          input.durationSeconds === undefined ? prev.durationSeconds ?? null : input.durationSeconds,
-          input.routeSummary === undefined ? prev.routeSummary ?? null : (input.routeSummary?.trim() || null),
-          input.polyline === undefined ? prev.polyline ?? null : input.polyline,
-          input.polylineCrs === undefined ? prev.polylineCrs ?? null : input.polylineCrs,
+          nextDistance,
+          nextDuration,
+          nextSummary,
+          nextPolyline,
+          nextPolylineCrs,
           suggestedDay === undefined ? prev.suggestedDay ?? null : suggestedDay,
           color === undefined ? prev.color ?? null : color,
           input.note === undefined ? prev.note ?? null : (input.note?.trim() || null),

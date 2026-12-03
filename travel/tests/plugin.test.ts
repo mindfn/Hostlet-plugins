@@ -3844,6 +3844,7 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
           prepItems: [],
           draftMarkers: [
             { id: 'dm1', tripId: 'trip_ui', name: '候选点A', kind: 'sight', coord: { lat: 34.5, lng: 110.1, crs: 'gcj02' }, suggestedDay: 2, note: '备选' },
+            { id: 'dm_any', tripId: 'trip_ui', name: '全局候选点', kind: 'sight', coord: { lat: 34.52, lng: 110.12, crs: 'gcj02' }, note: '任意天' },
           ],
           draftRoutes: [
             { id: 'dr1', tripId: 'trip_ui', name: '候选绕行线', mode: 'drive', waypoints: [{ name: 'A', coord: { lat: 34.5, lng: 110.1, crs: 'gcj02' } }, { name: 'B', coord: { lat: 34.6, lng: 110.2, crs: 'gcj02' } }], distanceMeters: 8500, durationSeconds: 900, suggestedDay: 2 },
@@ -3882,12 +3883,19 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
       g.S.plug.travel.top_040_ui.tab = 'map';
       assert.equal(bindings.models.workbench().mapPayload.showRoutes, false, 'showRoutes=false must persist across tab switches');
 
-      // Filtering to Day 1 excludes suggestedDay=2 drafts while keeping unassigned (suggestedDay=null) drafts
+      // Filtering to Day 1 excludes suggestedDay=2 drafts on BOTH map AND right panel while keeping unassigned (suggestedDay=null) drafts!
+      const mAll = bindings.models.workbench();
+      const renderRoutePanel = PDL_COMPONENTS['plugin:travel/routePanel']!;
+      const rpHtmlAll = renderRoutePanel(mAll.routePanelProps);
+      assert.ok(rpHtmlAll.includes('tr-draft-box') && rpHtmlAll.includes('候选绕行线') && rpHtmlAll.includes('候选点A') && rpHtmlAll.includes('全局候选点'));
+
       g.S.plug.travel.top_040_ui.rangeStart = '2027-01-01';
       g.S.plug.travel.top_040_ui.rangeEnd = '2027-01-01';
       const mD1 = bindings.models.workbench();
       assert.deepEqual(mD1.mapPayload.mapData.draftMarkers.map((m: any) => m.id), ['dm_any']);
       assert.equal(mD1.mapPayload.mapData.draftRoutes.length, 0);
+      assert.deepEqual(mD1.routePanelProps.visibleDraftMarkers.map((m: any) => m.id), ['dm_any']);
+      assert.equal(mD1.routePanelProps.visibleDraftRoutes.length, 0);
 
       // addDraftSearchPoi opens dialog defaulting to draft target
       await bindings.actions.mapMessage({
@@ -3899,14 +3907,15 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
       const targetField = draftDlg.fields.find((f: any) => f.id === 'tr-st-target');
       assert.equal(targetField?.value, 'draft');
 
-      // routePanel renders candidate section when drafts exist, omits it cleanly when none exist
-      const renderRoutePanel = PDL_COMPONENTS['plugin:travel/routePanel']!;
-      const rpHtmlWithDrafts = renderRoutePanel(mD1.routePanelProps);
-      assert.ok(rpHtmlWithDrafts.includes('tr-draft-box'), 'routePanel renders candidate pre-marker box');
-      assert.ok(rpHtmlWithDrafts.includes('候选绕行线') && rpHtmlWithDrafts.includes('候选点A'));
+      // routePanel renders ONLY range-matching candidates on Day 1, omits box cleanly when none exist
+      const rpHtmlD1 = renderRoutePanel(mD1.routePanelProps);
+      assert.ok(rpHtmlD1.includes('tr-draft-box') && rpHtmlD1.includes('全局候选点'));
+      assert.ok(!rpHtmlD1.includes('候选点A') && !rpHtmlD1.includes('候选绕行线'), 'Day 1 filtered routePanel MUST hide Day 2 candidates to stay synced with map');
 
       const rpHtmlEmpty = renderRoutePanel({
         ...mD1.routePanelProps,
+        visibleDraftMarkers: [],
+        visibleDraftRoutes: [],
         bundle: { ...uiBoard.bundle, draftMarkers: [], draftRoutes: [] },
       });
       assert.ok(!rpHtmlEmpty.includes('tr-draft-box'), 'routePanel omits candidate box when no drafts exist');
@@ -3919,6 +3928,226 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
       g.document = prev.document;
       g.toast = prev.toast;
     }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guard, stale route clear, and atomic rollback', async () => {
+  const h = createHarness({});
+  const topicId = h.topic.id;
+  const caller = { topicId };
+  const callOp = (name: string, args: any) => h.ops.get(name)!.run(args, caller);
+  try {
+    const west = { lat: 34.503, lng: 110.08, crs: 'wgs84' as const };
+    const river = { lat: 34.493, lng: 110.105, crs: 'wgs84' as const };
+    const east = { lat: 34.519, lng: 110.111, crs: 'wgs84' as const };
+    const north = { lat: 34.54, lng: 110.07, crs: 'wgs84' as const };
+    const south = { lat: 34.47, lng: 110.09, crs: 'wgs84' as const };
+
+    const created = await callOp('travel.trip_upsert', {
+      topicId,
+      title: '转正回归测试',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '西门', city: '渭南', timezone: 'Asia/Shanghai', coord: west },
+      returnPoint: { name: '东门', city: '渭南', timezone: 'Asia/Shanghai', coord: east },
+      startDate: '2027-01-01',
+      endDate: '2027-01-02',
+    });
+    const tripId = created.trip.id;
+
+    // 1. Formal Day 1 has [西门(origin), 东门(return)] connected by drive leg; promote detour 西门 -> 河畔绕行点 -> 东门 (walk)!
+    const b0 = await callOp('travel.trip_get', { topicId, tripId });
+    const sWest = b0.stops.find((s: any) => s.name === '西门');
+    const sEast = b0.stops.find((s: any) => s.name === '东门');
+    await callOp('travel.leg_upsert', {
+      topicId,
+      tripId,
+      dayIndex: 1,
+      fromStopId: sWest.id,
+      toStopId: sEast.id,
+      mode: 'drive',
+      distanceMeters: 3800,
+      durationSeconds: 480,
+      manualOverride: true,
+    });
+
+    const detourRoute = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '沿河步行绕行',
+      mode: 'walk',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '河畔绕行点', coord: river },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 1,
+      autoRoute: false,
+    });
+    const promotedDetour = await callOp('travel.draft_route_promote', {
+      topicId,
+      tripId,
+      routeId: detourRoute.route.id,
+      dayIndex: 1,
+      recomputeAdjacent: true,
+    });
+    const d1Names = promotedDetour.bundle.stops
+      .filter((s: any) => s.dayIndex === 1 && s.kind !== 'prep' && s.status !== 'skipped')
+      .map((s: any) => s.name);
+    assert.deepEqual(d1Names, ['西门', '河畔绕行点', '东门'], 'detour waypoint MUST be inserted strictly between matched endpoints');
+    const stopNameById = new Map(promotedDetour.bundle.stops.map((s: any) => [s.id, s.name]));
+    const d1Edges = promotedDetour.bundle.legs
+      .filter((l: any) => l.dayIndex === 1)
+      .map((l: any) => [stopNameById.get(l.fromStopId), stopNameById.get(l.toStopId), l.mode]);
+    assert.deepEqual(
+      d1Edges,
+      [
+        ['西门', '河畔绕行点', 'walk'],
+        ['河畔绕行点', '东门', 'walk'],
+      ],
+      'both detour legs MUST preserve candidate route walk mode and drop obsolete direct drive leg',
+    );
+    assert.equal(promotedDetour.bundle.draftRoutes.length, 0);
+
+    // 2. Ambiguous non-adjacent detour (西门 -> 新点 -> 东门 when 河畔绕行点 already sits between them) MUST reject 400 and KEEP draft!
+    const ambigRoute = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '跨中段歧义绕行',
+      mode: 'bike',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '歧义点', coord: { lat: 34.51, lng: 110.095, crs: 'wgs84' } },
+        { name: '东门', coord: east },
+      ],
+      suggestedDay: 1,
+      autoRoute: false,
+    });
+    await assert.rejects(
+      () => callOp('travel.draft_route_promote', { topicId, tripId, routeId: ambigRoute.route.id, dayIndex: 1 }),
+      (err: any) => err?.status === 400 && /歧义/.test(String(err?.message)),
+    );
+    const afterAmbig = await callOp('travel.trip_get', { topicId, tripId });
+    assert.equal(afterAmbig.draftRoutes.length, 1, 'ambiguous promotion MUST retain draft route for user decision');
+    await callOp('travel.draft_route_remove', { topicId, tripId, routeId: ambigRoute.route.id });
+
+    // 3. Mode-only replacement between existing adjacent formal stops (北门 -> 南门 drive => walk)
+    await callOp('travel.day_upsert', { topicId, tripId, dayIndex: 2, date: '2027-01-02', title: 'Day 2', timezone: 'Asia/Shanghai' });
+    const sNorth = await callOp('travel.stop_upsert', { topicId, tripId, dayIndex: 2, kind: 'sight', name: '北门', timezone: 'Asia/Shanghai', coord: north });
+    const sSouth = await callOp('travel.stop_upsert', { topicId, tripId, dayIndex: 2, kind: 'sight', name: '南门', timezone: 'Asia/Shanghai', coord: south });
+    await callOp('travel.leg_upsert', {
+      topicId,
+      tripId,
+      dayIndex: 2,
+      fromStopId: sNorth.stop.id,
+      toStopId: sSouth.stop.id,
+      mode: 'drive',
+      manualOverride: true,
+    });
+    const modeOnlyDraft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '北门到南门步行替代',
+      mode: 'walk',
+      waypoints: [
+        { name: '北门', coord: north },
+        { name: '南门', coord: south },
+      ],
+      suggestedDay: 2,
+      autoRoute: false,
+    });
+    const promotedModeOnly = await callOp('travel.draft_route_promote', {
+      topicId,
+      tripId,
+      routeId: modeOnlyDraft.route.id,
+      dayIndex: 2,
+      recomputeAdjacent: true,
+    });
+    assert.equal(promotedModeOnly.addedStops.length, 0);
+    const modeLeg = promotedModeOnly.bundle.legs.find((l: any) => l.fromStopId === sNorth.stop.id && l.toStopId === sSouth.stop.id);
+    assert.equal(modeLeg?.mode, 'walk', 'endpoint-only draft route promotion MUST switch formal leg mode to walk');
+
+    // 4. Updating draft route endpoint with autoRoute: false MUST clear stale polyline, duration, summary & refresh map path!
+    const editableDraft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '可改终点候选',
+      mode: 'drive',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '东门', coord: east },
+      ],
+      polyline: '_p~iF~ps|U_ulLnnqC',
+      polylineCrs: 'wgs84',
+      distanceMeters: 3800,
+      durationSeconds: 480,
+      routeSummary: '旧高速路线',
+      autoRoute: false,
+    });
+    const updatedDraft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      id: editableDraft.route.id,
+      name: '可改终点候选',
+      mode: 'drive',
+      waypoints: [
+        { name: '西门', coord: west },
+        { name: '河畔绕行点', coord: river },
+      ],
+      autoRoute: false,
+    });
+    assert.equal(updatedDraft.route.polyline, undefined, 'stale polyline MUST be cleared when endpoint changes with autoRoute: false');
+    assert.equal(updatedDraft.route.durationSeconds, undefined, 'stale durationSeconds MUST be cleared');
+    assert.equal(updatedDraft.route.routeSummary, undefined, 'stale routeSummary MUST be cleared');
+    assert.notEqual(updatedDraft.route.distanceMeters, 3800, 'distanceMeters MUST be refreshed for new endpoints');
+    const boardAfterEdit = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId, tripId }),
+    }) as any;
+    const editedMapRoute = boardAfterEdit.mapData.draftRoutes.find((r: any) => r.id === editableDraft.route.id);
+    assert.deepEqual(editedMapRoute.wgs84[editedMapRoute.wgs84.length - 1], [river.lat, river.lng], 'mapData MUST draw new endpoint, not stale polyline');
+    await callOp('travel.draft_route_remove', { topicId, tripId, routeId: editableDraft.route.id });
+
+    // 5. Atomic rollback: failure on second stop insert MUST roll back first stop AND preserve draft route!
+    await callOp('travel.day_upsert', { topicId, tripId, dayIndex: 3, date: '2027-01-03', title: 'Day 3', timezone: 'Asia/Shanghai' });
+    const atomicDraft = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '原子回滚验证路线',
+      mode: 'walk',
+      waypoints: [
+        { name: '第一站不应残留', coord: { lat: 34.61, lng: 110.21, crs: 'wgs84' } },
+        { name: '触发失败第二站', coord: { lat: 34.62, lng: 110.22, crs: 'wgs84' } },
+      ],
+      suggestedDay: 3,
+      autoRoute: false,
+    });
+    const db = new DatabaseSync(join(h.dir, 'data/travel/travel.db'));
+    try {
+      db.exec(`
+        CREATE TRIGGER fail_second_stop BEFORE INSERT ON trip_stops
+        WHEN NEW.name = '触发失败第二站'
+        BEGIN
+          SELECT RAISE(ABORT, 'review failure on second stop');
+        END;
+      `);
+    } finally {
+      db.close();
+    }
+    await assert.rejects(
+      () => callOp('travel.draft_route_promote', { topicId, tripId, routeId: atomicDraft.route.id, dayIndex: 3, recomputeAdjacent: false }),
+      /review failure on second stop/,
+    );
+    const afterFail = await callOp('travel.trip_get', { topicId, tripId });
+    assert.equal(
+      afterFail.stops.some((s: any) => s.name === '第一站不应残留'),
+      false,
+      'failed batch promotion MUST roll back first stop cleanly',
+    );
+    assert.equal(afterFail.draftRoutes.length, 1, 'failed batch promotion MUST retain original draft route');
   } finally {
     h.cleanup();
   }

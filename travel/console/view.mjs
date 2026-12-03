@@ -990,12 +990,11 @@ export default function (ui) {
           (s) => s.kind !== 'prep' && s.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(s.dayIndex)),
         );
         const visibleMapStopIds = new Set(visibleMapStops.map((s) => s.id));
-        const visibleMapDraftMarkers = (baseMapData.draftMarkers || []).filter(
-          (m) => !hasRangeFilter || m.suggestedDay == null || visibleDaySet.has(m.suggestedDay),
-        );
-        const visibleMapDraftRoutes = (baseMapData.draftRoutes || []).filter(
-          (r) => !hasRangeFilter || r.suggestedDay == null || visibleDaySet.has(r.suggestedDay),
-        );
+        const draftMatchesRange = (item) => !hasRangeFilter || item?.suggestedDay == null || visibleDaySet.has(item.suggestedDay);
+        const visibleMapDraftMarkers = (baseMapData.draftMarkers || []).filter(draftMatchesRange);
+        const visibleMapDraftRoutes = (baseMapData.draftRoutes || []).filter(draftMatchesRange);
+        const visiblePanelDraftMarkers = (bundle.draftMarkers || []).filter(draftMatchesRange);
+        const visiblePanelDraftRoutes = (bundle.draftRoutes || []).filter(draftMatchesRange);
         const filteredMapData = {
           ...baseMapData,
           stops: visibleMapStops,
@@ -1068,18 +1067,16 @@ export default function (ui) {
         }
 
         const stops = bundle.stops || [];
-        const draftMarkers = bundle.draftMarkers || [];
-        const draftRoutes = bundle.draftRoutes || [];
         let selectedStopId = st.selectedStopId || '';
         if (selectedStopId && !stops.some((s) => s.id === selectedStopId)) {
           selectedStopId = '';
         }
         let selectedDraftMarkerId = st.selectedDraftMarkerId || '';
-        if (selectedDraftMarkerId && !draftMarkers.some((m) => m.id === selectedDraftMarkerId)) {
+        if (selectedDraftMarkerId && !visiblePanelDraftMarkers.some((m) => m.id === selectedDraftMarkerId)) {
           selectedDraftMarkerId = '';
         }
         let selectedDraftRouteId = st.selectedDraftRouteId || '';
-        if (selectedDraftRouteId && !draftRoutes.some((r) => r.id === selectedDraftRouteId)) {
+        if (selectedDraftRouteId && !visiblePanelDraftRoutes.some((r) => r.id === selectedDraftRouteId)) {
           selectedDraftRouteId = '';
         }
         const showMapRoutes = st.showMapRoutes !== false;
@@ -1140,6 +1137,8 @@ export default function (ui) {
             topicId,
             bundle,
             visibleDays: hasRangeFilter ? visibleDays : bundle.days || [],
+            visibleDraftMarkers: visiblePanelDraftMarkers,
+            visibleDraftRoutes: visiblePanelDraftRoutes,
             expandedStopId: expandedRouteStopId,
             selectedDraftMarkerId,
             selectedDraftRouteId,
