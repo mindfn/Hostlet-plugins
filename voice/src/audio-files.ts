@@ -1,12 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { HttpError, parseResource, topicPathResource, type Topic } from 'hostlet/sdk';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { HttpError, parseResource, readJson, topicPathResource, type Messages, type Topic } from 'hostlet/sdk';
 import { mimeOfExt } from './providers.ts';
 
 export const recordingId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 export const MAX_AUDIO_BYTES = 25 * 1024 ** 2;
 const RECORDING_PREFIX = 'tmp/voice/recording-';
-export function recordingPath(id: string) { return RECORDING_PREFIX + id + '.wav'; }
+function recordingPath(id: string) { return RECORDING_PREFIX + id + '.wav'; }
 
 const belongs = (root: string, file: string) => {
   const rel = relative(root, file);
@@ -54,12 +55,45 @@ export function saveRecording(topic: Topic, id: string, rate: number, chunks: Bu
   const path = recordingPath(id);
   const bytes = Buffer.concat([header, ...chunks], size + header.length);
   const file = join(destination(topic, 'tmp/voice'), basename(path));
-  const stage = file + '.tmp';
+  writeAtomic(file, bytes);
+  return { path, resource: topicPathResource(topic.id, path), audio: { bytes, mime: 'audio/wav' } };
+}
+
+function writeAtomic(file: string, content: string | Buffer) {
+  const stage = file + '.' + randomUUID() + '.tmp';
   try {
-    writeFileSync(stage, bytes, { flag: 'wx' });
+    writeFileSync(stage, content, { flag: 'wx' });
     renameSync(stage, file);
   } finally { rmSync(stage, { force: true }); }
-  return { path, resource: topicPathResource(topic.id, path), audio: { bytes, mime: 'audio/wav' } };
+}
+
+export function attachRecording(topic: Topic, id: string, messages: Messages) {
+  const source = recordingPath(id), { bytes } = readRecording(topic, source);
+  const index = join(topic.dir, dirname(source), 'attachment-names.json');
+  const names = readJson<Record<string, string>>(index, {});
+  let name = names[id];
+  const previous = name ?? basename(source);
+  const path = 'attachments/' + previous;
+  if (existsSync(join(topic.dir, path))) {
+    if (!readRecording(topic, path).bytes.equals(bytes)) throw new HttpError(409, '同名附件的内容与录音不一致');
+    return { name: previous, path, size: bytes.length };
+  }
+
+  if (!name) {
+    const reserved = new Set(Object.values(names));
+    let number = 1;
+    do { name = '录音' + number++ + '.wav'; }
+    while (reserved.has(name) || messages.attachment(topic.id, 'attachments/' + name)?.file);
+    // Remember the association before publishing so a retry or plugin reload uses the same name.
+    names[id] = name;
+    writeAtomic(index, JSON.stringify(names));
+  }
+  const saved = messages.saveAttachment(topic.id, name, bytes);
+  if (saved.name !== name) {
+    names[id] = saved.name;
+    writeAtomic(index, JSON.stringify(names));
+  }
+  return saved;
 }
 export function destination(topic: Topic, folder: 'artifacts/voice' | 'tmp/voice') {
   const root = realpathSync(topic.dir), directory = join(root, folder);

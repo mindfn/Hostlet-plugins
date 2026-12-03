@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import voicePlugin from '../index.ts';
+import { saveRecording } from '../src/audio-files.ts';
 import { speakable } from '../src/speech-text.ts';
 
 type Handler = (req: any) => unknown;
@@ -31,6 +33,10 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
     members: { list: () => roster, get: (id: string) => roster.find(m => m.id === id) },
     messages: {
       forMember: () => ({ get: (id: string) => messages.get(id) }),
+      attachment(_id: string, path: string) {
+        const file = join(topic.dir, path);
+        return { file: existsSync(file) ? file : undefined };
+      },
       saveAttachment(id: string, name: string, data: Buffer) {
         assert.equal(id, topic.id);
         const path = 'attachments/' + name;
@@ -150,10 +156,30 @@ test('recording finish saves a reusable WAV and only explicit attachment copies 
     assert.equal(rerun.text, '@astra');
     await assert.rejects(() => op.run({ topicId, file: saved.resource }, { member: { id: 'm1' }, topicId: 'top_2' }), /当前主题/);
     const copy = call('/:id/attachment', { params });
+    assert.equal(copy.name, '录音1.wav');
+    assert.equal(copy.path, 'attachments/录音1.wav');
     assert.deepEqual(call('/:id/attachment', { params }), copy);
     assert.deepEqual(readFileSync(join(h.topic.dir, copy.path)), wav);
     assert.deepEqual(readdirSync(join(h.topic.dir, 'attachments')), [copy.name]);
     assert.ok(existsSync(join(h.topic.dir, saved.path)));
+  } finally { h.done(); }
+});
+
+test('separate recordings keep distinct short names and skip an existing upload', () => {
+  const h = harness({}, fetch);
+  try {
+    const attach = (id: string) => h.routes.get('POST /api/plugins/voice/topics/:topicId/recordings/:id/attachment')!(
+      { params: { topicId: h.topic.id, id } });
+    const first = randomUUID(), second = randomUUID();
+    for (const id of [first, second]) saveRecording(h.topic, id, 16000, [Buffer.alloc(2)], 2);
+    const upload = join(h.topic.dir, 'attachments/录音1.wav');
+    writeFileSync(upload, 'existing upload');
+    const receipt = (n: number) => ({ name: '录音' + n + '.wav', path: 'attachments/录音' + n + '.wav', size: 46 });
+    assert.deepEqual(attach(first), receipt(2));
+    assert.deepEqual(attach(second), receipt(3));
+    rmSync(upload);
+    assert.deepEqual(attach(second), receipt(3));
+    assert.deepEqual(attach(first), receipt(2));
   } finally { h.done(); }
 });
 
