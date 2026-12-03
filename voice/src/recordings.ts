@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { basename, join } from 'node:path';
 import { HttpError, requireTopic, type Ctx } from 'hostlet/sdk';
-import { MAX_AUDIO_BYTES, readRecording, recordingId, recordingPath, saveRecording } from './audio-files.ts';
+import { MAX_AUDIO_BYTES, attachRecording, recordingId, saveRecording } from './audio-files.ts';
 import type { Audio, LiveTranscription } from './providers.ts';
 
 type Dictation<T> = { rate: number; stream?: LiveTranscription; transcribe(audio: Audio): Promise<T> };
@@ -113,12 +111,6 @@ export function registerRecordings<T>(ctx: Ctx, path: string,
   ctx.effect(entry.route('POST', session + '/attachment', ({ params }) => {
     const topic = activeTopic(params.topicId!), id = params.id!;
     if (!recordingId.test(id)) throw new HttpError(400, '无效的录音编号');
-    const source = recordingPath(id), { bytes } = readRecording(topic, source);
-    const name = basename(source), path = 'attachments/' + name;
-    if (existsSync(join(topic.dir, path))) {
-      if (!readRecording(topic, path).bytes.equals(bytes)) throw new HttpError(409, '同名附件的内容与录音不一致');
-      return { name, path, size: bytes.length };
-    }
-    return messages.saveAttachment(topic.id, name, bytes);
+    return attachRecording(topic, id, messages);
   }, { maxBody: 1024 }));
 }
