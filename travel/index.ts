@@ -927,6 +927,215 @@ export default function travelPlugin(
         },
       });
 
+      const draftWaypointSchema: Schema = object(
+        {
+          name: describe(string, '途经点名称'),
+          coord: describe(geoPointSchema, '经纬度与坐标系'),
+          markerId: describe(string, '可选：关联的候选预标记编号'),
+          city: string,
+          address: string,
+          kind: enumeration(STOP_KINDS),
+        },
+        ['name', 'coord'],
+      );
+
+      // 16. Upsert candidate pre-marker on map (does not pollute formal schedule or exports)
+      op({
+        short: 'draft_marker_upsert',
+        about: '在地图上新增或更新候选预标记点位（虚线/浅色样式，不进入正式日程、里程与手机导出，供讨论拍板后再决定纳入或移除）。',
+        http: ['POST', `${API}/draft-marker`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            id: describe(string, '已有预标记编号；省略则新增'),
+            groupName: describe(nullableString, '可选分组标签，如「西线备选」「午餐候选」'),
+            name: describe(string, '候选点位名称'),
+            kind: describe(enumeration(STOP_KINDS), '点位分类，默认 sight'),
+            city: nullableString,
+            timezone: describe(nullableString, '可选 IANA 时区，省略在转正时沿用行程主时区'),
+            coord: describe(geoPointSchema, '必填：地图标点坐标'),
+            poi: { anyOf: [poiSchema, { type: 'null' }] },
+            references: {
+              anyOf: [
+                {
+                  type: 'array',
+                  items: object({ title: string, url: string }, ['url']),
+                },
+                { type: 'null' },
+              ],
+            },
+            suggestedDay: describe(nullableInteger, '可选建议归属第几天（从 1 开始）'),
+            note: describe(nullableString, '推荐理由、取舍说明或讨论备注'),
+            color: describe(nullableString, '可选 6 位十六进制颜色，如 #8b5cf6'),
+            orderIndex: integer,
+          },
+          ['name', 'coord'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertDraftMarker(topicId, args);
+        },
+      });
+
+      // 17. Remove candidate pre-marker
+      op({
+        short: 'draft_marker_remove',
+        about: '删除一条地图候选预标记点位。',
+        http: ['POST', `${API}/draft-marker-remove`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            markerId: describe(string, '要删除的预标记编号'),
+          },
+          ['markerId'],
+        ),
+        run: (args: { topicId?: string; tripId?: string; markerId: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.removeDraftMarker(topicId, args.markerId, args.tripId);
+        },
+      });
+
+      // 18. Promote candidate pre-marker into formal stop
+      op({
+        short: 'draft_marker_promote',
+        about: '将地图候选预标记一键纳入正式行程点位（可选指定第几天或具体日期并重算相邻路段），成功后自动移除原预标记。',
+        http: ['POST', `${API}/draft-marker-promote`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            markerId: describe(string, '要纳入正式行程的预标记编号'),
+            dayIndex: describe(integer, '目标第几天（省略时采用 suggestedDay 或 Day 1）'),
+            date: describe(nullableString, '可选：目标具体日期 YYYY-MM-DD'),
+            orderIndex: integer,
+            kind: enumeration(STOP_KINDS),
+            name: string,
+            startTime: nullableString,
+            endTime: nullableString,
+            notes: nullableString,
+            recomputeAdjacent: describe(boolean, '纳入后是否自动重算当日相邻路段，默认 true'),
+          },
+          ['markerId'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.promoteDraftMarker(topicId, args);
+        },
+      });
+
+      // 19. Upsert candidate temporary route on map
+      op({
+        short: 'draft_route_upsert',
+        about: '在地图上绘制一条候选临时路线（虚线样式，支持传 waypoints 或已有 markerIds，默认自动调用地图算路，不污染正式路线与导出）。',
+        http: ['POST', `${API}/draft-route`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            id: describe(string, '已有候选路线编号；省略则新增'),
+            name: describe(string, '候选路线名称，如「备选：绕行西岳庙国道线」'),
+            mode: describe(enumeration(TRANSPORT_MODES), '交通方式，默认沿用行程主方式'),
+            avoidHighways: boolean,
+            waypoints: describe({ type: 'array', items: draftWaypointSchema }, '有序途经点列表（至少 2 点，与 markerIds 二选一）'),
+            markerIds: describe(strings, '已有候选预标记编号列表（至少 2 个，自动解析坐标）'),
+            autoRoute: describe(boolean, '是否自动调地图 API 算真实路网折线，默认 true（离线自动回退直线）'),
+            distanceMeters: nullableNumber,
+            durationSeconds: nullableNumber,
+            routeSummary: nullableString,
+            polyline: nullableString,
+            polylineCrs: { anyOf: [enumeration(['gcj02', 'wgs84']), { type: 'null' }] },
+            suggestedDay: describe(nullableInteger, '可选建议归属第几天'),
+            color: describe(nullableString, '可选 6 位十六进制颜色，如 #8b5cf6'),
+            note: nullableString,
+          },
+          ['name'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.upsertDraftRoute(topicId, args);
+        },
+      });
+
+      // 20. Remove candidate temporary route
+      op({
+        short: 'draft_route_remove',
+        about: '删除一条地图候选临时路线。',
+        http: ['POST', `${API}/draft-route-remove`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            routeId: describe(string, '要删除的候选路线编号'),
+          },
+          ['routeId'],
+        ),
+        run: (args: { topicId?: string; tripId?: string; routeId: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.removeDraftRoute(topicId, args.routeId, args.tripId);
+        },
+      });
+
+      // 21. Promote candidate route into formal itinerary stops & legs
+      op({
+        short: 'draft_route_promote',
+        about: '将地图候选路线一键纳入正式行程（自动跳过当日已有重合点位、追加新点位并可选重算路线），随后清理该候选路线及关联预标记。',
+        http: ['POST', `${API}/draft-route-promote`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object(
+          {
+            topicId: string,
+            tripId: string,
+            routeId: describe(string, '要纳入正式行程的候选路线编号'),
+            dayIndex: describe(integer, '目标第几天（省略采用 suggestedDay 或 Day 1）'),
+            date: describe(nullableString, '可选：目标具体日期 YYYY-MM-DD'),
+            recomputeAdjacent: describe(boolean, '纳入后是否自动重算受影响天数的路段，默认 true'),
+            removeLinkedMarkers: describe(boolean, '纳入后是否一并清除关联的候选预标记，默认 true'),
+          },
+          ['routeId'],
+        ),
+        run: (args: any, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.promoteDraftRoute(topicId, args);
+        },
+      });
+
+      // 22. Clear all candidate pre-markers & routes for a trip
+      op({
+        short: 'draft_clear',
+        about: '一键清空当前方案下所有地图候选预标记点位与临时路线。',
+        http: ['POST', `${API}/draft-clear`],
+        topic: 'topicId',
+        reach: 'own',
+        agent: true,
+        input: object({
+          topicId: string,
+          tripId: string,
+        }),
+        run: (args: { topicId?: string; tripId?: string }, caller: Caller) => {
+          const topicId = resolveTopicId(args, caller);
+          return service.clearDrafts(topicId, args.tripId);
+        },
+      });
+
       // Ensure unused enum imports stay type-checked
       void (null as unknown as PhysicalLoad | PrepCategory | StopKind | StopStatus | TimeSlot | TripRegion | MapProviderId);
     },

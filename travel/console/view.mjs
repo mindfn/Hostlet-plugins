@@ -411,20 +411,34 @@ export default function (ui) {
     return {
       title: !hasExistingTrip
         ? '首次建方案并加入该点位（请确认出发点与时区）'
-        : opts.title || (poi ? '将搜索地点加入行程' : coord ? '在地图所选位置标记点位' : '添加点位'),
-      ok: hasExistingTrip ? '加入' : '建方案并加入',
+        : opts.title || (opts.asDraft ? '添加到地图候选预标记' : poi ? '将搜索地点加入行程' : coord ? '在地图所选位置标记点位' : '添加点位'),
+      ok: hasExistingTrip ? (opts.asDraft ? '添加预标记' : '加入') : '建方案并加入',
       fields: [
         ...initFields,
+        ...(coord
+          ? [
+              {
+                id: 'tr-st-target',
+                label: '落图方式',
+                value: opts.asDraft ? 'draft' : 'formal',
+                options: [
+                  ['formal', '加入正式行程'],
+                  ['draft', '候选预标记（先落图讨论，不进正式日程/导出）'],
+                ],
+              },
+            ]
+          : []),
         { id: 'tr-st-name', label: '目标点位名称', req: true, value: poi?.name || opts.name || '' },
-        { id: 'tr-st-day', label: '归属第几天', value: String(defaultDay), options: dayOptions },
+        { id: 'tr-st-day', label: '归属 / 建议第几天', value: String(defaultDay), options: dayOptions },
         { id: 'tr-st-kind', label: '分类', value: opts.kind || 'sight', options: STOP_KIND_OPTIONS },
         { id: 'tr-st-tz', label: '点位时区（IANA）', req: true, value: defaultStopTz, options: stopTzOptions },
-        { id: 'tr-st-start', label: '开始时间（可选）', type: 'time', value: '' },
-        { id: 'tr-st-end', label: '结束时间（可选）', type: 'time', value: '' },
+        { id: 'tr-st-start', label: '开始时间（可选，仅正式点位）', type: 'time', value: '' },
+        { id: 'tr-st-end', label: '结束时间（可选，仅正式点位）', type: 'time', value: '' },
         { id: 'tr-st-city', label: '城市（可选）', value: poi?.city || '' },
         { id: 'tr-st-note', label: '说明 / 备注（可选）', value: [poi?.address, coordLabel ? `坐标 ${coordLabel}` : ''].filter(Boolean).join(' · ') },
       ],
       on: async () => {
+        const targetMode = coord ? (val('tr-st-target') || (opts.asDraft ? 'draft' : 'formal')) : 'formal';
         const name = (val('tr-st-name') || '').trim();
         const dayIndex = Math.max(1, Number(val('tr-st-day') || 1));
         const kind = val('tr-st-kind') || 'sight';
@@ -466,6 +480,45 @@ export default function (ui) {
           st.tripId = createdTripId;
         }
 
+        const poiPayload = poi
+          ? {
+              provider: poi.provider || 'amap',
+              ...(poi.poiId ? { poiId: poi.poiId } : {}),
+              ...(poi.address ? { address: poi.address } : {}),
+              ...(poi.openingHours ? { openingHours: poi.openingHours } : {}),
+              ...(poi.phone ? { phone: poi.phone } : {}),
+              ...(poi.url ? { url: poi.url } : {}),
+            }
+          : undefined;
+
+        if (targetMode === 'draft' && coord) {
+          const res = await postJson('draft-marker', {
+            topicId: targetTopicId,
+            tripId: targetTripId,
+            name,
+            kind,
+            city,
+            timezone: stopTz,
+            coord,
+            suggestedDay: dayIndex,
+            note: notes,
+            ...(poiPayload ? { poi: poiPayload } : {}),
+          });
+          st.showMapDrafts = true;
+          if (res?.marker?.id) {
+            st.selectedDraftMarkerId = res.marker.id;
+            st.selectedDraftRouteId = '';
+            st.selectedStopId = '';
+          }
+          st.boardRev = (st.boardRev || 0) + 1;
+          if (opts.frameEl?.contentWindow) {
+            opts.frameEl.contentWindow.postMessage({ type: 'travel-clear-draft' }, window.location.origin);
+          }
+          render(true);
+          if (typeof toast === 'function') toast(`已添加候选预标记「${name}」`);
+          return;
+        }
+
         const res = await postJson('stop', {
           topicId: targetTopicId,
           tripId: targetTripId,
@@ -478,18 +531,7 @@ export default function (ui) {
           endTime,
           notes,
           ...(coord ? { coord } : {}),
-          ...(poi
-            ? {
-                poi: {
-                  provider: poi.provider || 'amap',
-                  ...(poi.poiId ? { poiId: poi.poiId } : {}),
-                  ...(poi.address ? { address: poi.address } : {}),
-                  ...(poi.openingHours ? { openingHours: poi.openingHours } : {}),
-                  ...(poi.phone ? { phone: poi.phone } : {}),
-                  ...(poi.url ? { url: poi.url } : {}),
-                },
-              }
-            : {}),
+          ...(poiPayload ? { poi: poiPayload } : {}),
           recomputeAdjacent: !!coord,
         });
         if (res?.stop?.id) st.selectedStopId = res.stop.id;
@@ -499,6 +541,103 @@ export default function (ui) {
         }
         render(true);
         if (typeof toast === 'function') toast(`已加入「${name}」`);
+      },
+    };
+  }
+
+  function buildPromoteDraftMarkerDialog(marker) {
+    const targetTopicId = currentTopicId();
+    const st = stateFor(targetTopicId);
+    const bundle = st._board?.hasTrip ? st._board.bundle : null;
+    const pinnedTripId = marker?.tripId || visibleTripIdFor(targetTopicId);
+    if (!marker || !pinnedTripId) return null;
+    const days = bundle?.days || [];
+    const defaultDay = marker.suggestedDay || (st.dayFilter && st.dayFilter !== 'all' ? Number(st.dayFilter) : 1);
+    const maxDay = Math.max(days.filter((d) => d.dayIndex >= 1).length, defaultDay, 1);
+    const dayOptions = [];
+    for (let d = 1; d <= maxDay + 1; d++) {
+      const found = days.find((x) => x.dayIndex === d);
+      dayOptions.push([String(d), `Day ${d}${found?.date ? ' · ' + found.date : ''}`]);
+    }
+    return {
+      title: `纳入正式行程 · ${marker.name}`,
+      ok: '纳入行程',
+      fields: [
+        { id: 'tr-pm-day', label: '纳入第几天', value: String(defaultDay), options: dayOptions },
+        { id: 'tr-pm-start', label: '开始时间（可选）', type: 'time', value: '' },
+        { id: 'tr-pm-end', label: '结束时间（可选）', type: 'time', value: '' },
+        { id: 'tr-pm-note', label: '备注（可选）', value: marker.note || '' },
+      ],
+      on: async () => {
+        const dayIndex = Math.max(1, Number(val('tr-pm-day') || defaultDay));
+        const startTime = (val('tr-pm-start') || '').trim() || null;
+        const endTime = (val('tr-pm-end') || '').trim() || null;
+        const notes = (val('tr-pm-note') || '').trim() || null;
+        const res = await postJson('draft-marker-promote', {
+          topicId: targetTopicId,
+          tripId: pinnedTripId,
+          markerId: marker.id,
+          dayIndex,
+          startTime,
+          endTime,
+          notes,
+          recomputeAdjacent: true,
+        });
+        st.selectedDraftMarkerId = '';
+        if (res?.stop?.id) {
+          st.selectedStopId = res.stop.id;
+          st.expandedRouteStopId = res.stop.id;
+        }
+        st.boardRev = (st.boardRev || 0) + 1;
+        render(true);
+        if (typeof toast === 'function') toast(`已将「${marker.name}」纳入 Day ${dayIndex}`);
+      },
+    };
+  }
+
+  function buildPromoteDraftRouteDialog(route) {
+    const targetTopicId = currentTopicId();
+    const st = stateFor(targetTopicId);
+    const bundle = st._board?.hasTrip ? st._board.bundle : null;
+    const pinnedTripId = route?.tripId || visibleTripIdFor(targetTopicId);
+    if (!route || !pinnedTripId) return null;
+    const days = bundle?.days || [];
+    const defaultDay = route.suggestedDay || (st.dayFilter && st.dayFilter !== 'all' ? Number(st.dayFilter) : 1);
+    const maxDay = Math.max(days.filter((d) => d.dayIndex >= 1).length, defaultDay, 1);
+    const dayOptions = [];
+    for (let d = 1; d <= maxDay + 1; d++) {
+      const found = days.find((x) => x.dayIndex === d);
+      dayOptions.push([String(d), `Day ${d}${found?.date ? ' · ' + found.date : ''}`]);
+    }
+    const chain = (route.waypoints || []).map((w) => w.name).join(' → ');
+    return {
+      title: `纳入候选路线 · ${route.name}`,
+      ok: '纳入正式行程',
+      fields: [
+        {
+          kv: [
+            ['路线途经', chain || '—'],
+            ['说明', '自动跳过当日已有重合点位，追加新点位并重算路线'],
+          ],
+        },
+        { id: 'tr-pr-day', label: '纳入第几天', value: String(defaultDay), options: dayOptions },
+      ],
+      on: async () => {
+        const dayIndex = Math.max(1, Number(val('tr-pr-day') || defaultDay));
+        const res = await postJson('draft-route-promote', {
+          topicId: targetTopicId,
+          tripId: pinnedTripId,
+          routeId: route.id,
+          dayIndex,
+          recomputeAdjacent: true,
+          removeLinkedMarkers: true,
+        });
+        st.selectedDraftRouteId = '';
+        st.selectedDraftMarkerId = '';
+        st.boardRev = (st.boardRev || 0) + 1;
+        render(true);
+        const count = res?.addedStops?.length || 0;
+        if (typeof toast === 'function') toast(`已将候选路线纳入 Day ${dayIndex}（新增 ${count} 站）`);
       },
     };
   }
@@ -589,6 +728,26 @@ export default function (ui) {
     if (textEl) textEl.value = '';
   }
 
+  function syncDraftSelectionDom(markerId, routeId) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('.tr-draft-item[data-draft-id]').forEach((el) => {
+      const kind = el.getAttribute('data-draft-kind');
+      const id = el.getAttribute('data-draft-id');
+      const isSel = (kind === 'marker' && id === markerId) || (kind === 'route' && id === routeId);
+      el.classList.toggle('sel', isSel);
+    });
+  }
+
+  function postToActiveMapFrame(payload) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+    const frameEl = Array.from(document.querySelectorAll('iframe[src*="/travel-ui/map.html"]')).find(
+      (f) => f.contentWindow && !f.closest('[inert]'),
+    );
+    if (!frameEl?.contentWindow) return false;
+    frameEl.contentWindow.postMessage(payload, window.location.origin);
+    return true;
+  }
+
   async function handleMapMessage(msg, frameEl) {
     if (!msg || typeof msg !== 'object') return;
     const topicId = currentTopicId();
@@ -596,7 +755,30 @@ export default function (ui) {
     if (msg.type === 'selectStop' && typeof msg.stopId === 'string') {
       st.selectedStopId = msg.stopId;
       st.expandedRouteStopId = msg.stopId;
+      st.selectedDraftMarkerId = '';
+      st.selectedDraftRouteId = '';
+      syncDraftSelectionDom('', '');
       render(true);
+    } else if (msg.type === 'selectDraftMarker' && typeof msg.markerId === 'string') {
+      st.selectedDraftMarkerId = msg.markerId;
+      st.selectedDraftRouteId = '';
+      st.selectedStopId = '';
+      syncDraftSelectionDom(msg.markerId, '');
+    } else if (msg.type === 'selectDraftRoute' && typeof msg.routeId === 'string') {
+      st.selectedDraftRouteId = msg.routeId;
+      st.selectedDraftMarkerId = '';
+      st.selectedStopId = '';
+      syncDraftSelectionDom('', msg.routeId);
+    } else if (msg.type === 'toggleMapLayer') {
+      if (msg.key === 'routes') st.showMapRoutes = !!msg.value;
+      else if (msg.key === 'drafts') {
+        st.showMapDrafts = !!msg.value;
+        if (!st.showMapDrafts) {
+          st.selectedDraftMarkerId = '';
+          st.selectedDraftRouteId = '';
+          syncDraftSelectionDom('', '');
+        }
+      }
     } else if (msg.type === 'openStopDetail' && typeof msg.stopId === 'string') {
       st.selectedStopId = msg.stopId;
       st.scheduleStopId = msg.stopId;
@@ -635,6 +817,28 @@ export default function (ui) {
       ui.dialog(buildAddStopDialog({ coord: msg.coord, frameEl }));
     } else if (msg.type === 'addSearchPoi' && msg.poi && typeof msg.poi.name === 'string') {
       ui.dialog(buildAddStopDialog({ poi: msg.poi, coord: msg.poi.coord, frameEl }));
+    } else if (msg.type === 'addDraftSearchPoi' && msg.poi && typeof msg.poi.name === 'string') {
+      ui.dialog(buildAddStopDialog({ poi: msg.poi, coord: msg.poi.coord, asDraft: true, frameEl }));
+    } else if (msg.type === 'promoteDraftMarker' && typeof msg.markerId === 'string') {
+      const marker = (st._board?.bundle?.draftMarkers || []).find((m) => m.id === msg.markerId);
+      const dlg = buildPromoteDraftMarkerDialog(marker);
+      if (dlg) ui.dialog(dlg);
+    } else if (msg.type === 'removeDraftMarker' && typeof msg.markerId === 'string') {
+      const tripId = visibleTripIdFor(topicId);
+      if (!tripId) return;
+      await postJson('draft-marker-remove', { topicId, tripId, markerId: msg.markerId });
+      if (st.selectedDraftMarkerId === msg.markerId) st.selectedDraftMarkerId = '';
+      if (typeof toast === 'function') toast('已移除候选预标记');
+    } else if (msg.type === 'promoteDraftRoute' && typeof msg.routeId === 'string') {
+      const route = (st._board?.bundle?.draftRoutes || []).find((r) => r.id === msg.routeId);
+      const dlg = buildPromoteDraftRouteDialog(route);
+      if (dlg) ui.dialog(dlg);
+    } else if (msg.type === 'removeDraftRoute' && typeof msg.routeId === 'string') {
+      const tripId = visibleTripIdFor(topicId);
+      if (!tripId) return;
+      await postJson('draft-route-remove', { topicId, tripId, routeId: msg.routeId });
+      if (st.selectedDraftRouteId === msg.routeId) st.selectedDraftRouteId = '';
+      if (typeof toast === 'function') toast('已移除候选路线');
     }
   }
 
@@ -781,11 +985,17 @@ export default function (ui) {
         // Filter mapData cleanly by selected date range (skip non-spatial pre-trip prep activities)
         // When filtering by date/range, keep only legs whose BOTH endpoints fall within the visible stops
         // so inter-day legs from distant unselected days never pull the map viewport out of the selected day!
-        const baseMapData = board.mapData || { tripId: bundle.trip.id, stops: [], legs: [] };
+        const baseMapData = board.mapData || { tripId: bundle.trip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] };
         const visibleMapStops = (baseMapData.stops || []).filter(
           (s) => s.kind !== 'prep' && s.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(s.dayIndex)),
         );
         const visibleMapStopIds = new Set(visibleMapStops.map((s) => s.id));
+        const visibleMapDraftMarkers = (baseMapData.draftMarkers || []).filter(
+          (m) => !hasRangeFilter || m.suggestedDay == null || visibleDaySet.has(m.suggestedDay),
+        );
+        const visibleMapDraftRoutes = (baseMapData.draftRoutes || []).filter(
+          (r) => !hasRangeFilter || r.suggestedDay == null || visibleDaySet.has(r.suggestedDay),
+        );
         const filteredMapData = {
           ...baseMapData,
           stops: visibleMapStops,
@@ -797,6 +1007,8 @@ export default function (ui) {
                   visibleMapStopIds.has(l.fromStopId) &&
                   visibleMapStopIds.has(l.toStopId))),
           ),
+          draftMarkers: visibleMapDraftMarkers,
+          draftRoutes: visibleMapDraftRoutes,
         };
         const viewportKey = hasRangeFilter
           ? st.rangeStart && st.rangeEnd
@@ -856,10 +1068,22 @@ export default function (ui) {
         }
 
         const stops = bundle.stops || [];
+        const draftMarkers = bundle.draftMarkers || [];
+        const draftRoutes = bundle.draftRoutes || [];
         let selectedStopId = st.selectedStopId || '';
         if (selectedStopId && !stops.some((s) => s.id === selectedStopId)) {
           selectedStopId = '';
         }
+        let selectedDraftMarkerId = st.selectedDraftMarkerId || '';
+        if (selectedDraftMarkerId && !draftMarkers.some((m) => m.id === selectedDraftMarkerId)) {
+          selectedDraftMarkerId = '';
+        }
+        let selectedDraftRouteId = st.selectedDraftRouteId || '';
+        if (selectedDraftRouteId && !draftRoutes.some((r) => r.id === selectedDraftRouteId)) {
+          selectedDraftRouteId = '';
+        }
+        const showMapRoutes = st.showMapRoutes !== false;
+        const showMapDrafts = st.showMapDrafts !== false;
         let expandedRouteStopId = st.expandedRouteStopId || '';
         if (expandedRouteStopId && !stops.some((s) => s.id === expandedRouteStopId)) {
           expandedRouteStopId = '';
@@ -903,7 +1127,12 @@ export default function (ui) {
             topicId,
             dayFilter: 'all',
             viewportKey,
+            hasRangeFilter,
+            showRoutes: showMapRoutes,
+            showDrafts: showMapDrafts,
             selectedStopId,
+            selectedDraftMarkerId,
+            selectedDraftRouteId,
             mapConfig: board.mapConfig,
             mapData: filteredMapData,
           },
@@ -912,6 +1141,10 @@ export default function (ui) {
             bundle,
             visibleDays: hasRangeFilter ? visibleDays : bundle.days || [],
             expandedStopId: expandedRouteStopId,
+            selectedDraftMarkerId,
+            selectedDraftRouteId,
+            showRoutes: showMapRoutes,
+            showDrafts: showMapDrafts,
             rangePicker,
           },
           scheduleProps: {
@@ -1048,6 +1281,8 @@ export default function (ui) {
             const cur = stateFor(targetTopicId);
             cur.tripId = '';
             cur.selectedStopId = '';
+            cur.selectedDraftMarkerId = '';
+            cur.selectedDraftRouteId = '';
             cur.expandedRouteStopId = '';
             cur.scheduleStopId = '';
             cur.syncModalOpen = false;
@@ -1098,8 +1333,76 @@ export default function (ui) {
         } else {
           st.expandedRouteStopId = stopId || '';
           st.selectedStopId = stopId || '';
+          st.selectedDraftMarkerId = '';
+          st.selectedDraftRouteId = '';
         }
         render(true);
+      },
+      focusDraftMarker({ markerId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        st.showMapDrafts = true;
+        st.selectedDraftMarkerId = markerId || '';
+        st.selectedDraftRouteId = '';
+        st.selectedStopId = '';
+        syncDraftSelectionDom(st.selectedDraftMarkerId, '');
+        if (!postToActiveMapFrame({ type: 'travel-focus-draft', kind: 'marker', id: st.selectedDraftMarkerId })) {
+          render(true);
+        }
+      },
+      focusDraftRoute({ routeId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        st.showMapDrafts = true;
+        st.selectedDraftRouteId = routeId || '';
+        st.selectedDraftMarkerId = '';
+        st.selectedStopId = '';
+        syncDraftSelectionDom('', st.selectedDraftRouteId);
+        if (!postToActiveMapFrame({ type: 'travel-focus-draft', kind: 'route', id: st.selectedDraftRouteId })) {
+          render(true);
+        }
+      },
+      promoteDraftMarker({ markerId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const marker = (st._board?.bundle?.draftMarkers || []).find((m) => m.id === markerId);
+        const dlg = buildPromoteDraftMarkerDialog(marker);
+        if (dlg) ui.dialog(dlg);
+      },
+      async removeDraftMarker({ markerId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId || !markerId) return;
+        await postJson('draft-marker-remove', { topicId, tripId, markerId });
+        if (st.selectedDraftMarkerId === markerId) st.selectedDraftMarkerId = '';
+        if (typeof toast === 'function') toast('已移除候选预标记');
+      },
+      promoteDraftRoute({ routeId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const route = (st._board?.bundle?.draftRoutes || []).find((r) => r.id === routeId);
+        const dlg = buildPromoteDraftRouteDialog(route);
+        if (dlg) ui.dialog(dlg);
+      },
+      async removeDraftRoute({ routeId }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId || !routeId) return;
+        await postJson('draft-route-remove', { topicId, tripId, routeId });
+        if (st.selectedDraftRouteId === routeId) st.selectedDraftRouteId = '';
+        if (typeof toast === 'function') toast('已移除候选路线');
+      },
+      async clearDrafts() {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId) return;
+        await postJson('draft-clear', { topicId, tripId });
+        st.selectedDraftMarkerId = '';
+        st.selectedDraftRouteId = '';
+        if (typeof toast === 'function') toast('已清空候选预标记');
       },
       async saveRouteStopNote({ stopId }) {
         const topicId = currentTopicId();
@@ -1307,6 +1610,8 @@ export default function (ui) {
         const st = stateFor(topicId);
         st.tripId = nextTripId;
         st.selectedStopId = '';
+        st.selectedDraftMarkerId = '';
+        st.selectedDraftRouteId = '';
         st.expandedRouteStopId = '';
         st.scheduleStopId = '';
         st.rangeStart = '';

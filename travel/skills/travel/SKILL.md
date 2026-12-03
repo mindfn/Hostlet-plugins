@@ -43,6 +43,10 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 
 ## 响应用户调整路线
 
+听到「先帮我标几个备选点/备选绕行路线看看」「先别改正式行程，在地图上画一下讨论」时：
+- 用 `travel.draft_marker_upsert` 在地图上临时标出候选点位（虚线浅色 ◇ 标点，可填 `groupName`、`suggestedDay` 与取舍 `note`），用 `travel.draft_route_upsert` 绘制候选临时路线（传 `waypoints` 或已有 `markerIds`，默认自动算路画虚线），**不会污染正式日程、里程或手机导出**；
+- 讨论拍板后，调 `travel.draft_marker_promote` 或 `travel.draft_route_promote` 一键纳入正式行程并重算路线；不再需要的候选调 `travel.draft_marker_remove` / `travel.draft_route_remove` 或 `travel.draft_clear` 清理。
+
 听到「Day 2 换个山」「不去高速走省道」「加个晚上吃饭的地方」「删掉这个点」时：
 - 用 `travel.stop_upsert` / `travel.stop_remove` / `travel.stop_reorder` / `travel.leg_upsert` 只改受影响的点位或路段；
 - 必要时传 `recomputeAdjacent: true` 或调 `travel.recompute_routes({ dayIndex })` 重算该日路线；
@@ -60,6 +64,8 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 | `travel.day_upsert` | 维护每日时区、多城、体能负荷、天气与环境安全提示 |
 | `travel.stop_upsert` / `stop_remove` / `stop_reorder` | 增量增删改与调序点位 |
 | `travel.leg_upsert` | 手工录入高铁/航班/索道/跨时区段与换乘缓冲 |
+| `travel.draft_marker_upsert` / `draft_marker_remove` / `draft_marker_promote` | 在地图上增删候选预标记点位（虚线 ◇，不污染正式行程），拍板后一键纳入正式行程 |
+| `travel.draft_route_upsert` / `draft_route_remove` / `draft_route_promote` / `draft_clear` | 在地图上画/删/转正候选临时虚线路线（支持 `waypoints` 或 `markerIds` 自动算路）或一键清空候选 |
 | `travel.prep_upsert` / `prep_delete` | 维护行前准备 Todo 清单（证件/电子/装备/药品/预订），人与成员共建 |
 | `travel.recompute_routes` | 批量重算道路路段并刷新天气与海拔 |
 | `travel.sync_phone` | 刷新高德个人专属地图二维码、Google 链接与 KML/GPX/Markdown |

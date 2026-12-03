@@ -255,6 +255,68 @@
       .filter(Boolean)
       .join('');
 
+    const draftMarkers = bundle.draftMarkers || [];
+    const draftRoutes = bundle.draftRoutes || [];
+    const selectedDraftMarkerId = props?.selectedDraftMarkerId || '';
+    const selectedDraftRouteId = props?.selectedDraftRouteId || '';
+    const draftTotal = draftMarkers.length + draftRoutes.length;
+    const draftSectionHtml = draftTotal
+      ? `
+        <div class="tr-draft-box">
+          <div class="tr-draft-head">
+            <span class="tr-draft-title">◇ 候选预标记 (${draftTotal})</span>
+            <button type="button" class="tr-mini-btn" data-act="plugin:travel/clearDrafts" title="清空全部候选预标记与临时路线">清空</button>
+          </div>
+          ${draftRoutes
+            .map((r) => {
+              const color = /^#[0-9a-fA-F]{6}$/.test(r.color || '') ? r.color : '#7c3aed';
+              const meta = [
+                MODE_LABELS[r.mode] || r.mode,
+                fmtDist(r.distanceMeters),
+                fmtDur(r.durationSeconds),
+                r.suggestedDay ? `D${r.suggestedDay}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return `
+                <div class="tr-draft-item ${r.id === selectedDraftRouteId ? 'sel' : ''}" data-draft-kind="route" data-draft-id="${h(r.id)}">
+                  <button type="button" class="tr-draft-main" data-act="plugin:travel/focusDraftRoute" data-route-id="${h(r.id)}">
+                    <span class="tr-draft-dot route" style="border-color:${color};color:${color}">┄</span>
+                    <span class="tr-draft-text">
+                      <span class="tr-draft-name">${h(r.name)}</span>
+                      ${meta ? `<span class="tr-draft-meta">${h(meta)}</span>` : ''}
+                    </span>
+                  </button>
+                  <div class="tr-draft-acts">
+                    <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/promoteDraftRoute" data-route-id="${h(r.id)}">纳入</button>
+                    <button type="button" class="tr-mini-btn" data-act="plugin:travel/removeDraftRoute" data-route-id="${h(r.id)}" title="移除">×</button>
+                  </div>
+                </div>`;
+            })
+            .join('')}
+          ${draftMarkers
+            .map((m) => {
+              const color = /^#[0-9a-fA-F]{6}$/.test(m.color || '') ? m.color : '#7c3aed';
+              const meta = [m.groupName, m.suggestedDay ? `建议 D${m.suggestedDay}` : '', m.note].filter(Boolean).join(' · ');
+              return `
+                <div class="tr-draft-item ${m.id === selectedDraftMarkerId ? 'sel' : ''}" data-draft-kind="marker" data-draft-id="${h(m.id)}">
+                  <button type="button" class="tr-draft-main" data-act="plugin:travel/focusDraftMarker" data-marker-id="${h(m.id)}">
+                    <span class="tr-draft-dot" style="background:${color}">◇</span>
+                    <span class="tr-draft-text">
+                      <span class="tr-draft-name">${h(m.name)}</span>
+                      ${meta ? `<span class="tr-draft-meta">${h(meta)}</span>` : ''}
+                    </span>
+                  </button>
+                  <div class="tr-draft-acts">
+                    <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/promoteDraftMarker" data-marker-id="${h(m.id)}">纳入</button>
+                    <button type="button" class="tr-mini-btn" data-act="plugin:travel/removeDraftMarker" data-marker-id="${h(m.id)}" title="移除">×</button>
+                  </div>
+                </div>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+
     return `
       <div class="tr-route-panel">
         <div class="tr-panel-bar">
@@ -262,7 +324,8 @@
           <button type="button" class="tr-icon-btn" data-act="plugin:travel/openAddStopDialog" title="添加点位" aria-label="添加点位">＋</button>
         </div>
         <div class="tr-scroll-body">
-          ${groupsHtml || '<div class="tr-muted tr-pad">该范围内暂无点位。</div>'}
+          ${draftSectionHtml}
+          ${groupsHtml || (draftTotal ? '' : '<div class="tr-muted tr-pad">该范围内暂无点位。</div>')}
         </div>
       </div>`;
   };

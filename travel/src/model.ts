@@ -215,6 +215,51 @@ export interface TripLeg {
   updatedAt: number;
 }
 
+export interface DraftMarker {
+  id: string;
+  tripId: string;
+  groupName?: string;
+  name: string;
+  kind: StopKind;
+  city?: string;
+  timezone?: string;
+  coord: GeoPoint;
+  poi?: PoiMetadata;
+  references?: StopReference[];
+  suggestedDay?: number;
+  note?: string;
+  color?: string;
+  orderIndex: number;
+  updatedAt: number;
+}
+
+export interface DraftRouteWaypoint {
+  name: string;
+  coord: GeoPoint;
+  markerId?: string;
+  city?: string;
+  address?: string;
+  kind?: StopKind;
+}
+
+export interface DraftRoute {
+  id: string;
+  tripId: string;
+  name: string;
+  mode: TransportMode;
+  avoidHighways?: boolean;
+  waypoints: DraftRouteWaypoint[];
+  distanceMeters?: number;
+  durationSeconds?: number;
+  routeSummary?: string;
+  polyline?: string;
+  polylineCrs?: CoordinateSystem;
+  suggestedDay?: number;
+  color?: string;
+  note?: string;
+  updatedAt: number;
+}
+
 export interface TripBundle {
   trip: Trip;
   days: TripDay[];
@@ -223,6 +268,8 @@ export interface TripBundle {
   stats: TripStats;
   checklist: ChecklistItem[];
   prepItems: PrepItem[];
+  draftMarkers: DraftMarker[];
+  draftRoutes: DraftRoute[];
 }
 
 export interface DayStat {

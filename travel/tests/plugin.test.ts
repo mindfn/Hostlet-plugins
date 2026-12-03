@@ -3662,3 +3662,264 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
     g.document = prevDoc;
   }
 });
+
+test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibility toggle, promote & isolation', async () => {
+  const h = createHarness({});
+  const topicId = h.topic.id;
+  const caller = { topicId };
+  const callOp = (name: string, args: any) => h.ops.get(name)!.run(args, caller);
+  try {
+    // 1. Create a formal trip with 2 days & 1 formal stop
+    const created = await callOp('travel.trip_upsert', {
+      topicId,
+      title: '华山预标记测试',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai', coord: { lat: 22.6097, lng: 114.0295, crs: 'gcj02' } },
+      startDate: '2027-01-01',
+      endDate: '2027-01-02',
+    });
+    const tripId = created.trip.id;
+    await callOp('travel.day_upsert', { topicId, tripId, dayIndex: 2, date: '2027-01-02', title: 'Day 2', timezone: 'Asia/Shanghai' });
+    await callOp('travel.stop_upsert', {
+      topicId,
+      tripId,
+      dayIndex: 2,
+      kind: 'sight',
+      name: '玉泉院',
+      city: '渭南',
+      timezone: 'Asia/Shanghai',
+      coord: { lat: 34.525, lng: 110.083, crs: 'gcj02' },
+    });
+
+    const beforeBundle = await callOp('travel.trip_get', { topicId, tripId });
+    const beforeStopCount = beforeBundle.stats.totalStops;
+    const beforeDist = beforeBundle.stats.totalDistanceMeters;
+
+    // 2. Add 2 candidate pre-markers & 1 candidate temporary route (using markerIds, offline fallback -> straight-line)
+    assert.throws(
+      () =>
+        callOp('travel.draft_marker_upsert', {
+          topicId,
+          tripId,
+          name: '非法颜色测试',
+          coord: { lat: 34.53, lng: 110.09, crs: 'gcj02' },
+          color: 'red',
+        }),
+      /颜色格式无效/,
+    );
+
+    const m1Res = await callOp('travel.draft_marker_upsert', {
+      topicId,
+      tripId,
+      groupName: '西线备选',
+      name: '西岳庙（候选）',
+      kind: 'sight',
+      city: '渭南',
+      coord: { lat: 34.573, lng: 110.098, crs: 'gcj02' },
+      suggestedDay: 2,
+      note: '如果下午时间充裕可顺路参观',
+      color: '#8b5cf6',
+    });
+    const m2Res = await callOp('travel.draft_marker_upsert', {
+      topicId,
+      tripId,
+      groupName: '西线备选',
+      name: '仙峪景区（候选）',
+      kind: 'sight',
+      city: '渭南',
+      coord: { lat: 34.516, lng: 110.055, crs: 'gcj02' },
+      suggestedDay: 2,
+      note: '小众峡谷备选',
+    });
+    const routeRes = await callOp('travel.draft_route_upsert', {
+      topicId,
+      tripId,
+      name: '备选：绕行西岳庙 + 仙峪',
+      mode: 'drive',
+      markerIds: [m1Res.marker.id, m2Res.marker.id],
+      suggestedDay: 2,
+      note: '讨论是否下午加绕行',
+    });
+    assert.equal(routeRes.route.waypoints.length, 2);
+    assert.ok((routeRes.route.distanceMeters ?? 0) > 1000, 'offline draft route computes haversine fallback distance');
+
+    // 3. Strict isolation: formal stats, KML export, and board formal stops MUST NOT be polluted by draft markers/routes!
+    const afterDraftBundle = await callOp('travel.trip_get', { topicId, tripId });
+    assert.equal(afterDraftBundle.stats.totalStops, beforeStopCount, 'draft markers must not inflate formal totalStops');
+    assert.equal(afterDraftBundle.stats.totalDistanceMeters, beforeDist, 'draft routes must not inflate formal distance');
+    assert.equal(afterDraftBundle.draftMarkers.length, 2);
+    assert.equal(afterDraftBundle.draftRoutes.length, 1);
+
+    let kmlBody = '';
+    h.routes.get('GET /api/plugins/travel/export.kml')!({
+      query: new URLSearchParams({ topicId, tripId }),
+      res: { writeHead: () => {}, end: (chunk: string) => { kmlBody = chunk; } },
+    });
+    assert.ok(!kmlBody.includes('西岳庙（候选）'), 'KML export must exclude candidate pre-markers');
+    assert.ok(!kmlBody.includes('备选：绕行西岳庙'), 'KML export must exclude candidate routes');
+
+    // Board payload exposes draftMarkers & draftRoutes with converted wgs84 + gcj02 paths
+    const boardRes = h.routes.get('GET /api/plugins/travel/board')!({
+      query: new URLSearchParams({ topicId, tripId }),
+    }) as any;
+    assert.equal(boardRes.mapData.draftMarkers.length, 2);
+    assert.equal(boardRes.mapData.draftRoutes.length, 1);
+    assert.equal(boardRes.mapData.draftRoutes[0].wgs84.length, 2);
+    assert.equal(boardRes.mapData.draftRoutes[0].gcj02.length, 2);
+
+    // 4. Promote single draft marker -> turns into formal stop and removes original draft marker
+    const promotedMarker = await callOp('travel.draft_marker_promote', {
+      topicId,
+      tripId,
+      markerId: m1Res.marker.id,
+      dayIndex: 2,
+      startTime: '14:00',
+      endTime: '15:30',
+      recomputeAdjacent: false,
+    });
+    assert.equal(promotedMarker.stop.name, '西岳庙（候选）');
+    assert.equal(promotedMarker.stop.dayIndex, 2);
+    assert.equal(promotedMarker.bundle.draftMarkers.length, 1, 'promoted draft marker is removed');
+    assert.equal(promotedMarker.bundle.draftRoutes[0].waypoints[0].markerId, undefined, 'linked markerId unlinked on remaining draft route');
+
+    // 5. Promote draft route -> skips already-promoted duplicate '西岳庙（候选）', adds '仙峪景区（候选）', removes route + linked marker!
+    const promotedRoute = await callOp('travel.draft_route_promote', {
+      topicId,
+      tripId,
+      routeId: routeRes.route.id,
+      dayIndex: 2,
+      recomputeAdjacent: false,
+    });
+    assert.deepEqual(promotedRoute.skippedWaypoints, ['西岳庙（候选）']);
+    assert.deepEqual(promotedRoute.addedStops.map((s: any) => s.name), ['仙峪景区（候选）']);
+    assert.equal(promotedRoute.bundle.draftRoutes.length, 0);
+    assert.equal(promotedRoute.bundle.draftMarkers.length, 0);
+
+    // 6. Add another draft marker & test draft_clear
+    await callOp('travel.draft_marker_upsert', {
+      topicId,
+      tripId,
+      name: '临时备选晚餐',
+      coord: { lat: 34.53, lng: 110.09, crs: 'gcj02' },
+    });
+    const cleared = await callOp('travel.draft_clear', { topicId, tripId });
+    assert.equal(cleared.removedMarkers, 1);
+    assert.equal(cleared.bundle.draftMarkers.length, 0);
+
+    // 7. Console view.mjs + components.js: route/draft visibility toggle persists across tab switches & routePanel renders drafts cleanly
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const compSrc = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+    const PDL_COMPONENTS: Record<string, (props: any) => string> = {};
+    new Function('PDL_COMPONENTS', 'globalThis', compSrc)(PDL_COMPONENTS, { h: (s: unknown) => String(s ?? '') });
+
+    const g = globalThis as any;
+    const prev = { S: g.S, HL: g.HL, VM: g.VM, render: g.render, window: g.window, document: g.document, toast: g.toast };
+    const openedDlgs: any[] = [];
+    try {
+      g.S = { plug: {} };
+      g.HL = { topic: { id: 'top_040_ui', title: 'UI 测试' } };
+      g.render = () => {};
+      g.toast = () => {};
+      g.window = undefined;
+      g.document = undefined;
+
+      const uiBoard = {
+        hasTrip: true,
+        activeTripId: 'trip_ui',
+        topicPlans: [{ id: 'trip_ui', title: '华山', isActive: true }],
+        trips: [],
+        mapConfig: {},
+        bundle: {
+          trip: { id: 'trip_ui', title: '华山', region: 'cn', defaultProvider: 'amap', homeTimezone: 'Asia/Shanghai' },
+          days: [
+            { dayIndex: 1, date: '2027-01-01', title: 'D1' },
+            { dayIndex: 2, date: '2027-01-02', title: 'D2' },
+          ],
+          stops: [{ id: 's1', dayIndex: 1, kind: 'sight', name: '站1', status: 'planned' }],
+          legs: [],
+          prepItems: [],
+          draftMarkers: [
+            { id: 'dm1', tripId: 'trip_ui', name: '候选点A', kind: 'sight', coord: { lat: 34.5, lng: 110.1, crs: 'gcj02' }, suggestedDay: 2, note: '备选' },
+          ],
+          draftRoutes: [
+            { id: 'dr1', tripId: 'trip_ui', name: '候选绕行线', mode: 'drive', waypoints: [{ name: 'A', coord: { lat: 34.5, lng: 110.1, crs: 'gcj02' } }, { name: 'B', coord: { lat: 34.6, lng: 110.2, crs: 'gcj02' } }], distanceMeters: 8500, durationSeconds: 900, suggestedDay: 2 },
+          ],
+        },
+        mapData: {
+          tripId: 'trip_ui',
+          region: 'cn',
+          stops: [{ id: 's1', dayIndex: 1, kind: 'sight', name: '站1', wgs84: { lat: 34.5, lng: 110.0 } }],
+          legs: [],
+          draftMarkers: [
+            { id: 'dm1', name: '候选点A', suggestedDay: 2, wgs84: { lat: 34.5, lng: 110.1 } },
+            { id: 'dm_any', name: '全局候选点', suggestedDay: null, wgs84: { lat: 34.52, lng: 110.12 } },
+          ],
+          draftRoutes: [
+            { id: 'dr1', name: '候选绕行线', suggestedDay: 2, wgs84: [[34.5, 110.1], [34.6, 110.2]] },
+          ],
+        },
+      };
+      g.VM = { plugin: () => ({ board: uiBoard, load: false, pending: false }) };
+
+      const bindings = viewMod({
+        signal: new AbortController().signal,
+        request: async () => ({ ok: true }),
+        dialog: (d: any) => openedDlgs.push(d),
+      });
+
+      // Default visibility flags are true
+      assert.equal(bindings.models.workbench().mapPayload.showRoutes, true);
+      assert.equal(bindings.models.workbench().mapPayload.showDrafts, true);
+
+      // Toggle routes OFF from map iframe -> persists across Schedule -> Map tab switch!
+      await bindings.actions.mapMessage({ type: 'toggleMapLayer', key: 'routes', value: false });
+      g.S.plug.travel.top_040_ui.tab = 'schedule';
+      bindings.models.workbench();
+      g.S.plug.travel.top_040_ui.tab = 'map';
+      assert.equal(bindings.models.workbench().mapPayload.showRoutes, false, 'showRoutes=false must persist across tab switches');
+
+      // Filtering to Day 1 excludes suggestedDay=2 drafts while keeping unassigned (suggestedDay=null) drafts
+      g.S.plug.travel.top_040_ui.rangeStart = '2027-01-01';
+      g.S.plug.travel.top_040_ui.rangeEnd = '2027-01-01';
+      const mD1 = bindings.models.workbench();
+      assert.deepEqual(mD1.mapPayload.mapData.draftMarkers.map((m: any) => m.id), ['dm_any']);
+      assert.equal(mD1.mapPayload.mapData.draftRoutes.length, 0);
+
+      // addDraftSearchPoi opens dialog defaulting to draft target
+      await bindings.actions.mapMessage({
+        type: 'addDraftSearchPoi',
+        poi: { name: '候选寺庙', city: '渭南', coord: { lat: 34.55, lng: 110.09, crs: 'gcj02' } },
+      });
+      const draftDlg = openedDlgs.at(-1);
+      assert.ok(draftDlg?.title.includes('候选预标记'));
+      const targetField = draftDlg.fields.find((f: any) => f.id === 'tr-st-target');
+      assert.equal(targetField?.value, 'draft');
+
+      // routePanel renders candidate section when drafts exist, omits it cleanly when none exist
+      const renderRoutePanel = PDL_COMPONENTS['plugin:travel/routePanel']!;
+      const rpHtmlWithDrafts = renderRoutePanel(mD1.routePanelProps);
+      assert.ok(rpHtmlWithDrafts.includes('tr-draft-box'), 'routePanel renders candidate pre-marker box');
+      assert.ok(rpHtmlWithDrafts.includes('候选绕行线') && rpHtmlWithDrafts.includes('候选点A'));
+
+      const rpHtmlEmpty = renderRoutePanel({
+        ...mD1.routePanelProps,
+        bundle: { ...uiBoard.bundle, draftMarkers: [], draftRoutes: [] },
+      });
+      assert.ok(!rpHtmlEmpty.includes('tr-draft-box'), 'routePanel omits candidate box when no drafts exist');
+    } finally {
+      g.S = prev.S;
+      g.HL = prev.HL;
+      g.VM = prev.VM;
+      g.render = prev.render;
+      g.window = prev.window;
+      g.document = prev.document;
+      g.toast = prev.toast;
+    }
+  } finally {
+    h.cleanup();
+  }
+});

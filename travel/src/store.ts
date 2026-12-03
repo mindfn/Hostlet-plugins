@@ -12,6 +12,9 @@ import {
   assertValidTimezone,
   sortTripDaysCanonical,
   type AnchorPlace,
+  type DraftMarker,
+  type DraftRoute,
+  type DraftRouteWaypoint,
   type MapProviderId,
   type PhoneSyncSummary,
   type PhysicalLoad,
@@ -200,6 +203,40 @@ export interface UpsertLegInput {
   manualOverride?: boolean;
 }
 
+export interface UpsertDraftMarkerInput {
+  id?: string;
+  tripId: string;
+  groupName?: string | null;
+  name: string;
+  kind?: StopKind;
+  city?: string | null;
+  timezone?: string | null;
+  coord: GeoPoint;
+  poi?: PoiMetadata | null;
+  references?: StopReference[] | null;
+  suggestedDay?: number | null;
+  note?: string | null;
+  color?: string | null;
+  orderIndex?: number;
+}
+
+export interface UpsertDraftRouteInput {
+  id?: string;
+  tripId: string;
+  name: string;
+  mode?: TransportMode;
+  avoidHighways?: boolean;
+  waypoints: DraftRouteWaypoint[];
+  distanceMeters?: number | null;
+  durationSeconds?: number | null;
+  routeSummary?: string | null;
+  polyline?: string | null;
+  polylineCrs?: 'gcj02' | 'wgs84' | null;
+  suggestedDay?: number | null;
+  color?: string | null;
+  note?: string | null;
+}
+
 export class TravelStore {
   private readonly db: DatabaseSync;
 
@@ -347,6 +384,43 @@ export class TravelStore {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_trip_prep_order ON trip_prep_items(trip_id, order_index);
+
+      CREATE TABLE IF NOT EXISTS trip_draft_markers (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        group_name TEXT,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'sight',
+        city TEXT,
+        timezone TEXT,
+        coord_json TEXT NOT NULL,
+        poi_json TEXT,
+        suggested_day INTEGER,
+        note TEXT,
+        color TEXT,
+        order_index INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_trip_draft_markers_order ON trip_draft_markers(trip_id, order_index);
+
+      CREATE TABLE IF NOT EXISTS trip_draft_routes (
+        id TEXT PRIMARY KEY,
+        trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'drive',
+        avoid_highways INTEGER NOT NULL DEFAULT 0,
+        waypoints_json TEXT NOT NULL,
+        distance_meters REAL,
+        duration_seconds REAL,
+        route_summary TEXT,
+        polyline TEXT,
+        polyline_crs TEXT,
+        suggested_day INTEGER,
+        color TEXT,
+        note TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_trip_draft_routes_trip ON trip_draft_routes(trip_id, updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS api_cache (
         cache_key TEXT PRIMARY KEY,
@@ -1423,6 +1497,311 @@ export class TravelStore {
     this.db.prepare('DELETE FROM trip_legs WHERE trip_id = ? AND day_index = ? AND manual_override = 0').run(tripId, dayIndex);
   }
 
+  private sanitizeHexColor(raw?: string | null): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+      throw new Error(`颜色格式无效，仅支持 6 位十六进制如 #8b5cf6: ${trimmed}`);
+    }
+    return trimmed.toLowerCase();
+  }
+
+  private assertValidCoord(coord: GeoPoint, label = '坐标'): GeoPoint {
+    if (
+      !coord ||
+      typeof coord.lat !== 'number' ||
+      typeof coord.lng !== 'number' ||
+      !Number.isFinite(coord.lat) ||
+      !Number.isFinite(coord.lng) ||
+      coord.lat < -90 ||
+      coord.lat > 90 ||
+      coord.lng < -180 ||
+      coord.lng > 180
+    ) {
+      throw new Error(`${label}经纬度无效`);
+    }
+    const crs = coord.crs === 'gcj02' ? 'gcj02' : 'wgs84';
+    return { lat: coord.lat, lng: coord.lng, crs };
+  }
+
+  private rowToDraftMarker(row: Record<string, unknown>): DraftMarker {
+    const decoded = decodeStopPoiAndRefs(row.poi_json);
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      groupName: typeof row.group_name === 'string' && row.group_name ? row.group_name : undefined,
+      name: String(row.name),
+      kind: (typeof row.kind === 'string' && row.kind ? row.kind : 'sight') as StopKind,
+      city: typeof row.city === 'string' && row.city ? row.city : undefined,
+      timezone: typeof row.timezone === 'string' && row.timezone ? row.timezone : undefined,
+      coord: parseJson<GeoPoint>(row.coord_json, { lat: 0, lng: 0, crs: 'wgs84' }),
+      poi: decoded.poi,
+      references: decoded.references,
+      suggestedDay: typeof row.suggested_day === 'number' ? row.suggested_day : undefined,
+      note: typeof row.note === 'string' && row.note ? row.note : undefined,
+      color: typeof row.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(row.color) ? row.color : undefined,
+      orderIndex: Number(row.order_index ?? 0),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private rowToDraftRoute(row: Record<string, unknown>): DraftRoute {
+    return {
+      id: String(row.id),
+      tripId: String(row.trip_id),
+      name: String(row.name),
+      mode: (typeof row.mode === 'string' && row.mode ? row.mode : 'drive') as TransportMode,
+      avoidHighways: Boolean(row.avoid_highways),
+      waypoints: parseJson<DraftRouteWaypoint[]>(row.waypoints_json, []),
+      distanceMeters: typeof row.distance_meters === 'number' ? row.distance_meters : undefined,
+      durationSeconds: typeof row.duration_seconds === 'number' ? row.duration_seconds : undefined,
+      routeSummary: typeof row.route_summary === 'string' && row.route_summary ? row.route_summary : undefined,
+      polyline: typeof row.polyline === 'string' && row.polyline ? row.polyline : undefined,
+      polylineCrs: row.polyline_crs === 'gcj02' || row.polyline_crs === 'wgs84' ? row.polyline_crs : undefined,
+      suggestedDay: typeof row.suggested_day === 'number' ? row.suggested_day : undefined,
+      color: typeof row.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(row.color) ? row.color : undefined,
+      note: typeof row.note === 'string' && row.note ? row.note : undefined,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listDraftMarkers(tripId: string): DraftMarker[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trip_draft_markers WHERE trip_id = ? ORDER BY order_index ASC, updated_at ASC')
+      .all(tripId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToDraftMarker(r));
+  }
+
+  getDraftMarker(id: string): DraftMarker | undefined {
+    const row = this.db.prepare('SELECT * FROM trip_draft_markers WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToDraftMarker(row) : undefined;
+  }
+
+  upsertDraftMarker(input: UpsertDraftMarkerInput): DraftMarker {
+    const trip = this.getTripById(input.tripId);
+    if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    const name = (input.name ?? '').trim();
+    if (!name) throw new Error('预标记点位名称不能为空');
+    const coord = this.assertValidCoord(input.coord, '预标记点位');
+    const tz = input.timezone ? assertValidTimezone(input.timezone) : undefined;
+    const suggestedDay =
+      input.suggestedDay === null
+        ? null
+        : input.suggestedDay !== undefined
+          ? Math.max(1, Math.floor(Number(input.suggestedDay)))
+          : undefined;
+    const color = input.color === null ? null : input.color !== undefined ? (this.sanitizeHexColor(input.color) ?? null) : undefined;
+    const now = Date.now();
+
+    const prev = input.id ? this.getDraftMarker(input.id) : undefined;
+    if (prev && prev.tripId !== input.tripId) {
+      throw new Error(`预标记点位不属于当前方案: ${input.id}`);
+    }
+
+    if (prev) {
+      const nextPoi = input.poi === undefined ? prev.poi : input.poi;
+      const nextRefs = input.references === undefined ? prev.references : input.references;
+      const encodedPoi = encodeStopPoiAndRefs(nextPoi, nextRefs);
+      this.db
+        .prepare(
+          `UPDATE trip_draft_markers SET
+            group_name = ?, name = ?, kind = ?, city = ?, timezone = ?, coord_json = ?,
+            poi_json = ?, suggested_day = ?, note = ?, color = ?, order_index = ?, updated_at = ?
+          WHERE id = ? AND trip_id = ?`,
+        )
+        .run(
+          input.groupName === undefined ? prev.groupName ?? null : (input.groupName?.trim() || null),
+          name,
+          input.kind ?? prev.kind,
+          input.city === undefined ? prev.city ?? null : (input.city?.trim() || null),
+          input.timezone === undefined ? prev.timezone ?? null : tz ?? null,
+          JSON.stringify(coord),
+          encodedPoi,
+          suggestedDay === undefined ? prev.suggestedDay ?? null : suggestedDay,
+          input.note === undefined ? prev.note ?? null : (input.note?.trim() || null),
+          color === undefined ? prev.color ?? null : color,
+          input.orderIndex ?? prev.orderIndex,
+          now,
+          prev.id,
+          input.tripId,
+        );
+      this.bumpVersion(input.tripId, now);
+      return this.getDraftMarker(prev.id)!;
+    }
+
+    const existing = this.listDraftMarkers(input.tripId);
+    const orderIndex = input.orderIndex ?? existing.length;
+    const id = input.id?.trim() || genId('dm');
+    const encodedPoi = encodeStopPoiAndRefs(input.poi, input.references);
+    this.db
+      .prepare(
+        `INSERT INTO trip_draft_markers (
+          id, trip_id, group_name, name, kind, city, timezone, coord_json,
+          poi_json, suggested_day, note, color, order_index, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        input.groupName?.trim() || null,
+        name,
+        input.kind ?? 'sight',
+        input.city?.trim() || null,
+        tz ?? null,
+        JSON.stringify(coord),
+        encodedPoi,
+        suggestedDay ?? null,
+        input.note?.trim() || null,
+        color ?? null,
+        orderIndex,
+        now,
+      );
+    this.bumpVersion(input.tripId, now);
+    return this.getDraftMarker(id)!;
+  }
+
+  removeDraftMarker(tripId: string, markerId: string): boolean {
+    const res = this.db.prepare('DELETE FROM trip_draft_markers WHERE id = ? AND trip_id = ?').run(markerId, tripId);
+    const removed = Number(res.changes) > 0;
+    if (removed) {
+      // Unlink markerId inside any draft routes while preserving their waypoint coordinates
+      const routes = this.listDraftRoutes(tripId);
+      const upd = this.db.prepare('UPDATE trip_draft_routes SET waypoints_json = ?, updated_at = ? WHERE id = ?');
+      const now = Date.now();
+      for (const r of routes) {
+        if (r.waypoints.some((w) => w.markerId === markerId)) {
+          const cleaned = r.waypoints.map((w) => (w.markerId === markerId ? { ...w, markerId: undefined } : w));
+          upd.run(JSON.stringify(cleaned), now, r.id);
+        }
+      }
+      this.bumpVersion(tripId, now);
+    }
+    return removed;
+  }
+
+  listDraftRoutes(tripId: string): DraftRoute[] {
+    const rows = this.db
+      .prepare('SELECT * FROM trip_draft_routes WHERE trip_id = ? ORDER BY updated_at ASC')
+      .all(tripId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToDraftRoute(r));
+  }
+
+  getDraftRoute(id: string): DraftRoute | undefined {
+    const row = this.db.prepare('SELECT * FROM trip_draft_routes WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToDraftRoute(row) : undefined;
+  }
+
+  upsertDraftRoute(input: UpsertDraftRouteInput): DraftRoute {
+    const trip = this.getTripById(input.tripId);
+    if (!trip) throw new Error(`行程不存在: ${input.tripId}`);
+    const name = (input.name ?? '').trim();
+    if (!name) throw new Error('候选路线名称不能为空');
+    if (!Array.isArray(input.waypoints) || input.waypoints.length < 2) {
+      throw new Error('候选路线至少需要 2 个坐标点位');
+    }
+    const cleanWaypoints: DraftRouteWaypoint[] = input.waypoints.map((wp, idx) => {
+      const wpName = (wp?.name ?? '').trim() || `途经点 ${idx + 1}`;
+      const coord = this.assertValidCoord(wp.coord, `候选路线第 ${idx + 1} 点`);
+      return {
+        name: wpName,
+        coord,
+        ...(wp.markerId ? { markerId: wp.markerId } : {}),
+        ...(wp.city?.trim() ? { city: wp.city.trim() } : {}),
+        ...(wp.address?.trim() ? { address: wp.address.trim() } : {}),
+        ...(wp.kind ? { kind: wp.kind } : {}),
+      };
+    });
+    const suggestedDay =
+      input.suggestedDay === null
+        ? null
+        : input.suggestedDay !== undefined
+          ? Math.max(1, Math.floor(Number(input.suggestedDay)))
+          : undefined;
+    const color = input.color === null ? null : input.color !== undefined ? (this.sanitizeHexColor(input.color) ?? null) : undefined;
+    const now = Date.now();
+
+    const prev = input.id ? this.getDraftRoute(input.id) : undefined;
+    if (prev && prev.tripId !== input.tripId) {
+      throw new Error(`候选路线不属于当前方案: ${input.id}`);
+    }
+
+    if (prev) {
+      this.db
+        .prepare(
+          `UPDATE trip_draft_routes SET
+            name = ?, mode = ?, avoid_highways = ?, waypoints_json = ?,
+            distance_meters = ?, duration_seconds = ?, route_summary = ?,
+            polyline = ?, polyline_crs = ?, suggested_day = ?, color = ?, note = ?, updated_at = ?
+          WHERE id = ? AND trip_id = ?`,
+        )
+        .run(
+          name,
+          input.mode ?? prev.mode,
+          (input.avoidHighways ?? prev.avoidHighways) ? 1 : 0,
+          JSON.stringify(cleanWaypoints),
+          input.distanceMeters === undefined ? prev.distanceMeters ?? null : input.distanceMeters,
+          input.durationSeconds === undefined ? prev.durationSeconds ?? null : input.durationSeconds,
+          input.routeSummary === undefined ? prev.routeSummary ?? null : (input.routeSummary?.trim() || null),
+          input.polyline === undefined ? prev.polyline ?? null : input.polyline,
+          input.polylineCrs === undefined ? prev.polylineCrs ?? null : input.polylineCrs,
+          suggestedDay === undefined ? prev.suggestedDay ?? null : suggestedDay,
+          color === undefined ? prev.color ?? null : color,
+          input.note === undefined ? prev.note ?? null : (input.note?.trim() || null),
+          now,
+          prev.id,
+          input.tripId,
+        );
+      this.bumpVersion(input.tripId, now);
+      return this.getDraftRoute(prev.id)!;
+    }
+
+    const id = input.id?.trim() || genId('dr');
+    this.db
+      .prepare(
+        `INSERT INTO trip_draft_routes (
+          id, trip_id, name, mode, avoid_highways, waypoints_json,
+          distance_meters, duration_seconds, route_summary, polyline, polyline_crs,
+          suggested_day, color, note, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.tripId,
+        name,
+        input.mode ?? trip.primaryMode ?? 'drive',
+        input.avoidHighways ? 1 : 0,
+        JSON.stringify(cleanWaypoints),
+        input.distanceMeters ?? null,
+        input.durationSeconds ?? null,
+        input.routeSummary?.trim() || null,
+        input.polyline ?? null,
+        input.polylineCrs ?? null,
+        suggestedDay ?? null,
+        color ?? null,
+        input.note?.trim() || null,
+        now,
+      );
+    this.bumpVersion(input.tripId, now);
+    return this.getDraftRoute(id)!;
+  }
+
+  removeDraftRoute(tripId: string, routeId: string): boolean {
+    const res = this.db.prepare('DELETE FROM trip_draft_routes WHERE id = ? AND trip_id = ?').run(routeId, tripId);
+    const removed = Number(res.changes) > 0;
+    if (removed) this.bumpVersion(tripId);
+    return removed;
+  }
+
+  clearDrafts(tripId: string): { removedMarkers: number; removedRoutes: number } {
+    const r1 = this.db.prepare('DELETE FROM trip_draft_markers WHERE trip_id = ?').run(tripId);
+    const r2 = this.db.prepare('DELETE FROM trip_draft_routes WHERE trip_id = ?').run(tripId);
+    const removedMarkers = Number(r1.changes);
+    const removedRoutes = Number(r2.changes);
+    if (removedMarkers > 0 || removedRoutes > 0) this.bumpVersion(tripId);
+    return { removedMarkers, removedRoutes };
+  }
+
   getBundle(topicId: string, dailyMoveHoursWarn = 6, tripId?: string): TripBundle | undefined {
     const trip = this.getTripByTopic(topicId, tripId);
     if (!trip) return undefined;
@@ -1435,8 +1814,10 @@ export class TravelStore {
       .slice()
       .sort((a, b) => (dayRank.get(a.dayIndex) ?? 9999) - (dayRank.get(b.dayIndex) ?? 9999));
     const prepItems = this.listPrepItems(trip.id);
+    const draftMarkers = this.listDraftMarkers(trip.id);
+    const draftRoutes = this.listDraftRoutes(trip.id);
     const { stats, checklist } = analyzeTrip(trip, days, stops, legs, dailyMoveHoursWarn);
-    return { trip, days, stops, legs, stats, checklist, prepItems };
+    return { trip, days, stops, legs, stats, checklist, prepItems, draftMarkers, draftRoutes };
   }
 
   getCache<T>(key: string): T | undefined {

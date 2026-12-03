@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { convertPoint, haversineMeters, type GeoPoint } from './geo.ts';
+import { convertPoint, decodePolyline, haversineMeters, type GeoPoint } from './geo.ts';
 import {
   buildDayNavLinks,
   buildGpx,
@@ -13,9 +13,13 @@ import {
   describeTimezoneShift,
   isLegActiveInOrder,
   orderTravelDayIndexes,
+  type DraftMarker,
+  type DraftRoute,
+  type DraftRouteWaypoint,
   type MapProviderId,
   type PhoneSyncSummary,
   type PrepItem,
+  type StopKind,
   type TransportMode,
   type Trip,
   type TripBundle,
@@ -25,7 +29,16 @@ import {
 import { renderQrSvg } from './qr.ts';
 import type { AmapPersonalMapLine } from './providers/amap.ts';
 import type { MapRouter } from './providers/index.ts';
-import type { TravelStore, UpsertDayInput, UpsertLegInput, UpsertPrepItemInput, UpsertStopInput, UpsertTripInput } from './store.ts';
+import type {
+  TravelStore,
+  UpsertDayInput,
+  UpsertDraftMarkerInput,
+  UpsertDraftRouteInput,
+  UpsertLegInput,
+  UpsertPrepItemInput,
+  UpsertStopInput,
+  UpsertTripInput,
+} from './store.ts';
 
 export interface AtomicFileEntry {
   path: string;
@@ -649,6 +662,269 @@ export class TravelService {
     return { deleted, bundle: this.requireBundle(topicId, trip.id) };
   }
 
+  upsertDraftMarker(
+    topicId: string,
+    input: Omit<UpsertDraftMarkerInput, 'tripId'> & { tripId?: string },
+  ): { marker: DraftMarker; bundle: TripBundle } {
+    const { tripId, ...markerInput } = input;
+    const trip = this.store.getTripByTopic(topicId, tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
+    const marker = this.store.upsertDraftMarker({ ...markerInput, tripId: trip.id });
+    this.onChanged?.(topicId);
+    return { marker, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  removeDraftMarker(topicId: string, markerId: string, tripId?: string): { deleted: boolean; bundle: TripBundle } {
+    const trip = this.store.getTripByTopic(topicId, tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程。');
+    const deleted = this.store.removeDraftMarker(trip.id, markerId);
+    if (deleted) this.onChanged?.(topicId);
+    return { deleted, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  async promoteDraftMarker(
+    topicId: string,
+    input: {
+      tripId?: string;
+      markerId: string;
+      dayIndex?: number;
+      date?: string | null;
+      orderIndex?: number;
+      kind?: StopKind;
+      name?: string;
+      startTime?: string | null;
+      endTime?: string | null;
+      notes?: string | null;
+      recomputeAdjacent?: boolean;
+    },
+  ): Promise<{ stop: TripStop; bundle: TripBundle }> {
+    const trip = this.store.getTripByTopic(topicId, input.tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程。');
+    const marker = this.store.getDraftMarker(input.markerId);
+    if (!marker || marker.tripId !== trip.id) {
+      throw new Error(`候选预标记点位不存在: ${input.markerId}`);
+    }
+    const targetDayIndex = input.date ? input.dayIndex : (input.dayIndex ?? marker.suggestedDay ?? 1);
+    const created = await this.upsertStop(topicId, {
+      tripId: trip.id,
+      ...(targetDayIndex !== undefined ? { dayIndex: targetDayIndex } : {}),
+      ...(input.date ? { date: input.date } : {}),
+      ...(input.orderIndex !== undefined ? { orderIndex: input.orderIndex } : {}),
+      kind: input.kind ?? marker.kind ?? 'sight',
+      name: (input.name ?? marker.name).trim(),
+      city: marker.city ?? null,
+      timezone: marker.timezone ?? trip.homeTimezone,
+      startTime: input.startTime ?? null,
+      endTime: input.endTime ?? null,
+      coord: marker.coord,
+      poi: marker.poi ?? null,
+      references: marker.references ?? null,
+      notes: input.notes === undefined ? (marker.note ?? null) : input.notes,
+      recomputeAdjacent: input.recomputeAdjacent ?? true,
+    });
+    // Remove draft marker only after formal stop creation succeeds
+    this.store.removeDraftMarker(trip.id, marker.id);
+    this.onChanged?.(topicId);
+    return { stop: created.stop, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  async upsertDraftRoute(
+    topicId: string,
+    input: Omit<UpsertDraftRouteInput, 'tripId' | 'waypoints'> & {
+      tripId?: string;
+      waypoints?: DraftRouteWaypoint[];
+      markerIds?: string[];
+      autoRoute?: boolean;
+    },
+  ): Promise<{ route: DraftRoute; bundle: TripBundle }> {
+    const { tripId, markerIds, autoRoute, waypoints: rawWaypoints, ...rest } = input;
+    const trip = this.store.getTripByTopic(topicId, tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程，请先调用 travel.trip_upsert。');
+
+    let waypoints: DraftRouteWaypoint[] = [];
+    if (Array.isArray(rawWaypoints) && rawWaypoints.length >= 2) {
+      waypoints = rawWaypoints;
+    } else if (Array.isArray(markerIds) && markerIds.length >= 2) {
+      for (const mid of markerIds) {
+        const m = this.store.getDraftMarker(mid);
+        if (!m || m.tripId !== trip.id) {
+          throw new Error(`候选预标记点位不存在或不属于当前方案: ${mid}`);
+        }
+        waypoints.push({
+          name: m.name,
+          coord: m.coord,
+          markerId: m.id,
+          city: m.city,
+          address: m.poi?.address,
+          kind: m.kind,
+        });
+      }
+    } else {
+      throw new Error('候选路线至少需要 2 个 waypoints 或 2 个 markerIds');
+    }
+
+    const mode = rest.mode ?? trip.primaryMode ?? 'drive';
+    let distanceMeters = rest.distanceMeters;
+    let durationSeconds = rest.durationSeconds;
+    let routeSummary = rest.routeSummary;
+    let polyline = rest.polyline;
+    let polylineCrs = rest.polylineCrs;
+
+    if (autoRoute !== false && polyline === undefined && waypoints.length >= 2) {
+      try {
+        const res = await this.router.planRoute({
+          origin: waypoints[0]!.coord,
+          destination: waypoints[waypoints.length - 1]!.coord,
+          waypoints: waypoints.length > 2 ? waypoints.slice(1, -1).map((w) => w.coord) : undefined,
+          mode,
+          avoidHighways: !!rest.avoidHighways,
+          provider: trip.defaultProvider === 'google' ? 'google' : trip.defaultProvider === 'amap' ? 'amap' : 'auto',
+          originName: waypoints[0]!.name,
+          destinationName: waypoints[waypoints.length - 1]!.name,
+        });
+        if (res.polyline) {
+          polyline = res.polyline;
+          polylineCrs = res.polylineCrs;
+        }
+        if (distanceMeters === undefined && typeof res.distanceMeters === 'number') {
+          distanceMeters = res.distanceMeters;
+        }
+        if (durationSeconds === undefined && typeof res.durationSeconds === 'number') {
+          durationSeconds = res.durationSeconds;
+        }
+        if (routeSummary === undefined && res.routeSummary) {
+          routeSummary = res.routeSummary;
+        }
+      } catch {
+        // Graceful fallback to straight-line connecting waypoints when offline or API key absent
+        if (distanceMeters === undefined) {
+          let totalM = 0;
+          for (let i = 0; i < waypoints.length - 1; i++) {
+            totalM += haversineMeters(waypoints[i]!.coord, waypoints[i + 1]!.coord);
+          }
+          distanceMeters = totalM;
+        }
+      }
+    }
+
+    const route = this.store.upsertDraftRoute({
+      ...rest,
+      tripId: trip.id,
+      mode,
+      waypoints,
+      distanceMeters,
+      durationSeconds,
+      routeSummary,
+      polyline,
+      polylineCrs,
+    });
+    this.onChanged?.(topicId);
+    return { route, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  removeDraftRoute(topicId: string, routeId: string, tripId?: string): { deleted: boolean; bundle: TripBundle } {
+    const trip = this.store.getTripByTopic(topicId, tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程。');
+    const deleted = this.store.removeDraftRoute(trip.id, routeId);
+    if (deleted) this.onChanged?.(topicId);
+    return { deleted, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  async promoteDraftRoute(
+    topicId: string,
+    input: {
+      tripId?: string;
+      routeId: string;
+      dayIndex?: number;
+      date?: string | null;
+      recomputeAdjacent?: boolean;
+      removeLinkedMarkers?: boolean;
+    },
+  ): Promise<{ addedStops: TripStop[]; skippedWaypoints: string[]; bundle: TripBundle }> {
+    const trip = this.store.getTripByTopic(topicId, input.tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程。');
+    const route = this.store.getDraftRoute(input.routeId);
+    if (!route || route.tripId !== trip.id) {
+      throw new Error(`候选路线不存在: ${input.routeId}`);
+    }
+
+    const targetDayIndex = input.date ? input.dayIndex : (input.dayIndex ?? route.suggestedDay ?? 1);
+    const existingStops = this.store.listStops(trip.id).filter((s) => s.status !== 'skipped' && s.kind !== 'prep');
+    const targetDayRecord = input.date
+      ? this.store.listDays(trip.id).find((d) => d.date === input.date)
+      : this.store.listDays(trip.id).find((d) => d.dayIndex === targetDayIndex);
+    const existingOnDay = targetDayRecord
+      ? existingStops.filter((s) => s.dayIndex === targetDayRecord.dayIndex)
+      : [];
+
+    const addedStops: TripStop[] = [];
+    const skippedWaypoints: string[] = [];
+    const linkedMarkerIds = new Set<string>();
+    const touchedDays = new Set<number>();
+
+    for (const wp of route.waypoints) {
+      if (wp.markerId) linkedMarkerIds.add(wp.markerId);
+      const linked = wp.markerId ? this.store.getDraftMarker(wp.markerId) : undefined;
+      const wpNameNorm = wp.name.trim().toLowerCase();
+      const isDuplicate = [...existingOnDay, ...addedStops].some((s) => {
+        if (s.name.trim().toLowerCase() === wpNameNorm) return true;
+        if (s.coord && haversineMeters(s.coord, wp.coord) < 150) return true;
+        return false;
+      });
+      if (isDuplicate) {
+        skippedWaypoints.push(wp.name);
+        continue;
+      }
+      const created = await this.upsertStop(topicId, {
+        tripId: trip.id,
+        ...(targetDayIndex !== undefined ? { dayIndex: targetDayIndex } : {}),
+        ...(input.date ? { date: input.date } : {}),
+        kind: wp.kind ?? linked?.kind ?? 'sight',
+        name: wp.name,
+        city: wp.city ?? linked?.city ?? null,
+        timezone: linked?.timezone ?? targetDayRecord?.timezone ?? trip.homeTimezone,
+        coord: wp.coord,
+        poi: linked?.poi ?? (wp.address ? { provider: 'manual', address: wp.address } : null),
+        references: linked?.references ?? null,
+        notes: linked?.note ?? route.note ?? null,
+        recomputeAdjacent: false,
+      });
+      addedStops.push(created.stop);
+      touchedDays.add(created.stop.dayIndex);
+    }
+
+    this.store.removeDraftRoute(trip.id, route.id);
+    if (input.removeLinkedMarkers !== false) {
+      for (const mid of linkedMarkerIds) {
+        this.store.removeDraftMarker(trip.id, mid);
+      }
+    }
+
+    if ((input.recomputeAdjacent ?? true) && touchedDays.size > 0) {
+      const affected = this.expandWithFollowingDays(trip.id, Array.from(touchedDays));
+      for (const d of affected) {
+        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+      }
+    } else {
+      this.onChanged?.(topicId);
+    }
+
+    return { addedStops, skippedWaypoints, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
+  clearDrafts(
+    topicId: string,
+    tripId?: string,
+  ): { removedMarkers: number; removedRoutes: number; bundle: TripBundle } {
+    const trip = this.store.getTripByTopic(topicId, tripId);
+    if (!trip) throw new Error('当前主题尚未创建行程。');
+    const res = this.store.clearDrafts(trip.id);
+    if (res.removedMarkers > 0 || res.removedRoutes > 0) {
+      this.onChanged?.(topicId);
+    }
+    return { ...res, bundle: this.requireBundle(topicId, trip.id) };
+  }
+
   async recomputeRoutes(
     topicId: string,
     opts: { tripId?: string; dayIndex?: number; refreshWeather?: boolean; forceOverwriteManual?: boolean } = {},
@@ -1104,6 +1380,63 @@ export class TravelService {
       gcj02: gcjLegs[l.id] ?? [],
     }));
 
+    const mapDraftMarkers = (bundle.draftMarkers ?? []).map((m) => ({
+      id: m.id,
+      groupName: m.groupName ?? '',
+      name: m.name,
+      kind: m.kind,
+      city: m.city ?? '',
+      timezone: m.timezone ?? '',
+      address: m.poi?.address ?? '',
+      suggestedDay: m.suggestedDay ?? null,
+      note: m.note ?? '',
+      color: m.color ?? '',
+      wgs84: convertPoint(m.coord, 'wgs84'),
+      gcj02: convertPoint(m.coord, 'gcj02'),
+    }));
+
+    const mapDraftRoutes = (bundle.draftRoutes ?? []).map((r) => {
+      let wgs84: [number, number][] = [];
+      let gcj02: [number, number][] = [];
+      if (r.polyline) {
+        const crs = r.polylineCrs ?? 'wgs84';
+        const decoded = decodePolyline(r.polyline);
+        wgs84 = decoded.map(([lat, lng]) => {
+          const p = convertPoint({ lat, lng, crs }, 'wgs84');
+          return [p.lat, p.lng];
+        });
+        gcj02 = decoded.map(([lat, lng]) => {
+          const p = convertPoint({ lat, lng, crs }, 'gcj02');
+          return [p.lat, p.lng];
+        });
+      }
+      if (wgs84.length < 2) {
+        wgs84 = r.waypoints.map((w) => {
+          const p = convertPoint(w.coord, 'wgs84');
+          return [p.lat, p.lng];
+        });
+        gcj02 = r.waypoints.map((w) => {
+          const p = convertPoint(w.coord, 'gcj02');
+          return [p.lat, p.lng];
+        });
+      }
+      return {
+        id: r.id,
+        name: r.name,
+        mode: r.mode,
+        avoidHighways: !!r.avoidHighways,
+        distanceMeters: r.distanceMeters ?? 0,
+        durationSeconds: r.durationSeconds ?? 0,
+        routeSummary: r.routeSummary ?? '',
+        suggestedDay: r.suggestedDay ?? null,
+        color: r.color ?? '',
+        note: r.note ?? '',
+        waypointNames: r.waypoints.map((w) => w.name),
+        wgs84,
+        gcj02,
+      };
+    });
+
     return {
       hasTrip: true,
       topicId,
@@ -1147,6 +1480,8 @@ export class TravelService {
           : null,
         stops: mapStops,
         legs: mapLegs,
+        draftMarkers: mapDraftMarkers,
+        draftRoutes: mapDraftRoutes,
       },
       trips: this.listTripsSummary(),
     };

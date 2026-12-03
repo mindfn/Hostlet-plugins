@@ -195,7 +195,7 @@ test('IANA timezone validation, cross-timezone delta, and 8-dimension checklist 
   assert.equal(checklist.find((c) => c.id === 'transport')?.status, 'warn');
   assert.equal(checklist.find((c) => c.id === 'safety')?.status, 'warn');
 
-  const bundle: TripBundle = { trip, days, stops, legs, stats, checklist, prepItems: [] };
+  const bundle: TripBundle = { trip, days, stops, legs, stats, checklist, prepItems: [], draftMarkers: [], draftRoutes: [] };
   const kml = buildKml(bundle);
   assert.match(kml, /<kml xmlns="http:\/\/www\.opengis\.net\/kml\/2\.2">/);
   assert.match(kml, /<Folder>/);

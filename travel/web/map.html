@@ -48,6 +48,9 @@
     }
     .hud-btn:hover { border-color: #2563eb; color: #2563eb; }
     .hud-btn.on { background: #2563eb; color: #fff; border-color: #2563eb; }
+    .hud-btn.draft-on { background: #7c3aed; color: #fff; border-color: #7c3aed; }
+    .hud-btn.danger { color: #dc2626; border-color: rgba(220, 38, 38, 0.4); }
+    .hud-btn.danger:hover { background: #dc2626; color: #fff; border-color: #dc2626; }
     .hud-btn.icon-only { padding: 4px 7px; font-size: 13px; font-weight: 600; min-width: 28px; text-align: center; }
 
     .pick-banner {
@@ -127,6 +130,58 @@
     .pin-dot.draft-pin {
       background: #ef4444; border-color: #fff; width: 26px; height: 26px; z-index: 21;
     }
+    .pin-dot.candidate-pin {
+      border: 2px dashed #fff;
+      opacity: 0.92;
+      width: 25px;
+      height: 25px;
+      font-size: 11px;
+      box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.32), 0 2px 7px rgba(15, 23, 42, 0.28);
+      z-index: 17;
+    }
+    .pin-dot.candidate-pin.sel {
+      width: 29px;
+      height: 29px;
+      z-index: 22;
+      border-color: #fef08a;
+      box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.5), 0 3px 10px rgba(15, 23, 42, 0.35);
+    }
+    .draft-route-pill {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1.5px dashed #fff;
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      white-space: nowrap;
+      max-width: 170px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.26);
+      z-index: 16;
+      opacity: 0.94;
+      transition: transform 0.12s ease;
+    }
+    .draft-route-pill:hover { transform: translate(-50%, -50%) scale(1.06); z-index: 21; }
+    .draft-route-pill.sel { border-color: #fef08a; box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.45), 0 3px 10px rgba(15, 23, 42, 0.32); z-index: 22; }
+    .popup-badge {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(124, 58, 237, 0.14);
+      color: #6d28d9;
+      margin-bottom: 4px;
+    }
+    .search-item-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
     .pin-float-tip {
       position: absolute; bottom: calc(100% + 5px); left: 50%; transform: translateX(-50%);
       background: rgba(15, 23, 42, 0.9); color: #fff; font-size: 11px; font-weight: 500;
@@ -178,6 +233,7 @@
       .search-item:hover { background: rgba(59, 130, 246, 0.16); }
       .empty-msg { background: rgba(22, 28, 38, 0.9); border-color: rgba(148, 163, 184, 0.3); color: #e2e8f0; }
       .credit { background: rgba(22, 28, 38, 0.84); color: #cbd5e1; }
+      .popup-badge { background: rgba(167, 139, 250, 0.22); color: #c4b5fd; }
     }
   </style>
 </head>
@@ -210,6 +266,10 @@
         <button class="hud-btn icon-only" id="btn-zoom-out" type="button" title="缩小">－</button>
         <button class="hud-btn" id="btn-fit" type="button" title="适配全部点位">全览</button>
       </div>
+      <div class="ctrl-row" id="route-vis-ctrl">
+        <button class="hud-btn on" id="btn-toggle-routes" type="button" title="显示或隐藏地图上的正式路线连线">路线</button>
+        <button class="hud-btn draft-on" id="btn-toggle-drafts" type="button" style="display:none" title="显示或隐藏候选预标记点位与临时路线">预标记</button>
+      </div>
       <div class="ctrl-row" id="layer-ctrl">
         <span class="engine-tag" id="engine-badge">OSM</span>
         <button class="hud-btn on" id="btn-std" type="button">标准</button>
@@ -224,6 +284,11 @@
   <script>
     (() => {
       const DAY_COLORS = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#be185d'];
+      const DRAFT_DEFAULT_COLOR = '#7c3aed';
+      const MODE_LABEL = {
+        motorcycle: '摩旅', drive: '自驾', transit: '高铁/公交', flight: '航班',
+        walk: '步行', bike: '骑行', ferry: '轮渡', cablecar: '索道', other: '交通',
+      };
       const KIND_LABEL = {
         origin: '出发', return: '返程', sight: '景点', food: '餐饮', lodging: '住宿',
         supply: '补给', transit_hub: '枢纽', waypoint: '途经',
@@ -232,6 +297,9 @@
       const state = {
         engine: 'slippy',
         layer: 'std',
+        showRoutes: true,
+        showDrafts: true,
+        hasRangeFilter: false,
         mapConfig: {},
         mapData: null,
         lastTripId: '',
@@ -239,6 +307,8 @@
         lastStopSig: '',
         dayFilter: 'all',
         selectedStopId: '',
+        selectedDraftMarkerId: '',
+        selectedDraftRouteId: '',
         centerLat: 34.5,
         centerLng: 109.0,
         zoom: 5.0,
@@ -266,6 +336,8 @@
       const creditEl = document.getElementById('credit');
       const btnStd = document.getElementById('btn-std');
       const btnTopo = document.getElementById('btn-topo');
+      const btnToggleRoutes = document.getElementById('btn-toggle-routes');
+      const btnToggleDrafts = document.getElementById('btn-toggle-drafts');
       const searchInput = document.getElementById('map-search-input');
       const btnSearch = document.getElementById('btn-search');
       const btnPick = document.getElementById('btn-pick');
@@ -277,6 +349,16 @@
       const emitParent = (payload) => parent.postMessage({ channel: 'travel-map/v1', ...payload }, window.location.origin);
       const safeNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
       const safeStr = (v) => (typeof v === 'string' ? v : '');
+      const safeHexColor = (v, fallback = DRAFT_DEFAULT_COLOR) => (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim() : fallback);
+      const fmtDist = (m) => (!m ? '' : m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
+      const fmtDur = (sec) => {
+        if (!sec) return '';
+        const mins = Math.round(sec / 60);
+        if (mins < 60) return `${mins}分`;
+        const hr = Math.floor(mins / 60);
+        const rem = mins % 60;
+        return rem ? `${hr}h ${rem}m` : `${hr}h`;
+      };
       const safePoint = (p) => {
         if (!p || typeof p !== 'object') return null;
         const lat = safeNum(p.lat), lng = safeNum(p.lng);
@@ -364,6 +446,41 @@
                 gcj02: safePath(l.gcj02),
               }))
           : [];
+        const draftMarkers = Array.isArray(raw.draftMarkers)
+          ? raw.draftMarkers
+              .filter((m) => m && typeof m === 'object' && typeof m.id === 'string')
+              .map((m) => ({
+                id: m.id,
+                groupName: safeStr(m.groupName),
+                name: safeStr(m.name),
+                kind: Object.prototype.hasOwnProperty.call(KIND_LABEL, m.kind) ? m.kind : 'sight',
+                city: safeStr(m.city),
+                address: safeStr(m.address),
+                suggestedDay: safeNum(m.suggestedDay),
+                note: safeStr(m.note),
+                color: safeHexColor(m.color, DRAFT_DEFAULT_COLOR),
+                wgs84: safePoint(m.wgs84),
+                gcj02: safePoint(m.gcj02),
+              }))
+          : [];
+        const draftRoutes = Array.isArray(raw.draftRoutes)
+          ? raw.draftRoutes
+              .filter((r) => r && typeof r === 'object' && typeof r.id === 'string')
+              .map((r) => ({
+                id: r.id,
+                name: safeStr(r.name),
+                mode: safeStr(r.mode) || 'drive',
+                distanceMeters: safeNum(r.distanceMeters) || 0,
+                durationSeconds: safeNum(r.durationSeconds) || 0,
+                routeSummary: safeStr(r.routeSummary),
+                suggestedDay: safeNum(r.suggestedDay),
+                color: safeHexColor(r.color, DRAFT_DEFAULT_COLOR),
+                note: safeStr(r.note),
+                waypointNames: Array.isArray(r.waypointNames) ? r.waypointNames.map((n) => safeStr(n)).filter(Boolean) : [],
+                wgs84: safePath(r.wgs84),
+                gcj02: safePath(r.gcj02),
+              }))
+          : [];
         return {
           tripId: safeStr(raw.tripId),
           tripTitle: safeStr(raw.tripTitle),
@@ -373,6 +490,8 @@
           returnPoint: sanitizeAnchor(raw.returnPoint),
           stops,
           legs,
+          draftMarkers,
+          draftRoutes,
         };
       }
 
@@ -381,8 +500,27 @@
         return stops.filter((s) => state.dayFilter === 'all' || String(s.dayIndex) === String(state.dayFilter));
       }
       function filteredLegs() {
+        if (!state.showRoutes) return [];
         const legs = state.mapData?.legs || [];
         return legs.filter((l) => state.dayFilter === 'all' || String(l.dayIndex) === String(state.dayFilter));
+      }
+      function visibleDraftMarkers() {
+        if (!state.showDrafts) return [];
+        return state.mapData?.draftMarkers || [];
+      }
+      function visibleDraftRoutes() {
+        if (!state.showDrafts) return [];
+        return state.mapData?.draftRoutes || [];
+      }
+      function syncVisControls() {
+        btnToggleRoutes.classList.toggle('on', state.showRoutes);
+        btnToggleRoutes.setAttribute('aria-pressed', String(state.showRoutes));
+        btnToggleRoutes.textContent = state.showRoutes ? '路线' : '隐藏路线';
+        const draftCount = (state.mapData?.draftMarkers?.length || 0) + (state.mapData?.draftRoutes?.length || 0);
+        btnToggleDrafts.style.display = draftCount > 0 ? 'inline-block' : 'none';
+        btnToggleDrafts.classList.toggle('draft-on', state.showDrafts);
+        btnToggleDrafts.setAttribute('aria-pressed', String(state.showDrafts));
+        btnToggleDrafts.textContent = draftCount > 0 ? `预标记 (${draftCount})` : '预标记';
       }
 
       // Continuous Mercator projection supporting smooth fractional zoom
@@ -399,17 +537,31 @@
         return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
       }
 
-      function fitSlippyBounds(extraPts = []) {
+      function fitSlippyBounds(extraPts = [], includeAllDrafts = false) {
         const pts = [...extraPts];
         if (!pts.length) {
+          const formalPts = [];
           for (const s of filteredStops()) {
-            if (s.wgs84) pts.push([s.wgs84.lat, s.wgs84.lng]);
+            if (s.wgs84) formalPts.push([s.wgs84.lat, s.wgs84.lng]);
           }
           for (const l of filteredLegs()) {
-            for (const p of l.wgs84 || []) pts.push(p);
+            for (const p of l.wgs84 || []) formalPts.push(p);
           }
-          // Fall back to trip origin/returnPoint ONLY when no filtered stops/legs exist
-          // (so selecting a single day/range zooms tightly into that day instead of pulling in distant Day 1/last-day anchors!)
+          pts.push(...formalPts);
+
+          const allowUnassignedDraftFit = includeAllDrafts || !state.hasRangeFilter || formalPts.length === 0;
+          for (const m of visibleDraftMarkers()) {
+            if (m.wgs84 && (allowUnassignedDraftFit || m.suggestedDay != null)) {
+              pts.push([m.wgs84.lat, m.wgs84.lng]);
+            }
+          }
+          for (const r of visibleDraftRoutes()) {
+            if (allowUnassignedDraftFit || r.suggestedDay != null) {
+              for (const p of r.wgs84 || []) pts.push(p);
+            }
+          }
+
+          // Fall back to trip origin/returnPoint ONLY when no filtered stops/legs/drafts exist
           if (!pts.length) {
             if (state.mapData?.origin?.wgs84) pts.push([state.mapData.origin.wgs84.lat, state.mapData.origin.wgs84.lng]);
             if (state.mapData?.returnPoint?.wgs84) pts.push([state.mapData.returnPoint.wgs84.lat, state.mapData.returnPoint.wgs84.lng]);
@@ -482,7 +634,10 @@
               <div class="search-item-name">★ ${esc(p.name)}</div>
               <div class="search-item-addr">${esc([p.city, p.address].filter(Boolean).join(' · ') || '点击地图查看位置')}</div>
             </div>
-            <button type="button" class="hud-btn on" data-add-sidx="${idx}">＋ 加入</button>
+            <div class="search-item-acts">
+              <button type="button" class="hud-btn" data-draft-sidx="${idx}" title="先作为候选预标记落图">预标</button>
+              <button type="button" class="hud-btn on" data-add-sidx="${idx}">＋ 加入</button>
+            </div>
           </div>
         `).join('');
         searchResultsEl.innerHTML = `
@@ -492,6 +647,13 @@
           </div>
           ${rows}`;
         document.getElementById('btn-clear-search')?.addEventListener('click', clearSearch);
+        searchResultsEl.querySelectorAll('[data-draft-sidx]').forEach((btn) => {
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const poi = state.searchResults[Number(btn.dataset.draftSidx)];
+            if (poi) emitParent({ type: 'addDraftSearchPoi', poi });
+          });
+        });
         searchResultsEl.querySelectorAll('[data-add-sidx]').forEach((btn) => {
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
@@ -506,6 +668,8 @@
             if (!poi) return;
             state.selectedSearchIdx = idx;
             state.selectedStopId = '';
+            state.selectedDraftMarkerId = '';
+            state.selectedDraftRouteId = '';
             focusPoi(poi);
             renderPopup();
           });
@@ -572,9 +736,139 @@
             emitParent({ type: 'addSearchPoi', poi });
           });
           acts.appendChild(addBtn);
+          const draftBtn = document.createElement('button');
+          draftBtn.type = 'button';
+          draftBtn.className = 'hud-btn';
+          draftBtn.textContent = '◇ 先预标记';
+          draftBtn.addEventListener('click', () => {
+            emitParent({ type: 'addDraftSearchPoi', poi });
+          });
+          acts.appendChild(draftBtn);
           popupEl.appendChild(acts);
           popupEl.style.display = 'block';
           return;
+        }
+
+        // Candidate pre-marker popup
+        if (state.showDrafts && state.selectedDraftMarkerId) {
+          const m = (state.mapData?.draftMarkers || []).find((x) => x.id === state.selectedDraftMarkerId);
+          if (m) {
+            popupEl.innerHTML = '';
+            const badge = document.createElement('span');
+            badge.className = 'popup-badge';
+            badge.textContent = ['候选预标记', m.groupName, m.suggestedDay ? `建议 Day ${m.suggestedDay}` : ''].filter(Boolean).join(' · ');
+            popupEl.appendChild(badge);
+            const head = document.createElement('div');
+            head.className = 'popup-head';
+            const title = document.createElement('h4');
+            title.textContent = m.name;
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'popup-close';
+            closeBtn.textContent = '×';
+            closeBtn.addEventListener('click', () => {
+              state.selectedDraftMarkerId = '';
+              renderPopup();
+              if (state.engine === 'slippy') renderSlippy();
+            });
+            head.appendChild(title);
+            head.appendChild(closeBtn);
+            popupEl.appendChild(head);
+            const meta = [KIND_LABEL[m.kind] || m.kind, m.city, m.address].filter(Boolean).join(' · ');
+            if (meta) {
+              const d = document.createElement('div');
+              d.className = 'sub';
+              d.textContent = meta;
+              popupEl.appendChild(d);
+            }
+            if (m.note) {
+              const d = document.createElement('div');
+              d.className = 'sub';
+              d.textContent = m.note;
+              popupEl.appendChild(d);
+            }
+            const acts = document.createElement('div');
+            acts.className = 'popup-actions';
+            const promoteBtn = document.createElement('button');
+            promoteBtn.type = 'button';
+            promoteBtn.className = 'hud-btn on';
+            promoteBtn.textContent = '纳入正式行程';
+            promoteBtn.addEventListener('click', () => emitParent({ type: 'promoteDraftMarker', markerId: m.id }));
+            acts.appendChild(promoteBtn);
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'hud-btn danger';
+            delBtn.textContent = '移除';
+            delBtn.addEventListener('click', () => emitParent({ type: 'removeDraftMarker', markerId: m.id }));
+            acts.appendChild(delBtn);
+            popupEl.appendChild(acts);
+            popupEl.style.display = 'block';
+            return;
+          }
+        }
+
+        // Candidate temporary route popup
+        if (state.showDrafts && state.selectedDraftRouteId) {
+          const r = (state.mapData?.draftRoutes || []).find((x) => x.id === state.selectedDraftRouteId);
+          if (r) {
+            popupEl.innerHTML = '';
+            const badge = document.createElement('span');
+            badge.className = 'popup-badge';
+            badge.textContent = ['候选临时路线', MODE_LABEL[r.mode] || r.mode, r.suggestedDay ? `建议 Day ${r.suggestedDay}` : ''].filter(Boolean).join(' · ');
+            popupEl.appendChild(badge);
+            const head = document.createElement('div');
+            head.className = 'popup-head';
+            const title = document.createElement('h4');
+            title.textContent = r.name;
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'popup-close';
+            closeBtn.textContent = '×';
+            closeBtn.addEventListener('click', () => {
+              state.selectedDraftRouteId = '';
+              renderPopup();
+              if (state.engine === 'slippy') renderSlippy();
+            });
+            head.appendChild(title);
+            head.appendChild(closeBtn);
+            popupEl.appendChild(head);
+            const metrics = [fmtDist(r.distanceMeters), fmtDur(r.durationSeconds), r.routeSummary].filter(Boolean).join(' · ');
+            if (metrics) {
+              const d = document.createElement('div');
+              d.className = 'sub';
+              d.textContent = metrics;
+              popupEl.appendChild(d);
+            }
+            if (r.waypointNames.length) {
+              const d = document.createElement('div');
+              d.className = 'sub';
+              d.textContent = r.waypointNames.join(' → ');
+              popupEl.appendChild(d);
+            }
+            if (r.note) {
+              const d = document.createElement('div');
+              d.className = 'sub';
+              d.textContent = r.note;
+              popupEl.appendChild(d);
+            }
+            const acts = document.createElement('div');
+            acts.className = 'popup-actions';
+            const promoteBtn = document.createElement('button');
+            promoteBtn.type = 'button';
+            promoteBtn.className = 'hud-btn on';
+            promoteBtn.textContent = '纳入正式行程';
+            promoteBtn.addEventListener('click', () => emitParent({ type: 'promoteDraftRoute', routeId: r.id }));
+            acts.appendChild(promoteBtn);
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'hud-btn danger';
+            delBtn.textContent = '移除';
+            delBtn.addEventListener('click', () => emitParent({ type: 'removeDraftRoute', routeId: r.id }));
+            acts.appendChild(delBtn);
+            popupEl.appendChild(acts);
+            popupEl.style.display = 'block';
+            return;
+          }
         }
 
         const s = (state.mapData?.stops || []).find((x) => x.id === state.selectedStopId);
@@ -706,7 +1000,7 @@
           }
         }
 
-        // 2. Vector polylines
+        // 2. Vector polylines (formal routes + candidate dashed routes)
         const svgNS = 'http://www.w3.org/2000/svg';
         vectorLayer.innerHTML = '';
         vectorLayer.setAttribute('viewBox', `0 0 ${w} ${h}`);
@@ -724,14 +1018,38 @@
           path.setAttribute('stroke-width', '3.5');
           path.setAttribute('stroke-linecap', 'round');
           path.setAttribute('stroke-linejoin', 'round');
+          path.setAttribute('data-formal-leg-id', l.id);
           if (l.mode === 'transit' || l.mode === 'flight') path.setAttribute('stroke-dasharray', '7 5');
+          vectorLayer.appendChild(path);
+        }
+        const draftRoutes = visibleDraftRoutes();
+        for (const r of draftRoutes) {
+          const pts = r.wgs84 || [];
+          if (pts.length < 2) continue;
+          const d = pts
+            .map(([lat, lng], idx) => `${idx === 0 ? 'M' : 'L'}${(lngToX(lng, z) - topLeftX).toFixed(1)},${(latToY(lat, z) - topLeftY).toFixed(1)}`)
+            .join(' ');
+          const path = document.createElementNS(svgNS, 'path');
+          path.setAttribute('d', d);
+          path.setAttribute('fill', 'none');
+          path.setAttribute('stroke', r.color || DRAFT_DEFAULT_COLOR);
+          path.setAttribute('stroke-width', r.id === state.selectedDraftRouteId ? '4.5' : '3.5');
+          path.setAttribute('stroke-opacity', '0.88');
+          path.setAttribute('stroke-linecap', 'round');
+          path.setAttribute('stroke-linejoin', 'round');
+          path.setAttribute('stroke-dasharray', '9 6');
+          path.setAttribute('data-draft-route-id', r.id);
           vectorLayer.appendChild(path);
         }
 
         // 3. Compact circular numbered markers (no giant overlapping pills)
         markerLayer.innerHTML = '';
         const stops = filteredStops();
-        emptyMsg.style.display = stops.length === 0 && !state.searchResults.length ? 'block' : 'none';
+        const draftMarkers = visibleDraftMarkers();
+        emptyMsg.style.display =
+          stops.length === 0 && draftMarkers.length === 0 && draftRoutes.length === 0 && !state.searchResults.length
+            ? 'block'
+            : 'none';
 
         stops.forEach((s, idx) => {
           if (!s.wgs84) return;
@@ -756,10 +1074,76 @@
           btn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             state.selectedSearchIdx = -1;
+            state.selectedDraftMarkerId = '';
+            state.selectedDraftRouteId = '';
             state.selectedStopId = s.id;
             renderPopup();
             renderSlippy();
             emitParent({ type: 'selectStop', stopId: s.id });
+          });
+          markerLayer.appendChild(btn);
+        });
+
+        // 3b. Candidate temporary route clickable midpoint pills
+        draftRoutes.forEach((r) => {
+          const pts = r.wgs84 || [];
+          if (pts.length < 2) return;
+          const mid =
+            pts.length === 2
+              ? [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2]
+              : pts[Math.floor(pts.length / 2)];
+          const px = lngToX(mid[1], z) - topLeftX;
+          const py = latToY(mid[0], z) - topLeftY;
+          if (px < -100 || px > w + 100 || py < -40 || py > h + 40) return;
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.className = 'draft-route-pill' + (r.id === state.selectedDraftRouteId ? ' sel' : '');
+          pill.style.left = `${px.toFixed(1)}px`;
+          pill.style.top = `${py.toFixed(1)}px`;
+          pill.style.background = r.color || DRAFT_DEFAULT_COLOR;
+          pill.setAttribute('data-draft-route-pill', r.id);
+          pill.textContent = `◇ ${r.name}`;
+          pill.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            state.selectedSearchIdx = -1;
+            state.selectedStopId = '';
+            state.selectedDraftMarkerId = '';
+            state.selectedDraftRouteId = r.id;
+            renderPopup();
+            renderSlippy();
+            emitParent({ type: 'selectDraftRoute', routeId: r.id });
+          });
+          markerLayer.appendChild(pill);
+        });
+
+        // 3c. Candidate pre-markers (distinct dashed-ring ◇ pins)
+        draftMarkers.forEach((m) => {
+          if (!m.wgs84) return;
+          const px = lngToX(m.wgs84.lng, z) - topLeftX;
+          const py = latToY(m.wgs84.lat, z) - topLeftY;
+          if (px < -40 || px > w + 40 || py < -40 || py > h + 40) return;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'pin-dot candidate-pin' + (m.id === state.selectedDraftMarkerId ? ' sel' : '');
+          btn.style.left = `${px.toFixed(1)}px`;
+          btn.style.top = `${py.toFixed(1)}px`;
+          btn.style.background = m.color || DRAFT_DEFAULT_COLOR;
+          btn.setAttribute('data-draft-marker-id', m.id);
+          btn.title = `预标记 · ${m.name}`;
+          btn.textContent = '◇';
+          const tip = document.createElement('span');
+          tip.className = 'pin-float-tip';
+          tip.textContent = `预 · ${m.name}`;
+          btn.appendChild(tip);
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            state.selectedSearchIdx = -1;
+            state.selectedStopId = '';
+            state.selectedDraftRouteId = '';
+            state.selectedDraftMarkerId = m.id;
+            renderPopup();
+            renderSlippy();
+            emitParent({ type: 'selectDraftMarker', markerId: m.id });
           });
           markerLayer.appendChild(btn);
         });
@@ -870,9 +1254,53 @@
             });
             marker.on('click', () => {
               state.selectedSearchIdx = -1;
+              state.selectedDraftMarkerId = '';
+              state.selectedDraftRouteId = '';
               state.selectedStopId = s.id;
               renderPopup();
               emitParent({ type: 'selectStop', stopId: s.id });
+            });
+            state.amapOverlays.push(marker);
+          });
+
+          for (const r of visibleDraftRoutes()) {
+            const path = (r.gcj02 || []).map(([lat, lng]) => [lng, lat]);
+            if (path.length < 2) continue;
+            const poly = new AMap.Polyline({
+              path,
+              strokeColor: safeHexColor(r.color, DRAFT_DEFAULT_COLOR),
+              strokeWeight: 4,
+              strokeOpacity: 0.85,
+              strokeStyle: 'dashed',
+              strokeDasharray: [10, 6],
+            });
+            poly.on('click', () => {
+              state.selectedSearchIdx = -1;
+              state.selectedStopId = '';
+              state.selectedDraftMarkerId = '';
+              state.selectedDraftRouteId = r.id;
+              renderPopup();
+              emitParent({ type: 'selectDraftRoute', routeId: r.id });
+            });
+            state.amapOverlays.push(poly);
+          }
+
+          visibleDraftMarkers().forEach((m) => {
+            if (!m.gcj02) return;
+            const c = safeHexColor(m.color, DRAFT_DEFAULT_COLOR);
+            const marker = new AMap.Marker({
+              position: [m.gcj02.lng, m.gcj02.lat],
+              title: `预标记 · ${m.name}`,
+              content: `<div style="width:25px;height:25px;border-radius:50%;background:${c};opacity:0.92;color:#fff;border:2px dashed #fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.3)">◇</div>`,
+              offset: new AMap.Pixel(-12, -12),
+            });
+            marker.on('click', () => {
+              state.selectedSearchIdx = -1;
+              state.selectedStopId = '';
+              state.selectedDraftRouteId = '';
+              state.selectedDraftMarkerId = m.id;
+              renderPopup();
+              emitParent({ type: 'selectDraftMarker', markerId: m.id });
             });
             state.amapOverlays.push(marker);
           });
@@ -961,9 +1389,48 @@
             const marker = new gmaps.Marker({ position: pos, map: state.googleInstance, title: `D${s.dayIndex} ${s.name}`, label: `${idx + 1}` });
             marker.addListener('click', () => {
               state.selectedSearchIdx = -1;
+              state.selectedDraftMarkerId = '';
+              state.selectedDraftRouteId = '';
               state.selectedStopId = s.id;
               renderPopup();
               emitParent({ type: 'selectStop', stopId: s.id });
+            });
+            state.googleOverlays.push(marker);
+          });
+          for (const r of visibleDraftRoutes()) {
+            const path = (r.wgs84 || []).map(([lat, lng]) => ({ lat, lng }));
+            if (path.length < 2) continue;
+            const c = safeHexColor(r.color, DRAFT_DEFAULT_COLOR);
+            const poly = new gmaps.Polyline({
+              path,
+              strokeOpacity: 0,
+              strokeColor: c,
+              icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.9, strokeColor: c, scale: 3.5 }, offset: '0', repeat: '14px' }],
+              map: state.googleInstance,
+            });
+            poly.addListener('click', () => {
+              state.selectedSearchIdx = -1;
+              state.selectedStopId = '';
+              state.selectedDraftMarkerId = '';
+              state.selectedDraftRouteId = r.id;
+              renderPopup();
+              emitParent({ type: 'selectDraftRoute', routeId: r.id });
+            });
+            path.forEach((p) => bounds.extend(p));
+            state.googleOverlays.push(poly);
+          }
+          visibleDraftMarkers().forEach((m) => {
+            if (!m.wgs84) return;
+            const pos = { lat: m.wgs84.lat, lng: m.wgs84.lng };
+            bounds.extend(pos);
+            const marker = new gmaps.Marker({ position: pos, map: state.googleInstance, title: `预标记 · ${m.name}`, label: '◇' });
+            marker.addListener('click', () => {
+              state.selectedSearchIdx = -1;
+              state.selectedStopId = '';
+              state.selectedDraftRouteId = '';
+              state.selectedDraftMarkerId = m.id;
+              renderPopup();
+              emitParent({ type: 'selectDraftMarker', markerId: m.id });
             });
             state.googleOverlays.push(marker);
           });
@@ -991,6 +1458,7 @@
       }
 
       function chooseAndRender() {
+        syncVisControls();
         const region = state.mapData?.region || 'cn';
         const cfg = state.mapConfig || {};
         if (region === 'cn' && cfg.amapJsKey) {
@@ -1053,7 +1521,7 @@
       let drag = null;
       let moved = false;
       slippyWrap.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('.pin-dot')) return;
+        if (e.target.closest('.pin-dot, .draft-route-pill')) return;
         moved = false;
         drag = { x: e.clientX, y: e.clientY, lat: state.centerLat, lng: state.centerLng, z: state.zoom };
         if (!state.pickMode) slippyWrap.classList.add('dragging');
@@ -1075,7 +1543,7 @@
         const wasMoved = moved;
         drag = null;
         slippyWrap.classList.remove('dragging');
-        if (!wasMoved && state.pickMode && !e.target.closest('.pin-dot')) {
+        if (!wasMoved && state.pickMode && !e.target.closest('.pin-dot, .draft-route-pill')) {
           const rect = slippyWrap.getBoundingClientRect();
           const mx = e.clientX - rect.left;
           const my = e.clientY - rect.top;
@@ -1118,7 +1586,7 @@
       }, { passive: false });
 
       slippyWrap.addEventListener('dblclick', (e) => {
-        if (state.pickMode || e.target.closest('.pin-dot')) return;
+        if (state.pickMode || e.target.closest('.pin-dot, .draft-route-pill')) return;
         state.zoom = Math.min(17.5, state.zoom + 1.0);
         scheduleSlippyRender();
       });
@@ -1141,9 +1609,25 @@
         } else if (state.engine === 'google') {
           renderGoogle();
         } else {
-          fitSlippyBounds();
+          fitSlippyBounds([], true);
           renderSlippy();
         }
+      });
+      btnToggleRoutes.addEventListener('click', () => {
+        state.showRoutes = !state.showRoutes;
+        syncVisControls();
+        emitParent({ type: 'toggleMapLayer', key: 'routes', value: state.showRoutes });
+        chooseAndRender();
+      });
+      btnToggleDrafts.addEventListener('click', () => {
+        state.showDrafts = !state.showDrafts;
+        if (!state.showDrafts) {
+          state.selectedDraftMarkerId = '';
+          state.selectedDraftRouteId = '';
+        }
+        syncVisControls();
+        emitParent({ type: 'toggleMapLayer', key: 'drafts', value: state.showDrafts });
+        chooseAndRender();
       });
       btnStd.addEventListener('click', () => {
         state.layer = 'std';
@@ -1240,19 +1724,71 @@
           return;
         }
 
+        if (msg.type === 'travel-focus-draft') {
+          state.showDrafts = true;
+          state.selectedSearchIdx = -1;
+          state.selectedStopId = '';
+          let focusWgs = null;
+          let focusGcj = null;
+          if (msg.kind === 'marker' && typeof msg.id === 'string') {
+            state.selectedDraftMarkerId = msg.id;
+            state.selectedDraftRouteId = '';
+            const hit = (state.mapData?.draftMarkers || []).find((m) => m.id === msg.id);
+            focusWgs = hit?.wgs84 || null;
+            focusGcj = hit?.gcj02 || null;
+          } else if (msg.kind === 'route' && typeof msg.id === 'string') {
+            state.selectedDraftRouteId = msg.id;
+            state.selectedDraftMarkerId = '';
+            const hit = (state.mapData?.draftRoutes || []).find((r) => r.id === msg.id);
+            const ptsW = hit?.wgs84 || [];
+            const ptsG = hit?.gcj02 || [];
+            if (ptsW.length >= 2) {
+              const mid = ptsW.length === 2 ? [(ptsW[0][0] + ptsW[1][0]) / 2, (ptsW[0][1] + ptsW[1][1]) / 2] : ptsW[Math.floor(ptsW.length / 2)];
+              focusWgs = { lat: mid[0], lng: mid[1] };
+            }
+            if (ptsG.length >= 2) {
+              const mid = ptsG.length === 2 ? [(ptsG[0][0] + ptsG[1][0]) / 2, (ptsG[0][1] + ptsG[1][1]) / 2] : ptsG[Math.floor(ptsG.length / 2)];
+              focusGcj = { lat: mid[0], lng: mid[1] };
+            }
+          }
+          if (focusWgs && state.engine === 'slippy') {
+            state.centerLat = focusWgs.lat;
+            state.centerLng = focusWgs.lng;
+            if (state.zoom < 12.0) state.zoom = 12.5;
+          } else if (focusGcj && state.engine === 'amap' && state.amapInstance) {
+            state.amapInstance.setZoomAndCenter(Math.max(12, state.amapInstance.getZoom?.() || 12), [focusGcj.lng, focusGcj.lat]);
+          } else if (focusWgs && state.engine === 'google' && state.googleInstance) {
+            state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
+          }
+          chooseAndRender();
+          return;
+        }
+
         if (msg.type !== 'travel-map-state') return;
         const nextDay = typeof msg.dayFilter === 'string' ? msg.dayFilter : 'all';
         const nextViewportKey = typeof msg.viewportKey === 'string' ? msg.viewportKey : nextDay;
         const nextData = sanitizeMapData(msg.mapData);
-        const nextStopSig = (nextData?.stops || [])
+        const stopPart = (nextData?.stops || [])
           .map((s) => `${s.id}:${s.wgs84 ? s.wgs84.lat.toFixed(5) + ',' + s.wgs84.lng.toFixed(5) : ''}`)
           .join('|');
+        const draftPart = [
+          ...(nextData?.draftMarkers || []).map((m) => `m:${m.id}:${m.wgs84 ? m.wgs84.lat.toFixed(5) + ',' + m.wgs84.lng.toFixed(5) : ''}`),
+          ...(nextData?.draftRoutes || []).map((r) => `r:${r.id}:${(r.wgs84 || []).length}`),
+        ].join('|');
+        const nextStopSig = `${stopPart}#${draftPart}`;
         const nextSelected = typeof msg.selectedStopId === 'string' ? msg.selectedStopId : '';
+        const nextSelectedDraftMarker = typeof msg.selectedDraftMarkerId === 'string' ? msg.selectedDraftMarkerId : '';
+        const nextSelectedDraftRoute = typeof msg.selectedDraftRouteId === 'string' ? msg.selectedDraftRouteId : '';
         const dayChanged = nextDay !== state.dayFilter;
         const viewportKeyChanged = nextViewportKey !== state.lastViewportKey;
         const stopSetChanged = nextStopSig !== state.lastStopSig;
         const tripChanged = (nextData?.tripId || '') !== state.lastTripId;
         const selectedChanged = nextSelected !== state.selectedStopId;
+        const draftMarkerSelectedChanged = nextSelectedDraftMarker !== state.selectedDraftMarkerId;
+        const draftRouteSelectedChanged = nextSelectedDraftRoute !== state.selectedDraftRouteId;
+        if (typeof msg.showRoutes === 'boolean') state.showRoutes = msg.showRoutes;
+        if (typeof msg.showDrafts === 'boolean') state.showDrafts = msg.showDrafts;
+        state.hasRangeFilter = !!msg.hasRangeFilter;
         state.mapConfig = sanitizeMapConfig(msg.mapConfig);
         state.mapData = nextData;
         state.lastTripId = nextData?.tripId || '';
@@ -1260,6 +1796,8 @@
         state.lastStopSig = nextStopSig;
         state.dayFilter = nextDay;
         state.selectedStopId = nextSelected;
+        state.selectedDraftMarkerId = nextSelectedDraftMarker;
+        state.selectedDraftRouteId = nextSelectedDraftRoute;
         if (dayChanged || viewportKeyChanged || stopSetChanged || tripChanged) {
           state.fittedOnce = false;
         }
@@ -1267,17 +1805,33 @@
           state.draftCoord = null;
         }
         chooseAndRender();
-        if (!viewportKeyChanged && !tripChanged && !stopSetChanged && selectedChanged && state.selectedStopId) {
-          const hit = (state.mapData?.stops || []).find((s) => s.id === state.selectedStopId);
-          if (hit?.wgs84 && state.engine === 'slippy') {
-            state.centerLat = hit.wgs84.lat;
-            state.centerLng = hit.wgs84.lng;
+        if (!viewportKeyChanged && !tripChanged && !stopSetChanged) {
+          let focusWgs = null;
+          let focusGcj = null;
+          if (selectedChanged && state.selectedStopId) {
+            const hit = (state.mapData?.stops || []).find((s) => s.id === state.selectedStopId);
+            focusWgs = hit?.wgs84 || null;
+            focusGcj = hit?.gcj02 || null;
+          } else if (draftMarkerSelectedChanged && state.selectedDraftMarkerId) {
+            const hit = (state.mapData?.draftMarkers || []).find((m) => m.id === state.selectedDraftMarkerId);
+            focusWgs = hit?.wgs84 || null;
+            focusGcj = hit?.gcj02 || null;
+          } else if (draftRouteSelectedChanged && state.selectedDraftRouteId) {
+            const hit = (state.mapData?.draftRoutes || []).find((r) => r.id === state.selectedDraftRouteId);
+            const midW = hit?.wgs84?.length ? hit.wgs84[Math.floor(hit.wgs84.length / 2)] : null;
+            const midG = hit?.gcj02?.length ? hit.gcj02[Math.floor(hit.gcj02.length / 2)] : null;
+            if (midW) focusWgs = { lat: midW[0], lng: midW[1] };
+            if (midG) focusGcj = { lat: midG[0], lng: midG[1] };
+          }
+          if (focusWgs && state.engine === 'slippy') {
+            state.centerLat = focusWgs.lat;
+            state.centerLng = focusWgs.lng;
             if (state.zoom < 12.5) state.zoom = 13.5;
             renderSlippy();
-          } else if (hit?.gcj02 && state.engine === 'amap' && state.amapInstance) {
-            state.amapInstance.setZoomAndCenter(Math.max(13, state.amapInstance.getZoom?.() || 13), [hit.gcj02.lng, hit.gcj02.lat]);
-          } else if (hit?.wgs84 && state.engine === 'google' && state.googleInstance) {
-            state.googleInstance.panTo({ lat: hit.wgs84.lat, lng: hit.wgs84.lng });
+          } else if (focusGcj && state.engine === 'amap' && state.amapInstance) {
+            state.amapInstance.setZoomAndCenter(Math.max(13, state.amapInstance.getZoom?.() || 13), [focusGcj.lng, focusGcj.lat]);
+          } else if (focusWgs && state.engine === 'google' && state.googleInstance) {
+            state.googleInstance.panTo({ lat: focusWgs.lat, lng: focusWgs.lng });
             if ((state.googleInstance.getZoom?.() || 0) < 13) state.googleInstance.setZoom(13);
           }
         }
