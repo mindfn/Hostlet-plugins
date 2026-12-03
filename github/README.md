@@ -1,4 +1,4 @@
-# hostlet-plugin-github
+# @hostlet-plugins/github
 
 Hostlet 独立外部插件：轻量化 GitHub 仓库看板与单归属 PR / Issue Tracking（零第三方运行时依赖，基于 Node 24 `node:sqlite` + 原生 `fetch` + Hostlet 原生 PDL 与 `schedule`）。
 

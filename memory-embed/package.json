@@ -1,6 +1,6 @@
 {
-  "name": "hostlet-memory-embed",
-  "version": "0.1.3",
+  "name": "@hostlet-plugins/memory-embed",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "license": "MIT",
   "type": "module",

@@ -1,6 +1,6 @@
 {
-  "name": "hostlet-plugin-feishu",
-  "version": "0.5.3",
+  "name": "@hostlet-plugins/feishu",
+  "version": "0.1.0-alpha.1",
   "description": "Bridge Feishu and Lark conversations to Hostlet topics",
   "type": "module",
   "private": true,
