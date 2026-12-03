@@ -14,7 +14,9 @@
 
 在 0.1 试听版手工保存过「校准术语」的机主，覆盖安装前可一次性转换配置。停用语音插件，在包内运行 `node scripts/convert-0.1-glossary.mjs /原路径/plugins/voice/settings.json /临时路径/voice-settings.json`。核对新文件里的 `glossaryRecords` 后，用它替换原配置并升级。没有保存过自定义术语的安装可直接升级。
 
-本机转写、朗读、术语表和本机模型润色都不需要 API 密钥。在能力的「配置」里选择云端服务时，会显示所需供应商和进入插件配置的按钮。先在「设置 → 密钥」保存供应商的 API 密钥和服务地址，再把这条记录的名称填入语音插件配置。云端转写支持 OpenAI 和 Gemini，云端朗读使用 OpenAI，云端润色支持 OpenAI、Gemini 或 Anthropic。
+本机转写、朗读、术语表和本机润色都免填 API 密钥。在「设置 → 语音」打开一项能力的「配置」，选云端服务商，再从同一弹窗选它的 API 密钥并保存。没有匹配记录时可前往「设置 → 密钥」添加。转写支持 OpenAI 和 Gemini，朗读使用 OpenAI，润色支持 OpenAI、Gemini 或 Anthropic。各能力分别记住所选服务商的密钥编号，密钥改名后仍可用。
+
+从 alpha.3 或更早的版本升级时，只用本机服务的安装可直接覆盖。如果语音插件保存过共用的云端密钥名，可在升级后重新点选，或用包内的一次性工具保留原选择。先停用语音插件，运行 `node scripts/convert-cloud-key.mjs <宿主目录>/plugins/voice/settings.json <宿主目录>/plugins/keys/keys.json <新文件>`。核对新文件中的 `cloudKeys` 后，用它替换语音插件的 settings.json 并启用新版。工具仅读取密钥目录中的公开记录，原设置保持可供回退。
 
 成员可调用 `voice.transcribe` 和 `voice.speak`，随包的 voice skill 说明参数与声线来源。正式音频在 `artifacts/voice/`，网页试听和口述原声暂存在 `tmp/voice/`。「OpenAI 实时转写」会在录音过程中向所选服务发送音频，使用 `gpt-live-transcribe`。用 `voice.transcribe` 读已有录音时，此选项使用文件模型 `gpt-transcribe`。
 

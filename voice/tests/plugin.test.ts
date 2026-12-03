@@ -17,6 +17,12 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
   const ops = new Map<string, any>();
   const routes = new Map<string, Handler>();
   const messages = new Map<string, any>();
+  const keys = new Map([
+    ['k', { name: 'OpenAI 测试', protocol: 'openai', apiKey: 'sk-test' }],
+    ['k2', { name: 'OpenAI 备用', protocol: 'openai-responses', apiKey: 'test-two' }],
+    ['g', { name: 'Gemini 测试', protocol: 'gemini', apiKey: 'test-g' }],
+    ['a', { name: 'Anthropic 测试', protocol: 'anthropic', apiKey: 'test-a' }]
+  ]);
   const home = { path: (...p: string[]) => join(dir, ...p) } as any;
   const ext = { id: 'voice', dir, config: { get: (k: string) => config[k], all: () => config, set(k: string, v: unknown) { config[k] = v; } }, secrets: { get: () => undefined } } as any;
   const roster = [{ id: 'm1', kind: 'agent', name: 'Clay', handle: 'claude', enabled: true },
@@ -26,7 +32,10 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
       op: (d: any) => { ops.set(d.name, d); return () => {}; },
       route: (m: string, p: string, h: Handler) => { routes.set(`${m} ${p}`, h); return () => {}; },
       group: () => () => {},
-      invoke: async () => [],
+      invoke: async (op: string) => {
+        assert.equal(op, 'keys.list');
+        return [...keys].map(([id, k]) => ({ id, name: k.name, protocol: k.protocol }));
+      },
     },
     push: { send() {} },
     topics: { get: (id: string) => (id === topic.id ? topic : undefined) },
@@ -51,11 +60,13 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
     effect: () => {},
     on: () => {},
     hook: () => {},
-    runtime: { has: () => false },
+    runtime: { has: () => false, serial: async (hook: string, { id }: { id: string }) => {
+      assert.equal(hook, 'key.resolve'); return [keys.get(id)];
+    } },
   } as any;
-  const plugin = voicePlugin(home, ext, { fetch: fetchImpl, exec, resolveKey: async () => ({ protocol: 'openai', apiKey: 'sk-test' }) });
+  const plugin = voicePlugin(home, ext, { fetch: fetchImpl, exec });
   (plugin.start as any)(ctx);
-  return { dir, topic, ops, routes, messages, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, topic, ops, routes, messages, keys, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test('voice management opens from Settings and is absent from the workbench catalogue', () => {
@@ -76,8 +87,57 @@ test('cloud services can be discovered before a key is configured and selecting 
     assert.deepEqual(asr.options.filter((o: { cloud?: boolean }) => o.cloud).map((o: { id: string; ready: boolean }) => [o.id, o.ready]),
       [['openai', false], ['openai-live', false], ['gemini', false]]);
     await assert.rejects(() => h.ops.get('voice.service_set').run({ service: 'asr', id: 'gemini', settings: { asrModel: 'edited-model' } }),
-      /API 密钥的记录名/);
+      /请选择与服务商匹配的 API 密钥/);
     assert.deepEqual(settings, { asrProvider: 'auto', asrModel: 'saved-model' });
+  } finally { h.done(); }
+});
+
+test('each capability uses its matching key ID, including after a rename, rotation or provider change', async () => {
+  const settings: Record<string, unknown> = { asrProvider: 'auto' };
+  const calls: string[] = [];
+  const h = harness(settings, async (url, init) => {
+    const headers = new Headers(init?.headers);
+    if (String(url).includes('generateContent')) {
+      calls.push('gemini:' + headers.get('x-goog-api-key'));
+      return Response.json({ candidates: [{ content: { parts: [{ text: '测试原文' }] } }] });
+    }
+    if (String(url).endsWith('/messages')) {
+      calls.push('anthropic:' + headers.get('x-api-key'));
+      return Response.json({ content: [{ type: 'text', text: '测试原文。' }] });
+    }
+    assert.ok(String(url).endsWith('/audio/speech'));
+    calls.push('openai:' + headers.get('authorization'));
+    return new Response('test-audio', { headers: { 'content-type': 'audio/mpeg' } });
+  });
+  const select = (service: string, id: string, keyId?: string) => h.ops.get('voice.service_set').run({ service, id, keyId });
+  try {
+    await assert.rejects(() => select('asr', 'gemini', 'k'), /不匹配/);
+    await assert.rejects(() => select('asr', 'gemini', 'missing'), /已移除/);
+    assert.deepEqual({ ...settings }, { asrProvider: 'auto' });
+    await Promise.all([select('asr', 'gemini', 'g'), select('tts', 'openai', 'k'), select('polish', 'anthropic', 'a')]);
+    assert.deepEqual(settings.cloudKeys, { 'asr.gemini':'g', 'tts.openai':'k', 'polish.anthropic':'a' });
+    const file = 'attachments/test.webm', topicId = h.topic.id;
+    writeFileSync(join(h.topic.dir, file), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const transcribe = () => h.ops.get('voice.transcribe').run({ topicId, file });
+    const speak = () => h.ops.get('voice.speak').run({ topicId, text:'同一句话', purpose:'preview' });
+    h.keys.set('g', { name:'已改名', protocol:'gemini', apiKey:'rotated' });
+    assert.equal((await transcribe()).text, '测试原文。');
+    await speak(); await speak();
+    await select('tts', 'openai', 'k2');
+    await speak();
+    assert.deepEqual(calls, ['gemini:rotated', 'anthropic:test-a', 'openai:Bearer sk-test', 'openai:Bearer test-two']);
+    h.keys.get('a')!.protocol = 'gemini';
+    const unpolished = await transcribe();
+    assert.equal(unpolished.text, '测试原文');
+    assert.match(unpolished.warning, /不匹配/);
+    h.keys.delete('k2');
+    await assert.rejects(speak, /已移除/);
+    h.keys.delete('g');
+    await assert.rejects(transcribe, /已移除/);
+    assert.equal(calls.length, 5);
+    assert.doesNotMatch(JSON.stringify(settings), /rotated|test-two|sk-test/);
+    await select('asr', 'auto');
+    assert.equal(settings.asrProvider, 'auto');
   } finally { h.done(); }
 });
 
@@ -89,7 +149,7 @@ test('transcribe: cloud ASR with hints, glossary calibration, then optional poli
     if (url.endsWith('/chat/completions')) return Response.json({ choices: [{ message: { content: '@claude 看一下 Hostlet 的进度。' } }] });
     return new Response('no', { status: 404 });
   }) as typeof fetch;
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k', glossaryRecords: [{ term: 'Hostlet', aliases: '后斯特' }], polish: false }, fake);
+  const h = harness({ asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k' }, glossaryRecords: [{ term: 'Hostlet', aliases: '后斯特' }], polish: false }, fake);
   try {
     writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
     const out = await h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }) as any;
@@ -103,7 +163,7 @@ test('transcribe: cloud ASR with hints, glossary calibration, then optional poli
     await assert.rejects(() => h.ops.get('voice.transcribe').run({ topicId: 'top_1', file: '../x' }), /主题目录/);
   } finally { h.done(); }
 
-  const h2 = harness({ asrProvider: 'openai', cloudKey: 'k', polish: true, glossary: false }, fake);
+  const h2 = harness({ asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k', 'polish.openai': 'k' }, polish: true, polishProvider: 'openai', glossary: false }, fake);
   try {
     writeFileSync(join(h2.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
     const out = await h2.ops.get('voice.transcribe').run({ topicId: 'top_1', file: 'attachments/v.webm' }) as any;
@@ -121,7 +181,7 @@ test('transcribe is refused while ASR is off', async () => {
 });
 
 test('transcription uses the receipt for an existing topic attachment and rejects a disguised file', async () => {
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, (async () => Response.json({ text: 'hello' })) as any);
+  const h = harness({ asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k' } }, (async () => Response.json({ text: 'hello' })) as any);
   try {
     const path = 'attachments/voice-2.webm';
     writeFileSync(join(h.topic.dir, path), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
@@ -135,7 +195,7 @@ test('transcription uses the receipt for an existing topic attachment and reject
 
 test('recording finish saves a reusable WAV and only explicit attachment copies it', async () => {
   let recognized = 0;
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, async () => {
+  const h = harness({ asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k' } }, async () => {
     recognized++;
     return Response.json({ text: '艾特 Vela' });
   });
@@ -198,7 +258,7 @@ test('separate recordings keep distinct short names and skip an existing upload'
 });
 
 test('a failed recognizer leaves its recording available to attach', async () => {
-  const h = harness({ asrProvider: 'openai', cloudKey: 'k' }, async () => new Response('', { status: 502 }));
+  const h = harness({ asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k' } }, async () => new Response('', { status: 502 }));
   const base = '/api/plugins/voice/topics/:topicId/recordings';
   try {
     const topicId = h.topic.id;
@@ -213,7 +273,7 @@ test('a failed recognizer leaves its recording available to attach', async () =>
 });
 
 test('capability switches preserve providers and bypass both correction stages when disabled', async () => {
-  const settings = { asrProvider: 'openai', ttsProvider: 'openai', cloudKey: 'k', polish: true, glossary: true };
+  const settings = { asrProvider: 'openai', ttsProvider: 'openai', cloudKeys: { 'asr.openai': 'k', 'tts.openai': 'k', 'polish.openai': 'k' }, polish: true, polishProvider: 'openai', glossary: true };
   const requests: string[] = [];
   const h = harness(settings, async (url, init) => {
     requests.push(String(url));
@@ -293,7 +353,7 @@ test('two authors, a member reading another member, and per-provider inheritance
     const input = JSON.parse(String(init?.body)); voices.push(input.voice); spoken.push(input.input);
     return new Response('mp3');
   };
-  const h = harness({ ttsProvider: 'openai', cloudKey: 'k' }, fake);
+  const h = harness({ ttsProvider: 'openai', cloudKeys: { 'tts.openai': 'k' } }, fake);
   const call = (name: string, args: any, caller?: any) => h.ops.get('voice.' + name).run(args, caller);
   const member = { topicId: h.topic.id, member: { id: 'm1' } };
   try {
@@ -323,7 +383,7 @@ test('two authors, a member reading another member, and per-provider inheritance
 test('glossary, polishing and fallback can be used independently', async () => {
   const fake: typeof fetch = async url => String(url).endsWith('/transcriptions') ?
     Response.json({ text: '艾特维拉 不发4170' }) : Response.json({ choices: [{ message: { content: '@astra，不发4170。' } }] });
-  const settings = { asrProvider: 'openai', cloudKey: 'k', glossary: true, polish: true, glossaryRecords: [{ term: 'Vela', aliases: '维拉' }] };
+  const settings = { asrProvider: 'openai', cloudKeys: { 'asr.openai': 'k', 'polish.openai': 'k' }, glossary: true, polish: true, polishProvider: 'openai', glossaryRecords: [{ term: 'Vela', aliases: '维拉' }] };
   const h = harness(settings, fake);
   try {
     writeFileSync(join(h.topic.dir, 'attachments/v.webm'), Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
@@ -337,7 +397,7 @@ test('glossary, polishing and fallback can be used independently', async () => {
 
 test('autoRead is declared visible for unified saving and voice view consumes the declared field directly', () => {
   const manifest = readFileSync(new URL('../plugin.yaml', import.meta.url), 'utf8');
-  const autoReadSection = manifest.slice(manifest.indexOf('- key: autoRead'), manifest.indexOf('- key: cloudKey'));
+  const autoReadSection = manifest.slice(manifest.indexOf('- key: autoRead'), manifest.indexOf('- key: cloudKeys'));
   assert.doesNotMatch(autoReadSection, /^\s*hidden:\s*true/m);
   const view = readFileSync(new URL('../console/view.mjs', import.meta.url), 'utf8');
   assert.match(view, /fields:\s*\[autoField\]/);

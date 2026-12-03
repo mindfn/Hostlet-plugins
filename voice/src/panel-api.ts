@@ -28,11 +28,11 @@ export function registerPanel(ctx: Ctx, manager: VoiceManagement, config: Extern
   }));
   effect(entry.op({
     name: 'voice.service_set', about: '选择或停用语音服务', http: ['POST', API + '/service'],
-    input: { type: 'object', properties: { service: capability, id: str, settings: { type: 'object', properties: {
+    input: { type: 'object', properties: { service: capability, id: str, keyId: str, settings: { type: 'object', properties: {
       language: str, whisperCli: str, whisperModel: str, asrModel: str, ttsModel: str, ttsRate: { type: 'number', minimum: 0 }, polishModel: str
     }, additionalProperties: false } }, required: ['service', 'id'], additionalProperties: false },
-    async run({ service, id, settings }: { service: Service; id: string; settings?: Record<string, string | number> }) {
-      await manager.select(service, id, settings); changed(service === 'tts'); return { ok: true };
+    async run({ service, id, settings, keyId }: { service: Service; id: string; settings?: Record<string, string | number>; keyId?: string }) {
+      await manager.select(service, id, settings, keyId); changed(service === 'tts'); return { ok: true };
     },
   }));
   effect(entry.op({

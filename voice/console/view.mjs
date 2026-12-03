@@ -6,7 +6,7 @@ export default function (ui) {
   const shown = () => ui.shown('voice');
   const draftSupport = typeof ui.refreshDraftPreview === 'function' && typeof ui.addDraftAttachment === 'function';
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
-  let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
+  let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview, dismissConfiguration;
   let topic = currentTopic(), capture;
   let playing, queue = [], seen = new Set();
 
@@ -93,12 +93,14 @@ export default function (ui) {
       install: model => change('models/install', { id: model })
     });
   }
-  function configure({ service: id }) {
+  async function configure({ service: id }) {
+    const registry = await hlMemberCredentialsRead();
+    if (ui.signal.aborted || !shown()) return;
     const s = service(id);
     const parameters = {
       asr: { language: null, asrModel: ['openai', 'gemini'], whisperCli: ['whisper-cpp'], whisperModel: ['whisper-cpp'] },
       tts: { ttsModel: ['openai'], ttsRate: ['auto', 'system'] },
-      polish: { polishModel: ['cloud'] }
+      polish: { polishModel: ['openai', 'gemini', 'anthropic'] }
     }[id];
     const parametersFor = provider => Object.keys(parameters).filter(key => !parameters[key] || parameters[key].includes(provider));
     const providerKey = { asr: 'asrProvider', tts: 'ttsProvider', polish: 'polishProvider' }[id];
@@ -106,6 +108,19 @@ export default function (ui) {
     const value = s.selected === 'off' && id !== 'polish' ? 'auto' : s.selected;
     const choices = s.options.filter(o => o.ready || o.cloud || o.id === value || o.id === 'whisper-cpp');
     const scope = 'voice-configure:' + id;
+    const keyField = vendor => 'credential-' + vendor;
+    const credentials = new Map();
+    for (const option of choices) {
+      if (!option.cloud || credentials.has(option.vendor)) continue;
+      const matches = registry.filter(k => option.protocols.includes(k.protocol));
+      credentials.set(option.vendor, {
+        key: keyField(option.vendor), kind: 'select', label: t('apiKey'), required: true,
+        value: matches.some(k => k.id === option.keyId) ? option.keyId : '',
+        options: [{ value: '', label: t(matches.length ? 'chooseKey' : 'noKeys') },
+          ...matches.map(k => ({ value: k.id, label: matches.some(other => other.id !== k.id && other.name === k.name)
+            ? k.name + ' (' + k.id + ')' : k.name }))]
+      });
+    }
     const fields = [providerKey, ...Object.keys(parameters)].map(key => {
       const field = hlConfigField('plugin:voice', key);
       if (!field) return null;
@@ -114,31 +129,37 @@ export default function (ui) {
           value: o.id, label: o.label, hint: field.options?.find(option => option.value === o.id)?.hint
         })) } : {}) };
     }).filter(Boolean);
+    fields.splice(1, 0, ...credentials.values());
     const variants = { discriminator: providerKey, branches: choices.map(o => ({
-      id: o.id, when: { properties: { [providerKey]: { const: o.id } } }, fields: parametersFor(o.id)
+      id: o.id, when: { properties: { [providerKey]: { const: o.id } } },
+      fields: o.cloud ? [keyField(o.vendor), ...parametersFor(o.id)] : parametersFor(o.id)
     })) };
     const detail = { scope, stateKey: scope, steps: [], fields, variants, commitMode: 'external' };
     cfReset(scope);
     const popup = { title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [], on: () => {
       const values = cfValues(detail), settings = {};
+      const selected = choices.find(o => o.id === values[providerKey]);
+      const keyId = selected?.cloud ? values[keyField(selected.vendor)] : undefined;
+      if (selected?.cloud && !keyId) throw Error(t('chooseKey'));
       for (const key of parametersFor(values[providerKey])) {
         const raw = values[key];
         if (String(raw ?? '') === String(initial[key])) continue;
         if (key === 'ttsRate' && (!Number.isFinite(raw) || raw < 0)) throw Error(t('rateError'));
         settings[key] = raw;
       }
-      return change('service', { service: id, id: values[providerKey], settings });
+      return change('service', { service: id, id: values[providerKey], settings, keyId });
     } };
     Object.defineProperty(popup, 'voiceConfigForm', { get: () => cfModel(detail) });
-    Object.defineProperty(popup, 'usesCloud', { get() {
-      const selected = cfValues(detail)[providerKey];
-      return choices.some(o => o.id === selected && o.cloud);
+    Object.defineProperty(popup, 'needsKey', { get() {
+      const provider = cfValues(detail)[providerKey];
+      const selected = choices.find(o => o.id === provider);
+      return selected?.cloud && credentials.get(selected.vendor).options.length === 1;
     } });
     popup.body = { type: 'box', blocks: [
       { type: 'component', use: 'configForm', props: '$.voiceConfigForm' },
-      { type: 'button', label: t('configureCloudKey'), act: 'hlGo', args: { a: '#plugins/voice' }, when: '$.usesCloud' }
+      { type: 'button', label: t('addKey'), act: ui.key('addKey'), when: '$.needsKey' }
     ] };
-    ui.dialog(popup);
+    dismissConfiguration = ui.dialog(popup);
   }
   function editTerm({ term }) {
     const previous = board.glossaryRecords.find(r => r.term === term);
@@ -429,11 +450,12 @@ export default function (ui) {
       },
       readAloud({ mid }) { manual(mid); },
       tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
-      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
+      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure: args => configure(args).catch(ui.fail), editTerm,
+      addKey() { dismissConfiguration?.(); A.hlGo({ a: '#keys' }); },
       toggle({ service: id }) {
         const s = service(id);
         if (!s.enabled && id !== 'polish' && !s.options.some(o => o.ready && o.id === s.resolved)) {
-          if (s.options.some(o => o.ready && o.id !== 'auto')) configure({ service: id });
+          if (s.options.some(o => o.ready && o.id !== 'auto')) configure({ service: id }).catch(ui.fail);
           else install({ service: id });
           return;
         }
