@@ -68,6 +68,18 @@
     prep: '#db2777',
   };
 
+  const KIND_SHORT_LABELS = {
+    origin: '出发',
+    return: '返程',
+    sight: '游览',
+    food: '饮食',
+    lodging: '住宿',
+    supply: '补给',
+    transit_hub: '交通',
+    waypoint: '途经',
+    prep: '筹备',
+  };
+
   const DAY_COLORS = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2'];
   const dayColor = (dayIndex) => DAY_COLORS[(Math.max(1, Number(dayIndex) || 1) - 1) % DAY_COLORS.length];
 
@@ -332,7 +344,7 @@
 
   /**
    * Tab 2: 日程安排 — 24-Hour Wide Zoomable Horizontal Axis × Roomy Day Rows
-   * Exact-duration proportional bars + Gantt outside labels for short spans + anti-crowding multi-row staggering
+   * Exact-duration proportional bars with strictly inline full titles / dynamic short labels / compact hidden-text narrow blocks
    */
   PDL_COMPONENTS['plugin:travel/scheduleTimeline'] = (props) => {
     const bundle = props?.bundle;
@@ -347,12 +359,38 @@
     const TOP_PAD = 10;
     const MIN_TRACK_HEIGHT = 76;
 
-    const estimateTextPx = (text) => {
+    const estimateTextPx = (text, fontSize = 12) => {
       let px = 0;
       for (const ch of String(text || '')) {
-        px += ch.charCodeAt(0) > 0x7f ? 12.5 : 7;
+        px += ch.charCodeAt(0) > 0x7f ? fontSize * 1.04 : fontSize * 0.58;
       }
-      return Math.min(168, Math.max(24, px));
+      return px;
+    };
+
+    const resolveBarLabel = (stop, barPx) => {
+      const fullName = String(stop.name || '').trim();
+      const customShort = typeof stop.shortLabel === 'string' ? stop.shortLabel.trim() : '';
+      const kindShort = KIND_SHORT_LABELS[stop.kind] || '';
+
+      if (fullName && barPx >= estimateTextPx(fullName, 12) + 12) {
+        return { mode: 'full', text: fullName };
+      }
+      if (customShort) {
+        if (barPx >= estimateTextPx(customShort, 11) + 6 || barPx >= 60) {
+          return { mode: 'short', text: customShort };
+        }
+        return { mode: 'hidden', text: '' };
+      }
+      if (fullName && barPx >= 60) {
+        return { mode: 'clipped', text: fullName };
+      }
+      if (fullName && barPx >= estimateTextPx(fullName, 11) + 6) {
+        return { mode: 'short', text: fullName };
+      }
+      if (kindShort && barPx >= estimateTextPx(kindShort, 11) + 6) {
+        return { mode: 'kind', text: kindShort };
+      }
+      return { mode: 'hidden', text: '' };
     };
 
     // Sort visible days using canonical shared ordering (dated chronological, undated preserving dayIndex slot)
@@ -402,10 +440,10 @@
           const isInstant =
             rawEndMin === startMin ||
             (rawEndMin == null && !s.stayMinutes && s.kind === 'prep');
-          const textPx = estimateTextPx(s.name);
           const leftPct = (startMin / 1440) * 100;
           if (isInstant) {
-            const pillPx = Math.min(172, textPx + 30);
+            const pillTextPx = Math.min(168, Math.max(24, estimateTextPx(s.name, 12)));
+            const pillPx = Math.min(172, pillTextPx + 30);
             const reserveMin = Math.ceil((pillPx / hourPx) * 60);
             const placeLeft = leftPct > 86;
             timed.push({
@@ -413,7 +451,6 @@
               startMin,
               endMin: startMin,
               isInstant: true,
-              labelOutside: false,
               placeLeft,
               laneReserveStart: placeLeft ? Math.max(0, startMin - reserveMin) : startMin,
               laneReserveEnd: placeLeft ? Math.min(1440, startMin + Math.ceil((10 / hourPx) * 60)) : Math.min(1440, startMin + reserveMin),
@@ -424,28 +461,20 @@
             else if (endMin < startMin) endMin = 1440; // genuine cross-midnight span
             endMin = Math.min(1440, endMin);
             const durMin = Math.max(0, endMin - startMin);
-            const barPx = (durMin / 60) * hourPx;
             const rawWidthPct = (durMin / 1440) * 100;
             const widthPct = Math.min(rawWidthPct, 100 - leftPct);
-            const labelOutside = barPx < textPx + 14;
-            const placeLeft = labelOutside && leftPct + widthPct > 86;
-            const labelSpanMin = Math.ceil(((Math.min(172, textPx + 16) + 10) / hourPx) * 60);
-            const padMin = Math.ceil((8 / hourPx) * 60);
-            const laneReserveStart = placeLeft ? Math.max(0, startMin - labelSpanMin) : startMin;
-            const laneReserveEnd = labelOutside
-              ? placeLeft
-                ? Math.min(1440, endMin + padMin)
-                : Math.min(1440, endMin + labelSpanMin)
-              : Math.min(1440, endMin + padMin);
+            const barPx = (widthPct / 100) * trackPx;
+            const label = resolveBarLabel(s, barPx);
             timed.push({
               stop: s,
               startMin,
               endMin,
+              widthPct,
+              label,
               isInstant: false,
-              labelOutside,
-              placeLeft,
-              laneReserveStart,
-              laneReserveEnd,
+              placeLeft: false,
+              laneReserveStart: startMin,
+              laneReserveEnd: endMin,
             });
           }
         } else {
@@ -454,9 +483,8 @@
       }
       timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
 
-      // Two-sided visual-interval lane packing: exact bar width always reflects real duration,
-      // while both left-extending (late evening) and right-extending outside titles reserve their
-      // true horizontal footprint so labels NEVER overlap adjacent bars or each other.
+      // Overlap-based lane packing: duration bars occupy strictly their real time span [startMin, endMin],
+      // while instant point-in-time pills reserve their pill footprint so badges never collide.
       const laneIntervals = [];
       const placed = timed.map((item) => {
         let lane = laneIntervals.findIndex((intervals) =>
@@ -474,14 +502,16 @@
       const trackHeight = Math.max(MIN_TRACK_HEIGHT, laneCount * LANE_STEP + TOP_PAD * 2);
 
       const barsHtml = placed
-        .map(({ stop, startMin, endMin, isInstant, labelOutside, placeLeft, lane }) => {
+        .map(({ stop, startMin, widthPct, label, isInstant, placeLeft, lane }) => {
           const leftPct = (startMin / 1440) * 100;
           const laneTop = lane * LANE_STEP + TOP_PAD;
           const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
           const selected = stop.id === selectedStopId;
-          const tip = isInstant
-            ? `${stop.name} (${stop.startTime || ''})`
-            : `${stop.name} (${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''})`;
+          const shortTag = typeof stop.shortLabel === 'string' && stop.shortLabel.trim() ? ` · ${stop.shortLabel.trim()}` : '';
+          const timeRange = isInstant
+            ? `${stop.startTime || ''}`
+            : `${stop.startTime || ''}${stop.endTime ? '~' + stop.endTime : ''}`;
+          const tip = `${stop.name}${shortTag} (${timeRange})`;
           if (isInstant) {
             const instPosStyle = placeLeft
               ? `right:${(100 - leftPct).toFixed(2)}%;`
@@ -493,42 +523,35 @@
                 data-stop-id="${h(stop.id)}"
                 data-instant="true"
                 title="${h(tip)}"
+                aria-label="${h(tip)}"
                 style="${instPosStyle}top:${laneTop}px;--bar-c:${bg}">
                 <span class="tr-tl-node-dot" style="background:${bg}"></span>
                 <span class="tr-tl-bar-t">${h(stop.name)}</span>
               </button>`;
           }
-          const rawWidthPct = ((endMin - startMin) / 1440) * 100;
-          const widthPct = Math.min(rawWidthPct, 100 - leftPct);
-          if (labelOutside) {
-            const labelPosStyle = placeLeft
-              ? `right:calc(${(100 - leftPct).toFixed(2)}% + 5px);`
-              : `left:calc(${(leftPct + widthPct).toFixed(2)}% + 5px);`;
-            return `
-              <button type="button"
-                class="tr-tl-bar short ${selected ? 'selected' : ''}"
-                data-act="plugin:travel/selectScheduleStop"
-                data-stop-id="${h(stop.id)}"
-                title="${h(tip)}"
-                style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
-              </button>
-              <button type="button"
-                class="tr-tl-side-label ${placeLeft ? 'left' : 'right'} ${selected ? 'selected' : ''}"
-                data-act="plugin:travel/selectScheduleStop"
-                data-stop-id="${h(stop.id)}"
-                title="${h(tip)}"
-                style="${labelPosStyle}top:${laneTop}px;--bar-c:${bg}">
-                ${h(stop.name)}
-              </button>`;
-          }
+          const modeClass =
+            label.mode === 'hidden'
+              ? 'compact'
+              : label.mode === 'short' || label.mode === 'kind'
+                ? 'labeled'
+                : '';
+          const barClasses = ['tr-tl-bar', modeClass, selected ? 'selected' : ''].filter(Boolean).join(' ');
+          const innerHtml =
+            label.mode === 'hidden'
+              ? ''
+              : label.mode === 'short' || label.mode === 'kind'
+                ? `<span class="tr-tl-bar-label">${h(label.text)}</span>`
+                : `<span class="tr-tl-bar-t">${h(label.text)}</span>`;
           return `
             <button type="button"
-              class="tr-tl-bar ${selected ? 'selected' : ''}"
+              class="${barClasses}"
               data-act="plugin:travel/selectScheduleStop"
               data-stop-id="${h(stop.id)}"
+              data-label-mode="${h(label.mode)}"
               title="${h(tip)}"
+              aria-label="${h(tip)}"
               style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%;top:${laneTop}px;--bar-c:${bg}">
-              <span class="tr-tl-bar-t">${h(stop.name)}</span>
+              ${innerHtml}
             </button>`;
         })
         .join('');
@@ -598,6 +621,11 @@
           <div class="tr-sd-head">
             <input id="tr-sd-name" class="tr-sd-title-input" type="text" value="${h(detailStop.name)}" placeholder="活动标题" />
             <button type="button" class="tr-icon-btn" data-act="plugin:travel/closeScheduleDetail" aria-label="关闭">×</button>
+          </div>
+
+          <div class="tr-sd-field">
+            <span class="tr-sd-label">短标签</span>
+            <input id="tr-sd-short-label" class="tr-input" type="text" maxlength="24" value="${h(detailStop.shortLabel || '')}" placeholder="窄色块显示，如 住宿 / 爬山 / 参观 / 饮食" />
           </div>
 
           <div class="tr-sd-field">

@@ -3038,9 +3038,10 @@ test('travel 0.3.0 r3 regressions: prep on departure/return keeps anchors, real 
         visibleDays: [{ dayIndex: 1, date: '2026-12-31', title: 'D1' }],
       });
       assert.match(tlHtml, /left:43\.75%;width:0\.07%;top:10px;/, '10:30-10:31 must render at exact 0.07% width on lane 0');
-      assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:46px;/, '10:31-10:32 keeps exact 0.07% bar width and staggers onto lane 1 so both outside labels stay readable');
+      assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:10px;/, 'adjacent non-overlapping 10:31-10:32 keeps exact 0.07% bar width and shares lane 0');
       assert.doesNotMatch(tlHtml, /width:0\.35%/, '1-minute span must NOT be inflated to 5 minutes (0.35%)');
-      assert.match(tlHtml, /class="tr-tl-side-label[\s\S]*?1分钟甲[\s\S]*?class="tr-tl-side-label[\s\S]*?1分钟乙/, 'short spans render readable side labels');
+      assert.doesNotMatch(tlHtml, /tr-tl-side-label/, 'duration bars must never render outside side labels');
+      assert.match(tlHtml, /data-stop-id="m1"\s+data-label-mode="hidden"\s+title="1分钟甲 \(10:30~10:31\)"/, 'ultra-narrow 1-minute span hides inner text while keeping full tooltip');
       assert.match(cssCode, /\.tr-tl-bar\s*\{[^}]*min-width:\s*0;[^}]*padding:\s*0;[^}]*border:\s*0;/s, 'CSS .tr-tl-bar must not enforce padding/border min-width floor');
 
       const routeHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/routePanel']({
@@ -3492,21 +3493,23 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
     assert.match(denseHtml, /data-initial-scroll-px="\d+"/, 'timeline main must expose initial horizontal scroll target');
     assert.match(denseHtml, /data-act="plugin:travel\/zoomTimelineIn"/);
     assert.match(denseHtml, /data-act="plugin:travel\/zoomTimelineOut"/);
-    assert.match(denseHtml, /left:34\.03%;width:0\.35%;top:46px;/, '5-min stop keeps exact 0.35% bar width and staggers onto lane 1');
-    assert.match(denseHtml, /left:35\.42%;width:0\.69%;top:82px;/, '10-min stop keeps exact 0.69% bar width and staggers onto lane 2');
-    assert.match(denseHtml, /class="tr-tl-side-label[\s\S]*?玉泉院 · 古道起点/, 'short stop renders readable side label');
+    assert.doesNotMatch(denseHtml, /tr-tl-side-label/, 'all activity text stays inside colored bars (zero side labels)');
+    assert.match(denseHtml, /left:34\.03%;width:0\.35%;top:10px;/, 'non-overlapping 5-min stop keeps exact 0.35% width on lane 0');
+    assert.match(denseHtml, /left:35\.42%;width:0\.69%;top:10px;/, 'non-overlapping 10-min stop keeps exact 0.69% width on lane 0');
+    assert.match(denseHtml, /data-stop-id="s2"\s+data-label-mode="hidden"/, '5-min stop hides text inside compact bar');
     assert.match(denseHtml, /left:54\.17%;width:12\.50%;top:10px;[\s\S]*?北峰（云台峰）深度游览/, 'wide 3h stop renders title inside exact 12.50% bar on lane 0');
-    assert.match(denseHtml, /class="tr-tl-track" style="height:128px"/, '3 staggered lanes expand Day row height cleanly to 128px');
+    assert.match(denseHtml, /class="tr-tl-track" style="height:76px"/, 'non-overlapping day stays compact at 76px track height');
 
-    // 1b. Late-evening short stop (21:08-21:12, left-placed label!) after 18:30-21:00 long bar MUST move to lane 1 (top:46px)
-    // so the left-extending title NEVER covers the earlier bar, while keeping exact 0.28% (4-min) bar width!
+    // 1b. Truly overlapping evening activities (18:30-21:00 and 20:00-21:30) MUST stack onto lane 0 and lane 1,
+    // while non-overlapping late-evening short bar (21:08-21:12) shares lane 0 cleanly with exact 0.28% width!
     const lateHtml = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
       bundle: {
-        trip: { id: 'trip_late', title: '晚间错轨' },
+        trip: { id: 'trip_late', title: '晚间重叠分轨' },
         days: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
         stops: [
           { id: 'l1', dayIndex: 1, kind: 'food', name: '晚间长活动测试', startTime: '18:30', endTime: '21:00', status: 'planned' },
-          { id: 'l2', dayIndex: 1, kind: 'sight', name: '晚间短活动左侧标题', startTime: '21:08', endTime: '21:12', status: 'planned' },
+          { id: 'l2', dayIndex: 1, kind: 'sight', name: '晚间重叠活动', shortLabel: '参观', startTime: '20:00', endTime: '20:30', status: 'planned' },
+          { id: 'l3', dayIndex: 1, kind: 'sight', name: '晚间短活动', startTime: '21:08', endTime: '21:12', status: 'planned' },
         ],
         legs: [],
         prepItems: [],
@@ -3514,9 +3517,10 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
       visibleDays: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
       hourPx: 100,
     });
-    assert.match(lateHtml, /left:77\.08%;width:10\.42%;top:10px;/, '18:30-21:00 stays on lane 0');
-    assert.match(lateHtml, /left:88\.06%;width:0\.28%;top:46px;/, '21:08-21:12 keeps exact 4-min width (0.28%) and moves to lane 1 so its left label does not cover 18:30-21:00');
-    assert.match(lateHtml, /class="tr-tl-side-label left[^"]*"[\s\S]*?top:46px;[\s\S]*?晚间短活动左侧标题/, 'left-placed label sits on lane 1 with its bar');
+    assert.match(lateHtml, /data-stop-id="l1"[\s\S]*?left:77\.08%;width:10\.42%;top:10px;/, '18:30-21:00 stays on lane 0');
+    assert.match(lateHtml, /data-stop-id="l2"\s+data-label-mode="short"[\s\S]*?left:83\.33%;width:2\.08%;top:46px;[\s\S]*?<span class="tr-tl-bar-label">参观<\/span>/, 'overlapping 20:00-20:30 moves to lane 1 and displays custom shortLabel inside bar');
+    assert.match(lateHtml, /data-stop-id="l3"\s+data-label-mode="hidden"[\s\S]*?left:88\.06%;width:0\.28%;top:10px;/, 'non-overlapping 21:08-21:12 keeps exact 4-min width on lane 0 with hidden text');
+    assert.match(lateHtml, /class="tr-tl-track" style="height:92px"/, '2 overlapping lanes expand track height to 92px');
 
     // 2. Verify map.html auto-fit rules: only falls back to origin/return when filtered stops/legs are empty, and tracks viewportKey + stop signature
     assert.match(mapHtml, /if \(!pts\.length\) \{\s*if \(state\.mapData\?\.origin\?\.wgs84\)/s, 'fitSlippyBounds must NOT pull distant origin/return when filtered stops exist');
@@ -4440,6 +4444,271 @@ test('travel 0.4.0 r4 concurrency: mid-flight candidate deletion or edit rejects
     assert.equal(after2.draftRoutes.length, 1, 'updated bike candidate MUST be preserved');
     assert.equal(after2.draftRoutes[0].mode, 'bike', 'updated bike mode MUST remain intact');
     assert.equal(after2.legs[0].mode, 'drive', 'formal drive leg MUST remain untouched on 409 conflict');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('travel 0.4.1: inline schedule bar labels, dynamic shortLabel persistence/validation, zoom transitions, and historical compatibility', async () => {
+  const h = createHarness({});
+  const topicId = h.topic.id;
+  const caller = { topicId };
+  const callOp = (name: string, args: any) => h.ops.get(name)!.run(args, caller);
+  try {
+    const created = await callOp('travel.trip_upsert', {
+      topicId,
+      title: '日程内联短标签测试',
+      region: 'cn',
+      defaultProvider: 'amap',
+      primaryMode: 'drive',
+      homeTimezone: 'Asia/Shanghai',
+      origin: { name: '西安北站', city: '西安', timezone: 'Asia/Shanghai', coord: { lat: 34.376, lng: 108.938, crs: 'gcj02' } },
+      startDate: '2027-01-01',
+      endDate: '2027-01-02',
+    });
+    const tripId = created.trip.id;
+
+    // 1. Persist custom shortLabel on stop_upsert, verify poi isolation, preserve on partial update, and clear on null/empty
+    const s1Res = await callOp('travel.stop_upsert', {
+      topicId,
+      tripId,
+      date: '2027-01-01',
+      kind: 'sight',
+      name: '华山北峰（云台峰）徒步攀登体验',
+      shortLabel: '  爬山\n ',
+      startTime: '08:00',
+      endTime: '08:40',
+      notes: '注意防风',
+    });
+    assert.equal(s1Res.stop.shortLabel, '爬山', 'shortLabel must be trimmed and normalized');
+    assert.equal(s1Res.stop.poi, undefined, 'shortLabel-only stop must not synthesize fake poi metadata');
+
+    // Partial update omitting shortLabel must preserve existing shortLabel
+    const s1Updated = await callOp('travel.stop_upsert', {
+      topicId,
+      tripId,
+      id: s1Res.stop.id,
+      dayIndex: s1Res.stop.dayIndex,
+      kind: 'sight',
+      name: s1Res.stop.name,
+      notes: '更新备注后保留短标签',
+    });
+    assert.equal(s1Updated.stop.shortLabel, '爬山', 'omitting shortLabel on update must preserve existing shortLabel');
+    assert.equal(s1Updated.stop.notes, '更新备注后保留短标签');
+
+    // Invalid >24-char shortLabel on a brand-new date must reject cleanly without leaving a ghost day
+    await assert.rejects(
+      () =>
+        callOp('travel.stop_upsert', {
+          topicId,
+          tripId,
+          date: '2027-01-09',
+          kind: 'prep',
+          name: '超长标签测试',
+          shortLabel: '一二三四五六七八九十一二三四五六七八九十一二三四五',
+        }),
+      /最多 24 个字符/,
+      'shortLabel over 24 chars must be rejected',
+    );
+    const afterInvalid = await callOp('travel.trip_get', { topicId, tripId });
+    assert.ok(
+      !afterInvalid.days.some((d: any) => d.date === '2027-01-09'),
+      'invalid shortLabel must not leave a ghost day behind',
+    );
+
+    // Explicitly clearing shortLabel with null removes it cleanly
+    const s1Cleared = await callOp('travel.stop_upsert', {
+      topicId,
+      tripId,
+      id: s1Res.stop.id,
+      dayIndex: s1Res.stop.dayIndex,
+      kind: 'sight',
+      name: s1Res.stop.name,
+      shortLabel: null,
+    });
+    assert.equal(s1Cleared.stop.shortLabel, undefined, 'null shortLabel must clear stored shortLabel');
+
+    // Restore shortLabel along with real POI + references to verify all three coexist in poi_json
+    const s1Restored = await callOp('travel.stop_upsert', {
+      topicId,
+      tripId,
+      id: s1Res.stop.id,
+      dayIndex: s1Res.stop.dayIndex,
+      kind: 'sight',
+      name: s1Res.stop.name,
+      shortLabel: '爬山',
+      poi: { provider: 'amap', poiId: 'B0FFTEST01', address: '华阴市玉泉路' },
+      references: [{ title: '华山官网', url: 'https://example.com/huashan' }],
+    });
+    assert.equal(s1Restored.stop.shortLabel, '爬山');
+    assert.equal(s1Restored.stop.poi?.poiId, 'B0FFTEST01');
+    assert.equal((s1Restored.stop.poi as any)?.shortLabel, undefined, 'shortLabel must not leak into stop.poi');
+    assert.equal(s1Restored.stop.references?.length, 1);
+
+    // 2. Render scheduleTimeline across 4 zoom levels (60 / 100 / 150 / 240 px/h) and verify inline-only behavior
+    const prevPDL = (globalThis as any).PDL_COMPONENTS;
+    const prevH = (globalThis as any).h;
+    (globalThis as any).PDL_COMPONENTS = {};
+    (globalThis as any).h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      const cssCode = readFileSync(new URL('../console/components.css', import.meta.url), 'utf8');
+      new Function(compCode)();
+      assert.doesNotMatch(cssCode, /\.tr-tl-side-label/, 'CSS must not retain .tr-tl-side-label');
+
+      const sampleBundle = {
+        trip: { id: tripId, title: '内联短标签样板' },
+        days: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
+        stops: [
+          // 15-min stop with custom shortLabel: hidden at 60/100px/h, shows "检票" at 150/240px/h
+          { id: 'c_tiny', dayIndex: 1, kind: 'transit_hub', name: '华山景区游客中心检票入园', shortLabel: '检票', startTime: '08:00', endTime: '08:15', status: 'planned' },
+          // 45-min stop with custom shortLabel: shows "爬山" at 60/100/150px/h, expands to full title at 240px/h (180px >= 137px)
+          { id: 'c_climb', dayIndex: 1, kind: 'sight', name: '北峰（云台峰）徒步', shortLabel: '爬山', startTime: '09:00', endTime: '09:45', status: 'planned' },
+          // Historical stop (NO shortLabel), 25-min: falls back to kind label "饮食" at 100px/h (41.7px)
+          { id: 'h_food', dayIndex: 1, kind: 'food', name: '华山玉泉宾馆特色老碗面午餐', startTime: '12:00', endTime: '12:25', status: 'planned' },
+          // Historical stop (NO shortLabel), 60-min: clipped full title inside bar at 100px/h (100px >= 60px)
+          { id: 'h_clip', dayIndex: 1, kind: 'sight', name: '陕西历史博物馆珍宝馆深度讲解参观', startTime: '13:00', endTime: '14:00', status: 'planned' },
+          // Historical stop (NO shortLabel) with short title "退房", 20-min (33.3px at 100px/h): keeps exact title "退房" instead of generic "住宿"
+          { id: 'h_short_name', dayIndex: 1, kind: 'lodging', name: '退房', startTime: '14:30', endTime: '14:50', status: 'planned' },
+          // Wide 3-hour lodging stop: full title inside bar
+          { id: 'c_hotel', dayIndex: 1, kind: 'lodging', name: '华山脚下温泉民宿入住休整', shortLabel: '住宿', startTime: '18:00', endTime: '21:00', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      };
+
+      const html100 = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: sampleBundle,
+        visibleDays: sampleBundle.days,
+        selectedStopId: 'c_climb',
+        detailStop: sampleBundle.stops[1],
+        hourPx: 100,
+      });
+      assert.doesNotMatch(html100, /tr-tl-side-label/, 'no outside side labels at 100px/h');
+      assert.match(html100, /data-stop-id="c_tiny"\s+data-label-mode="hidden"\s+title="华山景区游客中心检票入园 · 检票 \(08:00~08:15\)"/, '15-min bar hides text at 100px/h and preserves tooltip');
+      assert.match(html100, /data-stop-id="c_climb"\s+data-label-mode="short"[\s\S]*?<span class="tr-tl-bar-label">爬山<\/span>/, '45-min bar with custom shortLabel renders 爬山 inside bar at 100px/h');
+      assert.match(html100, /data-stop-id="h_food"\s+data-label-mode="kind"[\s\S]*?<span class="tr-tl-bar-label">饮食<\/span>/, 'historical 25-min food stop falls back to 饮食 inside bar');
+      assert.match(html100, /data-stop-id="h_clip"\s+data-label-mode="clipped"[\s\S]*?<span class="tr-tl-bar-t">陕西历史博物馆珍宝馆深度讲解参观<\/span>/, 'historical 60-min stop clips full title inside bar');
+      assert.match(html100, /data-stop-id="h_short_name"\s+data-label-mode="short"[\s\S]*?<span class="tr-tl-bar-label">退房<\/span>/, '2-char stop name without shortLabel preserves its own name 退房');
+      assert.match(html100, /data-stop-id="c_hotel"\s+data-label-mode="full"[\s\S]*?<span class="tr-tl-bar-t">华山脚下温泉民宿入住休整<\/span>/, 'wide 3h bar displays full title inside bar');
+      assert.match(html100, /id="tr-sd-short-label"[^>]*value="爬山"/, 'detail panel renders editable shortLabel input with current value');
+
+      // Zoom in to 240px/h: c_tiny (60px) reveals "检票", c_climb (180px) expands to full title!
+      const html240 = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: sampleBundle,
+        visibleDays: sampleBundle.days,
+        hourPx: 240,
+      });
+      assert.match(html240, /data-stop-id="c_tiny"\s+data-label-mode="short"[\s\S]*?<span class="tr-tl-bar-label">检票<\/span>/, '15-min bar reveals shortLabel 检票 at 240px/h');
+      assert.match(html240, /data-stop-id="c_climb"\s+data-label-mode="full"[\s\S]*?<span class="tr-tl-bar-t">北峰（云台峰）徒步<\/span>/, '45-min bar expands to full title at 240px/h');
+
+      // Zoom out to 60px/h: h_food (25px) hides text, c_climb (45px) still shows "爬山", c_hotel (180px) shows full title
+      const html60 = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline']({
+        bundle: sampleBundle,
+        visibleDays: sampleBundle.days,
+        hourPx: 60,
+      });
+      assert.match(html60, /data-stop-id="h_food"\s+data-label-mode="hidden"/, '25-min historical bar hides text cleanly at 60px/h');
+      assert.match(html60, /data-stop-id="c_climb"\s+data-label-mode="short"[\s\S]*?<span class="tr-tl-bar-label">爬山<\/span>/, '45-min bar keeps shortLabel 爬山 at 60px/h');
+      assert.match(html60, /data-stop-id="c_hotel"\s+data-label-mode="full"/, '3h bar keeps full title at 60px/h');
+    } finally {
+      (globalThis as any).PDL_COMPONENTS = prevPDL;
+      (globalThis as any).h = prevH;
+    }
+
+    // 3. Verify console view.mjs saveScheduleDetail & buildActivityDialog send shortLabel (and null when cleared)
+    const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+    const viewMod = (await import(viewPath)).default;
+    const g = globalThis as any;
+    const prevS = g.S;
+    const prevHL = g.HL;
+    const prevVM = g.VM;
+    const prevRender = g.render;
+    const prevDoc = g.document;
+    const prevVal = g.val;
+    const posted: { path: string; body: any }[] = [];
+    let openedDialog: any = null;
+    try {
+      g.S = { plug: { travel: {} } };
+      g.HL = { topic: { id: topicId, title: '日程测试' } };
+      g.render = () => {};
+      const boardData = {
+        hasTrip: true,
+        activeTripId: tripId,
+        topicPlans: [{ id: tripId, title: '日程测试' }],
+        trips: [],
+        bundle: {
+          trip: { id: tripId, title: '日程测试', homeTimezone: 'Asia/Shanghai', startDate: '2027-01-01' },
+          days: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
+          stops: [
+            { id: 'st_edit', tripId, dayIndex: 1, kind: 'sight', name: '华山登山', shortLabel: '爬山', startTime: '09:00', endTime: '10:00' },
+          ],
+          legs: [],
+          prepItems: [],
+        },
+      };
+      g.VM = { plugin: () => ({ board: boardData, load: false, pending: false }) };
+      const fields: Record<string, { value: string }> = {
+        'tr-sd-name': { value: '华山北峰攀登' },
+        'tr-sd-short-label': { value: '登山' },
+        'tr-sd-date': { value: '2027-01-01' },
+        'tr-sd-start': { value: '09:00' },
+        'tr-sd-end': { value: '09:40' },
+        'tr-sd-notes': { value: '带手套' },
+      };
+      g.document = {
+        addEventListener: () => {},
+        getElementById: (id: string) => fields[id] || null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const ui = {
+        signal: new AbortController().signal,
+        request: async (_method: string, path: string, body: any) => {
+          posted.push({ path, body });
+          return { stop: { id: 'st_new' } };
+        },
+        dialog: (dlg: any) => {
+          openedDialog = dlg;
+        },
+      };
+      const ctrl = viewMod(ui);
+      ctrl.models.workbench();
+
+      // Save with updated shortLabel
+      await ctrl.actions.saveScheduleDetail({ stopId: 'st_edit' });
+      assert.equal(posted[0]!.body.shortLabel, '登山', 'saveScheduleDetail must send updated shortLabel');
+
+      // Clear shortLabel to empty -> sends null
+      fields['tr-sd-short-label']!.value = '   ';
+      await ctrl.actions.saveScheduleDetail({ stopId: 'st_edit' });
+      assert.equal(posted[1]!.body.shortLabel, null, 'clearing shortLabel in detail card must send null');
+
+      // Add activity dialog includes tr-act-short-label and posts it
+      ctrl.actions.openAddActivityDialog({ date: '2027-01-01' });
+      assert.ok(openedDialog?.fields?.some((f: any) => f.id === 'tr-act-short-label'), 'add activity dialog must expose tr-act-short-label');
+      const dlgVals: Record<string, string> = {
+        'tr-act-name': '西安城墙骑行游览',
+        'tr-act-short-label': '骑行',
+        'tr-act-date': '2027-01-01',
+        'tr-act-start': '15:00',
+        'tr-act-end': '15:30',
+        'tr-act-kind': 'sight',
+        'tr-act-notes': '',
+        'tr-act-ref-title': '',
+        'tr-act-ref-url': '',
+      };
+      g.val = (id: string) => dlgVals[id] ?? '';
+      await openedDialog.on();
+      assert.equal(posted[2]!.body.shortLabel, '骑行', 'add activity dialog must submit shortLabel');
+    } finally {
+      g.S = prevS;
+      g.HL = prevHL;
+      g.VM = prevVM;
+      g.render = prevRender;
+      g.document = prevDoc;
+      g.val = prevVal;
+    }
   } finally {
     h.cleanup();
   }

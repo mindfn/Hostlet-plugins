@@ -115,7 +115,22 @@ function sanitizeReferences(refs?: StopReference[] | null): StopReference[] {
   return out;
 }
 
-function decodeStopPoiAndRefs(raw: unknown): { poi?: PoiMetadata; references?: StopReference[] } {
+function sanitizeShortLabel(raw: unknown, strict = true): string | undefined {
+  if (raw == null) return undefined;
+  if (typeof raw !== 'string') {
+    if (strict) throw new Error('shortLabel 必须为字符串');
+    return undefined;
+  }
+  const clean = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (!clean) return undefined;
+  if (clean.length > 24) {
+    if (strict) throw new Error('短标签最多 24 个字符');
+    return clean.slice(0, 24);
+  }
+  return clean;
+}
+
+function decodeStopPoiAndRefs(raw: unknown): { poi?: PoiMetadata; references?: StopReference[]; shortLabel?: string } {
   if (typeof raw !== 'string' || !raw) return {};
   const parsed = parseJson<Record<string, unknown> | undefined>(raw, undefined);
   if (!parsed || typeof parsed !== 'object') return {};
@@ -132,22 +147,31 @@ function decodeStopPoiAndRefs(raw: unknown): { poi?: PoiMetadata; references?: S
       // ignore invalid stored ref
     }
   }
+  const shortLabel = sanitizeShortLabel(parsed.shortLabel, false);
   const rest: Record<string, unknown> = { ...parsed };
   delete rest.references;
+  delete rest.shortLabel;
   const hasPoiDetails =
     Boolean(rest.poiId || rest.address || rest.openingHours || rest.rating != null || rest.phone || rest.url) ||
     (typeof rest.provider === 'string' && rest.provider !== 'manual');
   return {
     poi: hasPoiDetails ? (rest as unknown as PoiMetadata) : undefined,
     references: safeRefs.length ? safeRefs : undefined,
+    shortLabel,
   };
 }
 
-function encodeStopPoiAndRefs(poi?: PoiMetadata | null, references?: StopReference[] | null): string | null {
+function encodeStopPoiAndRefs(
+  poi?: PoiMetadata | null,
+  references?: StopReference[] | null,
+  shortLabel?: string | null,
+): string | null {
   const cleanRefs = sanitizeReferences(references);
-  if (!poi && cleanRefs.length === 0) return null;
+  const cleanShortLabel = sanitizeShortLabel(shortLabel, true);
+  if (!poi && cleanRefs.length === 0 && !cleanShortLabel) return null;
   const obj: Record<string, unknown> = poi ? { ...poi } : { provider: 'manual' };
   if (cleanRefs.length > 0) obj.references = cleanRefs;
+  if (cleanShortLabel) obj.shortLabel = cleanShortLabel;
   return JSON.stringify(obj);
 }
 
@@ -159,6 +183,7 @@ export interface UpsertStopInput {
   orderIndex?: number;
   kind: StopKind;
   name: string;
+  shortLabel?: string | null;
   city?: string | null;
   timezone?: string;
   timeSlot?: TimeSlot | null;
@@ -525,7 +550,7 @@ export class TravelStore {
   }
 
   private rowToStop(row: Record<string, unknown>): TripStop {
-    const { poi, references } = decodeStopPoiAndRefs(row.poi_json);
+    const { poi, references, shortLabel } = decodeStopPoiAndRefs(row.poi_json);
     return {
       id: String(row.id),
       tripId: String(row.trip_id),
@@ -533,6 +558,7 @@ export class TravelStore {
       orderIndex: Number(row.order_index),
       kind: row.kind as StopKind,
       name: String(row.name),
+      shortLabel,
       city: typeof row.city === 'string' ? row.city : undefined,
       timezone: String(row.timezone),
       timeSlot: typeof row.time_slot === 'string' ? (row.time_slot as TimeSlot) : undefined,
@@ -1149,10 +1175,11 @@ export class TravelStore {
       }
     }
 
-    // Validate references & POI encoding BEFORE touching trip_days so validation failure never leaves a ghost day!
+    // Validate references, shortLabel & POI encoding BEFORE touching trip_days so validation failure never leaves a ghost day!
     const nextPoi = prev ? (input.poi === undefined ? prev.poi ?? null : input.poi) : (input.poi ?? null);
     const nextRefs = prev ? (input.references === undefined ? prev.references ?? null : input.references) : (input.references ?? null);
-    const encodedPoiJson = encodeStopPoiAndRefs(nextPoi, nextRefs);
+    const nextShortLabel = prev ? (input.shortLabel === undefined ? prev.shortLabel ?? null : input.shortLabel) : (input.shortLabel ?? null);
+    const encodedPoiJson = encodeStopPoiAndRefs(nextPoi, nextRefs, nextShortLabel);
     if (input.timezone) assertValidTimezone(input.timezone, 'stop.timezone');
 
     const sp = `sp_stop_${Date.now().toString(36)}_${randomBytes(2).toString('hex')}`;

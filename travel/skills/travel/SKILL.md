@@ -34,7 +34,7 @@ description: 在 Hostlet 旅行规划主题中调用真实地图与气象数据�
 2. **查真实点位并落盘**。按这次出行涉及的条件核对实际安排。
    - 调 `travel.search_poi` 确认每个点位的真实坐标与高德/Google `poiId`；
    - 调 `travel.day_upsert` 写入每日标题、显式时区、途经多城（`cities`）、体能负荷（`physicalLoad`）、环境与安全提示；
-   - 调 `travel.stop_upsert` 按顺序写入每天的出发/枢纽/景点/吃/住/补给/途经点（含营业时间、预约停车备注、风险提示及雨天备选点）。
+   - 调 `travel.stop_upsert` 按顺序写入每天的出发/枢纽/景点/吃/住/补给/途经点（含营业时间、预约停车备注、风险提示、雨天备选点，以及适合窄日程色块展示的 2–4 字 `shortLabel`，如「住宿」「爬山」「参观」「饮食」「乘车」「索道」）。
 3. **算路、查天气与校验衔接**：
    - 道路段调 `travel.recompute_routes({ refreshWeather: true })` 自动算路、拉取折线、刷新每日天气与海拔；
    - 跨城高铁/航班/索道段调 `travel.leg_upsert` 录入准确班次、显式出发与到达时区时刻及换乘缓冲；

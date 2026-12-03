@@ -670,6 +670,7 @@ export default function (ui) {
       ok: '保存',
       fields: [
         { id: 'tr-act-name', label: '活动标题（如 爬山 / 抢票 / 买装备 / 住宿）', req: true, value: '' },
+        { id: 'tr-act-short-label', label: '短标签（可选，窄色块显示，如 住宿 / 爬山 / 参观 / 饮食）', value: '' },
         {
           id: 'tr-act-date',
           label: pinnedDayIndex != null && !defaultDate ? `日期（可选；留空保存在 Day ${pinnedDayIndex}）` : '日期（支持行前筹备日，如出发前买票）',
@@ -685,6 +686,7 @@ export default function (ui) {
       ],
       on: async () => {
         const name = (val('tr-act-name') || '').trim();
+        const shortLabel = (val('tr-act-short-label') || '').trim() || null;
         const date = (val('tr-act-date') || '').trim() || null;
         const startTime = (val('tr-act-start') || '').trim() || null;
         const endTime = (val('tr-act-end') || '').trim() || null;
@@ -703,6 +705,7 @@ export default function (ui) {
           ...targetDayPayload,
           kind,
           name,
+          shortLabel,
           timezone: defaultTz,
           startTime,
           endTime,
@@ -1468,6 +1471,8 @@ export default function (ui) {
           if (typeof toast === 'function') toast('标题不能为空', null, 'warn');
           return;
         }
+        const shortLabelEl = document.getElementById('tr-sd-short-label');
+        const shortLabel = shortLabelEl ? (shortLabelEl.value || '').trim() || null : undefined;
         const date = (document.getElementById('tr-sd-date')?.value || '').trim() || null;
         const startTime = (document.getElementById('tr-sd-start')?.value || '').trim() || null;
         const endTime = (document.getElementById('tr-sd-end')?.value || '').trim() || null;
@@ -1480,6 +1485,7 @@ export default function (ui) {
           ...(date ? { date } : { dayIndex: stop.dayIndex }),
           kind: stop.kind,
           name,
+          ...(shortLabel !== undefined ? { shortLabel } : {}),
           startTime,
           endTime,
           notes,

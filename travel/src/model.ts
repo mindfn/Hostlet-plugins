@@ -162,6 +162,7 @@ export interface TripStop {
   orderIndex: number;
   kind: StopKind;
   name: string;
+  shortLabel?: string;
   city?: string;
   timezone: string;
   timeSlot?: TimeSlot;

@@ -734,6 +734,7 @@ export default function travelPlugin(
             orderIndex: describe(integer, '当日顺序（从 0 开始，省略追加到末尾）'),
             kind: describe(enumeration(STOP_KINDS), '点位或活动分类'),
             name: describe(string, '点位或活动名称'),
+            shortLabel: describe(nullableString, '可选：日程窄色块短标签（如 住宿、爬山、参观、饮食、乘车，最多 24 字）'),
             city: nullableString,
             timezone: describe(string, '显式 IANA 时区，默认继承当日时区'),
             timeSlot: { anyOf: [enumeration(TIME_SLOTS), { type: 'null' }] },

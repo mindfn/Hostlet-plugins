@@ -769,39 +769,29 @@
   box-sizing: border-box;
 }
 
-.tr-tl-bar.short {
+.tr-tl-bar.labeled {
+  justify-content: center;
+  background: color-mix(in srgb, var(--bar-c, var(--accent)) 30%, var(--bg-field));
+}
+
+.tr-tl-bar.compact {
   background: color-mix(in srgb, var(--bar-c, var(--accent)) 45%, var(--bg-field));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bar-c, var(--accent)) 85%, transparent);
 }
 
-.tr-tl-side-label {
-  position: absolute;
-  height: 28px;
-  max-width: 172px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--fg-strong);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 28px;
+.tr-tl-bar-label {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  cursor: pointer;
-  text-align: left;
-  box-sizing: border-box;
-}
-
-.tr-tl-side-label:hover {
-  background: color-mix(in srgb, var(--bar-c, var(--accent)) 14%, transparent);
-}
-
-.tr-tl-side-label.selected {
-  color: var(--accent);
-  font-weight: 600;
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .tr-tl-bar.instant {
