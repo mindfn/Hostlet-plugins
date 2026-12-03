@@ -1210,6 +1210,8 @@
       }
 
       function dismissPickInspect() {
+        ++pickSessionId;
+        clearPinGestureState();
         state.pickInspect = null;
         state.draftCoord = null;
         if (state.pickMode) {
@@ -2251,10 +2253,8 @@
           pinWrap.addEventListener('pointerdown', (ev) => {
             ev.stopPropagation();
             ev.preventDefault();
-            if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
-            lastPickClickRollback = null;
+            clearPinGestureState();
             state.pinDragging = true;
-            state.pendingInspectMsg = null;
             const wrapRect = slippyWrap.getBoundingClientRect();
             const tipX = wrapRect.left + parseFloat(pinWrap.style.left || '0');
             const tipY = wrapRect.top + parseFloat(pinWrap.style.top || '0');
@@ -2367,15 +2367,13 @@
             state.amapInstance.on('zoomend', notifyViewportChanged);
             state.amapInstance.on('hotspotclick', (ev) => {
               if (!ev?.lnglat) return;
-              if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
-              lastPickClickRollback = null;
+              clearPinGestureState();
               const lat = Number(ev.lnglat.getLat().toFixed(6));
               const lng = Number(ev.lnglat.getLng().toFixed(6));
               startInspectPoint({ lat, lng, crs: 'gcj02' }, { name: ev.name || '', poiId: ev.id || '', fromPinMode: state.pickMode });
             });
-            state.amapInstance.on('dblclick', (ev) => {
-              const pt = ev?.pixel ? { x: ev.pixel.x, y: ev.pixel.y } : (ev?.originEvent ? { x: ev.originEvent.clientX, y: ev.originEvent.clientY } : null);
-              cancelOrRollbackPinModeClick(pt);
+            state.amapInstance.on('dblclick', () => {
+              cancelOrRollbackPinModeClick();
             });
             state.amapInstance.on('click', (ev) => {
               if (!ev?.lnglat) return;
@@ -2394,8 +2392,8 @@
               }
               const lat = Number(ev.lnglat.getLat().toFixed(6));
               const lng = Number(ev.lnglat.getLng().toFixed(6));
-              const pt = ev?.pixel ? { x: ev.pixel.x, y: ev.pixel.y } : (ev?.originEvent ? { x: ev.originEvent.clientX, y: ev.originEvent.clientY } : null);
-              schedulePinModeClickMove({ lat, lng, crs: 'gcj02' }, pt);
+              const detail = Number(ev?.originEvent?.detail ?? 1);
+              handlePinModeMapClick({ lat, lng, crs: 'gcj02' }, detail);
             });
           }
           if (state.pendingPreservedView && state.amapInstance) {
@@ -2580,10 +2578,8 @@
               state.fittedOnce = true;
             }
             state.googleInstance.addListener('idle', notifyViewportChanged);
-            state.googleInstance.addListener('dblclick', (ev) => {
-              const de = ev?.domEvent;
-              const pt = de && typeof de.clientX === 'number' ? { x: de.clientX, y: de.clientY } : null;
-              cancelOrRollbackPinModeClick(pt);
+            state.googleInstance.addListener('dblclick', () => {
+              cancelOrRollbackPinModeClick();
             });
             state.googleInstance.addListener('click', (ev) => {
               if (!ev?.latLng) return;
@@ -2591,8 +2587,7 @@
               const lng = Number(ev.latLng.lng().toFixed(6));
               if (ev.placeId) {
                 if (typeof ev.stop === 'function') ev.stop();
-                if (pickClickTimer) { clearTimeout(pickClickTimer); pickClickTimer = null; }
-                lastPickClickRollback = null;
+                clearPinGestureState();
                 startInspectPoint({ lat, lng, crs: 'wgs84' }, { poiId: ev.placeId, fromPinMode: state.pickMode });
                 return;
               }
@@ -2609,9 +2604,8 @@
                 }
                 return;
               }
-              const de = ev?.domEvent;
-              const pt = de && typeof de.clientX === 'number' ? { x: de.clientX, y: de.clientY } : null;
-              schedulePinModeClickMove({ lat, lng, crs: 'wgs84' }, pt);
+              const detail = Number(ev?.domEvent?.detail ?? 1);
+              handlePinModeMapClick({ lat, lng, crs: 'wgs84' }, detail);
             });
           }
           if (state.pendingPreservedView && state.googleInstance) {
@@ -2746,38 +2740,57 @@
 
       let pickClickTimer = null;
       let lastPickClickRollback = null;
+      let pickSessionId = 0;
 
-      function isNearScreenPoint(a, b, maxPx = 16) {
-        if (!a || !b) return false;
-        return Math.hypot(a.x - b.x, a.y - b.y) <= maxPx;
-      }
-
-      function schedulePinModeClickMove(coord, screenPt = null) {
-        if (pickClickTimer) clearTimeout(pickClickTimer);
-        // If a new click happens elsewhere (>16px away from an earlier completed click), finalize the previous click so dblclick elsewhere can never undo it!
-        if (lastPickClickRollback && (!screenPt || !lastPickClickRollback.pt || !isNearScreenPoint(screenPt, lastPickClickRollback.pt, 16))) {
-          lastPickClickRollback = null;
-        }
-        const clickedAt = Date.now();
-        pickClickTimer = setTimeout(() => {
-          pickClickTimer = null;
-          if (!state.pickMode || state.pinDragging) return;
-          const prevDraft = state.draftCoord ? { ...state.draftCoord } : null;
-          const prevInspect = state.pickInspect ? { ...state.pickInspect } : null;
-          lastPickClickRollback = { prevDraft, prevInspect, pt: screenPt ? { x: screenPt.x, y: screenPt.y } : null, at: clickedAt };
-          startInspectPoint(coord, { fromPinMode: true });
-        }, 450);
-      }
-
-      function cancelOrRollbackPinModeClick(dblScreenPt = null) {
+      function clearPinGestureState() {
         if (pickClickTimer) {
           clearTimeout(pickClickTimer);
           pickClickTimer = null;
         }
+        lastPickClickRollback = null;
+        state.pendingInspectMsg = null;
+      }
+
+      function handlePinModeMapClick(coord, clickDetail = 1) {
+        if (!state.pickMode || state.pinDragging) return;
+        // Browser-native MouseEvent.detail >= 2 identifies the 2nd+ tap of THIS double-click:
+        // cancel any pending 1st-tap timer without clearing lastPickClickRollback so dblclick can roll back tap 1.
+        if (clickDetail >= 2) {
+          if (pickClickTimer) {
+            clearTimeout(pickClickTimer);
+            pickClickTimer = null;
+          }
+          return;
+        }
+        // A fresh 1st click (detail <= 1) unconditionally finalizes any previously completed click-move,
+        // so a separate double-click right next to it (even 0px~12px away) can NEVER roll back the prior click!
+        if (pickClickTimer) clearTimeout(pickClickTimer);
+        lastPickClickRollback = null;
+        const sessionAtClick = pickSessionId;
+        const clickedAt = Date.now();
+        pickClickTimer = setTimeout(() => {
+          pickClickTimer = null;
+          if (!state.pickMode || state.pinDragging || sessionAtClick !== pickSessionId) return;
+          const prevDraft = state.draftCoord ? { ...state.draftCoord } : null;
+          const prevInspect = state.pickInspect ? { ...state.pickInspect } : null;
+          lastPickClickRollback = { prevDraft, prevInspect, sessionId: sessionAtClick, at: clickedAt };
+          startInspectPoint(coord, { fromPinMode: true });
+        }, 450);
+      }
+
+      function cancelOrRollbackPinModeClick() {
+        if (pickClickTimer) {
+          clearTimeout(pickClickTimer);
+          pickClickTimer = null;
+        }
+        if (!state.pickMode) {
+          clearPinGestureState();
+          return;
+        }
         if (
           lastPickClickRollback &&
-          Date.now() - lastPickClickRollback.at < 800 &&
-          (!dblScreenPt || !lastPickClickRollback.pt || isNearScreenPoint(dblScreenPt, lastPickClickRollback.pt, 16))
+          lastPickClickRollback.sessionId === pickSessionId &&
+          Date.now() - lastPickClickRollback.at < 800
         ) {
           const snap = lastPickClickRollback;
           lastPickClickRollback = null;
@@ -2804,11 +2817,8 @@
 
       function setPickMode(on) {
         const next = !!on;
-        if (pickClickTimer) {
-          clearTimeout(pickClickTimer);
-          pickClickTimer = null;
-        }
-        lastPickClickRollback = null;
+        ++pickSessionId;
+        clearPinGestureState();
         state.pickMode = next;
         btnPick.classList.toggle('on', state.pickMode);
         pickBanner.classList.toggle('show', state.pickMode);
@@ -2870,12 +2880,14 @@
         }
       });
 
-      // Smooth pointer pan + double-click cursor-anchored zoom (blank map click never hijacks browsing; pushpin mode handles coordinate picking)
+      // Smooth pointer pan + click/double-click separation via native MouseEvent.detail (blank map click never hijacks browsing; pushpin mode handles coordinate picking)
       let drag = null;
       let moved = false;
+      let lastPointerWasDrag = false;
       slippyWrap.addEventListener('pointerdown', (e) => {
         if (e.target.closest('.pin-dot, .draft-route-pill, .draft-pin-wrap')) return;
         moved = false;
+        lastPointerWasDrag = false;
         drag = { x: e.clientX, y: e.clientY, lat: state.centerLat, lng: state.centerLng, z: state.zoom };
         if (!state.pickMode) slippyWrap.classList.add('dragging');
         slippyWrap.setPointerCapture(e.pointerId);
@@ -2892,12 +2904,21 @@
         state.centerLat = Math.max(-80, Math.min(80, yToLat(cy, drag.z)));
         scheduleSlippyRender();
       });
-      slippyWrap.addEventListener('pointerup', (e) => {
+      slippyWrap.addEventListener('pointerup', () => {
         const wasMoved = moved;
         drag = null;
         slippyWrap.classList.remove('dragging');
         if (wasMoved) {
+          lastPointerWasDrag = true;
+          clearPinGestureState();
           notifyViewportChanged();
+        }
+      });
+      slippyWrap.addEventListener('pointercancel', () => { drag = null; slippyWrap.classList.remove('dragging'); });
+
+      slippyWrap.addEventListener('click', (e) => {
+        if (lastPointerWasDrag) {
+          lastPointerWasDrag = false;
           return;
         }
         if (e.target.closest('.pin-dot, .draft-route-pill, .draft-pin-wrap')) return;
@@ -2915,7 +2936,6 @@
           }
           return;
         }
-        // Pushpin mode: delay + rollback on dblclick so double-click at any OS cadence (even 314ms~550ms) never moves the pin
         const rect = slippyWrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
@@ -2923,9 +2943,8 @@
         const y = latToY(state.centerLat, state.zoom) + (my - rect.height / 2);
         const lat = Number(Math.max(-80, Math.min(80, yToLat(y, state.zoom))).toFixed(6));
         const lng = Number(xToLng(x, state.zoom).toFixed(6));
-        schedulePinModeClickMove({ lat, lng, crs: 'wgs84' }, { x: e.clientX, y: e.clientY });
+        handlePinModeMapClick({ lat, lng, crs: 'wgs84' }, Number(e.detail ?? 1));
       });
-      slippyWrap.addEventListener('pointercancel', () => { drag = null; slippyWrap.classList.remove('dragging'); });
 
       // Silky-smooth cursor-anchored trackpad / pinch / mouse wheel zoom
       slippyWrap.addEventListener('wheel', (e) => {
@@ -2955,7 +2974,7 @@
 
       slippyWrap.addEventListener('dblclick', (e) => {
         if (e.target.closest('.pin-dot, .draft-route-pill, .draft-pin-wrap')) return;
-        cancelOrRollbackPinModeClick({ x: e.clientX, y: e.clientY });
+        cancelOrRollbackPinModeClick();
         const rect = slippyWrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
@@ -3155,6 +3174,8 @@
         }
 
         if (msg.type === 'travel-clear-draft') {
+          ++pickSessionId;
+          clearPinGestureState();
           state.draftCoord = null;
           state.pickInspect = null;
           if (state.pickMode) {
