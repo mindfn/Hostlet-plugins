@@ -1,0 +1,15 @@
+{
+  "name": "hostlet-plugin-starter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "files": ["plugin.yaml", "index.ts", "src", "console", "skills", "README.md"],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
+    "test": "node --conditions=source --test --test-timeout=60000 tests/*.test.ts"
+  }
+}

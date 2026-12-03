@@ -1,0 +1,51 @@
+# The manifest the host reads before loading any code.
+# Reference: ../../docs/plugin-development.md#pluginyaml
+pluginId: starter
+version: 0.1.0
+name: 主题便签
+description:
+  default: 在主题里记下简短便签，成员也能读写。这是 Hostlet 插件起始模板。
+  translations:
+    zh: 在主题里记下简短便签，成员也能读写。这是 Hostlet 插件起始模板。
+    en: Keep short notes in a topic that members can read and add to. The Hostlet plugin starter.
+# Directory holding pdl.json and the optional view.mjs.
+console: console
+# Owners can switch this plugin off for a single topic.
+topicSwitch: true
+steps:
+  - text:
+      default: 在任意主题的视图切换里选择「便签」，或在工作台面板里打开它。
+      translations:
+        zh: 在任意主题的视图切换里选择「便签」，或在工作台面板里打开它。
+        en: Pick "Notes" from a topic's view switcher, or open it from the workbench panel.
+# Rendered as the plugin's settings form. Values land in plugins/<id>/settings.json.
+configuration:
+  - key: maxNotes
+    kind: number
+    label: 每个主题最多保留的便签数
+    description: 超出后丢弃最早的便签。每次写入时现读，改了立即生效。
+    default: 50
+    minimum: 1
+    maximum: 500
+    integer: true
+    unit: items
+  - key: order
+    kind: select
+    label: 排列顺序
+    default: newest
+    options:
+      - { value: newest, label: 最新在前 }
+      - { value: oldest, label: 最早在前 }
+  - key: signature
+    kind: string
+    label: 成员便签署名后缀
+    description: 成员写入便签时附在末尾，留空则不加。
+    required: false
+  # Secrets never go into settings.json or plugin.yaml defaults; the host keeps them in secrets/<id>.json.
+  - key: webhookToken
+    kind: secret
+    label: 示例密钥（可选）
+    description: 演示 ext.secrets 的读法，模板本身不使用它。
+    required: false
+runtime:
+  entrypoint: index.ts
