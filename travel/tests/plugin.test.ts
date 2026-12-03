@@ -5201,10 +5201,13 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
       assert.doesNotMatch(tlHtml, /<script>alert\(1\)<\/script>/, 'raw HTML must be escaped');
       assert.doesNotMatch(tlHtml, /src="javascript:/, 'javascript: image URL must be rejected');
 
-      // 3. Verify map.html preserves zoom on stop/draft focus (no forced zoom jump!)
+      // 3. Verify map.html preserves zoom on stop/draft focus, supports double-click zoom without blank-click pin hijack, and renders draggable coordinate pushpin
       assert.doesNotMatch(mapHtml, /if \(state\.zoom < 12\.5\) state\.zoom = 13\.5/, 'focusing stop must not forcibly change zoom level');
       assert.doesNotMatch(mapHtml, /if \(state\.zoom < 12\.0\) state\.zoom = 12\.5/, 'focusing draft must not forcibly change zoom level');
       assert.match(mapHtml, /data-popup-act', 'edit'/, 'map popup supports direct inline editing');
+      assert.match(mapHtml, /id = 'draft-pin-marker'/, 'coordinate pushpin renders draggable marker element');
+      assert.match(mapHtml, /draggable: true/, 'native Amap/Google coordinate pushpins must be draggable');
+      assert.match(mapHtml, /if \(!state\.pickMode\) \{[\s\S]*?return;/, 'normal browsing mode must not drop a pin on blank map click');
     } finally {
       (globalThis as any).PDL_COMPONENTS = prevPDL;
       (globalThis as any).h = prevH;
