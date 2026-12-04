@@ -1,10 +1,9 @@
 {
   "name": "@hostlet-plugins/voice",
-  "version": "0.1.0-alpha.3",
-  "private": true,
+  "version": "0.1.0-alpha.1",
   "license": "MIT",
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts/convert-0.1-glossary.mjs", "README.md"],
+  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts", "README.md"],
   "engines": {
     "node": ">=24"
   },

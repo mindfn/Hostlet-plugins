@@ -1,3 +1,41 @@
+const waveDirections = Array.from({ length: 8 }, (_, i) => {
+  const angle = i * Math.PI / 4;
+  return [Math.cos(angle), Math.sin(angle)];
+});
+const waveCenter = 'M12 0.5a11.5 11.5 0 1 1 0 23a11.5 11.5 0 1 1 0 -23Z';
+
+export function sampleMicWave(samples, levels, reducedMotion) {
+  const length = samples.length / levels.length;
+  let total = 0;
+  for (let i = 0; i < levels.length; i++) {
+    let energy = 0;
+    for (let j = i * length; j < (i + 1) * length; j++) energy += samples[j] * samples[j];
+    // Each sector follows its part of the PCM window, from -55 to -12 dBFS.
+    const target = Math.max(0, Math.min(1, (10 * Math.log10(energy / length) + 55) / 43));
+    const previous = levels[i];
+    const next = previous + (target - previous) * (target > previous ? 0.72 : 0.48);
+    levels[i] = next < 0.018 ? 0 : next;
+    total += levels[i];
+  }
+  const strength = total / levels.length;
+  const opacity = Math.min(1, Math.round(strength * 125) / 100);
+  if (!opacity) return { path: '', opacity: 0 };
+  if (reducedMotion) return { path: 'M12 -4a16 16 0 1 1 0 32a16 16 0 1 1 0 -32Z' + waveCenter, opacity };
+
+  const points = waveDirections.map(([x, y], i) => {
+    // A syllable's louder and softer sections form the crests around the fixed glyph.
+    const variation = Math.max(-1, Math.min(1, (levels[i] - strength) * 7));
+    const radius = Math.max(13, Math.min(23, 13.4 + 6.6 * strength + 5 * variation));
+    return [12 + x * radius, 12 + y * radius];
+  });
+  const middle = ([x, y], [u, v]) => ((x + u) / 2).toFixed(2) + ' ' + ((y + v) / 2).toFixed(2);
+  let path = 'M' + middle(points.at(-1), points[0]);
+  for (const [i, point] of points.entries()) {
+    path += 'Q' + point[0].toFixed(2) + ' ' + point[1].toFixed(2) + ' ' + middle(point, points[(i + 1) % points.length]);
+  }
+  return { path: path + 'Z' + waveCenter, opacity };
+}
+
 export default function (ui) {
   const t = ui.t;
   const api = path => '/api/plugins/voice/' + path;
@@ -6,7 +44,7 @@ export default function (ui) {
   const shown = () => ui.shown('voice');
   const draftSupport = typeof ui.refreshDraftPreview === 'function' && typeof ui.addDraftAttachment === 'function';
   let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
-  let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview;
+  let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview, dismissConfiguration;
   let topic = currentTopic(), capture;
   let playing, queue = [], seen = new Set();
 
@@ -93,12 +131,14 @@ export default function (ui) {
       install: model => change('models/install', { id: model })
     });
   }
-  function configure({ service: id }) {
+  async function configure({ service: id }) {
+    const registry = await hlMemberCredentialsRead();
+    if (ui.signal.aborted || !shown()) return;
     const s = service(id);
     const parameters = {
       asr: { language: null, asrModel: ['openai', 'gemini'], whisperCli: ['whisper-cpp'], whisperModel: ['whisper-cpp'] },
       tts: { ttsModel: ['openai'], ttsRate: ['auto', 'system'] },
-      polish: { polishModel: ['cloud'] }
+      polish: { polishModel: ['openai', 'gemini', 'anthropic'] }
     }[id];
     const parametersFor = provider => Object.keys(parameters).filter(key => !parameters[key] || parameters[key].includes(provider));
     const providerKey = { asr: 'asrProvider', tts: 'ttsProvider', polish: 'polishProvider' }[id];
@@ -106,6 +146,19 @@ export default function (ui) {
     const value = s.selected === 'off' && id !== 'polish' ? 'auto' : s.selected;
     const choices = s.options.filter(o => o.ready || o.cloud || o.id === value || o.id === 'whisper-cpp');
     const scope = 'voice-configure:' + id;
+    const keyField = vendor => 'credential-' + vendor;
+    const credentials = new Map();
+    for (const option of choices) {
+      if (!option.cloud || credentials.has(option.vendor)) continue;
+      const matches = registry.filter(k => option.protocols.includes(k.protocol));
+      credentials.set(option.vendor, {
+        key: keyField(option.vendor), kind: 'select', label: t('apiKey'), required: true,
+        value: matches.some(k => k.id === option.keyId) ? option.keyId : '',
+        options: [{ value: '', label: t(matches.length ? 'chooseKey' : 'noKeys') },
+          ...matches.map(k => ({ value: k.id, label: matches.some(other => other.id !== k.id && other.name === k.name)
+            ? k.name + ' (' + k.id + ')' : k.name }))]
+      });
+    }
     const fields = [providerKey, ...Object.keys(parameters)].map(key => {
       const field = hlConfigField('plugin:voice', key);
       if (!field) return null;
@@ -114,31 +167,37 @@ export default function (ui) {
           value: o.id, label: o.label, hint: field.options?.find(option => option.value === o.id)?.hint
         })) } : {}) };
     }).filter(Boolean);
+    fields.splice(1, 0, ...credentials.values());
     const variants = { discriminator: providerKey, branches: choices.map(o => ({
-      id: o.id, when: { properties: { [providerKey]: { const: o.id } } }, fields: parametersFor(o.id)
+      id: o.id, when: { properties: { [providerKey]: { const: o.id } } },
+      fields: o.cloud ? [keyField(o.vendor), ...parametersFor(o.id)] : parametersFor(o.id)
     })) };
     const detail = { scope, stateKey: scope, steps: [], fields, variants, commitMode: 'external' };
     cfReset(scope);
     const popup = { title: t(id) + ' · ' + t('settings'), ok: t('save'), fields: [], on: () => {
       const values = cfValues(detail), settings = {};
+      const selected = choices.find(o => o.id === values[providerKey]);
+      const keyId = selected?.cloud ? values[keyField(selected.vendor)] : undefined;
+      if (selected?.cloud && !keyId) throw Error(t('chooseKey'));
       for (const key of parametersFor(values[providerKey])) {
         const raw = values[key];
         if (String(raw ?? '') === String(initial[key])) continue;
         if (key === 'ttsRate' && (!Number.isFinite(raw) || raw < 0)) throw Error(t('rateError'));
         settings[key] = raw;
       }
-      return change('service', { service: id, id: values[providerKey], settings });
+      return change('service', { service: id, id: values[providerKey], settings, keyId });
     } };
     Object.defineProperty(popup, 'voiceConfigForm', { get: () => cfModel(detail) });
-    Object.defineProperty(popup, 'usesCloud', { get() {
-      const selected = cfValues(detail)[providerKey];
-      return choices.some(o => o.id === selected && o.cloud);
+    Object.defineProperty(popup, 'needsKey', { get() {
+      const provider = cfValues(detail)[providerKey];
+      const selected = choices.find(o => o.id === provider);
+      return selected?.cloud && credentials.get(selected.vendor).options.length === 1;
     } });
     popup.body = { type: 'box', blocks: [
       { type: 'component', use: 'configForm', props: '$.voiceConfigForm' },
-      { type: 'button', label: t('configureCloudKey'), act: 'hlGo', args: { a: '#plugins/voice' }, when: '$.usesCloud' }
+      { type: 'button', label: t('addKey'), act: ui.key('addKey'), when: '$.needsKey' }
     ] };
-    ui.dialog(popup);
+    dismissConfiguration = ui.dialog(popup);
   }
   function editTerm({ term }) {
     const previous = board.glossaryRecords.find(r => r.term === term);
@@ -252,13 +311,47 @@ export default function (ui) {
     if (!playing) playNext();
   }
 
+  function paintWave(halo, wave) {
+    halo.setAttribute('opacity', String(wave?.opacity || 0));
+    for (const layer of halo.children) {
+      if (wave?.path) layer.setAttribute('d', wave.path);
+      else layer.removeAttribute('d');
+    }
+  }
   function mark() {
     const recording = capture?.phase === 'recording';
+    if (recording) capture.halos = [];
     for (const el of document.querySelectorAll('[data-act="plugin:voice/mic"]')) {
       el.classList.toggle('on', recording);
       el.setAttribute('aria-pressed', String(recording));
       el.title = recording ? t('recording') : t('mic');
+      el.setAttribute('aria-label', el.title);
+      const halo = el.querySelector('[data-voice-halo]');
+      if (!halo) continue;
+      const svg = halo.ownerSVGElement;
+      svg.style.overflow = recording ? 'visible' : '';
+      if (recording) {
+        const gradient = svg.querySelector('linearGradient');
+        if (!gradient.id) gradient.id = 'voice-mic-' + crypto.randomUUID();
+        halo.setAttribute('fill', 'url(#' + gradient.id + ')');
+        capture.halos.push(halo);
+      }
+      paintWave(halo, recording ? capture.wave : undefined);
     }
+  }
+  function startMeter(r) {
+    const samples = new Float32Array(r.analyser.fftSize);
+    const levels = new Float32Array(waveDirections.length);
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    function sampleLevel() {
+      r.analyser.getFloatTimeDomainData(samples);
+      const wave = sampleMicWave(samples, levels, reducedMotion.matches);
+      if (r.wave && wave.path === r.wave.path && wave.opacity === r.wave.opacity) return;
+      r.wave = wave;
+      for (const halo of r.halos) paintWave(halo, wave);
+    }
+    sampleLevel();
+    r.levelTimer = setInterval(sampleLevel, 50);
   }
   function position() {
     const topic = currentTopic();
@@ -281,8 +374,9 @@ export default function (ui) {
     ui.refreshDraftPreview();
   }
   function release(r) {
+    clearInterval(r.levelTimer);
     if (r.processor) { r.processor.onaudioprocess = null; r.processor.disconnect(); }
-    r.source?.disconnect(); r.silent?.disconnect();
+    r.source?.disconnect(); r.analyser?.disconnect(); r.silent?.disconnect();
     r.stream?.getTracks().forEach(track => track.stop());
     if (r.ctx && r.ctx.state !== 'closed') r.ctx.close().catch(() => {});
   }
@@ -352,16 +446,19 @@ export default function (ui) {
       if (capture !== r || !canWrite(r)) return;
       r.ctx = new AudioContext({ sampleRate: rate });
       r.source = r.ctx.createMediaStreamSource(r.stream);
+      r.analyser = r.ctx.createAnalyser();
+      r.analyser.fftSize = 1024;
       r.processor = r.ctx.createScriptProcessor(4096, 1, 1);
       r.silent = r.ctx.createGain(); r.silent.gain.value = 0;
       r.processor.onaudioprocess = e => {
         if (capture === r && r.phase === 'recording') collect(r, e.inputBuffer.getChannelData(0));
       };
-      r.source.connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
+      r.source.connect(r.analyser).connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
       if (r.ctx.state === 'suspended') await r.ctx.resume();
       if (capture !== r || !canWrite(r)) return;
       r.phase = 'recording';
       mark();
+      startMeter(r);
       toast(t('recording'));
     } catch (error) {
       if (capture === r) {
@@ -429,11 +526,12 @@ export default function (ui) {
       },
       readAloud({ mid }) { manual(mid); },
       tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
-      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure, editTerm,
+      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure: args => configure(args).catch(ui.fail), editTerm,
+      addKey() { dismissConfiguration?.(); A.hlGo({ a: '#keys' }); },
       toggle({ service: id }) {
         const s = service(id);
         if (!s.enabled && id !== 'polish' && !s.options.some(o => o.ready && o.id === s.resolved)) {
-          if (s.options.some(o => o.ready && o.id !== 'auto')) configure({ service: id });
+          if (s.options.some(o => o.ready && o.id !== 'auto')) configure({ service: id }).catch(ui.fail);
           else install({ service: id });
           return;
         }

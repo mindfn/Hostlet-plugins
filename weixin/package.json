@@ -1,7 +1,6 @@
 {
   "name": "@hostlet-plugins/weixin",
   "version": "0.1.0-alpha.1",
-  "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"

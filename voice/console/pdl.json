@@ -2,7 +2,7 @@
   "ns": "voice",
   "eager": true,
   "icons": {
-    "mic": "<rect x=\"9\" y=\"2\" width=\"6\" height=\"12\" rx=\"3\"/><path d=\"M19 10v1a7 7 0 0 1-14 0v-1\"/><path d=\"M12 18v4\"/><path d=\"M8 22h8\"/>",
+    "mic": "<defs><linearGradient x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"85%\"><stop stop-color=\"var(--accent, currentColor)\" stop-opacity=\".32\"/><stop offset=\".38\" stop-color=\"var(--accent, currentColor)\"/><stop offset=\".74\" stop-color=\"color-mix(in oklab, var(--accent, currentColor) 50%, #ffc379)\"/><stop offset=\"1\" stop-color=\"color-mix(in srgb, var(--accent, currentColor) 48%, white)\" stop-opacity=\".65\"/></linearGradient></defs><g data-voice-halo=\"\" fill-rule=\"evenodd\" stroke=\"none\" opacity=\"0\" pointer-events=\"none\"><path transform=\"translate(12 12) scale(1.08) translate(-12 -12)\" opacity=\".82\" style=\"filter:blur(1.9px)\"/><path opacity=\".85\" style=\"filter:blur(.45px)\"/></g><g data-voice-glyph=\"\"><rect x=\"9\" y=\"2\" width=\"6\" height=\"12\" rx=\"3\"/><path d=\"M19 10v1a7 7 0 0 1-14 0v-1 M12 18v4 M8 22h8\"/></g>",
     "speaker": "<path d=\"M11 5 6 9H2v6h4l5 4V5z\"/><path d=\"M15.5 8.5a5 5 0 0 1 0 7\"/><path d=\"M19 5a10 10 0 0 1 0 14\"/>"
   },
   "i18n": {
@@ -51,7 +51,10 @@
       "modelInstall": "安装模型",
       "installed": "模型与安装进度",
       "settings": "配置",
-      "configureCloudKey": "打开插件的 API 密钥设置",
+      "apiKey": "API 密钥",
+      "chooseKey": "请选择该服务商的 API 密钥",
+      "noKeys": "还没有该服务商的 API 密钥",
+      "addKey": "到「密钥」添加 API 密钥",
       "on": "启用",
       "paused": "已停用",
       "rulesOnly": "仅使用术语表",
@@ -130,7 +133,10 @@
       "modelInstall": "Install a model",
       "installed": "Models and installation progress",
       "settings": "Configure",
-      "configureCloudKey": "Open the plugin’s API key settings",
+      "apiKey": "API key",
+      "chooseKey": "Select an API key for this provider",
+      "noKeys": "No API keys for this provider",
+      "addKey": "Open Keys to add an API key",
       "on": "Enable",
       "paused": "Disabled",
       "rulesOnly": "Glossary only",

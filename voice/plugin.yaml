@@ -1,5 +1,5 @@
 pluginId: voice
-version: 0.1.0-alpha.3
+version: 0.1.0-alpha.1
 console: console
 name: 语音输入与朗读
 description:
@@ -39,9 +39,9 @@ configuration:
       - { value: whisper-turbo, label: faster-whisper turbo }
       - { value: "off", label: 关闭 }
       - { value: whisper-cpp, label: 本机 whisper.cpp, hint: 免费，不联网；需要安装 whisper-cpp 和模型 }
-      - { value: openai, label: OpenAI 云端转写, hint: 录音会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
-      - { value: openai-live, label: OpenAI 实时转写, hint: 录音过程中会向所选服务发送音频，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
-      - { value: gemini, label: Gemini 云端转写, hint: 录音会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 Gemini API 密钥。 }
+      - { value: openai, label: OpenAI 云端转写, hint: 录音会发往所选服务，按用量计费。 }
+      - { value: openai-live, label: OpenAI 实时转写, hint: 录音过程中会向所选服务发送音频，按用量计费。 }
+      - { value: gemini, label: Gemini 云端转写, hint: 录音会发往所选服务，按用量计费。 }
   - key: asrModel
     hidden: true
     kind: string
@@ -90,9 +90,12 @@ configuration:
     hidden: true
     kind: select
     label: 润色服务
-    default: cloud
+    default: 'off'
     options:
-      - { value: cloud, label: 云端模型润色, hint: 转写文本会发往所选服务，按用量计费。可使用「设置 → 密钥」中登记的 OpenAI、Gemini 或 Anthropic API 密钥。 }
+      - { value: 'off', label: 仅使用术语表 }
+      - { value: openai, label: OpenAI 云端润色, hint: 转写文本会发往所选服务，按用量计费。 }
+      - { value: gemini, label: Gemini 云端润色, hint: 转写文本会发往所选服务，按用量计费。 }
+      - { value: anthropic, label: Anthropic 云端润色, hint: 转写文本会发往所选服务，按用量计费。 }
       - { value: qwen-polish-7b, label: Qwen2.5 7B 4bit }
       - { value: qwen-polish-14b, label: Qwen2.5 14B 4bit }
       - { value: qwen-polish-35b, label: Qwen3.5 35B-A3B 4bit }
@@ -114,7 +117,7 @@ configuration:
       - { value: piper, label: Piper }
       - { value: "off", label: 关闭 }
       - { value: system, label: macOS 系统语音, hint: 免费，不联网 }
-      - { value: openai, label: OpenAI 云端朗读, hint: 朗读文本会发往所选服务，按用量计费。请使用「设置 → 密钥」中登记的 OpenAI API 密钥。 }
+      - { value: openai, label: OpenAI 云端朗读, hint: 朗读文本会发往所选服务，按用量计费。 }
   - key: ttsVoice
     hidden: true
     kind: string
@@ -144,9 +147,10 @@ configuration:
     label: 自动朗读成员回复
     default: false
     description: 打开后，当前打开的主题里成员回复到达时自动朗读它的结论，不读过程消息。
-  - key: cloudKey
-    kind: string
-    label: 云端语音 API 密钥的记录名（可选）
-    description: 本机服务可留空。使用云端时，填写「设置 → 密钥」中对应供应商的记录名。OpenAI 可用于转写、朗读或润色，Gemini 用于转写或润色，Anthropic 用于润色。
+  - key: cloudKeys
+    hidden: true
+    kind: map
+    label: 各能力与服务商选用的 API 密钥编号
+    default: {}
 runtime:
   entrypoint: index.ts

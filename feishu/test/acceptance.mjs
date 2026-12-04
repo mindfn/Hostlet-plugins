@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { RegistrationFixture, qrAppId, qrSecret, scanner } from './registration-fixture.mjs';
+import { installEchoAdapter } from '../../shared/test-echo.mjs';
 
 const require = createRequire(import.meta.url);
 const sdkDeps = createRequire(require.resolve('@larksuiteoapi/node-sdk'));
@@ -171,6 +172,7 @@ const passed = (label) => console.log('PASS ' + label);
 
 try {
   await start(); console.log('Hostlet ' + host.url + ', webhook 127.0.0.1:' + hookPort + ', mock Feishu ' + process.env.FEISHU_FIXTURE_ORIGIN);
+  await installEchoAdapter(host);
   await install(); assert.equal((await status()).state, 'unconfigured');
   assert.equal(tokenCalls + connectionCalls, 0);
   const initialVersion = (await http('/api/plugins/feishu')).version;

@@ -3,6 +3,7 @@ import { HttpError, onPath } from 'hostlet/sdk';
 import type { ExternalPluginContext, Services } from 'hostlet/sdk';
 import { LocalModels, type Service } from './local-models.ts';
 import { NativeSpeech, type VoiceChoice } from './native.ts';
+import { bindingSlot, cloudServices, protocols, vendorOf, type Vendor } from './cloud.ts';
 
 const keys = { asr: 'asrProvider', tts: 'ttsProvider', polish: 'polishProvider' } as const;
 const switches = { asr: 'asrEnabled', tts: 'ttsEnabled', polish: 'correctionEnabled' } as const;
@@ -12,19 +13,33 @@ const nativeTts = process.platform === 'win32' ? 'sapi' : 'system';
 const kokoroVoices = ['zf_xiaobei', 'zf_xiaoni', 'zf_xiaoxiao', 'zf_xiaoyi', 'zm_yunjian', 'zm_yunxi', 'zm_yunxia', 'zm_yunyang'];
 const openaiVoices = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer'];
 export interface Preference { member: string; provider: string; voice: string }
-type Option = { id: string; label: string; ready: boolean; cloud?: boolean };
+type Option = { id: string; label: string; ready: boolean; cloud?: boolean; vendor?: Vendor; protocols?: readonly string[]; keyId?: string };
+const cloudLabels = { openai: 'OpenAI', 'openai-live': 'OpenAI 实时转写', gemini: 'Gemini', anthropic: 'Anthropic' };
 
 export class VoiceManagement {
   private readonly config: ExternalPluginContext['config'];
   private readonly members: Services['members'];
   readonly local: LocalModels;
   readonly native: NativeSpeech;
-  constructor(config: ExternalPluginContext['config'], members: Services['members'], local: LocalModels, native: NativeSpeech) {
+  private readonly listKeys: () => Promise<{ id: string; protocol?: string }[]>;
+  constructor(config: ExternalPluginContext['config'], members: Services['members'], local: LocalModels, native: NativeSpeech,
+    listKeys: () => Promise<{ id: string; protocol?: string }[]>) {
     this.config = config; this.members = members; this.local = local; this.native = native;
+    this.listKeys = listKeys;
   }
   choice(service: Service) {
     if (service === 'polish' && !this.config.get('polish')) return 'off';
-    return String(this.config.get(keys[service]) || (service === 'polish' ? 'cloud' : 'auto'));
+    return String(this.config.get(keys[service]) || (service === 'polish' ? 'off' : 'auto'));
+  }
+  private bindings() { return (this.config.get('cloudKeys') ?? {}) as Record<string, string>; }
+  keyId(service: Service, provider: string) {
+    const vendor = vendorOf(provider);
+    return vendor ? this.bindings()[bindingSlot(service, vendor)] || '' : '';
+  }
+  private async checkBinding(vendor: Vendor, keyId: string) {
+    if (!keyId) throw new HttpError(409, '请选择与服务商匹配的 API 密钥');
+    const key = (await this.listKeys()).find(k => k.id === keyId);
+    if (!key?.protocol || vendorOf(key.protocol) !== vendor) throw new HttpError(409, '所选密钥已移除或与服务商不匹配，请重新选择');
   }
   enabled(service: Service) {
     return this.config.get(switches[service]) !== false && (service === 'polish' || this.choice(service) !== 'off');
@@ -47,8 +62,10 @@ export class VoiceManagement {
     return this.resolve(service, this.selected(service));
   }
   async toggle(service: Service, enabled: boolean) {
+    const provider = this.choice(service), vendor = vendorOf(provider);
+    if (enabled && vendor) await this.checkBinding(vendor, this.keyId(service, provider));
     if (enabled && service !== 'polish') {
-      const choice = this.choice(service);
+      const choice = provider;
       const id = choice === 'off' ? 'auto' : choice;
       const effective = await this.resolve(service, id);
       if (effective === 'off' || !(await this.options(service)).some(o => o.id === effective && o.ready)) {
@@ -60,7 +77,6 @@ export class VoiceManagement {
   }
   async options(service: Service, changes: Record<string, string | number> = {}): Promise<Option[]> {
     await this.local.deviceReady;
-    const cloud = !!this.config.get('cloudKey');
     const items: Option[] = service === 'polish' ? [{ id: 'off', label: '仅使用术语表', ready: true }] : [];
     if (service !== 'polish') items.push({ id: 'auto', label: '自动 · 已就绪的本地服务', ready: true });
     if (service === 'asr' && process.platform === 'darwin') items.push({ id: 'apple', label: 'Apple Speech', ready: await this.appleReady() });
@@ -73,22 +89,25 @@ export class VoiceManagement {
       const cli = String((changes.whisperCli ?? this.config.get('whisperCli')) || 'whisper-cli');
       items.push({ id: 'whisper-cpp', label: '外部 whisper.cpp', ready: !!file && existsSync(file) && await onPath(cli) });
     }
-    if (service === 'polish') items.push({ id: 'cloud', label: '云端模型润色', cloud: true, ready: cloud });
-    else {
-      items.push({ id: 'openai', label: 'OpenAI · 云端', cloud: true, ready: cloud });
-      if (service === 'asr') {
-        items.push({ id: 'openai-live', label: 'OpenAI 实时转写 · 云端', cloud: true, ready: cloud });
-        items.push({ id: 'gemini', label: 'Gemini · 云端', cloud: true, ready: cloud });
-      }
+    for (const id of cloudServices[service]) {
+      const vendor = vendorOf(id)!, keyId = this.keyId(service, id);
+      items.push({ id, label: cloudLabels[id] + ' · 云端', cloud: true, vendor, protocols: protocols[vendor], keyId, ready: !!keyId });
     }
     return items;
   }
-  async select(service: Service, id: string, changes: Record<string, string | number> = {}) {
+  async select(service: Service, id: string, changes: Record<string, string | number> = {}, keyId?: string) {
     if (Object.keys(changes).some(key => !parameters[service].includes(key))) throw new HttpError(400, '此参数不属于所选能力');
+    if (keyId !== undefined && !vendorOf(id)) throw new HttpError(400, '本机服务无需选择 API 密钥');
     if (service !== 'polish' && id === 'off') return this.toggle(service, false);
     const option = (await this.options(service, changes)).find(m => m.id === id);
-    if (option?.cloud && !option.ready) throw new HttpError(409, '请先在语音插件配置中填写对应 API 密钥的记录名');
-    if (!option?.ready || (this.local.model(id) && !this.local.ready(id))) throw new HttpError(409, '本机服务尚未就绪，请检查模型和运行环境');
+    if (option?.vendor) {
+      const selected = keyId ?? option.keyId ?? '';
+      await this.checkBinding(option.vendor, selected);
+      const slot = bindingSlot(service, option.vendor), bindings = this.bindings();
+      if (bindings[slot] !== selected) this.config.set('cloudKeys', { ...bindings, [slot]: selected });
+    } else if (!option?.ready || (this.local.model(id) && !this.local.ready(id))) {
+      throw new HttpError(409, '本机服务尚未就绪，请检查模型和运行环境');
+    }
     for (const [key, value] of Object.entries(changes)) this.config.set(key, value === '' ? null : value);
     if (service === 'polish') {
       if (id !== 'off') this.config.set('polishProvider', id);

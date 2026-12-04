@@ -3,7 +3,6 @@
   "version": "0.1.0-alpha.1",
   "description": "Bridge Feishu and Lark conversations to Hostlet topics",
   "type": "module",
-  "private": true,
   "license": "MIT",
   "engines": {
     "node": ">=24"

@@ -40,7 +40,7 @@ export type Exec = (file: string, args: string[], opts?: { timeout?: number }) =
 export interface ProviderEnv {
   fetch: Fetch;
   exec: Exec;
-  /** Resolve the API key the owner named in the plugin settings. */
+  /** Resolve the API key selected for this capability and provider. */
   key(): Promise<ApiKey>;
 }
 
