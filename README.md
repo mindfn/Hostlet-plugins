@@ -44,7 +44,7 @@ Ask any member inside a Hostlet topic to install a plugin (for example: *"Instal
 When developing or modifying a plugin locally:
 
 1. Clone this repository and install dependencies in the target plugin folder if it contains a `package-lock.json` (`npm ci --omit=dev --no-bin-links` for `browser/`, or `npm ci`).
-2. In **Settings → Extensions**, choose **Install from directory** (updates hot-reload directly from your local folder without restarting the host) or upload an `npm pack` `.tgz` archive.
+2. In **Settings → Extensions**, choose **Install from directory** (after editing local source files, click **Update** on the plugin page to re-copy and hot-reload without restarting the host) or upload an `npm pack` `.tgz` archive.
 
 ## Build Your Own Plugin
 
