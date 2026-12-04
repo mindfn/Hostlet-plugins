@@ -535,13 +535,12 @@ async function verifyDynamicRouting() {
     return result.text;
   }
   await command('om_route_where', '/where', /当前主题是「路由验收 › 原私聊」/);
-  assert.match(await command('om_route_help', '/help', /支持的命令/), /\/members/);
+  assert.match(await command('om_route_help', '/help', /支持的命令/), /\/search <关键词>[\s\S]*\/members/);
   const roster = await command('om_route_members', '/members', /当前主题可点名的成员/);
   const handles = roster.split('\n').slice(1).map((line) => line.slice(line.lastIndexOf('@') + 1));
   assert.ok(handles.includes('echo') && !handles.includes(host.runtime.get('members').get(dm).handle));
   const choices = await command('om_route_list', '/topics', /最近活跃的主题/);
   assert.ok(!choices.includes(forbidden));
-  const number = choices.split('\n').find((line) => line.includes(next)).split('.')[0];
   await command('om_route_invalid', '/use ' + forbidden, /所选主题不可用/);
   assert.equal(await active(dm), old);
   await incoming('om_route_anchor', scanChat, '留在旧主题的锚点');
@@ -550,10 +549,17 @@ async function verifyDynamicRouting() {
   await say(old, rejectWord + '甲', [dm], oldHead.id);
   await say(old, rejectWord + '乙', [], oldHead.id);
   await until(() => attempts.filter((a) => a.text.includes(rejectWord)).length >= 2, '两条回信进入重试');
-  await command('om_route_switch', '/use ' + number, /原私聊」中未送达的 2 条回信已丢弃/);
+  const search = '/search 路由验收 切换目标';
+  const matches = await command('om_route_search', search, /^匹配的主题/);
+  assert.match(matches, /^匹配的主题\n1\. 路由验收 › 切换目标（/);
+  assert.ok(matches.includes(next) && !matches.includes(old) && !matches.includes(forbidden));
+  assert.equal(await active(dm), old);
+  assert.ok(!timeline(old).some((message) => message.content === search));
+  const selection = '/use 1';
+  await command('om_route_switch', selection, /原私聊」中未送达的 2 条回信已丢弃/);
   assert.equal(await active(dm), next);
   const notices = sent.filter((m) => m.text.includes('未送达的 2 条')).length;
-  await incoming('om_route_switch', scanChat, '/use ' + number);
+  await incoming('om_route_switch', scanChat, selection);
   rejectWord = undefined;
   await host.stop(); host = undefined; await start();
   assert.equal(await active(dm), next);
@@ -567,7 +573,7 @@ async function verifyDynamicRouting() {
   assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).parent, 'om_route_plain');
   assert.equal(sent.filter((m) => m.text.includes('未送达的 2 条')).length, notices);
   assert.ok(!outbound('模拟旧主题投递失败') && !outbound('旧主题后续公开发言'));
-  passed('编号切换与命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
+  passed('搜索主题并按编号切换、命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
 
   topics().archive(next);
   const unavailable = await command('om_route_archived', '归档后拒收的来信', /当前主题不可用/);
@@ -632,7 +638,7 @@ async function verifyDynamicRouting() {
     assert.equal(await command('om_table_members_' + i, '/members', /绑定表/, row.chatId), guidance);
     const where = await command('om_table_where_' + i, '/where', /当前主题是/, row.chatId);
     assert.equal(where, '当前主题是「路由验收 › ' + topics().get(row.topicId).title + '」（' + row.topicId + '）');
-    for (const [id, text] of [['om_old_list_', '/topics'], ['om_table_index_', '/use 1'],
+    for (const [id, text] of [['om_old_list_', '/topics'], ['om_table_search_', '/search 路由验收'], ['om_table_index_', '/use 1'],
       ['om_table_id_', '/use ' + old], ['om_table_new_', '/new 表内禁止创建']]) {
       assert.equal(await command(id + i, text, /绑定表/, row.chatId), guidance);
       assert.equal(await active(member), row.topicId);
@@ -644,7 +650,7 @@ async function verifyDynamicRouting() {
     assert.ok(!timeline(row.topicId).some((m) => m.content.includes('表内主题已失效')));
     topics().unarchive(row.topicId);
   }
-  assert.equal(sent.slice(before).filter((m) => m.chat === rows[1].chatId).length, 9);
+  assert.equal(sent.slice(before).filter((m) => m.chat === rows[1].chatId).length, 10);
   assert.ok(!topics().list().some((t) => t.title === '表内禁止创建'));
   const checked = new DatabaseSync(ledgerPath, { readOnly: true });
   assert.equal(checked.prepare("SELECT count(*) AS n FROM outbound WHERE host='im:om_old_pending' AND state='skipped'").get().n, 2);
@@ -659,7 +665,7 @@ async function verifyDynamicRouting() {
   const delayed = await until(() => sent.slice(pendingAt).find((m) => m.chat === rows[0].chatId), '归档后的命令回信');
   assert.equal(delayed.text, '当前主题不可用。\n' + guidance);
   topics().unarchive(manualTopic);
-  passed('手填私聊和群聊按表恢复，/where 只见当前主题，/topics、两种 /use 和 /new 均只回设置指引');
+  passed('手填私聊和群聊按表恢复，/where 只见当前主题，/topics、/search、两种 /use 和 /new 均只回设置指引');
   passed('扫码人从群中点名仍按表处理，失效提示和发送中途归档的 /where 只给改表指引，旧命令与排队回执均未带出列表');
   const ownerChoice = await select(group, old);
   assert.equal(ownerChoice.saved, true);

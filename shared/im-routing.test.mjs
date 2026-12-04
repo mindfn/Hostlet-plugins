@@ -60,6 +60,46 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
   assert.equal(db.prepare('SELECT count(*) AS n FROM im_commands').get().n, 6);
 });
 
+test('searches all selectable topics by title and path and updates the numbered choices', () => {
+  using db = new DatabaseSync(':memory:');
+  const make = (id, title, lastActiveAt, fields = {}) => ({ id, title, lastActiveAt, deletedAt: null, archivedAt: null, ...fields });
+  const parent = make('parent', '连接器', 0);
+  const child = (id, title, lastActiveAt, fields) => make(id, title, lastActiveAt, { parentId: parent.id, ...fields });
+  const topics = new Map([
+    parent,
+    child('older-match', 'Feishu 文档', 1),
+    child('recent-match', 'Feishu 联调', 2),
+    child('archived', 'Feishu 已归档', 20, { archivedAt: 1 }),
+    child('deleted', 'Feishu 已删除', 20, { deletedAt: 1 }),
+    child('denied', 'Feishu 不可访问', 20),
+    ...Array.from({ length: 12 }, (_, i) => make('unrelated-' + i, '无关主题 ' + i, 3 + i)),
+  ].map((topic) => [topic.id, topic]));
+  const host = {
+    topics: {
+      get: (id) => topics.get(id),
+      list: () => [...topics.values()],
+      path: (id) => topics.get(id).parentId === parent.id ? [parent, topics.get(id)] : [topics.get(id)],
+    },
+    a2a: { worksIn: (id) => id !== 'denied' },
+  };
+  const route = new RouteStore(db).open('searcher');
+  const router = new TopicRouter(host, 'im-member', route, () => 0);
+  const command = (id, text) => router.command({ id, text });
+  assert.doesNotMatch(command('recent-list', '/topics'), /Feishu/);
+  assert.equal(command('empty', '/search   '), '请发送 /search <关键词>。');
+  const matches = command('search', '/search 连接器  fEiShU');
+  assert.match(matches, /^匹配的主题\n1\. 连接器 › Feishu 联调（recent-match）\n2\. 连接器 › Feishu 文档（older-match）\n发送 \/use/);
+  assert.equal(route.activeTopicId, null);
+  assert.equal(command('use', '/use 2'), '已切到「连接器 › Feishu 文档」');
+  const many = command('many', '/search 无关');
+  assert.equal(many.match(/^\d+\. /gm).length, 10);
+  assert.match(command('none', '/search 找不到'), /^没有匹配的主题/);
+  assert.equal(route.choice(1), undefined);
+  assert.equal(command('search', '/search 连接器  fEiShU'), matches);
+  assert.equal(route.choice(1), undefined);
+  assert.equal(command('ordinary', '/searching'), undefined);
+});
+
 test('settings-managed conversations only see their current topic and settings guidance', () => {
   using db = new DatabaseSync(':memory:');
   const topic = { id: 'bound', title: '已绑定主题', deletedAt: null, archivedAt: null };
@@ -75,12 +115,14 @@ test('settings-managed conversations only see their current topic and settings g
   };
   const route = new RouteStore(db).open('manual-conversation', topic.id);
   route.command('list', 'topics', () => 'previous topic choices');
+  route.command('search', 'search', () => 'previous search results');
   const router = new TopicRouter(host, 'im-member', route, () => assert.fail('topic must not change'));
   const command = (id, text) => router.command({ id, text, canSwitch: false });
   const guidance = '请机主在插件设置的绑定表中切换当前主题。';
 
   assert.equal(command('where', '/where'), '当前主题是「已绑定主题」（bound）');
   assert.equal(command('list', '/topics'), guidance);
+  assert.equal(command('search', '/search 主题'), guidance);
   assert.equal(command('use', '/use other'), guidance);
   assert.equal(command('new', '/new 一个主题'), guidance);
   assert.equal(command('members', '/members'), guidance);
@@ -113,7 +155,7 @@ test('help works before routing and members lists only available addressees of t
   const route = new RouteStore(db).open('scanner');
   const router = new TopicRouter(host, 'im-member', route, () => 0);
   const command = (id, text) => router.command({ id, text });
-  assert.match(command('help', '/help'), /\/help[\s\S]*\/where[\s\S]*\/topics[\s\S]*\/use[\s\S]*\/new[\s\S]*\/members/);
+  assert.match(command('help', '/help'), /\/help[\s\S]*\/where[\s\S]*\/topics[\s\S]*\/search[\s\S]*\/use[\s\S]*\/new[\s\S]*\/members/);
   assert.match(command('members-before', '/members'), /^当前主题不可用/);
   assert.equal(router.select(topic.id).ok, true);
   assert.equal(command('members', '/members'), '当前主题可点名的成员\n助理 @assistant\n机主 @owner');
