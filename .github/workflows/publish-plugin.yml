@@ -1,0 +1,250 @@
+name: Publish a plugin
+# Publish a single @hostlet-plugins/<id> package to npm via OIDC Trusted Publishing (no token).
+# Trigger by pushing a tag '<plugin-id>@<version>' (for example 'voice@0.1.0-alpha.2') or running manually.
+# Before the first OIDC publish of a package, bind Trusted Publisher on npmjs.com:
+#   Owner: mindfn | Repository: Hostlet-plugins | Workflow: publish-plugin.yml | Environment: npm
+on:
+  push:
+    tags: ['*@*']
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin directory name (e.g. voice, adapter-echo, browser)
+        required: true
+        type: string
+      dist_tag:
+        description: npm dist-tag
+        required: false
+        default: latest
+        type: string
+      catalog_release_tag:
+        description: Optional GitHub Release tag on this repo to refresh plugins.json (defaults to latest release)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.parse.outputs.plugin }}
+      expected_version: ${{ steps.parse.outputs.expected_version }}
+      dist_tag: ${{ steps.parse.outputs.dist_tag }}
+      runner: ${{ steps.parse.outputs.runner }}
+    steps:
+      - name: Resolve target plugin and runner
+        id: parse
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PLUGIN: ${{ inputs.plugin }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            plugin="${REF_NAME%@*}"
+            expected_version="${REF_NAME##*@}"
+            dist_tag="latest"
+          else
+            plugin="$INPUT_PLUGIN"
+            expected_version=""
+            dist_tag="${INPUT_DIST_TAG:-latest}"
+          fi
+          if [[ ! "$plugin" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "Invalid plugin id: $plugin" >&2
+            exit 1
+          fi
+          if [[ ! "$dist_tag" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Invalid dist_tag: $dist_tag" >&2
+            exit 1
+          fi
+          runner="ubuntu-latest"
+          if [ "$plugin" = "computer-use" ]; then
+            runner="macos-latest"
+          fi
+          {
+            echo "plugin=$plugin"
+            echo "expected_version=$expected_version"
+            echo "dist_tag=$dist_tag"
+            echo "runner=$runner"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hostlet-plugins
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mindfn/hostlet
+          ref: main
+          path: hostlet
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build hostlet SDK types for plugin verification
+        working-directory: hostlet
+        run: |
+          npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+          npm run build
+      - name: Validate manifest, run checks, and pack plugin tarball
+        shell: bash
+        env:
+          PLUGIN: ${{ needs.resolve.outputs.plugin }}
+          EXPECTED_VERSION: ${{ needs.resolve.outputs.expected_version }}
+          DIST_TAG: ${{ needs.resolve.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE/hostlet-plugins/$PLUGIN"
+          [ -f "$dir/package.json" ] && [ -f "$dir/plugin.yaml" ] || { echo "Missing plugin directory $PLUGIN" >&2; exit 1; }
+          cd "$dir"
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const yaml = fs.readFileSync("plugin.yaml", "utf8");
+            const plugin = process.env.PLUGIN;
+            const expectedPkg = `@hostlet-plugins/${plugin}`;
+            if (pkg.name !== expectedPkg) throw new Error(`package.json name must be ${expectedPkg}, got ${pkg.name}`);
+            if (pkg.private === true) throw new Error("package.json has private: true");
+            const m = yaml.match(/^version:\s*["'\'']?([^"'\''\s#]+)["'\'']?/m);
+            if (!m) throw new Error("plugin.yaml missing version");
+            if (m[1] !== pkg.version) throw new Error(`version mismatch: package.json=${pkg.version} vs plugin.yaml=${m[1]}`);
+            if (process.env.EXPECTED_VERSION && pkg.version !== process.env.EXPECTED_VERSION) {
+              throw new Error(`tag version ${process.env.EXPECTED_VERSION} != package.json version ${pkg.version}`);
+            }
+          '
+          if [ -f package-lock.json ]; then
+            npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+          fi
+          npm run --if-present typecheck
+          npm run --if-present test
+          mkdir -p "$RUNNER_TEMP/pack"
+          tarball_name=$(npm pack --pack-destination "$RUNNER_TEMP/pack" | tail -n 1)
+          tarball="$RUNNER_TEMP/pack/$tarball_name"
+          [ -f "$tarball" ] || { echo "Missing packed tarball $tarball" >&2; exit 1; }
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const buf = fs.readFileSync(process.argv[1]);
+            const integrity = "sha512-" + crypto.createHash("sha512").update(buf).digest("base64");
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+            fs.writeFileSync(process.argv[2], JSON.stringify({
+              plugin: process.env.PLUGIN,
+              name: pkg.name,
+              version: pkg.version,
+              distTag: process.env.DIST_TAG,
+              file: require("path").basename(process.argv[1]),
+              integrity,
+              sha256,
+            }, null, 2) + "\n");
+          ' "$tarball" "$RUNNER_TEMP/pack/metadata.json"
+          cat "$RUNNER_TEMP/pack/metadata.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-plugin
+          path: ${{ runner.temp }}/pack
+          if-no-files-found: error
+
+  npm:
+    needs: [resolve, verify]
+    if: github.repository == 'mindfn/Hostlet-plugins'
+    runs-on: ubuntu-latest
+    environment: npm
+    concurrency:
+      group: npm-plugin-${{ needs.resolve.outputs.plugin }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REGISTRY: https://registry.npmjs.org
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-plugin
+          path: ${{ runner.temp }}/pack
+      - name: Publish verified plugin tarball via OIDC and verify availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pack"
+          name=$(jq -r .name metadata.json)
+          version=$(jq -r .version metadata.json)
+          dist_tag=$(jq -r .distTag metadata.json)
+          file=$(jq -r .file metadata.json)
+          integrity=$(jq -r .integrity metadata.json)
+          sha256=$(jq -r .sha256 metadata.json)
+          actual_sha256=$(sha256sum "$file" | cut -d' ' -f1)
+          [ "$actual_sha256" = "$sha256" ] || { echo "Artifact checksum mismatch" >&2; exit 1; }
+          encoded=$(node -p "encodeURIComponent(process.argv[1])" "$name")
+
+          need_publish=yes
+          if code=$(curl -sS -o doc.json -w '%{http_code}' "$REGISTRY/$encoded") && [ "$code" = "200" ]; then
+            existing=$(jq -r --arg v "$version" '.versions[$v].dist.integrity // empty' doc.json)
+            if [ -n "$existing" ]; then
+              if [ "$existing" != "$integrity" ]; then
+                echo "$name@$version already exists on npm with different integrity ($existing != $integrity)." >&2
+                exit 1
+              fi
+              echo "$name@$version already published with matching integrity; skipping publish."
+              need_publish=no
+            fi
+          fi
+
+          if [ "$need_publish" = "yes" ]; then
+            npm publish --registry="$REGISTRY" --provenance --access public --tag "$dist_tag" "$file"
+          fi
+
+          deadline=$((SECONDS + 900))
+          while :; do
+            if code=$(curl -sS -o doc.json -w '%{http_code}' "$REGISTRY/$encoded") && [ "$code" = "200" ]; then
+              served_integrity=$(jq -r --arg v "$version" '.versions[$v].dist.integrity // empty' doc.json)
+              served_tag=$(jq -r --arg t "$dist_tag" '.["dist-tags"][$t] // empty' doc.json)
+              tarball_url=$(jq -r --arg v "$version" '.versions[$v].dist.tarball // empty' doc.json)
+              if [ "$served_integrity" = "$integrity" ] && [ "$served_tag" = "$version" ] && [ -n "$tarball_url" ]; then
+                curl -fsSL --proto '=https' -o served.tgz "$tarball_url"
+                served_sha=$(sha256sum served.tgz | cut -d' ' -f1)
+                [ "$served_sha" = "$sha256" ] || { echo "Served tarball sha256 mismatch" >&2; exit 1; }
+                echo "Verified $name@$version ($dist_tag) on npm: sha256:$served_sha"
+                exit 0
+              fi
+            fi
+            [ "$SECONDS" -lt "$deadline" ] || { echo "Timed out waiting for $name@$version on npm" >&2; exit 1; }
+            sleep 15
+          done
+
+  catalog:
+    needs: [resolve, npm]
+    if: github.repository == 'mindfn/Hostlet-plugins'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Refresh plugins.json on the target GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.catalog_release_tag }}
+        run: |
+          set -euo pipefail
+          release_tag="$INPUT_TAG"
+          if [ -z "$release_tag" ]; then
+            release_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          node scripts/build-catalog.mjs "$RUNNER_TEMP/plugins.json"
+          gh release upload --clobber -- "$release_tag" "$RUNNER_TEMP/plugins.json"
+          echo "Updated plugins.json on release $release_tag"
