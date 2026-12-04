@@ -24,7 +24,7 @@ node <插件目录>/scripts/hooks/review-gate.mjs install
 2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。
 3. 复核者运行 `merge-loop.sh --prepare <候选 SHA>`。脚本先查询已签提交，在临时工作区合入并跑验证，最后查验实际准备的 old → new，输出 `review.intent` 所需的参数和验证文件路径。
 4. 复核者在自己的成员回合调用 `review.intent`，传入 dir、old 和 new。在同次合入的进程环境中设置 `HOSTLET_REVIEW_TOKEN`，再运行 `merge-loop.sh --apply <验证文件>`。凭据有效期十分钟。
-5. 钩子确认 Git 实际更新后，脚本挂上 `refs/notes/review`，连同 main 一次推送。需要回查时用 `review.merged`。
+5. 钩子确认 Git 实际更新后，脚本在本地挂上 `refs/notes/review` 并只推送 `main` 到 `origin`（避免向公开仓推送内部评审元数据；私有仓如需同步 notes，可显式设置 `git config hostlet.pushReviewNotes true`）。需要回查时用 `review.merged`。
 
 如果验证期间 main 前进了，就重新运行准备阶段。如果 Git 已更新而推送失败，可以沿用同一份验证文件和凭据重跑 apply。
 
