@@ -173,10 +173,19 @@ test('review binds the resolved SHA and plan, and gates Git updates on the signe
   assert.equal(r.git('rev-parse', main), next);
   assert.equal(r.git('rev-parse', 'refs/remotes/origin/main'), next);
   assert.equal(JSON.parse(r.git('notes', '--ref=review', 'show', next)).card, card);
+  assert.deepEqual(
+    execFileSync('git', ['-C', r.remote, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim().split('\n'),
+    [main],
+  );
   assert.equal(events.length, 1);
   assert.deepEqual([events[0]!.by, events[0]!.turnId, events[0]!.old, events[0]!.new], [t.bob.id, turn, old, next]);
+  r.git('config', 'hostlet.pushReviewNotes', 'true');
   await exec('bash', [mergeLoop, '--apply', preparedFile], { env: applyEnv });
   assert.equal(events.length, 1);
+  assert.deepEqual(
+    execFileSync('git', ['-C', r.remote, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim().split('\n').sort(),
+    [main, 'refs/notes/review'],
+  );
   const manual = r.git('commit-tree', tree, '-p', next, '-m', 'A second reviewed change');
   await t.request(manual);
   const manualCard = t.latest();

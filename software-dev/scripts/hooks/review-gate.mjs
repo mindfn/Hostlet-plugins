@@ -135,7 +135,9 @@ async function apply(receiptFile) {
   if (!existing.stdout?.includes('"intent": "' + intent + '"')) {
     runGit(dir, 'notes', '--ref=review', existing.status === 0 ? 'append' : 'add', '-m', note, next);
   }
-  const push = runGit(dir, 'push', '--atomic', 'origin', next + ':' + main, 'refs/notes/review');
+  const pushNotes = git(dir, ['config', '--type=bool', '--get', 'hostlet.pushReviewNotes']).stdout?.trim() === 'true';
+  const pushRefs = pushNotes ? [next + ':' + main, 'refs/notes/review'] : [next + ':' + main];
+  const push = runGit(dir, 'push', '--atomic', 'origin', ...pushRefs);
   if (push) process.stdout.write(push + '\n');
   process.stdout.write(JSON.stringify(update) + '\n');
 }
