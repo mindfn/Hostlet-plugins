@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ConfigurationOperationResult } from 'hostlet/sdk';
 import { encryptAesEcb, getUpdates, providerOrigin } from '../src/ilink.ts';
 import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
+import { installEchoAdapter } from '../../shared/test-echo.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../../hostlet', import.meta.url));
@@ -59,6 +60,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const archive = new Uint8Array(readFileSync(join(root, filename)));
     host = await startHost(['--home', home]);
     assert.deepEqual(host.problems, []);
+    await installEchoAdapter(host);
 
     const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>, method = 'POST'): Promise<T> => {
       const response = await fetch(host!.url + path, body === undefined ? { headers: { connection: 'close' } } : {
@@ -349,6 +351,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
   let host = await startHost(['--home', home]);
   try {
     assert.deepEqual(host.problems, []);
+    await installEchoAdapter(host);
     const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' }));
     const archive = new Uint8Array(readFileSync(join(root, packed[0].filename)));
     const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>, method = 'POST'): Promise<T> => {
@@ -504,6 +507,7 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
   const host = await startHost(['--home', home]);
   try {
     assert.deepEqual(host.problems, []);
+    await installEchoAdapter(host);
     const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' }));
     const archive = new Uint8Array(readFileSync(join(root, packed[0].filename)));
     const call = async <T = Record<string, unknown>>(path: string, body?: object | Uint8Array<ArrayBuffer>, method = 'POST'): Promise<T> => {
