@@ -8,13 +8,15 @@ Hostlet 的核心保持很小，场景能力都做成插件。插件只能通过
 
 ## 本地准备
 
+独立仓库编写外部插件时，可直接 `npm install -D hostlet` 获取 `hostlet/sdk` 与 `hostlet/adapter-kit` 类型。若在本仓库内联动宿主源码开发和测试，请将两个仓库放在同一个父目录下：
+
 ```sh
 git clone https://github.com/mindfn/hostlet.git
-git clone https://github.com/mindfn/hostlet-plugins.git
+git clone https://github.com/mindfn/Hostlet-plugins.git hostlet-plugins
 cd hostlet && npm ci && npm run build
 ```
 
-两个仓库必须放在同一个父目录下：插件的类型检查和测试会用 `../hostlet` 的源码与 SDK 类型。需要 Node.js 24 或更新版本。
+需要 Node.js 24 或更新版本。
 
 ## 改已有插件
 
