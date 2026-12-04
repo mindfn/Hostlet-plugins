@@ -20,10 +20,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Generate catalog from published npm packages
-        run: node scripts/build-catalog.mjs "$RUNNER_TEMP/plugins.json"
-      - name: Attach the catalog to the release
+      - name: Install catalog script dependencies
+        run: npm ci
+      - name: Generate catalog and icons from published npm packages
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/catalog-assets"
+          node scripts/build-catalog.mjs \
+            "$RUNNER_TEMP/catalog-assets/plugins.json" \
+            --icon-dir "$RUNNER_TEMP/catalog-assets" \
+            --icon-base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+      - name: Attach the catalog and icons to the release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: gh release upload --clobber -- "$RELEASE_TAG" "$RUNNER_TEMP/plugins.json"
+        run: gh release upload --clobber -- "$RELEASE_TAG" "$RUNNER_TEMP/catalog-assets/"*
