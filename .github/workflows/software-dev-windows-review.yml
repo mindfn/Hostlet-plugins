@@ -1,0 +1,52 @@
+name: Software-dev Windows review verification
+
+on:
+  push:
+    branches: [ci/software-dev-windows-review]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: software-dev review (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the public plugin revision
+        uses: actions/checkout@v7
+        with:
+          ref: 83d8eb03f6a5d72cd63a3814656c1a4f675b33c4
+          path: hostlet-plugins
+          persist-credentials: false
+      - name: Check out the public host revision
+        uses: actions/checkout@v7
+        with:
+          repository: mindfn/hostlet
+          ref: 86a695681a9e31c65065fef56746cd2d8f686335
+          path: hostlet
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install host dependencies
+        working-directory: hostlet
+        run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Build the host and SDK
+        working-directory: hostlet
+        run: npm run build
+      - name: Run software-dev review tests with Git Bash
+        working-directory: hostlet-plugins/software-dev
+        shell: pwsh
+        run: |
+          $gitBin = Join-Path $env:ProgramFiles 'Git\bin'
+          $bash = Join-Path $gitBin 'bash.exe'
+          if (-not (Test-Path $bash)) { throw "Git Bash was not found at $bash" }
+          $env:Path = "$gitBin;$env:Path"
+          Write-Host "Plugin revision: $(git rev-parse HEAD)"
+          Write-Host "Host revision: $(git -C ../../hostlet rev-parse HEAD)"
+          node --version
+          git --version
+          & $bash --version
+          node --conditions=source --test --test-timeout=300000 tests/review.test.ts
