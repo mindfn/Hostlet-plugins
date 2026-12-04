@@ -1,3 +1,41 @@
+const waveDirections = Array.from({ length: 8 }, (_, i) => {
+  const angle = i * Math.PI / 4;
+  return [Math.cos(angle), Math.sin(angle)];
+});
+const waveCenter = 'M12 0.5a11.5 11.5 0 1 1 0 23a11.5 11.5 0 1 1 0 -23Z';
+
+export function sampleMicWave(samples, levels, reducedMotion) {
+  const length = samples.length / levels.length;
+  let total = 0;
+  for (let i = 0; i < levels.length; i++) {
+    let energy = 0;
+    for (let j = i * length; j < (i + 1) * length; j++) energy += samples[j] * samples[j];
+    // Each sector follows its part of the PCM window, from -55 to -12 dBFS.
+    const target = Math.max(0, Math.min(1, (10 * Math.log10(energy / length) + 55) / 43));
+    const previous = levels[i];
+    const next = previous + (target - previous) * (target > previous ? 0.72 : 0.48);
+    levels[i] = next < 0.018 ? 0 : next;
+    total += levels[i];
+  }
+  const strength = total / levels.length;
+  const opacity = Math.min(1, Math.round(strength * 125) / 100);
+  if (!opacity) return { path: '', opacity: 0 };
+  if (reducedMotion) return { path: 'M12 -4a16 16 0 1 1 0 32a16 16 0 1 1 0 -32Z' + waveCenter, opacity };
+
+  const points = waveDirections.map(([x, y], i) => {
+    // A syllable's louder and softer sections form the crests around the fixed glyph.
+    const variation = Math.max(-1, Math.min(1, (levels[i] - strength) * 7));
+    const radius = Math.max(13, Math.min(23, 13.4 + 6.6 * strength + 5 * variation));
+    return [12 + x * radius, 12 + y * radius];
+  });
+  const middle = ([x, y], [u, v]) => ((x + u) / 2).toFixed(2) + ' ' + ((y + v) / 2).toFixed(2);
+  let path = 'M' + middle(points.at(-1), points[0]);
+  for (const [i, point] of points.entries()) {
+    path += 'Q' + point[0].toFixed(2) + ' ' + point[1].toFixed(2) + ' ' + middle(point, points[(i + 1) % points.length]);
+  }
+  return { path: path + 'Z' + waveCenter, opacity };
+}
+
 export default function (ui) {
   const t = ui.t;
   const api = path => '/api/plugins/voice/' + path;
@@ -273,42 +311,44 @@ export default function (ui) {
     if (!playing) playNext();
   }
 
+  function paintWave(halo, wave) {
+    halo.setAttribute('opacity', String(wave?.opacity || 0));
+    for (const layer of halo.children) {
+      if (wave?.path) layer.setAttribute('d', wave.path);
+      else layer.removeAttribute('d');
+    }
+  }
   function mark() {
     const recording = capture?.phase === 'recording';
-    if (recording) capture.meters = [];
+    if (recording) capture.halos = [];
     for (const el of document.querySelectorAll('[data-act="plugin:voice/mic"]')) {
       el.classList.toggle('on', recording);
       el.setAttribute('aria-pressed', String(recording));
       el.title = recording ? t('recording') : t('mic');
       el.setAttribute('aria-label', el.title);
-      const idle = el.querySelector('[data-voice-idle]');
-      const meter = el.querySelector('[data-voice-meter]');
-      if (!idle || !meter) continue;
-      idle.style.display = recording ? 'none' : '';
+      const halo = el.querySelector('[data-voice-halo]');
+      if (!halo) continue;
+      const svg = halo.ownerSVGElement;
+      svg.style.overflow = recording ? 'visible' : '';
       if (recording) {
-        capture.meters.push(meter);
-        meter.setAttribute('d', capture.levelPath || '');
-      } else {
-        meter.removeAttribute('d');
+        const gradient = svg.querySelector('linearGradient');
+        if (!gradient.id) gradient.id = 'voice-mic-' + crypto.randomUUID();
+        halo.setAttribute('fill', 'url(#' + gradient.id + ')');
+        capture.halos.push(halo);
       }
+      paintWave(halo, recording ? capture.wave : undefined);
     }
   }
   function startMeter(r) {
     const samples = new Float32Array(r.analyser.fftSize);
-    const heights = [0, 0, 0, 0, 0];
+    const levels = new Float32Array(waveDirections.length);
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
     function sampleLevel() {
       r.analyser.getFloatTimeDomainData(samples);
-      let energy = 0;
-      for (const sample of samples) energy += sample * sample;
-      // Map -55 to -12 dBFS onto the 9-unit half-height. Silence draws a round dot.
-      const db = 10 * Math.log10(energy / samples.length);
-      const height = Math.round(9 * Math.max(0, Math.min(1, (db + 55) / 43)));
-      heights.shift();
-      heights.push(height);
-      const path = heights.map((h, i) => 'M' + (3 + i * 4.5) + ' ' + (12 - h) + 'v' + (2 * h)).join(' ');
-      if (r.levelPath === path) return;
-      r.levelPath = path;
-      for (const meter of r.meters) meter.setAttribute('d', path);
+      const wave = sampleMicWave(samples, levels, reducedMotion.matches);
+      if (r.wave && wave.path === r.wave.path && wave.opacity === r.wave.opacity) return;
+      r.wave = wave;
+      for (const halo of r.halos) paintWave(halo, wave);
     }
     sampleLevel();
     r.levelTimer = setInterval(sampleLevel, 50);
