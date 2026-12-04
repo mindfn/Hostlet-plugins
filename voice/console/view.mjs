@@ -275,11 +275,43 @@ export default function (ui) {
 
   function mark() {
     const recording = capture?.phase === 'recording';
+    if (recording) capture.meters = [];
     for (const el of document.querySelectorAll('[data-act="plugin:voice/mic"]')) {
       el.classList.toggle('on', recording);
       el.setAttribute('aria-pressed', String(recording));
       el.title = recording ? t('recording') : t('mic');
+      el.setAttribute('aria-label', el.title);
+      const idle = el.querySelector('[data-voice-idle]');
+      const meter = el.querySelector('[data-voice-meter]');
+      if (!idle || !meter) continue;
+      idle.style.display = recording ? 'none' : '';
+      if (recording) {
+        capture.meters.push(meter);
+        meter.setAttribute('d', capture.levelPath || '');
+      } else {
+        meter.removeAttribute('d');
+      }
     }
+  }
+  function startMeter(r) {
+    const samples = new Float32Array(r.analyser.fftSize);
+    const heights = [0, 0, 0, 0, 0];
+    function sampleLevel() {
+      r.analyser.getFloatTimeDomainData(samples);
+      let energy = 0;
+      for (const sample of samples) energy += sample * sample;
+      // Map -55 to -12 dBFS onto the 9-unit half-height. Silence draws a round dot.
+      const db = 10 * Math.log10(energy / samples.length);
+      const height = Math.round(9 * Math.max(0, Math.min(1, (db + 55) / 43)));
+      heights.shift();
+      heights.push(height);
+      const path = heights.map((h, i) => 'M' + (3 + i * 4.5) + ' ' + (12 - h) + 'v' + (2 * h)).join(' ');
+      if (r.levelPath === path) return;
+      r.levelPath = path;
+      for (const meter of r.meters) meter.setAttribute('d', path);
+    }
+    sampleLevel();
+    r.levelTimer = setInterval(sampleLevel, 50);
   }
   function position() {
     const topic = currentTopic();
@@ -302,8 +334,9 @@ export default function (ui) {
     ui.refreshDraftPreview();
   }
   function release(r) {
+    clearInterval(r.levelTimer);
     if (r.processor) { r.processor.onaudioprocess = null; r.processor.disconnect(); }
-    r.source?.disconnect(); r.silent?.disconnect();
+    r.source?.disconnect(); r.analyser?.disconnect(); r.silent?.disconnect();
     r.stream?.getTracks().forEach(track => track.stop());
     if (r.ctx && r.ctx.state !== 'closed') r.ctx.close().catch(() => {});
   }
@@ -373,16 +406,19 @@ export default function (ui) {
       if (capture !== r || !canWrite(r)) return;
       r.ctx = new AudioContext({ sampleRate: rate });
       r.source = r.ctx.createMediaStreamSource(r.stream);
+      r.analyser = r.ctx.createAnalyser();
+      r.analyser.fftSize = 1024;
       r.processor = r.ctx.createScriptProcessor(4096, 1, 1);
       r.silent = r.ctx.createGain(); r.silent.gain.value = 0;
       r.processor.onaudioprocess = e => {
         if (capture === r && r.phase === 'recording') collect(r, e.inputBuffer.getChannelData(0));
       };
-      r.source.connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
+      r.source.connect(r.analyser).connect(r.processor); r.processor.connect(r.silent); r.silent.connect(r.ctx.destination);
       if (r.ctx.state === 'suspended') await r.ctx.resume();
       if (capture !== r || !canWrite(r)) return;
       r.phase = 'recording';
       mark();
+      startMeter(r);
       toast(t('recording'));
     } catch (error) {
       if (capture === r) {
