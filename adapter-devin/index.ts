@@ -22,6 +22,7 @@ export const devinAdapterPlugin = acpClientPlugin(
   sdk,
   {
     id: 'devin', title: 'Devin', command: 'devin', args: ['acp'], append: true, sessions: true,
+    textBeforeTools: 'progress', requireModelConfirmation: true,
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'XDG_DATA_HOME', 'LOCALAPPDATA', 'WINDSURF_API_KEY'],
     account: {
       env: (dir) => ({

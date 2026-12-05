@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import type { QuotaContext, QuotaWindow } from 'hostlet/sdk';
 const DEFAULT_API_SERVER_URL = 'https://server.codeium.com';
 const USER_STATUS_PATH = '/exa.seat_management_pb.SeatManagementService/GetUserStatus';
 const TIMEOUT_MS = 10_000;
+const FALLBACK_TTL_MS = 5 * 60_000;
 const UNAVAILABLE = 'Devin 暂时无法读取账号额度';
 const METADATA_CLIENT = { ideName: 'devin-cli', ideVersion: '0.0.0', extensionVersion: '0.0.0' };
 
@@ -131,40 +133,71 @@ export function devinQuotaWindows(data: unknown): QuotaWindow[] {
   return [];
 }
 
+class TemporaryQuotaError extends Error {}
+
 async function queryUserStatus(url: string, apiKey: string): Promise<QuotaWindow[]> {
   const signal = AbortSignal.timeout(TIMEOUT_MS);
-  let status: number | undefined;
-  let raw: unknown;
+  let response: Response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' },
       body: JSON.stringify({ metadata: { apiKey, ...METADATA_CLIENT } }),
-      redirect: 'error',
+      redirect: 'manual',
       signal,
     });
-    if (response.ok) raw = await response.json();
-    else {
-      status = response.status;
-      await response.body?.cancel();
-    }
   } catch {
-    throw new Error(signal.aborted ? 'Devin 额度查询超时' : UNAVAILABLE);
+    throw new TemporaryQuotaError(signal.aborted ? 'Devin 额度查询超时' : UNAVAILABLE);
   }
-  if (status !== undefined) throw new Error(`Devin 额度查询失败（HTTP ${status}）`);
+  if (!response.ok) {
+    const status = response.status;
+    // The HTTP status already identifies the failure even if closing the body fails too.
+    await response.body?.cancel().catch(() => {});
+    const message = `Devin 额度查询失败（HTTP ${status}）`;
+    if (status === 408 || status === 429 || status >= 500) throw new TemporaryQuotaError(message);
+    throw new Error(message);
+  }
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch (error) {
+    if (signal.aborted) throw new TemporaryQuotaError('Devin 额度查询超时');
+    if (error instanceof SyntaxError) throw new Error(UNAVAILABLE);
+    throw new TemporaryQuotaError(UNAVAILABLE);
+  }
   return devinQuotaWindows(raw);
 }
 
 const pending = new Map<string, Promise<QuotaWindow[]>>();
+const samples = new Map<string, { at: number; windows: QuotaWindow[] }>();
 
 export async function devinQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
   if (ctx?.key) return [];
   const creds = await resolveCredentials(quotaEnvironment(ctx));
   if (!creds) return [];
-  const id = JSON.stringify([creds.url, creds.apiKey]);
+  const id = createHash('sha256').update(JSON.stringify([creds.url, creds.apiKey])).digest('hex');
   const running = pending.get(id);
   if (running) return running;
-  const query = queryUserStatus(creds.url, creds.apiKey).finally(() => pending.delete(id));
+  const now = Date.now();
+  for (const [key, sample] of samples) {
+    if (now - sample.at >= FALLBACK_TTL_MS) samples.delete(key);
+  }
+  const query = queryUserStatus(creds.url, creds.apiKey).then(windows => {
+    if (windows.length) samples.set(id, { at: Date.now(), windows: windows.map(w => ({ ...w })) });
+    else samples.delete(id);
+    return windows;
+  }, error => {
+    if (error instanceof TemporaryQuotaError) {
+      const sample = samples.get(id);
+      const at = Date.now();
+      if (sample && at - sample.at < FALLBACK_TTL_MS) {
+        const valid = sample.windows.filter(w => w.resetsAt === undefined || w.resetsAt > at);
+        if (valid.length) return valid.map(w => ({ ...w, cachedAt: sample.at }));
+      }
+    }
+    samples.delete(id);
+    throw error;
+  }).finally(() => pending.delete(id));
   pending.set(id, query);
   return query;
 }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import type { QuotaWindow } from 'hostlet/sdk';
-import { testHost } from '../../../hostlet/tests/helpers.ts';
+import { mention, testHost, until } from '../../../hostlet/tests/helpers.ts';
 import { devinQuota, devinQuotaWindows, parseDevinCredentials } from '../quota.ts';
 
 const pkg = realpathSync(new URL('..', import.meta.url));
@@ -87,6 +87,63 @@ function quotaEnv(dir: string) {
     XDG_CACHE_HOME: join(dir, 'cache'), XDG_STATE_HOME: join(dir, 'state'), WINDSURF_API_KEY: undefined,
   };
 }
+
+test('Devin keeps tool preambles out of replies and compares the actual model with the requested value', async (t) => {
+  const { h } = await installedHost(t);
+  const script = realpathSync(new URL('./turn-client.mjs', import.meta.url));
+  for (const [model, expected] of [
+    ['rejected', 'original'], ['retained', 'original'], ['empty-ack', 'original'], ['applied', 'applied'],
+  ] as const) {
+    const member = h.members.save({ name: model, adapter: 'devin', options: { command: `"${process.execPath}" "${script}"`, model } });
+    const topic = h.topics.create({ title: 'Model selection' }).id;
+    h.say(topic, mention(member.handle) + '\n!plain');
+    await until(() => !!h.a2a.turns(topic)[0]?.endedAt, 'Devin to reply');
+    const turn = h.a2a.turns(topic)[0]!;
+    const message = await (await fetch(h.host.url + '/api/topics/' + topic + '/messages/' + turn.replyId)).json();
+    assert.deepEqual([turn.status, turn.model, message.model, message.modelMismatch],
+      ['completed', expected, expected, model === expected ? undefined : model]);
+    assert.equal(message.content, 'An English answer.\n\n第二段 [link](/part%20one).');
+    assert.deepEqual(turn.trace!.parts.map(part => part.type), ['thinking', 'tool', 'text']);
+    assert.deepEqual(turn.trace!.parts[0], { type: 'thinking', text: 'Checking the result.\n\nA later thought.' });
+    h.say(topic, mention(member.handle) + '\n!quiet');
+    await until(() => h.a2a.turns(topic).filter(row => row.endedAt).length === 2, 'the quiet reply to settle');
+    const quiet = h.a2a.turns(topic)[0]!;
+    assert.equal(quiet.status, 'completed');
+    assert.deepEqual(quiet.silent!.parts.map(part => part.type), ['thinking', 'tool']);
+  }
+});
+
+test('multiple appends separate interrupted drafts even without an echoed user message, and rejection preserves the original answer', async (t) => {
+  const { h } = await installedHost(t);
+  const script = realpathSync(new URL('./turn-client.mjs', import.meta.url));
+  const member = h.members.save({ name: 'Drafts', adapter: 'devin', options: { command: `"${process.execPath}" "${script}"` } });
+  for (const last of ['!finish', '!echo', '!refuse']) {
+    const topic = h.topics.create({ title: 'Append ' + last }).id;
+    const say = (body: string, replyTo?: string) => h.a2a.send({
+      topicId: topic, from: { kind: 'member', id: 'owner' },
+      content: mention(member.handle) + '\n' + body, ...(replyTo ? { replyTo } : {}),
+    }).message;
+    const first = say('!draft');
+    const turns = () => h.a2a.turns(topic);
+    await until(() => turns()[0]?.usage?.contextUsed === 1, 'the first draft to arrive');
+    if (last !== '!refuse') {
+      say('!further', first.id);
+      await until(() => turns()[0]?.usage?.contextUsed === 2, 'the second draft to arrive');
+    }
+    say(last, first.id);
+    await until(() => !!turns()[0]?.endedAt, 'the appended turn to settle');
+    assert.equal(turns().length, 1);
+    const turn = turns()[0]!;
+    assert.equal(turn.status, 'completed');
+    const message = h.messages.get(turn.replyId)!;
+    if (last === '!refuse') {
+      assert.equal(message.content, '草稿 [link](/part%20one)');
+    } else {
+      assert.equal(message.content, 'An English answer.\n\n第二段 [link](/part%20one).');
+      assert.deepEqual(turn.trace!.parts[0], { type: 'thinking', text: '草稿 [link](/part%\n\nAnother unfinished sentence' });
+    }
+  }
+});
 
 test('devinQuotaWindows reads Devin Max weekly quota and hides the daily window', () => {
   assert.deepEqual(devinQuotaWindows(payload({
@@ -214,6 +271,73 @@ test('devinQuota masks process env for managed accounts but uses it for unmanage
   assert.deepEqual(calls, []);
   assert.deepEqual(await devinQuota(), [{ label: '每周', usedPercent: 25, resetsAt: 1796544000000 }]);
   assert.deepEqual(calls, ['global-env-key']);
+});
+
+test('fallback samples keep their original time, window reset, credential and upstream boundaries', async (t) => {
+  const start = Date.UTC(2026, 0, 1);
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  let status = 200;
+  const body = payload({ weeklyQuotaRemainingPercent: 75, dailyQuotaRemainingPercent: 90, dailyQuotaResetAtUnix: (start + 60_000) / 1000 });
+  const server = await quotaServer(t, () => ({ status, body }));
+  const other = await quotaServer(t, () => ({ status }));
+  const dir = accountDir(t, 'fallback');
+  const credentials = (url: string, key: string) => writeCredentials(dir, credentialToml(url, key));
+  const read = () => devinQuota({ env: quotaEnv(dir) });
+  credentials(server.url, 'first');
+  const [week, day] = await read();
+  status = 503;
+  now += 15_000;
+  assert.deepEqual(await read(), [week, day].map(w => ({ ...w, cachedAt: start })));
+  credentials(server.url, 'second');
+  await assert.rejects(read(), /HTTP 503/);
+  credentials(other.url, 'first');
+  await assert.rejects(read(), /HTTP 503/);
+  credentials(server.url, 'first');
+  status = 429;
+  now = start + 60_000;
+  assert.deepEqual(await read(), [{ ...week, cachedAt: start }]);
+  now = start + 300_000;
+  await assert.rejects(read(), /HTTP 429/);
+  status = 200;
+  await read();
+  status = 401;
+  await assert.rejects(read(), /HTTP 401/);
+  status = 503;
+  await assert.rejects(read(), /HTTP 503/);
+});
+
+test('quota HTTP API reuses a valid sample on timeout and returns to live reads when the upstream recovers', async (t) => {
+  let stall = false;
+  let remaining = 89;
+  const server = createServer((_req, resp) => {
+    if (!stall) resp.end(JSON.stringify(payload({ weeklyQuotaRemainingPercent: remaining })));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const { entry, h } = await installedHost(t);
+  const account = await entry.invoke('keys.account_add', { name: 'Timeout', adapter: 'devin' }) as { id: string; dir: string };
+  writeCredentials(account.dir, credentialToml('http://127.0.0.1:' + addr.port, 'timeout-key'));
+  const quota = async () => {
+    const response = await fetch(h.host.url + '/api/adapters/devin/quota?key=' + account.id);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms === 10_000 ? 100 : ms));
+  const before = Date.now();
+  assert.deepEqual(await quota(), [{ label: '每周', usedPercent: 11 }]);
+  const after = Date.now();
+  stall = true;
+  const [fallback] = await quota();
+  assert.ok(fallback.cachedAt >= before && fallback.cachedAt <= after);
+  assert.deepEqual(fallback, { label: '每周', usedPercent: 11, cachedAt: fallback.cachedAt });
+  remaining = 52;
+  stall = false;
+  assert.deepEqual(await quota(), [{ label: '每周', usedPercent: 48 }]);
 });
 
 test('devinQuota skips API-key contexts and missing credentials files without HTTP requests', async (t) => {
