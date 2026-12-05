@@ -1365,16 +1365,20 @@ export default function (ui) {
 
         const TL_ZOOM_LEVELS = [60, 100, 150, 240];
         const tlHourPx = TL_ZOOM_LEVELS.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
+        const tlCollapseEmpty = st.tlCollapseEmpty !== false;
+        const tlExpandedBands =
+          st.tlFoldTripId === bundle.trip.id && Array.isArray(st.tlExpandedBands) ? st.tlExpandedBands : [];
+        const tlCollapseMode = tlCollapseEmpty ? 'fold' : 'full';
 
         // Preserve or initialize horizontal scroll position whenever `.tr-tl-main` mounts or trip/zoom/filter changes.
         // Because switching tabs (Schedule -> Map -> Schedule) remounts `.tr-tl-main` at scrollLeft=0,
         // track applied state on the actual DOM node and restore the user's last browse window (or initial active hours).
         if (typeof document !== 'undefined' && scope === 'current' && tab === 'schedule') {
-          const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}`;
+          const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}:${tlCollapseMode}`;
           const applyScroll = () => {
             const el = document.querySelector('.tr-tl-main');
             if (!el) return;
-            el._trScrollMeta = { key: scrollKey, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+            el._trScrollMeta = { key: scrollKey, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey, collapseMode: tlCollapseMode };
             if (!el._trScrollBound) {
               el._trScrollBound = true;
               el.addEventListener(
@@ -1396,6 +1400,7 @@ export default function (ui) {
                 st._tlSavedScroll &&
                 st._tlSavedScroll.tripId === bundle.trip.id &&
                 st._tlSavedScroll.viewportKey === viewportKey &&
+                st._tlSavedScroll.collapseMode === tlCollapseMode &&
                 st._tlSavedScroll.hourPx > 0 &&
                 Number.isFinite(st._tlSavedScroll.left)
               ) {
@@ -1407,7 +1412,7 @@ export default function (ui) {
                 el.scrollLeft = targetLeft;
               }
               el.setAttribute('data-tr-applied-key', scrollKey);
-              st._tlSavedScroll = { key: scrollKey, left: el.scrollLeft, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+              st._tlSavedScroll = { key: scrollKey, left: el.scrollLeft, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey, collapseMode: tlCollapseMode };
             }
           };
           if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyScroll);
@@ -1524,6 +1529,8 @@ export default function (ui) {
             detailStop: scheduleDetailStop,
             rangePicker,
             hourPx: tlHourPx,
+            collapseEmptyHours: tlCollapseEmpty,
+            expandedHourBands: tlExpandedBands,
           },
           checklistProps: {
             bundle,
@@ -1810,6 +1817,35 @@ export default function (ui) {
       resetTimelineZoom() {
         const st = stateFor(currentTopicId());
         st.tlHourPx = 100;
+        render(true);
+      },
+      toggleTimelineHourBand({ band } = {}) {
+        if (!band) return;
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = st._board?.bundle?.trip?.id || st._board?.activeTripId || '';
+        if (st.tlFoldTripId !== tripId) {
+          st.tlFoldTripId = tripId;
+          st.tlExpandedBands = [];
+        }
+        const key = String(band);
+        const cur = Array.isArray(st.tlExpandedBands) ? [...st.tlExpandedBands] : [];
+        const idx = cur.indexOf(key);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(key);
+        st.tlExpandedBands = cur;
+        st.tlCollapseEmpty = true;
+        render(true);
+      },
+      toggleTimelineCollapseAll({ mode } = {}) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = st._board?.bundle?.trip?.id || st._board?.activeTripId || '';
+        st.tlFoldTripId = tripId;
+        st.tlExpandedBands = [];
+        if (mode === 'expand') st.tlCollapseEmpty = false;
+        else if (mode === 'collapse') st.tlCollapseEmpty = true;
+        else st.tlCollapseEmpty = st.tlCollapseEmpty === false;
         render(true);
       },
       closeScheduleDetail() {

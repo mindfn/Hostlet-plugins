@@ -2869,6 +2869,7 @@ test('travel 0.3.0 review regressions: prep keeps return anchor, atomic stop val
         visibleDays: [{ dayIndex: 0, date: '2026-12-20', title: '筹备' }],
         selectedStopId: 's_node',
         detailStop: { id: 's_node', dayIndex: 0, kind: 'prep', name: '08:00 抢票节点', startTime: '08:00', endTime: '08:00', status: 'planned' },
+        collapseEmptyHours: false,
       });
       assert.match(tlHtml, /class="tr-tl-bar instant[\s\S]*?data-instant="true"/);
       assert.doesNotMatch(tlHtml, /width:66\.67%/, '08:00 instant point must NOT draw to midnight');
@@ -3036,6 +3037,7 @@ test('travel 0.3.0 r3 regressions: prep on departure/return keeps anchors, real 
           prepItems: [],
         },
         visibleDays: [{ dayIndex: 1, date: '2026-12-31', title: 'D1' }],
+        collapseEmptyHours: false,
       });
       assert.match(tlHtml, /left:43\.75%;width:0\.07%;top:10px;/, '10:30-10:31 must render at exact 0.07% width on lane 0');
       assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:10px;/, 'adjacent non-overlapping 10:31-10:32 keeps exact 0.07% bar width and shares lane 0');
@@ -3488,6 +3490,7 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
       },
       visibleDays: [{ dayIndex: 2, date: '2027-01-02', title: '登山日' }],
       hourPx: 100,
+      collapseEmptyHours: false,
     });
     assert.match(denseHtml, /width:2488px;min-width:2488px/, 'default 100px/h canvas must be 2488px wide');
     assert.match(denseHtml, /data-initial-scroll-px="\d+"/, 'timeline main must expose initial horizontal scroll target');
@@ -3516,6 +3519,7 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
       },
       visibleDays: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
       hourPx: 100,
+      collapseEmptyHours: false,
     });
     assert.match(lateHtml, /data-stop-id="l1"[\s\S]*?left:77\.08%;width:10\.42%;top:10px;/, '18:30-21:00 stays on lane 0');
     assert.match(lateHtml, /data-stop-id="l2"\s+data-label-mode="short"[\s\S]*?left:83\.33%;width:2\.08%;top:46px;[\s\S]*?<span class="tr-tl-bar-label">参观<\/span>/, 'overlapping 20:00-20:30 moves to lane 1 and displays custom shortLabel inside bar');
@@ -5382,5 +5386,194 @@ test('bundled skills.dirs exposes both travel and travel-research skills with va
     assert.match(researchText, /references/);
   } finally {
     h.cleanup();
+  }
+});
+
+test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour columns across visible days with per-band & global toggles', async () => {
+  const prevPDL = (globalThis as any).PDL_COMPONENTS;
+  const prevH = (globalThis as any).h;
+  (globalThis as any).PDL_COMPONENTS = {};
+  (globalThis as any).h = undefined;
+  try {
+    const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+    const cssCode = readFileSync(new URL('../console/components.css', import.meta.url), 'utf8');
+    new Function(compCode)();
+    const renderTl = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+    // 1. Multi-day Northern Xinjiang-style schedule: 09-20 untimed prep + D1 07:00-21:30 + D2 08:00-11:50 & 13:00-20:00 + empty D3
+    // 00:00-07:00 (7h) and 22:00-24:00 (2h) are empty across ALL visible rows -> collapse to 56px each.
+    // 12:00-13:00 is empty on D2 but occupied on D1 (and even if 1h empty, <2h does not collapse).
+    const days = [
+      { dayIndex: 0, date: '2027-09-20', title: '行前筹备' },
+      { dayIndex: 1, date: '2027-09-28', title: '出发' },
+      { dayIndex: 2, date: '2027-09-29', title: '骑行' },
+      { dayIndex: 3, date: '2027-09-30', title: '休整' },
+    ];
+    const stops = [
+      { id: 'p0', dayIndex: 0, kind: 'prep', name: '托运摩托车', status: 'planned' },
+      { id: 'd1_am', dayIndex: 1, kind: 'transit_hub', name: '深圳飞乌鲁木齐', startTime: '07:00', endTime: '12:30', status: 'planned' },
+      { id: 'd1_pm', dayIndex: 1, kind: 'hotel', name: '乌鲁木齐酒店入住', startTime: '14:00', endTime: '21:30', status: 'planned' },
+      { id: 'd2_am', dayIndex: 2, kind: 'sight', name: '天山天池', startTime: '08:00', endTime: '11:50', status: 'planned' },
+      { id: 'd2_pm', dayIndex: 2, kind: 'sight', name: '独山子大峡谷', startTime: '13:10', endTime: '20:00', status: 'planned' },
+    ];
+    const foldedHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+    });
+    // Active hours = 07..22 (15h * 100 = 1500px) + 2 collapsed bands (2 * 56 = 112px) + 88px day col = 1700px
+    assert.match(foldedHtml, /width:1700px;min-width:1700px/, 'folded canvas should shrink from 2488px to 1700px');
+    assert.match(foldedHtml, /data-initial-scroll-px="0"/, 'leading folded band brings 07:00 immediately to initial viewport left');
+    assert.match(foldedHtml, /class="tr-tl-fold-head"[^>]*data-band="0-7"[^>]*><span>00–07<\/span>/, '00:00-07:00 folds into 00–07 header');
+    assert.match(foldedHtml, /class="tr-tl-fold-head"[^>]*data-band="22-24"[^>]*><span>22–24<\/span>/, '22:00-24:00 folds into 22–24 header');
+    assert.match(foldedHtml, /class="tr-tl-fold-band"[^>]*data-band="0-7"/, 'rows render clickable vertical fold strips');
+    assert.match(foldedHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="expand"[^>]*>展开 24h<\/button>/);
+    assert.match(foldedHtml, /class="tr-tl-gap-inner"/, 'horizontal gap label wraps inside sticky inner container');
+    assert.match(cssCode, /\.tr-tl-canvas\s*\{\s*min-width:\s*0;/, 'CSS .tr-tl-canvas must not force 2488px min-width floor');
+
+    // 2. Single-hour empty gap (<2h) must NOT collapse; cross-midnight stay (22:00-06:30) keeps 22:00-24:00 expanded!
+    const nightHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_night', title: '夜宿测试' },
+        days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+        stops: [
+          { id: 'n_am', dayIndex: 1, kind: 'sight', name: '上午参观', startTime: '08:00', endTime: '11:00', status: 'planned' },
+          { id: 'n_pm', dayIndex: 1, kind: 'food', name: '午后餐叙', startTime: '12:00', endTime: '22:00', status: 'planned' },
+          { id: 'n_stay', dayIndex: 1, kind: 'hotel', name: '夜宿营地', startTime: '22:00', endTime: '06:30', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+      hourPx: 100,
+    });
+    assert.match(nightHtml, /data-band="0-8"/, '00:00-08:00 collapses cleanly');
+    assert.doesNotMatch(nightHtml, /data-band="11-12"/, 'single 1-hour gap (11:00-12:00) must NOT collapse');
+    assert.doesNotMatch(nightHtml, /data-band="22-24"/, 'cross-midnight 22:00-06:30 stay keeps 22:00-24:00 expanded');
+
+    // 3. Instant point-in-time pill protects its visual footprint hours from collapsing!
+    const instantHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_inst', title: '节点保护' },
+        days: [{ dayIndex: 0, date: '2027-09-20', title: '筹备' }],
+        stops: [
+          { id: 'i1', dayIndex: 0, kind: 'prep', name: '上午九点半全员核对装备并办理托运手续', startTime: '09:30', endTime: '09:30', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 0, date: '2027-09-20', title: '筹备' }],
+      hourPx: 100,
+    });
+    assert.match(instantHtml, /data-band="0-9"/, 'hours before 09:30 collapse cleanly');
+    assert.doesNotMatch(instantHtml, /data-band="10-24"/, 'hours overlapped by instant pill visual width must stay expanded');
+    assert.match(instantHtml, /data-band="12-24"/, 'empty hours after instant pill footprint collapse cleanly');
+
+    // 4. All-empty / untimed-only schedule must NOT collapse the 24h axis
+    const emptyHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_empty_sched', title: '全空日程' },
+        days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+        stops: [{ id: 'u1', dayIndex: 1, kind: 'prep', name: '待定事项', status: 'planned' }],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+      hourPx: 100,
+    });
+    assert.match(emptyHtml, /width:2488px;min-width:2488px/, 'schedule with zero timed activities keeps full 24h canvas');
+    assert.doesNotMatch(emptyHtml, /tr-tl-fold-head/, 'zero timed activities renders no collapsed hour bands');
+    assert.doesNotMatch(emptyHtml, /tr-tl-fold-toggle/, 'toolbar hides fold toggle when no collapsible bands exist');
+
+    // 5. Expanding a single band keeps other bands folded; expanding all shows 折叠空时段 button
+    const partialHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+      expandedHourBands: ['0-7'],
+    });
+    assert.doesNotMatch(partialHtml, /data-band="0-7"/, 'manually expanded 0-7 band renders full hours');
+    assert.match(partialHtml, /data-band="22-24"/, 'other empty band 22-24 remains collapsed');
+    assert.match(partialHtml, /width:2344px;min-width:2344px/, '0-7 expanded + 22-24 collapsed = 22*100 + 56 + 88 = 2344px');
+
+    const fullHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+      collapseEmptyHours: false,
+    });
+    assert.match(fullHtml, /width:2488px;min-width:2488px/);
+    assert.doesNotMatch(fullHtml, /tr-tl-fold-head/);
+    assert.match(fullHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="collapse"[^>]*>折叠空时段<\/button>/);
+
+    // 6. Filtering visibleDays recomputes empty bands for the filtered day subset only
+    const filteredD2Html = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: [days[2]],
+      hourPx: 100,
+    });
+    assert.match(filteredD2Html, /data-band="0-8"/, 'filtering to D2 (starts 08:00) collapses 00:00-08:00');
+    assert.match(filteredD2Html, /data-band="20-24"/, 'filtering to D2 (ends 20:00) collapses 20:00-24:00');
+  } finally {
+    (globalThis as any).PDL_COMPONENTS = prevPDL;
+    (globalThis as any).h = prevH;
+  }
+
+  // 7. Verify view.mjs actions toggleTimelineHourBand & toggleTimelineCollapseAll + trip-scoped isolation
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prev = { S: g.S, HL: g.HL, VM: g.VM, render: g.render, window: g.window, document: g.document };
+  try {
+    g.S = { plug: {} };
+    g.HL = { topic: { id: 'top_fold_ui', title: '折叠交互测试' } };
+    g.render = () => {};
+    g.window = undefined;
+    g.document = undefined;
+
+    let activeTrip = { id: 'trip_A', title: 'A', region: 'cn', defaultProvider: 'amap' };
+    g.VM = {
+      plugin: () => ({
+        board: {
+          hasTrip: true,
+          activeTripId: activeTrip.id,
+          topicPlans: [{ id: activeTrip.id, title: activeTrip.title, isActive: true }],
+          trips: [],
+          mapConfig: {},
+          bundle: { trip: activeTrip, days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }], stops: [], legs: [], prepItems: [] },
+          mapData: { tripId: activeTrip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+        },
+        load: false,
+        pending: false,
+      }),
+    };
+    const ctrl = viewMod({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    ctrl.actions.toggleTimelineHourBand({ band: '0-7' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, ['0-7']);
+
+    ctrl.actions.toggleTimelineCollapseAll({ mode: 'expand' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, false);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    ctrl.actions.toggleTimelineCollapseAll({ mode: 'collapse' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    // Trip switch isolates manually expanded bands
+    ctrl.actions.toggleTimelineHourBand({ band: '22-24' });
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, ['22-24']);
+    activeTrip = { id: 'trip_B', title: 'B', region: 'cn', defaultProvider: 'amap' };
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, [], 'switching to another plan resets per-band expansions');
+  } finally {
+    g.S = prev.S;
+    g.HL = prev.HL;
+    g.VM = prev.VM;
+    g.render = prev.render;
+    g.window = prev.window;
+    g.document = prev.document;
   }
 });
