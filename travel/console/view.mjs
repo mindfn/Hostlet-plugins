@@ -73,17 +73,22 @@ export default function (ui) {
     if (!el) return;
     const meta = el._trScrollMeta;
     if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
+      const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
       const liveMap = parseAxisMap(el) || meta.axisMap;
       const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
-      const anchorMin =
+      const canReuseAnchor =
+        Boolean(liveMap) &&
         st._tlSavedScroll &&
         st._tlSavedScroll.key === meta.key &&
+        st._tlSavedScroll.axisMapSig === liveAxisMapRaw &&
         st._tlSavedScroll.left === el.scrollLeft &&
-        Number.isFinite(st._tlSavedScroll.anchorMin)
-          ? st._tlSavedScroll.anchorMin
-          : liveMap
-            ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx)
-            : null;
+        Number.isFinite(st._tlSavedScroll.anchorMin) &&
+        axisMinuteToPx(st._tlSavedScroll.anchorMin, liveMap, liveDomTrackPx) === Math.round(el.scrollLeft);
+      const anchorMin = canReuseAnchor
+        ? st._tlSavedScroll.anchorMin
+        : liveMap
+          ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx)
+          : null;
       st._tlSavedScroll = {
         key: meta.key,
         hourPx: meta.hourPx,
@@ -91,6 +96,7 @@ export default function (ui) {
         viewportKey: meta.viewportKey,
         collapseMode: meta.collapseMode,
         left: el.scrollLeft,
+        axisMapSig: liveAxisMapRaw,
         anchorMin,
       };
     }
@@ -1459,6 +1465,7 @@ export default function (ui) {
           const applyScroll = () => {
             const el = document.querySelector('.tr-tl-main');
             if (!el) return;
+            const curAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
             const curMap = parseAxisMap(el);
             const curDomTrackPx = curMap ? effectiveDomTrackPx(el, curMap) : 0;
             el._trScrollMeta = {
@@ -1467,6 +1474,7 @@ export default function (ui) {
               tripId: bundle.trip.id,
               viewportKey,
               collapseMode: tlCollapseMode,
+              axisMapSig: curAxisMapRaw,
               axisMap: curMap,
               domTrackPx: curDomTrackPx,
             };
@@ -1477,6 +1485,7 @@ export default function (ui) {
                 () => {
                   const meta = el._trScrollMeta;
                   if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
+                    const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
                     const liveMap = parseAxisMap(el) || meta.axisMap;
                     const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
                     const anchorMin = liveMap ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx) : null;
@@ -1487,6 +1496,7 @@ export default function (ui) {
                       viewportKey: meta.viewportKey,
                       collapseMode: meta.collapseMode,
                       left: el.scrollLeft,
+                      axisMapSig: liveAxisMapRaw,
                       anchorMin,
                     };
                   }
@@ -1499,7 +1509,13 @@ export default function (ui) {
               let preservedAnchorMin = null;
               if (st._tlSavedScroll && st._tlSavedScroll.key === scrollKey && Number.isFinite(st._tlSavedScroll.left)) {
                 targetLeft = st._tlSavedScroll.left;
-                preservedAnchorMin = Number.isFinite(st._tlSavedScroll.anchorMin) ? st._tlSavedScroll.anchorMin : null;
+                preservedAnchorMin =
+                  curMap &&
+                  st._tlSavedScroll.axisMapSig === curAxisMapRaw &&
+                  Number.isFinite(st._tlSavedScroll.anchorMin) &&
+                  axisMinuteToPx(st._tlSavedScroll.anchorMin, curMap, curDomTrackPx) === Math.round(targetLeft)
+                    ? st._tlSavedScroll.anchorMin
+                    : null;
               } else if (
                 st._tlSavedScroll &&
                 st._tlSavedScroll.tripId === bundle.trip.id &&
@@ -1539,7 +1555,25 @@ export default function (ui) {
                 tripId: bundle.trip.id,
                 viewportKey,
                 collapseMode: tlCollapseMode,
+                axisMapSig: curAxisMapRaw,
                 anchorMin: appliedAnchorMin,
+              };
+            } else if (
+              curMap &&
+              (!st._tlSavedScroll ||
+                st._tlSavedScroll.key !== scrollKey ||
+                st._tlSavedScroll.axisMapSig !== curAxisMapRaw)
+            ) {
+              // Axis map changed without changing scrollKey (e.g. single-band expand): re-anchor cached minute to live map!
+              st._tlSavedScroll = {
+                key: scrollKey,
+                left: el.scrollLeft,
+                hourPx: tlHourPx,
+                tripId: bundle.trip.id,
+                viewportKey,
+                collapseMode: tlCollapseMode,
+                axisMapSig: curAxisMapRaw,
+                anchorMin: pxToAxisMinute(el.scrollLeft, curMap, curDomTrackPx),
               };
             }
           };

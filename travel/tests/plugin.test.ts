@@ -5613,11 +5613,12 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
         }),
       };
 
-      const extractAxisMap = (hourPx: number) => {
+      const extractAxisMap = (hourPx: number, expandedHourBands: string[] = []) => {
         const html = renderTl2({
           bundle: { trip: activeTrip, days: fourFoldDays, stops: fourFoldStops, legs: [], prepItems: [] },
           visibleDays: fourFoldDays,
           hourPx,
+          expandedHourBands,
         });
         const m = /data-axis-map="([^"]+)"/.exec(html);
         assert.ok(m, `scheduleTimeline must emit data-axis-map at ${hourPx}px/h`);
@@ -5693,6 +5694,71 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
       };
       ctrl.actions.zoomTimelineOut();
       assert.equal(mockEl.scrollLeft, 407, '100 -> 60px/h anchors 14:00 at exact 407px (0px drift)');
+
+      // 9. Regression for Dex's r2 finding (single-band expand at scrollLeft=35 -> zoom in/out):
+      // Scroll to 35px while 00-07 is folded (~04:25), click to expand 00-07 (scrollLeft stays 35px -> ~00:21),
+      // then zoom in (100 -> 150 -> 240) and out (240 -> 150 -> 100 -> 60): must stay anchored at ~00:21,
+      // NEVER jump to 04:25 (~659px)!
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100));
+        rulerClientWidth = 1214;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.resetTimelineZoom();
+      mockEl.triggerScroll(35);
+
+      // Expand 00-07: active hours become 17h (0..11, 13..16, 19..22) + 3 folds (168px) -> trackPx = 17*hourPx + 168
+      const rulerWPartial = (hrPx: number) => 17 * hrPx + 3 * 56 - 10;
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100, ['0-7']));
+        rulerClientWidth = rulerWPartial(100);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.toggleTimelineHourBand({ band: '0-7' });
+      assert.equal(mockEl.scrollLeft, 35, 'single-band expand keeps scrollLeft at 35px (~00:21)');
+
+      // Zoom 100 -> 150 directly after single-band expand: 35px at 100px/h (~21.1 min) -> ~53px at 150px/h (NOT 659px!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150, ['0-7']));
+        rulerClientWidth = rulerWPartial(150);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.ok(mockEl.scrollLeft >= 52 && mockEl.scrollLeft <= 54, `expected ~53px (~00:21) at 150px/h, got ${mockEl.scrollLeft}`);
+
+      // Zoom 150 -> 240: ~21.1 min -> ~84px at 240px/h
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(240, ['0-7']));
+        rulerClientWidth = rulerWPartial(240);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.ok(mockEl.scrollLeft >= 83 && mockEl.scrollLeft <= 86, `expected ~84px (~00:21) at 240px/h, got ${mockEl.scrollLeft}`);
+
+      // Zoom back down 240 -> 150 -> 100 -> 60: returns cleanly to 53 -> 35 -> 21
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150, ['0-7']));
+        rulerClientWidth = rulerWPartial(150);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.ok(mockEl.scrollLeft >= 52 && mockEl.scrollLeft <= 54, `expected ~53px returning to 150px/h, got ${mockEl.scrollLeft}`);
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100, ['0-7']));
+        rulerClientWidth = rulerWPartial(100);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 35, 'returning to 100px/h restores exact 35px (~00:21)');
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(60, ['0-7']));
+        rulerClientWidth = rulerWPartial(60);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.ok(mockEl.scrollLeft >= 20 && mockEl.scrollLeft <= 22, `expected ~21px (~00:21) at 60px/h, got ${mockEl.scrollLeft}`);
     } finally {
       g.PDL_COMPONENTS = prevPDL2;
       g.h = prevH2;
