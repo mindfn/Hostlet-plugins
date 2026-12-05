@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Ctx, ExternalPluginContext, Home, Op, PluginMemberRegistration, PluginMemberSend, Schema, Services, Topic } from 'hostlet/sdk';
 import githubPlugin from '../index.ts';
-import type { GitHubApiClient, RepoItemSummary, SubjectSnapshot } from '../src/github-api.ts';
+import { GitHubApiError, type GitHubApiClient, type RepoItemSummary, type SubjectSnapshot } from '../src/github-api.ts';
 
 test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, single binding, paginated comments & explicit targets', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-v2-test-'));
@@ -407,6 +407,236 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(topicsMap.size, topicsBeforeReject);
     const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
     assert.equal(closedGet.item.tracking, null);
+
+    for (const d of disposers) d();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inbox notice settings: global default, topic/ancestor precedence, paused alerts always delivered, and config.changed sync', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-inbox-test-'));
+  try {
+    const topicsMap = new Map<string, Topic>();
+    let seq = 1;
+    const ops = new Map<string, Op>();
+    const sentMessages: PluginMemberSend[] = [];
+    const sentNotices: Array<{ key?: string; open?: string; text: string }> = [];
+    const pushedEvents: string[] = [];
+    const configListeners: Array<(payload: { scope: string; key?: string }) => void> = [];
+    const configStore = new Map<string, unknown>();
+    const disposers: Array<() => void> = [];
+
+    const makeTopic = (input: { title: string; parentId?: string }): Topic => {
+      const id = `top_${seq++}`;
+      const topic: Topic = {
+        id,
+        title: input.title,
+        parentId: input.parentId ?? null,
+        tags: [],
+        refs: [],
+        pinned: false,
+        caps: {},
+        view: null,
+        dir: join(dir, id),
+        createdAt: Date.now(),
+        lastActiveAt: Date.now(),
+        archivedAt: null,
+        deletedAt: null,
+      };
+      topicsMap.set(id, topic);
+      return topic;
+    };
+
+    let commentId = 100;
+    let failPermanently = false;
+    const fakeApi = {
+      getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+      fetchRepoBoardItems: async () => ({ items: [], notModified: false }),
+      fetchSubjectSnapshot: async (repo: string, kind: 'pr' | 'issue', number: number): Promise<SubjectSnapshot> => {
+        if (failPermanently) {
+          throw new GitHubApiError({ status: 404, kind: 'permanent', code: 'not_found', message: 'Not Found' });
+        }
+        const now = Date.now();
+        const subjectKey = `${kind}:${repo.toLowerCase()}#${number}`;
+        return {
+          repo, kind, number, subjectKey,
+          title: `PR #${number}`, body: 'Body', url: `https://github.com/${repo}/pull/${number}`,
+          author: 'alice', state: 'open', draft: false, labels: [],
+          headSha: 'aaaa1111', mergeableState: 'CLEAN',
+          ciStatus: 'pass', ciBlockers: 0, ciFingerprint: 'aaaa1111:pass:0',
+          reviewDecision: null, reviews: [], reviewThreads: {}, unresolvedThreads: 0,
+          conversationComments: [{
+            id: commentId, subjectKey, repo, kind, number,
+            surface: 'conversation', author: 'bob', actorType: 'User', body: `comment ${commentId}`,
+            url: `https://github.com/${repo}/pull/${number}#issuecomment-${commentId}`,
+            path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null,
+            createdAt: now, updatedAt: now,
+          }],
+          inlineComments: [], commentCount: 1,
+          createdAt: 1000, updatedAt: now, observedAt: now,
+        };
+      },
+    } as unknown as GitHubApiClient;
+
+    const services: Record<string, unknown> = {
+      entry: {
+        group: () => () => {},
+        op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
+        invoke: async () => [],
+      },
+      topics: {
+        get: (id: string) => topicsMap.get(id),
+        scopeIds: (id: string) => (topicsMap.has(id) ? [id] : []),
+        create: (input: { title: string; parentId?: string }) => makeTopic(input),
+      },
+      members: {
+        people: () => [{ id: '@lang', name: 'lang', handle: 'lang', kind: 'person', adapter: '', options: {}, enabled: true }],
+        owner: () => ({ name: 'lang', handle: 'lang' }),
+        get: () => undefined,
+        register: () => ({
+          sender: { kind: 'member', id: 'github' },
+          send: (msg: PluginMemberSend) => { sentMessages.push(msg); },
+        }),
+      },
+      push: { send: (event: string) => { pushedEvents.push(event); } },
+      notices: { add: (notice: { key?: string; open?: string; text: string }) => { sentNotices.push(notice); } },
+      works: { link: () => {} },
+      schedule: { register: () => () => {} },
+      console: { register: () => () => {} },
+    };
+
+    const ctx = {
+      name: 'github',
+      runtime: { has: (name: string) => name in services },
+      get: (name: string) => services[name],
+      effect: (fn: () => void) => { disposers.push(fn); },
+      on: (event: string, fn: (payload: { scope: string; key?: string }) => void) => {
+        if (event === 'config.changed') configListeners.push(fn);
+        return () => {};
+      },
+      hook: () => () => {},
+    } as unknown as Ctx;
+
+    const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
+    const ext = {
+      id: 'github', dir,
+      config: {
+        get: (key: string) => configStore.get(key) as never,
+        all: () => Object.fromEntries(configStore.entries()) as never,
+        set: (key: string, value: unknown) => {
+          if (value === null) configStore.delete(key);
+          else configStore.set(key, value);
+          for (const listener of configListeners) listener({ scope: 'plugin:github', key });
+        },
+        declare: () => () => {},
+        applyOperation: async () => ({ saved: true as const, scope: 'plugin:github' }),
+      },
+      secrets: { get: () => undefined },
+      reload: () => {},
+      topic: () => {
+        const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github');
+        if (bound) return bound;
+        const created = makeTopic({ title: 'GitHub' });
+        created.plugin = 'github';
+        return created;
+      },
+    } as ExternalPluginContext;
+
+    const plugin = githubPlugin(home, ext, { apiClient: fakeApi, disableAutoBoardRefresh: true });
+    await plugin.start(ctx);
+
+    const parentTopic = makeTopic({ title: 'Project Parent' });
+    const childTopic = makeTopic({ title: 'PR Subtopic', parentId: parentTopic.id });
+    const caller = { topicId: parentTopic.id };
+
+    const repoUpdate = ops.get('github.repo_update')!;
+    const itemUpdate = ops.get('github.item_update')!;
+    const sync = ops.get('github.sync')!;
+    const setInbox = ops.get('github.inbox_notices_set')!;
+    const boardView = ops.get('github.board_view')!;
+    const reposList = ops.get('github.repos_list')!;
+
+    await repoUpdate.run({ repo: 'acme/demo', syncNow: false }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', tracking: true, topicId: childTopic.id }, caller);
+
+    const triggerPoll = async () => {
+      commentId++;
+      const msgBefore = sentMessages.length;
+      const noticeBefore = sentNotices.length;
+      await sync.run({ scope: 'tracking' }, caller);
+      return {
+        messagesAdded: sentMessages.length - msgBefore,
+        noticesAdded: sentNotices.length - noticeBefore,
+      };
+    };
+
+    // 1. Default global=true -> both topic message and inbox notice are sent.
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+
+    // 2. Global=false -> topic message STILL sent, inbox notice suppressed.
+    await setInbox.run({ global: false }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+
+    // 3. Ancestor topic override=true beats global=false -> inbox notice sent in child topic.
+    await setInbox.run({ topicId: parentTopic.id, enabled: true }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+
+    // 4. Direct child topic override=false beats ancestor topic=true -> inbox notice suppressed.
+    await setInbox.run({ topicId: childTopic.id, enabled: false }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+
+    // 5. Inspect board_view management.inbox & repos_list inboxNotices.
+    const childBoard = await boardView.run({ tab: 'repos', topicId: childTopic.id }, caller) as {
+      management: {
+        inbox: {
+          global: boolean;
+          isHub: boolean;
+          topicOverride: boolean | null;
+          inherited: { source: string; enabled: boolean; topicId?: string };
+          effective: boolean;
+          topicOverrides: Array<{ topicId: string; enabled: boolean }>;
+        };
+      };
+    };
+    assert.equal(childBoard.management.inbox.global, false);
+    assert.equal(childBoard.management.inbox.isHub, false);
+    assert.equal(childBoard.management.inbox.topicOverride, false);
+    assert.equal(childBoard.management.inbox.inherited.source, 'ancestor_topic');
+    assert.equal(childBoard.management.inbox.inherited.enabled, true);
+    assert.equal(childBoard.management.inbox.inherited.topicId, parentTopic.id);
+    assert.equal(childBoard.management.inbox.effective, false);
+    assert.equal(childBoard.management.inbox.topicOverrides.length, 2);
+
+    const listed = await reposList.run({}, caller) as {
+      inboxNotices: { global: boolean; topicOverrides: Array<{ topicId: string; enabled: boolean }> };
+    };
+    assert.equal(listed.inboxNotices.global, false);
+    assert.equal(listed.inboxNotices.topicOverrides.length, 2);
+
+    // 6. Clear child topic override -> falls back to ancestor=true.
+    await setInbox.run({ topicId: childTopic.id, enabled: null }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+
+    // 7. Clear ancestor override -> falls back to global=false.
+    await setInbox.run({ topicId: parentTopic.id, enabled: null }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+
+    // 8. Permanent failure pause alert ALWAYS sends an inbox notice even when global and topic are both false.
+    await setInbox.run({ topicId: childTopic.id, enabled: false }, caller);
+    failPermanently = true;
+    const noticesBeforePause = sentNotices.length;
+    await sync.run({ scope: 'tracking' }, caller);
+    await sync.run({ scope: 'tracking' }, caller);
+    await sync.run({ scope: 'tracking' }, caller);
+    assert.equal(sentNotices.length, noticesBeforePause + 1);
+    assert.equal(sentNotices.at(-1)!.key, 'github:paused:pr:acme/demo#1');
+
+    // 11. External config.changed for plugin:github publishes github.changed.
+    const pushedBefore = pushedEvents.length;
+    for (const listener of configListeners) listener({ scope: 'plugin:github', key: 'sendInboxNotices' });
+    assert.equal(pushedEvents.length, pushedBefore + 1);
+    assert.equal(pushedEvents.at(-1), 'github.changed');
 
     for (const d of disposers) d();
   } finally {

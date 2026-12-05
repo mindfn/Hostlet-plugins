@@ -139,6 +139,12 @@ export interface RepoConfig {
   updatedAt: number;
 }
 
+export interface TopicInboxNoticeOverride {
+  topicId: string;
+  enabled: boolean;
+  updatedAt: number;
+}
+
 export interface TrackedItem {
   subjectKey: string;
   repo: string;

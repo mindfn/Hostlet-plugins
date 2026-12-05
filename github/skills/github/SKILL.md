@@ -26,7 +26,7 @@ description: 在 Hostlet 查看或跟踪 GitHub PR 和 Issue，从项目目录�
 
 ## 日常排查、降噪和收尾
 
-在 GitHub「仓库」页分别设置仓库扫描和已跟踪条目轮询。用 `github.repos_list` 读回 `schedule`（仓库扫描）和 `trackingSchedule`（跟踪轮询）。要立即检查已跟踪条目的动态，用 `github.sync` 传 `scope: "tracking"`。要单独刷新仓库看板和发现新条目，传 `scope: "repos"`。
+在 GitHub「仓库」页的同一配置面板中分别设置仓库扫描、已跟踪条目轮询与收件箱通知（支持全局默认与按主题覆盖，优先级为「当前主题 > 上级主题 > 全局默认」；跟踪出错暂停告警始终发送到收件箱）。用 `github.repos_list` 读回 `schedule`（仓库扫描）、`trackingSchedule`（跟踪轮询）与 `inboxNotices`（收件箱通知配置）。要立即检查已跟踪条目的动态，用 `github.sync` 传 `scope: "tracking"`。要单独刷新仓库看板和发现新条目，传 `scope: "repos"`。
 
 用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 手动收尾。PR / Issue 合并或关闭后，同步会发出最后一条终态通知并自动注销跟踪；已合并或已关闭条目不可开启跟踪，若后续重新打开再重新登记。
 

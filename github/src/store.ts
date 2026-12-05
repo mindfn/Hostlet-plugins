@@ -20,6 +20,7 @@ import {
   type PendingDigestEntry,
   type ProviderState,
   type RepoConfig,
+  type TopicInboxNoticeOverride,
   type TrackedItem,
   type TrackingBaseline,
   type TrackingBinding,
@@ -89,6 +90,12 @@ export class GitHubStore {
         last_synced_at INTEGER,
         last_error TEXT,
         created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS topic_settings (
+        topic_id TEXT PRIMARY KEY,
+        send_inbox_notices INTEGER,
         updated_at INTEGER NOT NULL
       );
 
@@ -357,6 +364,40 @@ export class GitHubStore {
       record.updatedAt,
     );
     return record;
+  }
+
+  // ---- Per-topic settings ----
+
+  getTopicInboxNotice(topicId: string): boolean | null {
+    const row = this.db.prepare('SELECT send_inbox_notices FROM topic_settings WHERE topic_id = ?').get(topicId) as { send_inbox_notices?: number | null } | undefined;
+    return row?.send_inbox_notices == null ? null : Number(row.send_inbox_notices) === 1;
+  }
+
+  setTopicInboxNotice(topicId: string, enabled: boolean | null): void {
+    if (enabled === null) {
+      this.db.prepare('DELETE FROM topic_settings WHERE topic_id = ?').run(topicId);
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO topic_settings(topic_id, send_inbox_notices, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(topic_id) DO UPDATE SET
+        send_inbox_notices = excluded.send_inbox_notices,
+        updated_at = excluded.updated_at
+    `).run(topicId, enabled ? 1 : 0, Date.now());
+  }
+
+  listTopicInboxNotices(): TopicInboxNoticeOverride[] {
+    const rows = this.db.prepare(`
+      SELECT topic_id, send_inbox_notices, updated_at
+      FROM topic_settings
+      WHERE send_inbox_notices IS NOT NULL
+      ORDER BY topic_id ASC
+    `).all() as Array<{ topic_id: string; send_inbox_notices: number; updated_at: number }>;
+    return rows.map((row) => ({
+      topicId: String(row.topic_id),
+      enabled: Number(row.send_inbox_notices) === 1,
+      updatedAt: Number(row.updated_at),
+    }));
   }
 
   updateRepoSync(

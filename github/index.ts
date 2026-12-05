@@ -133,6 +133,10 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       const ownerId = () => members.people()[0]?.id ?? 'owner';
       const readConfigAll = (): Record<string, unknown> => (ext?.config?.all?.() ?? {}) as Record<string, unknown>;
       const readDefaultIgnore = () => defaultGlobalIgnoreRules(readConfigAll());
+      const readGlobalInboxNotices = (): boolean => ext?.config?.get?.('sendInboxNotices') !== false;
+      ctx.on('config.changed', ({ scope }) => {
+        if (scope === 'plugin:github') publish();
+      });
 
       const api = testOpts.apiClient ?? new GitHubApiClient({
         store,
@@ -146,15 +150,70 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         if (writable && topic.archivedAt !== null) throw new Error('主题已归档');
         return topic;
       };
+      const resolveInheritedInboxNotice = (topicId: string): {
+        enabled: boolean;
+        source: 'ancestor_topic' | 'global';
+        topicId?: string;
+        topicTitle?: string;
+      } => {
+        let cursor = topicId && topicId !== hubId ? (topics.get(topicId)?.parentId ?? null) : null;
+        const seen = new Set<string>([topicId]);
+        while (cursor && cursor !== hubId && !seen.has(cursor)) {
+          seen.add(cursor);
+          const override = store.getTopicInboxNotice(cursor);
+          if (override !== null) {
+            return {
+              enabled: override,
+              source: 'ancestor_topic',
+              topicId: cursor,
+              topicTitle: topics.get(cursor)?.title ?? cursor,
+            };
+          }
+          cursor = topics.get(cursor)?.parentId ?? null;
+        }
+        return { enabled: readGlobalInboxNotices(), source: 'global' };
+      };
+      const shouldSendInboxNotice = (topicId: string): boolean => {
+        if (topicId && topicId !== hubId) {
+          const direct = store.getTopicInboxNotice(topicId);
+          if (direct !== null) return direct;
+          return resolveInheritedInboxNotice(topicId).enabled;
+        }
+        return readGlobalInboxNotices();
+      };
+      const listActiveTopicOverrides = () => store.listTopicInboxNotices()
+        .map((row) => {
+          const topic = topics.get(row.topicId);
+          if (!topic || topic.deletedAt !== null) return null;
+          return { topicId: row.topicId, topicTitle: topic.title, enabled: row.enabled };
+        })
+        .filter((row): row is { topicId: string; topicTitle: string; enabled: boolean } => row !== null);
+      const inboxNoticesState = (topicId: string) => {
+        const global = readGlobalInboxNotices();
+        const isHub = topicId === hubId;
+        const topicOverride = isHub ? null : store.getTopicInboxNotice(topicId);
+        const inherited = resolveInheritedInboxNotice(topicId);
+        return {
+          global,
+          isHub,
+          topicId,
+          topicOverride,
+          inherited,
+          effective: topicOverride ?? inherited.enabled,
+          topicOverrides: listActiveTopicOverrides(),
+        };
+      };
       const sendTopicMessage: TrackerDelivery['sendTopicMessage'] = ({ topicId, memberId, noticeKey, noticeText, content, parts }) => {
         const topic = topics.get(topicId);
         if (!activeTopic(topic)) return;
-        notices.add({
-          from: publisher.sender,
-          key: noticeKey,
-          open: `chat-${topicId}`,
-          text: noticeText,
-        });
+        if (shouldSendInboxNotice(topicId)) {
+          notices.add({
+            from: publisher.sender,
+            key: noticeKey,
+            open: `chat-${topicId}`,
+            text: noticeText,
+          });
+        }
         publisher.send({ topicId, content, parts, ...(memberId && { targets: [memberId] }) });
       };
 
@@ -164,6 +223,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         getDefaultIgnore: readDefaultIgnore,
         delivery: {
           sendTopicMessage,
+          // Permanent failure pause alerts require owner attention and do not post a topic message,
+          // so they always deliver to the inbox regardless of regular activity inbox-notice toggles.
           notifyPaused({ binding, error }) {
             const topic = topics.get(binding.topicId);
             if (!activeTopic(topic)) return;
@@ -422,7 +483,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
 
         const selfLogin = await api.getSelfLogin().then((r) => r.login).catch(() => null);
         const management = tab === 'repos'
-          ? { ...await scheduleTasks(), pendingDigests: store.listPendingDigests().length }
+          ? { ...await scheduleTasks(), inbox: inboxNoticesState(topicId), pendingDigests: store.listPendingDigests().length }
           : undefined;
 
         return {
@@ -680,10 +741,46 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
             schedule: task,
             trackingSchedule: trackingTask,
+            inboxNotices: {
+              global: readGlobalInboxNotices(),
+              topicOverrides: listActiveTopicOverrides(),
+            },
             pendingDigests: store.listPendingDigests().length,
           };
         },
         { agent: true },
+      );
+
+      op(
+        'inbox_notices_set',
+        ['POST', `${API}/inbox-notices`],
+        '更新 GitHub 常规动态的收件箱通知配置（支持全局默认与按主题覆盖）。',
+        object({
+          global: describe(nullableBoolean, '是否默认将常规动态同步发送到机主收件箱；传 null 恢复默认开启。'),
+          topicId: describe(string, '要设置按主题覆盖的主题 ID。'),
+          enabled: describe(nullableBoolean, '指定主题的收件箱通知覆盖值：true 开启，false 关闭，null 清除覆盖并沿用默认。'),
+        }),
+        (args: { global?: boolean | null; topicId?: string; enabled?: boolean | null }) => {
+          if (args.global === undefined && args.topicId === undefined) {
+            throw new Error('请提供 global 或 topicId 参数');
+          }
+          if (args.global !== undefined) {
+            ext.config.set('sendInboxNotices', args.global);
+          }
+          if (args.topicId !== undefined) {
+            const id = args.topicId.trim();
+            if (!id) throw new Error('请指定主题编号');
+            if (id === hubId) {
+              if (args.enabled !== undefined) ext.config.set('sendInboxNotices', args.enabled);
+            } else {
+              needTopic(id, true);
+              if (args.enabled === undefined) throw new Error('请提供该主题的 enabled 值（true / false / null）');
+              store.setTopicInboxNotice(id, args.enabled);
+            }
+          }
+          publish();
+          return { inbox: inboxNoticesState(args.topicId?.trim() || hubId) };
+        },
       );
 
       op(

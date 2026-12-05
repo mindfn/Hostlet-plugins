@@ -122,3 +122,32 @@ test('upgrades the v0.2.0 repos table and can save new and existing repositories
     migrated.close();
   }
 });
+
+test('persists per-topic inbox notice overrides', () => {
+  const store = new GitHubStore(':memory:');
+  try {
+    assert.equal(store.getTopicInboxNotice('top_a'), null);
+    assert.deepEqual(store.listTopicInboxNotices(), []);
+
+    store.setTopicInboxNotice('top_a', false);
+    store.setTopicInboxNotice('top_b', true);
+    assert.equal(store.getTopicInboxNotice('top_a'), false);
+    assert.equal(store.getTopicInboxNotice('top_b'), true);
+    assert.deepEqual(
+      store.listTopicInboxNotices().map(({ topicId, enabled }) => ({ topicId, enabled })),
+      [
+        { topicId: 'top_a', enabled: false },
+        { topicId: 'top_b', enabled: true },
+      ],
+    );
+
+    store.setTopicInboxNotice('top_a', null);
+    assert.equal(store.getTopicInboxNotice('top_a'), null);
+    assert.deepEqual(
+      store.listTopicInboxNotices().map(({ topicId, enabled }) => ({ topicId, enabled })),
+      [{ topicId: 'top_b', enabled: true }],
+    );
+  } finally {
+    store.close();
+  }
+});
