@@ -847,6 +847,11 @@
       earliestStartMin != null
         ? Math.max(0, Math.floor(minToPx(earliestStartMin) - Math.round((45 / 60) * hourPx)))
         : 0;
+    const axisMapJson = JSON.stringify({
+      trackPx,
+      rulerMarginRight: 10,
+      segments: segments.map((s) => [s.startHr, s.endHr, s.xStart, s.widthPx]),
+    });
     const zoomTag = hourPx === 100 ? '1x' : `${(hourPx / 100).toFixed(1).replace(/\.0$/, '')}x`;
     const foldToggleHtml = collapsibleBands.length
       ? collapsedSegments.length === collapsibleBands.length
@@ -869,7 +874,7 @@
           </div>
         </div>
         <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
-          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}">
+          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}" data-axis-map="${h(axisMapJson)}">
             <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
               <div class="tr-tl-ruler-row">
                 <div class="tr-tl-day-corner">Day</div>

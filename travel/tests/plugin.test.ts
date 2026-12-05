@@ -5569,6 +5569,135 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
     assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, ['22-24']);
     activeTrip = { id: 'trip_B', title: 'B', region: 'cn', defaultProvider: 'amap' };
     assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, [], 'switching to another plan resets per-band expansions');
+
+    // 8. Regression for Dex's 4-fold zoom drift test (00-07, 11-13, 16-19, 22-24):
+    // Aligning 14:00 at 100px/h (scrollLeft=607) must keep 14:00 anchored at 150px/h (857), 240px/h (1307),
+    // and zooming back down 240 -> 150 -> 100 -> 60 (857 -> 607 -> 407) with ZERO drift, even if browser
+    // fires a clamping scroll event while shrinking the canvas!
+    const prevPDL2 = g.PDL_COMPONENTS;
+    const prevH2 = g.h;
+    const prevRaf2 = g.requestAnimationFrame;
+    g.PDL_COMPONENTS = {};
+    g.h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      new Function(compCode)();
+      const renderTl2 = g.PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+      const fourFoldDays = [
+        { dayIndex: 1, date: '2027-10-01', title: 'D1' },
+        { dayIndex: 2, date: '2027-10-02', title: 'D2' },
+      ];
+      const fourFoldStops = [
+        { id: 'f1', dayIndex: 1, kind: 'sight', name: '早段', startTime: '07:00', endTime: '09:00', status: 'planned' },
+        { id: 'f2', dayIndex: 1, kind: 'sight', name: '午段', startTime: '13:00', endTime: '16:00', status: 'planned' },
+        { id: 'f3', dayIndex: 1, kind: 'food', name: '晚段', startTime: '19:00', endTime: '21:00', status: 'planned' },
+        { id: 'f4', dayIndex: 2, kind: 'sight', name: '次日早', startTime: '08:00', endTime: '11:00', status: 'planned' },
+        { id: 'f5', dayIndex: 2, kind: 'sight', name: '次日午', startTime: '14:00', endTime: '16:00', status: 'planned' },
+        { id: 'f6', dayIndex: 2, kind: 'lodging', name: '次日晚', startTime: '19:00', endTime: '22:00', status: 'planned' },
+      ];
+      activeTrip = { id: 'trip_4fold', title: '四段折叠缩放回归', region: 'cn', defaultProvider: 'amap' };
+      g.VM = {
+        plugin: () => ({
+          board: {
+            hasTrip: true,
+            activeTripId: activeTrip.id,
+            topicPlans: [{ id: activeTrip.id, title: activeTrip.title, isActive: true }],
+            trips: [],
+            mapConfig: {},
+            bundle: { trip: activeTrip, days: fourFoldDays, stops: fourFoldStops, legs: [], prepItems: [] },
+            mapData: { tripId: activeTrip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+          },
+          load: false,
+          pending: false,
+        }),
+      };
+
+      const extractAxisMap = (hourPx: number) => {
+        const html = renderTl2({
+          bundle: { trip: activeTrip, days: fourFoldDays, stops: fourFoldStops, legs: [], prepItems: [] },
+          visibleDays: fourFoldDays,
+          hourPx,
+        });
+        const m = /data-axis-map="([^"]+)"/.exec(html);
+        assert.ok(m, `scheduleTimeline must emit data-axis-map at ${hourPx}px/h`);
+        return m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+      };
+
+      const attrs = new Map<string, string>([
+        ['data-initial-scroll-px', '0'],
+        ['data-axis-map', extractAxisMap(100)],
+      ]);
+      const listeners: Record<string, (() => void)[]> = {};
+      let rulerClientWidth = 1214; // 10*100 + 4*56 - 10
+      const mockEl: any = {
+        scrollLeft: 0,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        querySelector: (sel: string) => (sel === '.tr-tl-ruler' ? { clientWidth: rulerClientWidth } : null),
+        addEventListener: (ev: string, fn: () => void) => { (listeners[ev] ||= []).push(fn); },
+        triggerScroll(left: number) { this.scrollLeft = left; (listeners.scroll || []).forEach((fn) => fn()); },
+      };
+
+      g.S.plug.travel.top_fold_ui.tab = 'schedule';
+      g.S.plug.travel.top_fold_ui.tlHourPx = 100;
+      g.S.plug.travel.top_fold_ui.tlCollapseEmpty = true;
+      g.document = { querySelector: (sel: string) => (sel === '.tr-tl-main' ? mockEl : null) };
+      g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+
+      // Mount at 100px/h and align 14:00 (scrollLeft = 607)
+      ctrl.models.workbench();
+      mockEl.triggerScroll(607);
+
+      // Zoom 100 -> 150: 14:00 is at 50% of 1714 = 857 (NOT 911!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150));
+        rulerClientWidth = 1714;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.equal(mockEl.scrollLeft, 857, '100 -> 150px/h across 2 leading folded bands keeps 14:00 at exact 857px (0px drift)');
+
+      // Zoom 150 -> 240: 14:00 is at 50% of 2614 = 1307 (NOT 1458!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(240));
+        rulerClientWidth = 2614;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.equal(mockEl.scrollLeft, 1307, '150 -> 240px/h keeps 14:00 at exact 1307px (0px drift)');
+
+      // Zoom 240 -> 150 while simulating a browser shrink-clamp scroll event before rAF!
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150));
+        rulerClientWidth = 1714;
+        mockEl.triggerScroll(900); // synthetic browser clamp during shrink must be ignored!
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 857, '240 -> 150px/h ignores synthetic shrink clamp and anchors 14:00 at exact 857px');
+
+      // Zoom 150 -> 100 -> 60: 607 -> 407
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100));
+        rulerClientWidth = 1214;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 607, '150 -> 100px/h returns 14:00 to exact 607px');
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(60));
+        rulerClientWidth = 814;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 407, '100 -> 60px/h anchors 14:00 at exact 407px (0px drift)');
+    } finally {
+      g.PDL_COMPONENTS = prevPDL2;
+      g.h = prevH2;
+      g.requestAnimationFrame = prevRaf2;
+    }
   } finally {
     g.S = prev.S;
     g.HL = prev.HL;
