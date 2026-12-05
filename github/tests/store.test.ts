@@ -151,3 +151,51 @@ test('persists per-topic inbox notice overrides', () => {
     store.close();
   }
 });
+
+test('persists per-item sendInboxNotices overrides on tracking bindings', () => {
+  const store = new GitHubStore(':memory:');
+  try {
+    const now = Date.now();
+    const base = {
+      subjectKey: 'pr:acme/demo#42',
+      repo: 'acme/demo',
+      kind: 'pr' as const,
+      number: 42,
+      topicId: 'top_a',
+      memberId: null,
+      note: null,
+      onlyMentioned: null,
+      mentionAccounts: null,
+      autoReply: false,
+      sendInboxNotices: null as boolean | null,
+      status: 'active' as const,
+      coalesceHeadWithCi: true,
+      baseline: {
+        state: 'open' as const,
+        conversationCommentCursor: 0,
+        conversationCommentSince: null,
+        inlineCommentCursor: 0,
+        inlineCommentSince: null,
+        headSha: null,
+        reviewStates: {},
+        ciStatus: 'unknown' as const,
+        ciFingerprint: null,
+        mergeableState: null,
+        reviewThreads: {},
+      },
+      nextPollAt: now,
+      consecutiveFailures: 0,
+      lastPolledAt: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    assert.equal(store.saveTracking(base).sendInboxNotices, null);
+    assert.equal(store.saveTracking({ ...base, sendInboxNotices: true }).sendInboxNotices, true);
+    assert.equal(store.saveTracking({ ...base, sendInboxNotices: false }).sendInboxNotices, false);
+    assert.equal(store.saveTracking({ ...base, sendInboxNotices: null }).sendInboxNotices, null);
+  } finally {
+    store.close();
+  }
+});

@@ -40,6 +40,7 @@ export interface TrackerDelivery {
     memberId: string | null;
     noticeKey: string;
     noticeText: string;
+    inboxOverrides?: readonly (boolean | null)[];
   } & NotificationBody): void;
   notifyPaused(input: {
     binding: TrackingBinding;
@@ -399,6 +400,7 @@ export class GitHubTracker {
     onlyMentioned?: boolean | null;
     mentionAccounts?: string[] | null;
     autoReply?: boolean;
+    sendInboxNotices?: boolean | null;
     coalesceHeadWithCi?: boolean;
     snapshot?: SubjectSnapshot;
     signal?: AbortSignal;
@@ -417,6 +419,7 @@ export class GitHubTracker {
         onlyMentioned: input.onlyMentioned !== undefined ? input.onlyMentioned : existing.onlyMentioned,
         mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : existing.mentionAccounts,
         autoReply: input.autoReply !== undefined ? input.autoReply : existing.autoReply,
+        sendInboxNotices: input.sendInboxNotices !== undefined ? input.sendInboxNotices : existing.sendInboxNotices,
         coalesceHeadWithCi: input.coalesceHeadWithCi ?? existing.coalesceHeadWithCi,
         updatedAt: now,
       });
@@ -446,6 +449,7 @@ export class GitHubTracker {
       onlyMentioned: input.onlyMentioned !== undefined ? input.onlyMentioned : null,
       mentionAccounts: input.mentionAccounts !== undefined ? input.mentionAccounts : null,
       autoReply: input.autoReply ?? false,
+      sendInboxNotices: input.sendInboxNotices !== undefined ? input.sendInboxNotices : null,
       status: 'active',
       coalesceHeadWithCi: input.coalesceHeadWithCi ?? true,
       baseline: baselineFromSnapshot(snapshot),
@@ -562,6 +566,7 @@ export class GitHubTracker {
             memberId: current.memberId,
             noticeKey: `github:${current.subjectKey}`,
             noticeText,
+            inboxOverrides: [current.sendInboxNotices],
             ...message,
           });
         }
@@ -706,6 +711,7 @@ export class GitHubTracker {
             memberId: updated.memberId,
             noticeKey: `github:${updated.subjectKey}`,
             noticeText,
+            inboxOverrides: [updated.sendInboxNotices],
             ...message,
           });
           deliveredCount = recordedDelivered.length;
@@ -794,6 +800,7 @@ export class GitHubTracker {
       const shouldFlush = opts.force === true || entries.length >= maxItems || oldestAge >= windowMs;
       if (!shouldFlush) continue;
 
+      const trackingByKey = this.store.listTrackingByKeys(entries.map((e) => e.subjectKey));
       const message = formatDigestNotification(sample.repo, sample.kind, entries);
       const noticeText = `${sample.repo} 聚合推送 ${entries.length} 条 ${sample.kind.toUpperCase()} 动态`;
       this.delivery.sendTopicMessage({
@@ -801,6 +808,7 @@ export class GitHubTracker {
         memberId: sample.memberId,
         noticeKey: `github:digest:${sample.repo}:${sample.kind}:${sample.topicId}`,
         noticeText,
+        inboxOverrides: entries.map((e) => trackingByKey.get(e.subjectKey)?.sendInboxNotices ?? null),
         ...message,
       });
       this.store.deletePendingDigests(entries.map((e) => e.id));

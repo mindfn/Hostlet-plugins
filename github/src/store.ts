@@ -137,6 +137,7 @@ export class GitHubStore {
         only_mentioned INTEGER,
         mention_accounts_json TEXT,
         auto_reply INTEGER NOT NULL DEFAULT 0,
+        send_inbox_notices INTEGER,
         status TEXT NOT NULL DEFAULT 'active',
         coalesce_head_with_ci INTEGER NOT NULL DEFAULT 1,
         baseline_json TEXT NOT NULL,
@@ -245,6 +246,7 @@ export class GitHubStore {
     this.ensureColumn('tracking', 'only_mentioned', 'INTEGER');
     this.ensureColumn('tracking', 'mention_accounts_json', 'TEXT');
     this.ensureColumn('tracking', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tracking', 'send_inbox_notices', 'INTEGER');
     this.ensureColumn('pending_digests', 'auto_reply', 'INTEGER NOT NULL DEFAULT 0');
   }
 
@@ -616,6 +618,7 @@ export class GitHubStore {
       onlyMentioned: row.only_mentioned == null ? null : Number(row.only_mentioned) === 1,
       mentionAccounts: row.mention_accounts_json ? parseJson<string[] | null>(row.mention_accounts_json, null) : null,
       autoReply: Number(row.auto_reply ?? 0) === 1,
+      sendInboxNotices: row.send_inbox_notices == null ? null : Number(row.send_inbox_notices) === 1,
       status: String(row.status) as TrackingStatus,
       coalesceHeadWithCi: Number(row.coalesce_head_with_ci ?? 1) === 1,
       baseline: parseJson<TrackingBaseline>(row.baseline_json, emptyBaseline()),
@@ -637,9 +640,9 @@ export class GitHubStore {
     const key = binding.subjectKey.toLowerCase();
     this.db.prepare(`
       INSERT INTO tracking(
-        subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply,
+        subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply, send_inbox_notices,
         status, coalesce_head_with_ci, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(subject_key) DO UPDATE SET
         topic_id = excluded.topic_id,
         member_id = excluded.member_id,
@@ -647,6 +650,7 @@ export class GitHubStore {
         only_mentioned = excluded.only_mentioned,
         mention_accounts_json = excluded.mention_accounts_json,
         auto_reply = excluded.auto_reply,
+        send_inbox_notices = excluded.send_inbox_notices,
         status = excluded.status,
         coalesce_head_with_ci = excluded.coalesce_head_with_ci,
         baseline_json = excluded.baseline_json,
@@ -666,6 +670,7 @@ export class GitHubStore {
       binding.onlyMentioned === null ? null : (binding.onlyMentioned ? 1 : 0),
       binding.mentionAccounts === null ? null : JSON.stringify(binding.mentionAccounts),
       binding.autoReply ? 1 : 0,
+      binding.sendInboxNotices === null ? null : (binding.sendInboxNotices ? 1 : 0),
       binding.status,
       binding.coalesceHeadWithCi ? 1 : 0,
       JSON.stringify(binding.baseline),

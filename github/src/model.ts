@@ -205,7 +205,7 @@ export interface TrackingError {
 
 /**
  * Single canonical tracking binding per PR/Issue (`subjectKey` is PRIMARY KEY).
- * Supports per-item overrides for `onlyMentioned`, `mentionAccounts`, and `autoReply`.
+ * Supports per-item overrides for `onlyMentioned`, `mentionAccounts`, `autoReply`, and `sendInboxNotices`.
  */
 export interface TrackingBinding {
   subjectKey: string;
@@ -218,6 +218,7 @@ export interface TrackingBinding {
   onlyMentioned: boolean | null;
   mentionAccounts: string[] | null;
   autoReply: boolean;
+  sendInboxNotices: boolean | null;
   status: TrackingStatus;
   coalesceHeadWithCi: boolean;
   baseline: TrackingBaseline;

@@ -15,10 +15,49 @@ export default function (ui) {
   // Holds live form draft for dynamic oneOf / Toggle dialogs.
   let repoForm = null;
   let itemForm = null;
-  let inboxForm = null;
 
   const inboxPolicyToBool = (mode) => (mode === 'on' ? true : mode === 'off' ? false : null);
   const boolToInboxPolicy = (value) => (value === true ? 'on' : value === false ? 'off' : 'inherit');
+
+  function resolveItemInboxInherit(f) {
+    const global = f.inboxNotices?.global !== false;
+    const targetTopicId = f.edTopic === '__new__'
+      ? f.newTopicParent
+      : (f.edTopic || '');
+    if (!targetTopicId || targetTopicId === f.hubId) {
+      return { source: 'global', enabled: global };
+    }
+    const overrideMap = new Map((f.inboxNotices?.topicOverrides || []).map((row) => [row.topicId, row.enabled]));
+    const lineage = hlTopicPath(targetTopicId);
+    const ids = lineage.length ? lineage.map((node) => node.id).reverse() : [targetTopicId];
+    for (const id of ids) {
+      if (id === f.hubId) continue;
+      if (overrideMap.has(id)) {
+        return { source: 'topic', enabled: overrideMap.get(id) };
+      }
+    }
+    return { source: 'global', enabled: global };
+  }
+
+  function itemInboxInheritLabel(f) {
+    const inherited = resolveItemInboxInherit(f);
+    const stateText = t(inherited.enabled ? 'inboxStateOn' : 'inboxStateOff');
+    return inherited.source === 'topic'
+      ? t('inboxInheritTopic', stateText)
+      : t('inboxInheritGlobal', stateText);
+  }
+
+  function formatTrackingInbox(tracking) {
+    if (!tracking) return '—';
+    if (tracking.sendInboxNotices === true) return t('inboxOn');
+    if (tracking.sendInboxNotices === false) return t('inboxOff');
+    const inherited = tracking.inheritedInboxNotices;
+    const enabled = inherited ? inherited.enabled : tracking.effectiveInboxNotices !== false;
+    const stateText = t(enabled ? 'inboxStateOn' : 'inboxStateOff');
+    return inherited?.source === 'topic' || inherited?.source === 'ancestor_topic'
+      ? t('inboxInheritTopic', stateText)
+      : t('inboxInheritGlobal', stateText);
+  }
 
   function ruleSummary(label, rule) {
     if (!rule?.enabled) return `${label}:关`;
@@ -60,11 +99,6 @@ export default function (ui) {
   }
 
   function toggleField({ pane, id, label, help, value, scope }) {
-    const act = scope === 'item'
-      ? 'plugin:github/itemToggle'
-      : scope === 'inbox'
-        ? 'plugin:github/inboxToggle'
-        : 'plugin:github/repoToggle';
     return {
       ...(pane ? { pane } : {}),
       id,
@@ -73,7 +107,7 @@ export default function (ui) {
       control: {
         type: 'switch',
         value: !!value,
-        act,
+        act: scope === 'item' ? 'plugin:github/itemToggle' : 'plugin:github/repoToggle',
         args: { k: id },
         label,
       },
@@ -347,7 +381,7 @@ export default function (ui) {
 
   function syncItemFormFromDom() {
     if (!itemForm) return;
-    syncFormFromDialog(['edTopic', 'edMem', 'edNote', 'edMentionAccts'], itemForm);
+    syncFormFromDialog(['edTopic', 'edMem', 'edInbox', 'edNote', 'edMentionAccts'], itemForm);
   }
 
   function buildItemFields(f) {
@@ -363,6 +397,14 @@ export default function (ui) {
           options: [['', t('globalTopic')], ['__new__', '新建专属子主题'], ...topicOptions(f.hubId)],
         },
         { id: 'edMem', label: '负责成员', value: f.edMem, members: agentMembers(), none: t('noMember') },
+        {
+          id: 'edInbox', label: t('inboxNotices'), value: f.edInbox,
+          options: [
+            ['inherit', itemInboxInheritLabel(f)],
+            ['on', t('inboxOn')],
+            ['off', t('inboxOff')],
+          ],
+        },
         toggleField({
           id: 'edOnlyMention', label: '只看 @ 指定账号的评论',
           help: '可覆盖仓库默认设置，避免无关讨论刷屏。',
@@ -394,12 +436,17 @@ export default function (ui) {
     const tr = item.tracking;
     const initialTopic = tr?.topicId || HL.topic.id;
     const defaultAccounts = item.repoDefaults?.mentionAccounts;
+    const repo = (st._repos || []).find((r) => r.repo?.toLowerCase() === item.repo?.toLowerCase());
+    const defaultRuleTopic = item.kind === 'issue' ? repo?.issueRule?.topicId : repo?.prRule?.topicId;
     itemForm = {
       hubId,
       selfLogin: st._selfLogin || '',
+      inboxNotices: st._inboxNotices || { global: true, topicOverrides: [] },
+      newTopicParent: defaultRuleTopic || HL.topic.id,
       edTrack: registering || !!tr,
       edTopic: initialTopic === hubId ? '' : initialTopic,
       edMem: tr?.memberId || '',
+      edInbox: boolToInboxPolicy(tr?.sendInboxNotices ?? null),
       edOnlyMention: tr?.onlyMentioned ?? !!item.repoDefaults?.onlyMentioned,
       edMentionAccts: (tr?.mentionAccounts?.length ? tr.mentionAccounts : defaultAccounts)?.join(', ') || st._selfLogin || '',
       edAutoReply: !!tr?.autoReply,
@@ -418,6 +465,7 @@ export default function (ui) {
           if (f.edTopic === '__new__') body.createTopic = true;
           else body.topicId = f.edTopic || f.hubId;
           body.memberId = f.edMem || null;
+          body.sendInboxNotices = inboxPolicyToBool(f.edInbox);
           body.note = f.edNote.trim() || null;
           body.onlyMentioned = f.edOnlyMention;
           body.mentionAccounts = f.edOnlyMention ? f.edMentionAccts.split(/[\s,]+/).filter(Boolean) : null;
@@ -428,84 +476,10 @@ export default function (ui) {
     });
   }
 
-  function syncInboxFormFromDom() {
-    if (!inboxForm) return;
-    syncFormFromDialog(['inboxTopic', 'inboxPolicy'], inboxForm);
-  }
-
-  function buildInboxFields(f) {
-    const overrideMap = new Map((f.topicOverrides || []).map((row) => [row.topicId, row.enabled]));
-    const topics = topicOptions(f.hubId).map(([id, label]) => {
-      if (!overrideMap.has(id)) return [id, label];
-      return [id, `${label}（${t(overrideMap.get(id) ? 'inboxOn' : 'inboxOff')}）`];
-    });
-    const foot = f.topicOverrides?.length
-      ? t('inboxOverridesFoot', f.topicOverrides.map((row) => `${row.topicTitle}（${t(row.enabled ? 'inboxStateOn' : 'inboxStateOff')}）`).join('、'))
-      : t('inboxOverridesEmpty');
-    return [
-      toggleField({
-        id: 'globalInbox',
-        label: t('inboxGlobalToggle'),
-        help: t('inboxNoticesHelp'),
-        value: f.globalInbox,
-        scope: 'inbox',
-      }),
-      {
-        id: 'inboxTopic',
-        label: t('inboxTopicPick'),
-        value: f.inboxTopic,
-        options: [['', t('inboxTopicPickNone')], ...topics],
-        foot,
-      },
-      ...(f.inboxTopic ? [{
-        id: 'inboxPolicy',
-        label: t('inboxTopicPolicy'),
-        value: f.inboxPolicy,
-        options: [['inherit', t('inboxInheritOption')], ['on', t('inboxOn')], ['off', t('inboxOff')]],
-      }] : []),
-    ];
-  }
-
-  function openInboxDialog(st) {
-    if (!HL_TOPIC_CATALOG) {
-      const topicId = HL.topic?.id;
-      return hlTopicCatalogRead().then(() => {
-        if (HL.topic?.id !== topicId || S.dialog) return;
-        openInboxDialog(st);
-      }, ui.fail);
-    }
-    const inbox = st._inbox || { global: true, isHub: true, topicOverride: null, topicOverrides: [] };
-    const initialTopic = inbox.isHub ? '' : HL.topic.id;
-    inboxForm = {
-      hubId: st._hubId || HL.topic.id,
-      globalInbox: inbox.global !== false,
-      topicOverrides: inbox.topicOverrides || [],
-      inboxTopic: initialTopic,
-      inboxPolicy: boolToInboxPolicy(inbox.topicOverride),
-    };
-    ui.dialog({
-      title: t('inboxDialogTitle'),
-      ok: tc('common.save'),
-      fields: buildInboxFields(inboxForm),
-      on: () => {
-        syncInboxFormFromDom();
-        const f = inboxForm;
-        const body = { global: f.globalInbox };
-        if (f.inboxTopic) {
-          body.topicId = f.inboxTopic;
-          body.enabled = inboxPolicyToBool(f.inboxPolicy);
-        }
-        return hlSave(ui.request('POST', endpoint('inbox-notices'), body));
-      },
-    });
-  }
-
   document.addEventListener('change', (e) => {
-    if (!inboxForm || !S.dialog || e.target?.id !== 'inboxTopic') return;
-    syncInboxFormFromDom();
-    const match = (inboxForm.topicOverrides || []).find((row) => row.topicId === inboxForm.inboxTopic);
-    inboxForm.inboxPolicy = match ? boolToInboxPolicy(match.enabled) : 'inherit';
-    S.dialog.fields = buildInboxFields(inboxForm);
+    if (!itemForm || !S.dialog || e.target?.id !== 'edTopic') return;
+    syncItemFormFromDom();
+    S.dialog.fields = buildItemFields(itemForm);
     render(true);
   }, { signal: ui.signal });
 
@@ -594,6 +568,7 @@ export default function (ui) {
         st._hubId = hubId;
         st._selfLogin = board?.selfLogin || '';
         st._defaultIgnore = board?.defaultIgnore || {};
+        st._inboxNotices = board?.inboxNotices || null;
 
         const groups = (board?.groups ?? []).map((g) => ({
           title: stateLabel(g.state),
@@ -618,6 +593,7 @@ export default function (ui) {
           const trackingKv = [
             { k: '关联主题', v: tr ? tr.topicTitle : t('trackedNo') },
             { k: '负责成员', v: tr?.memberId ? memberName(tr.memberId) : '—' },
+            { k: t('inboxNotices'), v: formatTrackingInbox(tr) },
             { k: '只看 @ 评论', v: effectiveOnlyMention ? `是（${(tr?.mentionAccounts?.length ? tr.mentionAccounts : rawDetail.repoDefaults?.mentionAccounts || [st._selfLogin]).filter(Boolean).join(', ') || '当前账号'}）` : '否（全部评论）' },
             { k: '自动回复', v: tr?.autoReply ? '已开启' : '关闭' },
             { k: '备注', v: tr?.note || '—' },
@@ -653,8 +629,6 @@ export default function (ui) {
         }
 
         const rawInbox = board?.management?.inbox;
-        st._inbox = rawInbox || null;
-        const inboxOverrides = rawInbox?.topicOverrides ?? [];
         const inheritedText = rawInbox?.inherited?.source === 'ancestor_topic'
           ? t('inboxInheritParent', t(rawInbox.inherited.enabled ? 'inboxStateOn' : 'inboxStateOff'))
           : t('inboxInheritGlobal', t(rawInbox?.global !== false ? 'inboxStateOn' : 'inboxStateOff'));
@@ -664,8 +638,6 @@ export default function (ui) {
           isHub: !!rawInbox?.isHub,
           globalInbox: rawInbox?.global !== false,
           inboxHelp: t(rawInbox?.isHub ? 'inboxNoticesHelp' : 'inboxNoticesTopicHelp'),
-          inboxScopeButton: inboxOverrides.length ? t('inboxTopicOverridesCount', inboxOverrides.length) : t('inboxTopicOverrides'),
-          globalInboxButton: t(rawInbox?.global !== false ? 'inboxGlobalOn' : 'inboxGlobalOff'),
           topicInboxMode: boolToInboxPolicy(rawInbox?.topicOverride),
           topicInboxOptions: [
             { v: 'inherit', label: inheritedText },
@@ -740,16 +712,6 @@ export default function (ui) {
         itemForm[k] = !itemForm[k];
         S.dialog.fields = buildItemFields(itemForm);
         render(true);
-      },
-      inboxToggle({ k }) {
-        if (!inboxForm || !S.dialog) return;
-        syncInboxFormFromDom();
-        inboxForm[k] = !inboxForm[k];
-        S.dialog.fields = buildInboxFields(inboxForm);
-        render(true);
-      },
-      openInboxDialog() {
-        openInboxDialog(stateFor(HL.topic.id));
       },
       async toggleGlobalInbox(_args, control) {
         const enabled = control?.getAttribute('aria-checked') === 'true';

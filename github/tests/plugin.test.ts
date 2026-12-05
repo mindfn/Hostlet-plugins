@@ -622,8 +622,65 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     await setInbox.run({ topicId: parentTopic.id, enabled: null }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
 
-    // 8. Permanent failure pause alert ALWAYS sends an inbox notice even when global and topic are both false.
+    // 8. Per-item sendInboxNotices=true beats global=false AND topic=false.
     await setInbox.run({ topicId: childTopic.id, enabled: false }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: true }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+
+    // Inspect detail tracking metadata & top-level board_view inboxNotices.
+    const detailBoard = await boardView.run({ tab: 'board', topicId: childTopic.id, selected: 'pr:acme/demo#1' }, caller) as {
+      inboxNotices: { global: boolean; topicOverrides: Array<{ topicId: string; enabled: boolean }> };
+      detail: {
+        tracking: {
+          sendInboxNotices: boolean | null;
+          effectiveInboxNotices: boolean;
+          inheritedInboxNotices: { source: string; enabled: boolean };
+        };
+      };
+    };
+    assert.equal(detailBoard.inboxNotices.global, false);
+    assert.equal(detailBoard.inboxNotices.topicOverrides.length, 1);
+    assert.equal(detailBoard.detail.tracking.sendInboxNotices, true);
+    assert.equal(detailBoard.detail.tracking.effectiveInboxNotices, true);
+    assert.equal(detailBoard.detail.tracking.inheritedInboxNotices.source, 'topic');
+    assert.equal(detailBoard.detail.tracking.inheritedInboxNotices.enabled, false);
+
+    // 9. Per-item sendInboxNotices=false beats global=true AND topic=true.
+    await setInbox.run({ global: true, topicId: childTopic.id, enabled: true }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+
+    // 10. Clear per-item override (null) -> falls back to topic=true.
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+
+    // 11. Digest mode respects per-item override when global is off.
+    await repoUpdate.run({
+      repo: 'acme/demo',
+      syncNow: false,
+      prRule: { enabled: true, notifyMode: 'digest', digestMinutes: 60, digestMaxItems: 1 },
+    }, caller);
+    await setInbox.run({ global: false, topicId: childTopic.id, enabled: null }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: true }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+    await repoUpdate.run({
+      repo: 'acme/demo',
+      syncNow: false,
+      prRule: { enabled: true, notifyMode: 'immediate' },
+    }, caller);
+
+    // 12. inbox_notices_set rejects hubId passed as topicId.
+    const hubTopic = [...topicsMap.values()].find((topic) => topic.plugin === 'github')!;
+    assert.throws(
+      () => setInbox.run({ topicId: hubTopic.id, enabled: false }, caller),
+      /global/,
+    );
+
+    // 13. Permanent failure pause alert ALWAYS sends an inbox notice even when global, topic, and item are all false.
+    await setInbox.run({ global: false, topicId: childTopic.id, enabled: false }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
     failPermanently = true;
     const noticesBeforePause = sentNotices.length;
     await sync.run({ scope: 'tracking' }, caller);
@@ -632,7 +689,7 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     assert.equal(sentNotices.length, noticesBeforePause + 1);
     assert.equal(sentNotices.at(-1)!.key, 'github:paused:pr:acme/demo#1');
 
-    // 11. External config.changed for plugin:github publishes github.changed.
+    // 14. External config.changed for plugin:github publishes github.changed.
     const pushedBefore = pushedEvents.length;
     for (const listener of configListeners) listener({ scope: 'plugin:github', key: 'sendInboxNotices' });
     assert.equal(pushedEvents.length, pushedBefore + 1);
