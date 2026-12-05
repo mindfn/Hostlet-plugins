@@ -4,7 +4,7 @@ export default function (ui) {
   const stateFor = (topicId) => (S.plug.github ||= Object.create(null))[topicId] ||= Object.create(null);
   const memberName = (id) => HL.members.find((m) => m.id === id)?.name ?? id;
   const agentMembers = () => HL.members.filter((m) => m.enabled && m.kind === 'agent').map((m) => m.id);
-  const topicOptions = (hubId) => HL.topics
+  const topicOptions = (hubId) => hlTopicCatalog()
     .filter((topic) => topic.id !== hubId && topic.archivedAt == null)
     .map((topic) => [topic.id, hlTopicPath(topic.id).map((s) => s.title).join(' › ')]);
 
@@ -223,6 +223,13 @@ export default function (ui) {
   }
 
   function openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore) {
+    if (!HL_TOPIC_CATALOG) {
+      const topicId = HL.topic?.id;
+      return hlTopicCatalogRead().then(() => {
+        if (HL.topic?.id !== topicId || S.dialog) return;
+        openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore);
+      }, ui.fail);
+    }
     const isEdit = !!existing;
     const ir = existing?.issueRule ?? {};
     const pr = existing?.prRule ?? {};
@@ -367,6 +374,13 @@ export default function (ui) {
   }
 
   function openItemDialog(st, item, registering = false) {
+    if (!HL_TOPIC_CATALOG) {
+      const topicId = HL.topic?.id;
+      return hlTopicCatalogRead().then(() => {
+        if (HL.topic?.id !== topicId || S.dialog) return;
+        openItemDialog(st, item, registering);
+      }, ui.fail);
+    }
     const hubId = st._hubId || HL.topic.id;
     const tr = item.tracking;
     const initialTopic = tr?.topicId || HL.topic.id;
@@ -500,6 +514,7 @@ export default function (ui) {
           ...r,
           titleLine: r.enabled ? r.repo : `${r.repo}（已暂停）`,
           rulesSummary: `${ruleSummary('Issue', r.issueRule)} · ${ruleSummary('PR', r.prRule)}`,
+          toggleIcon: r.enabled ? 'pause' : 'play',
           toggleLabel: r.enabled ? t('pauseRepo') : t('resumeRepo'),
           nextEnabled: !r.enabled,
         }));

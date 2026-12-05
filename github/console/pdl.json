@@ -185,7 +185,7 @@
       },
       "acts": [
         { "icon": "pen", "label": "t:github.editRepo", "act": "plugin:github/editRepo", "args": { "repo": "@repo" } },
-        { "icon": "pause", "label": "@toggleLabel", "act": "plugin:github/toggleRepo", "args": { "repo": "@repo", "enabled": "@nextEnabled" } },
+        { "icon": "@toggleIcon", "label": "@toggleLabel", "act": "plugin:github/toggleRepo", "args": { "repo": "@repo", "enabled": "@nextEnabled" } },
         { "icon": "delete", "label": "t:github.deleteRepo", "act": "plugin:github/deleteRepo", "args": { "repo": "@repo" } }
       ]
     },
