@@ -19,19 +19,16 @@ export default function (ui) {
   const inboxPolicyToBool = (mode) => (mode === 'on' ? true : mode === 'off' ? false : null);
   const boolToInboxPolicy = (value) => (value === true ? 'on' : value === false ? 'off' : 'inherit');
 
-  function resolveItemInboxInherit(f) {
-    const global = f.inboxNotices?.global !== false;
-    const targetTopicId = f.edTopic === '__new__'
-      ? f.newTopicParent
-      : (f.edTopic || '');
-    if (!targetTopicId || targetTopicId === f.hubId) {
+  function resolveTopicInboxInherit(targetTopicId, hubId, inboxNotices) {
+    const global = inboxNotices?.global !== false;
+    if (!targetTopicId || targetTopicId === hubId) {
       return { source: 'global', enabled: global };
     }
-    const overrideMap = new Map((f.inboxNotices?.topicOverrides || []).map((row) => [row.topicId, row.enabled]));
+    const overrideMap = new Map((inboxNotices?.topicOverrides || []).map((row) => [row.topicId, row.enabled]));
     const lineage = hlTopicPath(targetTopicId);
     const ids = lineage.length ? lineage.map((node) => node.id).reverse() : [targetTopicId];
     for (const id of ids) {
-      if (id === f.hubId) continue;
+      if (id === hubId) continue;
       if (overrideMap.has(id)) {
         return { source: 'topic', enabled: overrideMap.get(id) };
       }
@@ -39,12 +36,30 @@ export default function (ui) {
     return { source: 'global', enabled: global };
   }
 
-  function itemInboxInheritLabel(f) {
-    const inherited = resolveItemInboxInherit(f);
+  function formatInheritedInbox(inherited) {
     const stateText = t(inherited.enabled ? 'inboxStateOn' : 'inboxStateOff');
-    return inherited.source === 'topic'
-      ? t('inboxInheritTopic', stateText)
-      : t('inboxInheritGlobal', stateText);
+    if (inherited.source === 'repo_rule') return t('inboxInheritRepo', stateText);
+    if (inherited.source === 'topic' || inherited.source === 'ancestor_topic') return t('inboxInheritTopic', stateText);
+    return t('inboxInheritGlobal', stateText);
+  }
+
+  function resolveItemInboxInherit(f) {
+    if (f.repoRuleInbox === true || f.repoRuleInbox === false) {
+      return { source: 'repo_rule', enabled: f.repoRuleInbox };
+    }
+    const targetTopicId = f.edTopic === '__new__'
+      ? f.newTopicParent
+      : (f.edTopic || '');
+    return resolveTopicInboxInherit(targetTopicId, f.hubId, f.inboxNotices);
+  }
+
+  function itemInboxInheritLabel(f) {
+    return formatInheritedInbox(resolveItemInboxInherit(f));
+  }
+
+  function repoInboxInheritLabel(f, mode, topicId) {
+    const targetTopicId = mode === 'linked_topic' ? (topicId || '') : '';
+    return formatInheritedInbox(resolveTopicInboxInherit(targetTopicId, f.hubId, f.inboxNotices));
   }
 
   function formatTrackingInbox(tracking) {
@@ -52,11 +67,9 @@ export default function (ui) {
     if (tracking.sendInboxNotices === true) return t('inboxOn');
     if (tracking.sendInboxNotices === false) return t('inboxOff');
     const inherited = tracking.inheritedInboxNotices;
-    const enabled = inherited ? inherited.enabled : tracking.effectiveInboxNotices !== false;
-    const stateText = t(enabled ? 'inboxStateOn' : 'inboxStateOff');
-    return inherited?.source === 'topic' || inherited?.source === 'ancestor_topic'
-      ? t('inboxInheritTopic', stateText)
-      : t('inboxInheritGlobal', stateText);
+    return formatInheritedInbox(
+      inherited || { source: 'global', enabled: tracking.effectiveInboxNotices !== false },
+    );
   }
 
   function ruleSummary(label, rule) {
@@ -69,7 +82,8 @@ export default function (ui) {
       : '立即';
     const route = rule.topicMode === 'new_topic' ? '新主题' : '关联主题';
     const reply = rule.autoReply ? '·自动回复' : '';
-    return `${label}:${route}·${who}·${mode}${reply}`;
+    const inbox = rule.sendInboxNotices === true ? '·收件箱开' : rule.sendInboxNotices === false ? '·收件箱关' : '';
+    return `${label}:${route}·${who}·${mode}${reply}${inbox}`;
   }
 
   function decorateRow(item, selectedKey) {
@@ -149,8 +163,8 @@ export default function (ui) {
     if (!repoForm) return;
     syncFormFromDialog([
       'repo', 'igBlock', 'igAllow', 'igBotAllow', 'igPat', 'igMentionAccts',
-      'iTopic', 'iMem', 'iMacct', 'iDmin', 'iDmax',
-      'pTopic', 'pMem', 'pMacct', 'pDmin', 'pDmax',
+      'iTopic', 'iMem', 'iInbox', 'iMacct', 'iDmin', 'iDmax',
+      'pTopic', 'pMem', 'pInbox', 'pMacct', 'pDmin', 'pDmax',
     ], repoForm);
   }
 
@@ -203,6 +217,14 @@ export default function (ui) {
           pane: 'issue', id: 'iTopic', label: '关联主题', value: f.iTopic, options: topics,
         }] : []),
         { pane: 'issue', id: 'iMem', label: '默认路由成员', value: f.iMem, members, none: t('noMember') },
+        {
+          pane: 'issue', id: 'iInbox', label: t('inboxNotices'), value: f.iInbox,
+          options: [
+            ['inherit', repoInboxInheritLabel(f, f.iTmode, f.iTopic)],
+            ['on', t('inboxOn')],
+            ['off', t('inboxOff')],
+          ],
+        },
         segField({
           pane: 'issue', id: 'iMmode', label: '触发范围', value: f.iMmode,
           options: [['all', '全部通知'], ['mention_only', '仅 @ 指定账号']],
@@ -240,6 +262,14 @@ export default function (ui) {
           pane: 'pr', id: 'pTopic', label: '关联主题', value: f.pTopic, options: topics,
         }] : []),
         { pane: 'pr', id: 'pMem', label: '默认路由成员', value: f.pMem, members, none: t('noMember') },
+        {
+          pane: 'pr', id: 'pInbox', label: t('inboxNotices'), value: f.pInbox,
+          options: [
+            ['inherit', repoInboxInheritLabel(f, f.pTmode, f.pTopic)],
+            ['on', t('inboxOn')],
+            ['off', t('inboxOff')],
+          ],
+        },
         segField({
           pane: 'pr', id: 'pMmode', label: '触发范围', value: f.pMmode,
           options: [['mention_only', '仅 @ 指定账号'], ['all', '全部通知']],
@@ -265,12 +295,12 @@ export default function (ui) {
     return fields;
   }
 
-  function openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore) {
+  function openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore, inboxNotices) {
     if (!HL_TOPIC_CATALOG) {
       const topicId = HL.topic?.id;
       return hlTopicCatalogRead().then(() => {
         if (HL.topic?.id !== topicId || S.dialog) return;
-        openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore);
+        openRepoDialog(existing, hubId, defaultTopicId, selfLogin, defaultIgnore, inboxNotices);
       }, ui.fail);
     }
     const isEdit = !!existing;
@@ -284,6 +314,7 @@ export default function (ui) {
       isEdit,
       hubId,
       selfLogin: fallbackAcct,
+      inboxNotices: inboxNotices || { global: true, topicOverrides: [] },
       repo: existing?.repo || '',
       connFoot: '',
       connTone: '',
@@ -300,6 +331,7 @@ export default function (ui) {
       iTmode: ir.topicMode === 'new_topic' ? 'new_topic' : 'linked_topic',
       iTopic: ir.topicId ? (ir.topicId === hubId ? '' : ir.topicId) : initTopic,
       iMem: ir.defaultMember || '',
+      iInbox: boolToInboxPolicy(ir.sendInboxNotices ?? null),
       iMmode: ir.mentionMode || 'all',
       iMacct: (ir.mentionAccounts?.length ? ir.mentionAccounts.join(', ') : fallbackAcct),
       iNmode: ir.notifyMode || 'immediate',
@@ -311,6 +343,7 @@ export default function (ui) {
       pTmode: pr.topicMode === 'new_topic' ? 'new_topic' : 'linked_topic',
       pTopic: pr.topicId ? (pr.topicId === hubId ? '' : pr.topicId) : initTopic,
       pMem: pr.defaultMember || '',
+      pInbox: boolToInboxPolicy(pr.sendInboxNotices ?? null),
       pMmode: pr.mentionMode || 'mention_only',
       pMacct: (pr.mentionAccounts?.length ? pr.mentionAccounts.join(', ') : fallbackAcct),
       pNmode: pr.notifyMode || 'immediate',
@@ -350,6 +383,7 @@ export default function (ui) {
             digestMinutes: Number(f.iDmin) || 30,
             digestMaxItems: Number(f.iDmax) || 10,
             autoReply: f.iAutoReply,
+            sendInboxNotices: inboxPolicyToBool(f.iInbox),
           },
           prRule: {
             enabled: f.pEn,
@@ -362,6 +396,7 @@ export default function (ui) {
             digestMinutes: Number(f.pDmin) || 30,
             digestMaxItems: Number(f.pDmax) || 10,
             autoReply: f.pAutoReply,
+            sendInboxNotices: inboxPolicyToBool(f.pInbox),
           },
           ignore: {
             onlyMentioned: f.igOnlyMention,
@@ -437,11 +472,13 @@ export default function (ui) {
     const initialTopic = tr?.topicId || HL.topic.id;
     const defaultAccounts = item.repoDefaults?.mentionAccounts;
     const repo = (st._repos || []).find((r) => r.repo?.toLowerCase() === item.repo?.toLowerCase());
-    const defaultRuleTopic = item.kind === 'issue' ? repo?.issueRule?.topicId : repo?.prRule?.topicId;
+    const kindRule = item.kind === 'issue' ? repo?.issueRule : repo?.prRule;
+    const defaultRuleTopic = kindRule?.topicId;
     itemForm = {
       hubId,
       selfLogin: st._selfLogin || '',
       inboxNotices: st._inboxNotices || { global: true, topicOverrides: [] },
+      repoRuleInbox: kindRule?.enabled ? (kindRule.sendInboxNotices ?? null) : null,
       newTopicParent: defaultRuleTopic || HL.topic.id,
       edTrack: registering || !!tr,
       edTopic: initialTopic === hubId ? '' : initialTopic,
@@ -477,10 +514,16 @@ export default function (ui) {
   }
 
   document.addEventListener('change', (e) => {
-    if (!itemForm || !S.dialog || e.target?.id !== 'edTopic') return;
-    syncItemFormFromDom();
-    S.dialog.fields = buildItemFields(itemForm);
-    render(true);
+    if (!S.dialog) return;
+    if (itemForm && e.target?.id === 'edTopic') {
+      syncItemFormFromDom();
+      S.dialog.fields = buildItemFields(itemForm);
+      render(true);
+    } else if (repoForm && (e.target?.id === 'iTopic' || e.target?.id === 'pTopic')) {
+      syncRepoFormFromDom();
+      S.dialog.fields = buildRepoFields(repoForm);
+      render(true);
+    }
   }, { signal: ui.signal });
 
   async function runBusy(fn) {
@@ -736,12 +779,12 @@ export default function (ui) {
       },
       addRepo() {
         const st = stateFor(HL.topic.id);
-        openRepoDialog(null, st._hubId || HL.topic.id, HL.topic.id, st._selfLogin, st._defaultIgnore);
+        openRepoDialog(null, st._hubId || HL.topic.id, HL.topic.id, st._selfLogin, st._defaultIgnore, st._inboxNotices);
       },
       editRepo({ repo }) {
         const st = stateFor(HL.topic.id);
         const existing = (st._repos || []).find((r) => r.repo === repo);
-        openRepoDialog(existing, st._hubId || HL.topic.id, HL.topic.id, st._selfLogin, st._defaultIgnore);
+        openRepoDialog(existing, st._hubId || HL.topic.id, HL.topic.id, st._selfLogin, st._defaultIgnore, st._inboxNotices);
       },
       async toggleRepo({ repo, enabled }) {
         await runBusy(async () => {

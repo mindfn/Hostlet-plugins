@@ -79,6 +79,7 @@ const autoTrackRuleSchema: Schema = object({
   digestMinutes: describe(integer, '摘要等待分钟数，默认为 30。'),
   digestMaxItems: describe(integer, '达到该条数立即发送摘要，默认为 10。'),
   autoReply: describe(boolean, '在通知中提示负责成员评估是否在 GitHub 回复。'),
+  sendInboxNotices: describe(nullableBoolean, '该仓库此类型规则的常规动态是否默认发送到机主收件箱：true 启用通知，false 禁用通知，null 跟随主题/全局设置。'),
 });
 
 function parseIgnorePatch(raw: Record<string, unknown> | undefined): IgnoreRulePatch | undefined {
@@ -193,10 +194,32 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         }
         return { enabled: readGlobalInboxNotices(), source: 'global' };
       };
-      const shouldSendInboxNotice = (topicId: string, itemOverrides?: readonly (boolean | null)[]): boolean => {
-        const topicEffective = resolveTopicInboxNotice(topicId).enabled;
-        if (!itemOverrides?.length) return topicEffective;
-        return itemOverrides.some((override) => (override !== null ? override : topicEffective));
+      const resolveRepoRuleInboxNotice = (repo?: string, kind?: ItemKind): boolean | null => {
+        if (!repo || !kind) return null;
+        const repoCfg = store.getRepo(repo);
+        if (!repoCfg) return null;
+        const rule = kind === 'issue' ? repoCfg.issueRule : repoCfg.prRule;
+        return rule.enabled ? (rule.sendInboxNotices ?? null) : null;
+      };
+      const resolveItemDefaultInboxNotice = (topicId: string, repo?: string, kind?: ItemKind): {
+        enabled: boolean;
+        source: 'repo_rule' | 'topic' | 'ancestor_topic' | 'global';
+        topicId?: string;
+        topicTitle?: string;
+      } => {
+        const repoOverride = resolveRepoRuleInboxNotice(repo, kind);
+        if (repoOverride !== null) {
+          return { enabled: repoOverride, source: 'repo_rule' };
+        }
+        return resolveTopicInboxNotice(topicId);
+      };
+      const shouldSendInboxNotice = (
+        topicId: string,
+        opts?: { repo?: string; kind?: ItemKind; itemOverrides?: readonly (boolean | null)[] },
+      ): boolean => {
+        const defaultEnabled = resolveItemDefaultInboxNotice(topicId, opts?.repo, opts?.kind).enabled;
+        if (!opts?.itemOverrides?.length) return defaultEnabled;
+        return opts.itemOverrides.some((override) => (override !== null ? override : defaultEnabled));
       };
       const listActiveTopicOverrides = () => store.listTopicInboxNotices()
         .map((row) => {
@@ -220,10 +243,10 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           topicOverrides: listActiveTopicOverrides(),
         };
       };
-      const sendTopicMessage: TrackerDelivery['sendTopicMessage'] = ({ topicId, memberId, noticeKey, noticeText, inboxOverrides, content, parts }) => {
+      const sendTopicMessage: TrackerDelivery['sendTopicMessage'] = ({ topicId, memberId, noticeKey, noticeText, repo, kind, inboxOverrides, content, parts }) => {
         const topic = topics.get(topicId);
         if (!activeTopic(topic)) return;
-        if (shouldSendInboxNotice(topicId, inboxOverrides)) {
+        if (shouldSendInboxNotice(topicId, { repo, kind, itemOverrides: inboxOverrides })) {
           notices.add({
             from: publisher.sender,
             key: noticeKey,
@@ -313,6 +336,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
               memberId,
               noticeKey: `github:new:${item.subjectKey}`,
               noticeText: `${item.repo}#${item.number} 新增 ${label}：${item.title}`,
+              repo: item.repo,
+              kind: item.kind,
               content: lines.join('\n'),
               parts: item.body ? [{ type: 'excerpt', author: item.author, text: item.body, url: item.url }] : [],
             });
@@ -372,7 +397,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         bindingMap: ReadonlyMap<string, NonNullable<ReturnType<GitHubStore['getTracking']>>>,
       ) => {
         const tracking = bindingMap.get(item.subjectKey) ?? null;
-        const inheritedInbox = tracking ? resolveTopicInboxNotice(tracking.topicId) : null;
+        const inheritedInbox = tracking ? resolveItemDefaultInboxNotice(tracking.topicId, item.repo, item.kind) : null;
         return {
           ...item,
           state: itemState(item),
@@ -794,9 +819,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           if (args.global === undefined && args.topicId === undefined) {
             throw new Error('请提供 global 或 topicId 参数');
           }
-          if (args.global !== undefined) {
-            ext.config.set('sendInboxNotices', args.global);
-          }
+          let validatedTopicId: string | null = null;
           if (args.topicId !== undefined) {
             const id = args.topicId.trim();
             if (!id) throw new Error('请指定主题编号');
@@ -805,10 +828,16 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             }
             needTopic(id, true);
             if (args.enabled === undefined) throw new Error('请提供该主题的 enabled 值（true / false / null）');
-            store.setTopicInboxNotice(id, args.enabled);
+            validatedTopicId = id;
+          }
+          if (args.global !== undefined) {
+            ext.config.set('sendInboxNotices', args.global);
+          }
+          if (validatedTopicId !== null) {
+            store.setTopicInboxNotice(validatedTopicId, args.enabled!);
           }
           publish();
-          return { inbox: inboxNoticesState(args.topicId?.trim() || hubId) };
+          return { inbox: inboxNoticesState(validatedTopicId || hubId) };
         },
       );
 

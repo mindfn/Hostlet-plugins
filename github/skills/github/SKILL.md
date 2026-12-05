@@ -26,7 +26,7 @@ description: 在 Hostlet 查看或跟踪 GitHub PR 和 Issue，从项目目录�
 
 ## 日常排查、降噪和收尾
 
-在 GitHub 全局主题「仓库」页设置仓库扫描、已跟踪条目轮询与全局收件箱通知开关；在具体项目主题「仓库」页可将当前主题设为「跟随全局 / 启用通知 / 禁用通知」；在单条 PR / Issue「编辑跟踪」或 `github.item_update`（`sendInboxNotices`）中可单独覆写该条目的收件箱通知（优先级：「单条 PR / Issue > 当前主题 > 上级主题 > 全局默认」；跟踪出错暂停告警始终发送到收件箱）。用 `github.repos_list` 读回 `schedule`（仓库扫描）、`trackingSchedule`（跟踪轮询）与 `inboxNotices`（收件箱通知配置）。要立即检查已跟踪条目的动态，用 `github.sync` 传 `scope: "tracking"`。要单独刷新仓库看板和发现新条目，传 `scope: "repos"`。
+在 GitHub 全局主题「仓库」页设置仓库扫描、已跟踪条目轮询与全局收件箱通知开关；在具体项目主题「仓库」页可将当前主题设为「跟随全局 / 启用通知 / 禁用通知」；在仓库编辑的「Issue 通知 / PR 通知」（`issueRule.sendInboxNotices` / `prRule.sendInboxNotices`）与单条 PR / Issue「编辑跟踪」（`github.item_update` 的 `sendInboxNotices`）中可分别覆写收件箱通知（优先级：「单条 PR / Issue > 仓库 Issue / PR 规则（启用时）> 当前主题 > 上级主题 > 全局默认」；跟踪出错暂停告警始终发送到收件箱）。用 `github.repos_list` 读回 `schedule`（仓库扫描）、`trackingSchedule`（跟踪轮询）与 `inboxNotices`（收件箱通知配置）。要立即检查已跟踪条目的动态，用 `github.sync` 传 `scope: "tracking"`。要单独刷新仓库看板和发现新条目，传 `scope: "repos"`。
 
 用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`；需要控制单条 PR / Issue 是否发到机主收件箱时传 `sendInboxNotices`（`true` 启用 / `false` 禁用 / `null` 跟随主题或全局）。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 手动收尾。PR / Issue 合并或关闭后，同步会发出最后一条终态通知并自动注销跟踪；已合并或已关闭条目不可开启跟踪，若后续重新打开再重新登记。
 

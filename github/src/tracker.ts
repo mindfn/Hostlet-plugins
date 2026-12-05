@@ -40,6 +40,8 @@ export interface TrackerDelivery {
     memberId: string | null;
     noticeKey: string;
     noticeText: string;
+    repo?: string;
+    kind?: ItemKind;
     inboxOverrides?: readonly (boolean | null)[];
   } & NotificationBody): void;
   notifyPaused(input: {
@@ -566,6 +568,8 @@ export class GitHubTracker {
             memberId: current.memberId,
             noticeKey: `github:${current.subjectKey}`,
             noticeText,
+            repo: current.repo,
+            kind: current.kind,
             inboxOverrides: [current.sendInboxNotices],
             ...message,
           });
@@ -711,6 +715,8 @@ export class GitHubTracker {
             memberId: updated.memberId,
             noticeKey: `github:${updated.subjectKey}`,
             noticeText,
+            repo: updated.repo,
+            kind: updated.kind,
             inboxOverrides: [updated.sendInboxNotices],
             ...message,
           });
@@ -808,6 +814,8 @@ export class GitHubTracker {
         memberId: sample.memberId,
         noticeKey: `github:digest:${sample.repo}:${sample.kind}:${sample.topicId}`,
         noticeText,
+        repo: sample.repo,
+        kind: sample.kind,
         inboxOverrides: entries.map((e) => trackingByKey.get(e.subjectKey)?.sendInboxNotices ?? null),
         ...message,
       });

@@ -654,11 +654,47 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
 
-    // 11. Digest mode respects per-item override when global is off.
+    // 11. Repo rule (prRule.sendInboxNotices) sits between per-item and topic/global when enabled.
+    await setInbox.run({ global: false, topicId: childTopic.id, enabled: false }, caller);
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
     await repoUpdate.run({
       repo: 'acme/demo',
       syncNow: false,
-      prRule: { enabled: true, notifyMode: 'digest', digestMinutes: 60, digestMaxItems: 1 },
+      prRule: { enabled: true, sendInboxNotices: true },
+    }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
+    const repoRuleBoard = await boardView.run({ tab: 'board', topicId: childTopic.id, selected: 'pr:acme/demo#1' }, caller) as {
+      detail: {
+        tracking: {
+          sendInboxNotices: boolean | null;
+          effectiveInboxNotices: boolean;
+          inheritedInboxNotices: { source: string; enabled: boolean };
+        };
+      };
+    };
+    assert.equal(repoRuleBoard.detail.tracking.sendInboxNotices, null);
+    assert.equal(repoRuleBoard.detail.tracking.effectiveInboxNotices, true);
+    assert.equal(repoRuleBoard.detail.tracking.inheritedInboxNotices.source, 'repo_rule');
+    assert.equal(repoRuleBoard.detail.tracking.inheritedInboxNotices.enabled, true);
+
+    // Per-item false beats repo rule true.
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
+
+    // Disabling prRule stops applying its sendInboxNotices override (falls back to topic/global=false).
+    await repoUpdate.run({
+      repo: 'acme/demo',
+      syncNow: false,
+      prRule: { enabled: false },
+    }, caller);
+    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
+
+    // 12. Digest mode respects per-item override when global is off.
+    await repoUpdate.run({
+      repo: 'acme/demo',
+      syncNow: false,
+      prRule: { enabled: true, sendInboxNotices: null, notifyMode: 'digest', digestMinutes: 60, digestMaxItems: 1 },
     }, caller);
     await setInbox.run({ global: false, topicId: childTopic.id, enabled: null }, caller);
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: true }, caller);
@@ -671,14 +707,21 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
       prRule: { enabled: true, notifyMode: 'immediate' },
     }, caller);
 
-    // 12. inbox_notices_set rejects hubId passed as topicId.
+    // 13. inbox_notices_set validates all fields before mutating global or topic settings.
     const hubTopic = [...topicsMap.values()].find((topic) => topic.plugin === 'github')!;
+    await setInbox.run({ global: true }, caller);
     assert.throws(
-      () => setInbox.run({ topicId: hubTopic.id, enabled: false }, caller),
+      () => setInbox.run({ global: false, topicId: hubTopic.id, enabled: false }, caller),
       /global/,
     );
+    assert.equal((await reposList.run({}, caller) as { inboxNotices: { global: boolean } }).inboxNotices.global, true);
+    assert.throws(
+      () => setInbox.run({ global: false, topicId: 'top_missing_xyz', enabled: false }, caller),
+      /没有这个主题/,
+    );
+    assert.equal((await reposList.run({}, caller) as { inboxNotices: { global: boolean } }).inboxNotices.global, true);
 
-    // 13. Permanent failure pause alert ALWAYS sends an inbox notice even when global, topic, and item are all false.
+    // 14. Permanent failure pause alert ALWAYS sends an inbox notice even when global, topic, and item are all false.
     await setInbox.run({ global: false, topicId: childTopic.id, enabled: false }, caller);
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
     failPermanently = true;
