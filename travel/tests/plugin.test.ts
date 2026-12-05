@@ -5494,6 +5494,7 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
     });
     assert.doesNotMatch(partialHtml, /data-band="0-7"/, 'manually expanded 0-7 band renders full hours');
     assert.match(partialHtml, /data-band="22-24"/, 'other empty band 22-24 remains collapsed');
+    assert.match(partialHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="collapse"[^>]*>折叠空时段<\/button>/, 'partial expand switches toolbar toggle to 1-click 折叠空时段');
     assert.match(partialHtml, /width:2344px;min-width:2344px/, '0-7 expanded + 22-24 collapsed = 22*100 + 56 + 88 = 2344px');
 
     const fullHtml = renderTl({

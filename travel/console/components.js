@@ -849,7 +849,7 @@
         : 0;
     const zoomTag = hourPx === 100 ? '1x' : `${(hourPx / 100).toFixed(1).replace(/\.0$/, '')}x`;
     const foldToggleHtml = collapsibleBands.length
-      ? collapsedSegments.length > 0
+      ? collapsedSegments.length === collapsibleBands.length
         ? `<button type="button" class="tr-tl-fold-toggle" data-act="plugin:travel/toggleTimelineCollapseAll" data-mode="expand" title="展开全部 24 小时（当前已折叠 ${collapsedHoursTotal} 小时无安排时段）">展开 24h</button>`
         : `<button type="button" class="tr-tl-fold-toggle active" data-act="plugin:travel/toggleTimelineCollapseAll" data-mode="collapse" title="折叠全日程无安排的连续空时段（共 ${collapsibleHoursTotal} 小时）">折叠空时段</button>`
       : '';
