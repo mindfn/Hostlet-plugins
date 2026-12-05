@@ -3,7 +3,17 @@
   "version": "0.1.0-alpha.1",
   "license": "MIT",
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts", "README.md"],
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "src",
+    "runtime",
+    "console",
+    "skills",
+    "scripts",
+    "README.md",
+    "icon.svg"
+  ],
   "engines": {
     "node": ">=24"
   },

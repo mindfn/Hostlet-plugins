@@ -1,5 +1,6 @@
 pluginId: software-dev
 version: 0.1.0-alpha.1
+icon: icon.svg
 name: 协作开发
 description:
   default: 多成员软件工程协作，提供跨系列复核签名与本地 Git 合入门禁。

@@ -50,9 +50,17 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
 
     const travel = plugins.find((p) => p.id === 'travel');
     assert.equal(travel.name, '旅行与地图规划');
-    assert.equal(travel.icon, undefined);
+    assert.equal(travel.icon, `${iconBaseUrl}/icon-travel.svg`);
 
-    assert.equal(copiedIcons.length, 2);
+    const devin = plugins.find((p) => p.id === 'adapter-devin');
+    assert.equal(devin.name, 'Devin');
+    assert.equal(devin.icon, `${iconBaseUrl}/icon-adapter-devin.svg`);
+
+    for (const entry of plugins) {
+      assert.equal(entry.icon, `${iconBaseUrl}/icon-${entry.id}.svg`, `missing icon for ${entry.id}`);
+    }
+
+    assert.equal(copiedIcons.length, 12);
     const written = JSON.parse(await readFile(output, 'utf8'));
     assert.deepEqual(written.plugins, plugins);
   } finally {

@@ -1,5 +1,6 @@
 pluginId: adapter-devin
 version: 0.1.0-alpha.1
+icon: icon.svg
 name: Devin
 description:
   default: 通过 devin acp 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询。

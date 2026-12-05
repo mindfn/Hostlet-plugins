@@ -11,7 +11,8 @@
     "web",
     "skills",
     "scripts",
-    "README.md"
+    "README.md",
+    "icon.svg"
   ],
   "engines": {
     "node": ">=24"

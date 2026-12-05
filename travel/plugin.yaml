@@ -1,5 +1,6 @@
 pluginId: travel
 version: 0.1.0-alpha.1
+icon: icon.svg
 name: 旅行与地图规划
 description:
   default: 接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源，在主题内直出交互地图、行程总表、5 泳道图与手机地图同步包。

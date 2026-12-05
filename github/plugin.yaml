@@ -1,5 +1,6 @@
 pluginId: github
 version: 0.1.0-alpha.1
+icon: icon.svg
 name: GitHub 协作
 description:
   default: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。

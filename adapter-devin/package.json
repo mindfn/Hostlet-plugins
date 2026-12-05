@@ -3,7 +3,14 @@
   "version": "0.1.0-alpha.1",
   "license": "MIT",
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "quota.ts", "README.md", "LICENSE"],
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "quota.ts",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ],
   "engines": {
     "node": ">=24"
   },

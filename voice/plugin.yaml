@@ -1,5 +1,6 @@
 pluginId: voice
 version: 0.1.0-alpha.1
+icon: icon.svg
 console: console
 name: 语音输入与朗读
 description:
