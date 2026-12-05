@@ -5320,3 +5320,64 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
     h.cleanup();
   }
 });
+
+test('bundled skills.dirs exposes both travel and travel-research skills with valid Hostlet frontmatter and guardrails', () => {
+  const h = createHarness({});
+  try {
+    const skillDir = h.hooks.get('skills.dirs')?.() as string;
+    assert.ok(skillDir && existsSync(skillDir), 'skills.dirs hook should return an existing directory');
+
+    // Mirror Hostlet skills plugin frontmatter extraction (single-line name/description fields)
+    const parseFrontmatter = (text: string) => {
+      const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
+      const field = (key: string) =>
+        new RegExp(`^${key}:[ \\t]*(.+)$`, 'm').exec(head)?.[1]?.trim().replace(/^["']|["']$/g, '');
+      return { name: field('name'), description: field('description') ?? '' };
+    };
+
+    const folders = readdirSync(skillDir, { withFileTypes: true })
+      .filter((entry) => !entry.name.startsWith('.') && (entry.isDirectory() || entry.isSymbolicLink()))
+      .map((entry) => entry.name)
+      .sort();
+    assert.deepEqual(folders, ['travel', 'travel-research']);
+
+    const travelText = readFileSync(join(skillDir, 'travel', 'SKILL.md'), 'utf8');
+    const travelMeta = parseFrontmatter(travelText);
+    assert.equal(travelMeta.name, 'travel');
+    assert.ok(travelMeta.description.length > 10);
+    assert.match(travelText, /skill_read\(\{\s*name:\s*"travel-research"\s*\}\)/);
+    assert.match(travelText, /travel\.inspect_point/);
+    assert.match(travelText, /travel\.draft_marker_upsert/);
+    assert.match(travelText, /shortLabel/);
+
+    const researchText = readFileSync(join(skillDir, 'travel-research', 'SKILL.md'), 'utf8');
+    const researchMeta = parseFrontmatter(researchText);
+    assert.equal(researchMeta.name, 'travel-research');
+    assert.ok(researchMeta.description.length > 10);
+
+    // Safety & freshness veto guardrails
+    assert.match(researchText, /中国领事服务网/);
+    assert.match(researchText, /US Department of State/);
+    assert.match(researchText, /UK FCDO/);
+    assert.match(researchText, /乌克兰/);
+    assert.match(researchText, /加沙/);
+    assert.match(researchText, /非洲/);
+    assert.match(researchText, /核验日期/);
+
+    // Blocklist & authoritative source matrix
+    assert.match(researchText, /严禁使用百度百科/);
+    assert.match(researchText, /Wikipedia/);
+    assert.match(researchText, /Wikivoyage/);
+    assert.match(researchText, /文化和旅游局/);
+    assert.match(researchText, /国家公园/);
+
+    // Multi-source cross-verification & tool grounding
+    assert.match(researchText, /至少通过 2 个独立/);
+    assert.match(researchText, /travel\.search_poi/);
+    assert.match(researchText, /travel\.plan_route/);
+    assert.match(researchText, /travel\.weather/);
+    assert.match(researchText, /references/);
+  } finally {
+    h.cleanup();
+  }
+});
