@@ -18,6 +18,91 @@ export default function (ui) {
     return st.tripId || '';
   }
 
+  function parseAxisMap(el) {
+    const raw = el?.getAttribute?.('data-axis-map');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Number.isFinite(parsed.trackPx) || parsed.trackPx <= 0 || !Array.isArray(parsed.segments) || !parsed.segments.length) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function effectiveDomTrackPx(el, map) {
+    const rulerW = el?.querySelector?.('.tr-tl-ruler')?.clientWidth;
+    if (Number.isFinite(rulerW) && rulerW > 0) return rulerW;
+    return Math.max(1, map.trackPx - (Number(map.rulerMarginRight) || 0));
+  }
+
+  function pxToAxisMinute(scrollPx, map, domTrackPx) {
+    if (!map || !Number.isFinite(scrollPx) || !Number.isFinite(domTrackPx) || domTrackPx <= 0) return null;
+    const axisPx = Math.max(0, Math.min(map.trackPx, (scrollPx / domTrackPx) * map.trackPx));
+    for (const seg of map.segments) {
+      const [startHr, endHr, xStart, widthPx] = seg;
+      if (axisPx <= xStart + widthPx + 1e-6) {
+        const frac = widthPx > 0 ? Math.max(0, Math.min(1, (axisPx - xStart) / widthPx)) : 0;
+        return startHr * 60 + frac * (endHr - startHr) * 60;
+      }
+    }
+    return 1440;
+  }
+
+  function axisMinuteToPx(minute, map, domTrackPx) {
+    if (!map || !Number.isFinite(minute) || !Number.isFinite(domTrackPx) || domTrackPx <= 0) return null;
+    const clamped = Math.max(0, Math.min(1440, minute));
+    for (const seg of map.segments) {
+      const [startHr, endHr, xStart, widthPx] = seg;
+      const sMin = startHr * 60;
+      const eMin = endHr * 60;
+      if (clamped <= eMin + 1e-6) {
+        const span = Math.max(1, eMin - sMin);
+        const axisPx = xStart + ((clamped - sMin) / span) * widthPx;
+        return Math.max(0, Math.round((axisPx / map.trackPx) * domTrackPx));
+      }
+    }
+    return Math.max(0, Math.round(domTrackPx));
+  }
+
+  function snapshotTimelineScrollBeforeChange(st) {
+    if (typeof document === 'undefined') return;
+    const el = document.querySelector?.('.tr-tl-main');
+    if (!el) return;
+    const meta = el._trScrollMeta;
+    if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
+      const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
+      const liveMap = parseAxisMap(el) || meta.axisMap;
+      const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
+      const canReuseAnchor =
+        Boolean(liveMap) &&
+        st._tlSavedScroll &&
+        st._tlSavedScroll.key === meta.key &&
+        st._tlSavedScroll.axisMapSig === liveAxisMapRaw &&
+        st._tlSavedScroll.left === el.scrollLeft &&
+        Number.isFinite(st._tlSavedScroll.anchorMin) &&
+        axisMinuteToPx(st._tlSavedScroll.anchorMin, liveMap, liveDomTrackPx) === Math.round(el.scrollLeft);
+      const anchorMin = canReuseAnchor
+        ? st._tlSavedScroll.anchorMin
+        : liveMap
+          ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx)
+          : null;
+      st._tlSavedScroll = {
+        key: meta.key,
+        hourPx: meta.hourPx,
+        tripId: meta.tripId,
+        viewportKey: meta.viewportKey,
+        collapseMode: meta.collapseMode,
+        left: el.scrollLeft,
+        axisMapSig: liveAxisMapRaw,
+        anchorMin,
+      };
+    }
+    el._trScrollMeta = null;
+  }
+
   async function postJson(path, body) {
     busy = true;
     lastError = '';
@@ -1365,16 +1450,34 @@ export default function (ui) {
 
         const TL_ZOOM_LEVELS = [60, 100, 150, 240];
         const tlHourPx = TL_ZOOM_LEVELS.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
+        const tlCollapseEmpty = st.tlCollapseEmpty !== false;
+        const tlExpandedBands =
+          st.tlFoldTripId === bundle.trip.id && Array.isArray(st.tlExpandedBands) ? st.tlExpandedBands : [];
+        const tlCollapseMode = tlCollapseEmpty ? 'fold' : 'full';
 
         // Preserve or initialize horizontal scroll position whenever `.tr-tl-main` mounts or trip/zoom/filter changes.
         // Because switching tabs (Schedule -> Map -> Schedule) remounts `.tr-tl-main` at scrollLeft=0,
         // track applied state on the actual DOM node and restore the user's last browse window (or initial active hours).
+        // When zooming across collapsed fixed-width columns, invert old scrollLeft -> minute and re-project onto the new
+        // piecewise-linear axis map so fixed-width folded bands never cause zoom drift.
         if (typeof document !== 'undefined' && scope === 'current' && tab === 'schedule') {
-          const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}`;
+          const scrollKey = `${bundle.trip.id}:${tlHourPx}:${viewportKey}:${tlCollapseMode}`;
           const applyScroll = () => {
             const el = document.querySelector('.tr-tl-main');
             if (!el) return;
-            el._trScrollMeta = { key: scrollKey, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+            const curAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
+            const curMap = parseAxisMap(el);
+            const curDomTrackPx = curMap ? effectiveDomTrackPx(el, curMap) : 0;
+            el._trScrollMeta = {
+              key: scrollKey,
+              hourPx: tlHourPx,
+              tripId: bundle.trip.id,
+              viewportKey,
+              collapseMode: tlCollapseMode,
+              axisMapSig: curAxisMapRaw,
+              axisMap: curMap,
+              domTrackPx: curDomTrackPx,
+            };
             if (!el._trScrollBound) {
               el._trScrollBound = true;
               el.addEventListener(
@@ -1382,7 +1485,20 @@ export default function (ui) {
                 () => {
                   const meta = el._trScrollMeta;
                   if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
-                    st._tlSavedScroll = { ...meta, left: el.scrollLeft };
+                    const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
+                    const liveMap = parseAxisMap(el) || meta.axisMap;
+                    const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
+                    const anchorMin = liveMap ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx) : null;
+                    st._tlSavedScroll = {
+                      key: meta.key,
+                      hourPx: meta.hourPx,
+                      tripId: meta.tripId,
+                      viewportKey: meta.viewportKey,
+                      collapseMode: meta.collapseMode,
+                      left: el.scrollLeft,
+                      axisMapSig: liveAxisMapRaw,
+                      anchorMin,
+                    };
                   }
                 },
                 { passive: true },
@@ -1390,12 +1506,31 @@ export default function (ui) {
             }
             if (el.getAttribute('data-tr-applied-key') !== scrollKey) {
               let targetLeft;
+              let preservedAnchorMin = null;
               if (st._tlSavedScroll && st._tlSavedScroll.key === scrollKey && Number.isFinite(st._tlSavedScroll.left)) {
                 targetLeft = st._tlSavedScroll.left;
+                preservedAnchorMin =
+                  curMap &&
+                  st._tlSavedScroll.axisMapSig === curAxisMapRaw &&
+                  Number.isFinite(st._tlSavedScroll.anchorMin) &&
+                  axisMinuteToPx(st._tlSavedScroll.anchorMin, curMap, curDomTrackPx) === Math.round(targetLeft)
+                    ? st._tlSavedScroll.anchorMin
+                    : null;
               } else if (
                 st._tlSavedScroll &&
                 st._tlSavedScroll.tripId === bundle.trip.id &&
                 st._tlSavedScroll.viewportKey === viewportKey &&
+                st._tlSavedScroll.collapseMode === tlCollapseMode &&
+                Number.isFinite(st._tlSavedScroll.anchorMin) &&
+                curMap
+              ) {
+                preservedAnchorMin = st._tlSavedScroll.anchorMin;
+                targetLeft = axisMinuteToPx(preservedAnchorMin, curMap, curDomTrackPx);
+              } else if (
+                st._tlSavedScroll &&
+                st._tlSavedScroll.tripId === bundle.trip.id &&
+                st._tlSavedScroll.viewportKey === viewportKey &&
+                st._tlSavedScroll.collapseMode === tlCollapseMode &&
                 st._tlSavedScroll.hourPx > 0 &&
                 Number.isFinite(st._tlSavedScroll.left)
               ) {
@@ -1407,7 +1542,39 @@ export default function (ui) {
                 el.scrollLeft = targetLeft;
               }
               el.setAttribute('data-tr-applied-key', scrollKey);
-              st._tlSavedScroll = { key: scrollKey, left: el.scrollLeft, hourPx: tlHourPx, tripId: bundle.trip.id, viewportKey };
+              const appliedAnchorMin =
+                preservedAnchorMin != null && el.scrollLeft === targetLeft
+                  ? preservedAnchorMin
+                  : curMap
+                    ? pxToAxisMinute(el.scrollLeft, curMap, curDomTrackPx)
+                    : null;
+              st._tlSavedScroll = {
+                key: scrollKey,
+                left: el.scrollLeft,
+                hourPx: tlHourPx,
+                tripId: bundle.trip.id,
+                viewportKey,
+                collapseMode: tlCollapseMode,
+                axisMapSig: curAxisMapRaw,
+                anchorMin: appliedAnchorMin,
+              };
+            } else if (
+              curMap &&
+              (!st._tlSavedScroll ||
+                st._tlSavedScroll.key !== scrollKey ||
+                st._tlSavedScroll.axisMapSig !== curAxisMapRaw)
+            ) {
+              // Axis map changed without changing scrollKey (e.g. single-band expand): re-anchor cached minute to live map!
+              st._tlSavedScroll = {
+                key: scrollKey,
+                left: el.scrollLeft,
+                hourPx: tlHourPx,
+                tripId: bundle.trip.id,
+                viewportKey,
+                collapseMode: tlCollapseMode,
+                axisMapSig: curAxisMapRaw,
+                anchorMin: pxToAxisMinute(el.scrollLeft, curMap, curDomTrackPx),
+              };
             }
           };
           if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyScroll);
@@ -1524,6 +1691,8 @@ export default function (ui) {
             detailStop: scheduleDetailStop,
             rangePicker,
             hourPx: tlHourPx,
+            collapseEmptyHours: tlCollapseEmpty,
+            expandedHourBands: tlExpandedBands,
           },
           checklistProps: {
             bundle,
@@ -1796,7 +1965,10 @@ export default function (ui) {
         const st = stateFor(currentTopicId());
         const cur = levels.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
         const idx = levels.indexOf(cur);
-        st.tlHourPx = levels[Math.min(levels.length - 1, idx + 1)];
+        const next = levels[Math.min(levels.length - 1, idx + 1)];
+        if (next === cur) return;
+        snapshotTimelineScrollBeforeChange(st);
+        st.tlHourPx = next;
         render(true);
       },
       zoomTimelineOut() {
@@ -1804,12 +1976,46 @@ export default function (ui) {
         const st = stateFor(currentTopicId());
         const cur = levels.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
         const idx = levels.indexOf(cur);
-        st.tlHourPx = levels[Math.max(0, idx - 1)];
+        const next = levels[Math.max(0, idx - 1)];
+        if (next === cur) return;
+        snapshotTimelineScrollBeforeChange(st);
+        st.tlHourPx = next;
         render(true);
       },
       resetTimelineZoom() {
         const st = stateFor(currentTopicId());
+        if (Number(st.tlHourPx || 100) === 100) return;
+        snapshotTimelineScrollBeforeChange(st);
         st.tlHourPx = 100;
+        render(true);
+      },
+      toggleTimelineHourBand({ band } = {}) {
+        if (!band) return;
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = st._board?.bundle?.trip?.id || st._board?.activeTripId || '';
+        if (st.tlFoldTripId !== tripId) {
+          st.tlFoldTripId = tripId;
+          st.tlExpandedBands = [];
+        }
+        const key = String(band);
+        const cur = Array.isArray(st.tlExpandedBands) ? [...st.tlExpandedBands] : [];
+        const idx = cur.indexOf(key);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(key);
+        st.tlExpandedBands = cur;
+        st.tlCollapseEmpty = true;
+        render(true);
+      },
+      toggleTimelineCollapseAll({ mode } = {}) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = st._board?.bundle?.trip?.id || st._board?.activeTripId || '';
+        st.tlFoldTripId = tripId;
+        st.tlExpandedBands = [];
+        if (mode === 'expand') st.tlCollapseEmpty = false;
+        else if (mode === 'collapse') st.tlCollapseEmpty = true;
+        else st.tlCollapseEmpty = st.tlCollapseEmpty === false;
         render(true);
       },
       closeScheduleDetail() {

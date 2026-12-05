@@ -122,3 +122,79 @@ test('upgrades the v0.2.0 repos table and can save new and existing repositories
     migrated.close();
   }
 });
+
+test('persists per-item sendInboxNotices overrides in tracking_inbox_notices without altering tracking table', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-github-alpha3-upgrade-'));
+  const path = join(dir, 'github.db');
+  const now = Date.now();
+  // Create an alpha.3 tracking table (no send_inbox_notices column) with an existing binding.
+  const seed = new DatabaseSync(path);
+  try {
+    seed.exec(`
+      CREATE TABLE tracking (
+        subject_key TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        topic_id TEXT NOT NULL,
+        member_id TEXT,
+        note TEXT,
+        only_mentioned INTEGER,
+        mention_accounts_json TEXT,
+        auto_reply INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        coalesce_head_with_ci INTEGER NOT NULL DEFAULT 1,
+        baseline_json TEXT NOT NULL,
+        next_poll_at INTEGER NOT NULL,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_polled_at INTEGER,
+        last_error_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    seed.prepare(`
+      INSERT INTO tracking(
+        subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply,
+        status, coalesce_head_with_ci, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 'active', 1, '{}', ?, 0, NULL, NULL, ?, ?)
+    `).run('pr:acme/demo#42', 'acme/demo', 'pr', 42, 'top_a', now, now, now);
+  } finally {
+    seed.close();
+  }
+
+  const store = new GitHubStore(path);
+  try {
+    const existing = store.getTracking('pr:acme/demo#42')!;
+    assert.ok(existing);
+    assert.equal(existing.sendInboxNotices, null);
+
+    assert.equal(store.saveTracking({ ...existing, sendInboxNotices: true }).sendInboxNotices, true);
+    assert.equal(store.listTrackingByKeys(['pr:acme/demo#42']).get('pr:acme/demo#42')?.sendInboxNotices, true);
+    assert.equal(store.listDueTracking(now + 1000)[0]?.sendInboxNotices, true);
+    assert.equal(store.saveTracking({ ...existing, sendInboxNotices: false }).sendInboxNotices, false);
+
+    // Stale expectedCreatedAt delete must leave both tracking and override intact.
+    assert.equal(store.deleteTracking('pr:acme/demo#42', now - 1), false);
+    assert.equal(store.getTracking('pr:acme/demo#42')?.sendInboxNotices, false);
+
+    // Clearing to null removes the override row cleanly.
+    assert.equal(store.saveTracking({ ...existing, sendInboxNotices: null }).sendInboxNotices, null);
+    assert.equal(store.saveTracking({ ...existing, sendInboxNotices: true }).sendInboxNotices, true);
+
+    // Deleting the tracking binding cascades and cleans up tracking_inbox_notices.
+    assert.equal(store.deleteTracking('pr:acme/demo#42', now), true);
+    assert.equal(store.getTracking('pr:acme/demo#42'), null);
+  } finally {
+    store.close();
+  }
+
+  const inspect = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(inspect.prepare("SELECT 1 FROM pragma_table_info('tracking') WHERE name = 'send_inbox_notices'").get(), undefined);
+    assert.equal(inspect.prepare('SELECT COUNT(*) AS c FROM tracking_inbox_notices').get()?.c, 0);
+  } finally {
+    inspect.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

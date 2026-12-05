@@ -427,8 +427,10 @@
     const selectedStopId = props?.selectedStopId || '';
     const detailStop = props?.detailStop || null;
     const hourPx = Math.max(40, Math.min(300, Number(props?.hourPx) || 100));
-    const trackPx = hourPx * 24;
-    const canvasWidthPx = trackPx + 88;
+    const collapseEmptyHours = props?.collapseEmptyHours !== false;
+    const expandedBands = new Set(Array.isArray(props?.expandedHourBands) ? props.expandedHourBands.map(String) : []);
+    const COLLAPSED_COL_PX = 56;
+    const MIN_COLLAPSE_HOURS = 2;
     const LANE_STEP = 36;
     const TOP_PAD = 10;
     const MIN_TRACK_HEIGHT = 76;
@@ -470,40 +472,11 @@
     // Sort visible days using canonical shared ordering (dated chronological, undated preserving dayIndex slot)
     const rawDays = sortDaysCanonical(props?.visibleDays || bundle.days || []);
 
-    const hourStep = hourPx >= 60 ? 1 : 2;
-    const hourTicks = [];
-    for (let hr = 0; hr <= 24; hr += hourStep) hourTicks.push(hr);
-    const rulerHtml = hourTicks
-      .map((hr) => `<span class="tr-tl-tick" style="left:${(hr / 24) * 100}%">${String(hr).padStart(2, '0')}:00</span>`)
-      .join('');
-    const gridLinesHtml = hourTicks
-      .slice(1, -1)
-      .map((hr) => `<span class="tr-tl-gridline" style="left:${(hr / 24) * 100}%"></span>`)
-      .join('');
-
-    const rowsParts = [];
-    let prevDated = null;
+    // Pass 1: parse timed vs untimed stops for every visible day and mark occupied hour buckets [0..23]
+    const occupiedHours = new Array(24).fill(false);
     let earliestStartMin = null;
-
-    for (const day of rawDays) {
+    const dayPlans = rawDays.map((day) => {
       const dayStops = stops.filter((s) => s.dayIndex === day.dayIndex && s.status !== 'skipped');
-
-      // Auto-collapse empty gap days between non-consecutive active dates (e.g. Dec 20 prep -> Dec 31 trip)
-      if (prevDated && day.date) {
-        const gap = diffIsoDays(prevDated, day.date) - 1;
-        if (gap >= 1) {
-          const insertDate = addIsoDays(prevDated, 1);
-          rowsParts.push(`
-            <div class="tr-tl-gap">
-              <span class="tr-tl-gap-label">⋯ 间隔 ${gap} 天</span>
-              <button type="button" class="tr-tl-gap-add" data-act="plugin:travel/openAddActivityDialog" data-date="${h(insertDate)}" data-kind="prep">＋ 插入活动</button>
-            </div>`);
-        }
-      }
-      if (day.date) prevDated = day.date;
-      else prevDated = null;
-
-      // Split into timed (24h spans or instant point-in-time nodes) vs untimed chips
       const timed = [];
       const untimed = [];
       for (const s of dayStops) {
@@ -514,37 +487,39 @@
           const isInstant =
             rawEndMin === startMin ||
             (rawEndMin == null && !s.stayMinutes && s.kind === 'prep');
-          const leftPct = (startMin / 1440) * 100;
           if (isInstant) {
             const pillTextPx = Math.min(168, Math.max(24, estimateTextPx(s.name, 12)));
             const pillPx = Math.min(172, pillTextPx + 30);
             const reserveMin = Math.ceil((pillPx / hourPx) * 60);
-            const placeLeft = leftPct > 86;
+            const placeLeft = startMin >= 1260 || startMin + reserveMin > 1440;
+            const laneReserveStart = placeLeft ? Math.max(0, startMin - reserveMin) : startMin;
+            const laneReserveEnd = placeLeft
+              ? Math.min(1440, startMin + Math.ceil((10 / hourPx) * 60))
+              : Math.min(1440, startMin + reserveMin);
+            const occStart = Math.max(0, Math.min(23, Math.floor(laneReserveStart / 60)));
+            const occEnd = Math.max(occStart, Math.min(23, Math.floor(Math.max(laneReserveStart, laneReserveEnd - 1) / 60)));
+            for (let hr = occStart; hr <= occEnd; hr++) occupiedHours[hr] = true;
             timed.push({
               stop: s,
               startMin,
               endMin: startMin,
               isInstant: true,
               placeLeft,
-              laneReserveStart: placeLeft ? Math.max(0, startMin - reserveMin) : startMin,
-              laneReserveEnd: placeLeft ? Math.min(1440, startMin + Math.ceil((10 / hourPx) * 60)) : Math.min(1440, startMin + reserveMin),
+              laneReserveStart,
+              laneReserveEnd,
             });
           } else {
             let endMin = rawEndMin;
             if (endMin == null) endMin = Math.min(1440, startMin + (s.stayMinutes || 60));
             else if (endMin < startMin) endMin = 1440; // genuine cross-midnight span
             endMin = Math.min(1440, endMin);
-            const durMin = Math.max(0, endMin - startMin);
-            const rawWidthPct = (durMin / 1440) * 100;
-            const widthPct = Math.min(rawWidthPct, 100 - leftPct);
-            const barPx = (widthPct / 100) * trackPx;
-            const label = resolveBarLabel(s, barPx);
+            const occStart = Math.max(0, Math.min(23, Math.floor(startMin / 60)));
+            const occEnd = Math.max(occStart, Math.min(23, Math.floor(Math.max(startMin, endMin - 1) / 60)));
+            for (let hr = occStart; hr <= occEnd; hr++) occupiedHours[hr] = true;
             timed.push({
               stop: s,
               startMin,
               endMin,
-              widthPct,
-              label,
               isInstant: false,
               placeLeft: false,
               laneReserveStart: startMin,
@@ -556,6 +531,143 @@
         }
       }
       timed.sort((a, b) => a.startMin - b.startMin || a.endMin - b.endMin);
+      return { day, timed, untimed };
+    });
+
+    // Pass 2: detect contiguous empty hour runs (>= 2h across all visible days) and build piecewise-linear axis segments.
+    // Never collapse when the entire visible schedule has zero timed activities.
+    const hasAnyOccupied = occupiedHours.some(Boolean);
+    const collapsibleBands = [];
+    if (hasAnyOccupied) {
+      let hr = 0;
+      while (hr < 24) {
+        if (!occupiedHours[hr]) {
+          const startHr = hr;
+          while (hr < 24 && !occupiedHours[hr]) hr++;
+          const endHr = hr;
+          if (endHr - startHr >= MIN_COLLAPSE_HOURS) {
+            collapsibleBands.push({ key: `${startHr}-${endHr}`, startHr, endHr, hours: endHr - startHr });
+          }
+        } else {
+          hr++;
+        }
+      }
+    }
+
+    const segments = [];
+    let cursorHr = 0;
+    let cursorPx = 0;
+    const pushActive = (startHr, endHr) => {
+      if (endHr <= startHr) return;
+      const widthPx = (endHr - startHr) * hourPx;
+      segments.push({ kind: 'active', startHr, endHr, xStart: cursorPx, widthPx });
+      cursorPx += widthPx;
+    };
+    for (const band of collapsibleBands) {
+      const shouldCollapse = collapseEmptyHours && !expandedBands.has(band.key);
+      if (shouldCollapse) {
+        pushActive(cursorHr, band.startHr);
+        segments.push({
+          kind: 'collapsed',
+          key: band.key,
+          startHr: band.startHr,
+          endHr: band.endHr,
+          hours: band.hours,
+          xStart: cursorPx,
+          widthPx: COLLAPSED_COL_PX,
+        });
+        cursorPx += COLLAPSED_COL_PX;
+        cursorHr = band.endHr;
+      }
+    }
+    pushActive(cursorHr, 24);
+
+    const trackPx = Math.max(1, cursorPx);
+    const canvasWidthPx = trackPx + 88;
+    const pct = (px) => ((px / trackPx) * 100).toFixed(2);
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const minToPx = (min) => {
+      const clamped = Math.max(0, Math.min(1440, min));
+      for (const seg of segments) {
+        const sMin = seg.startHr * 60;
+        const eMin = seg.endHr * 60;
+        if (clamped <= eMin) {
+          const span = Math.max(1, eMin - sMin);
+          return seg.xStart + ((clamped - sMin) / span) * seg.widthPx;
+        }
+      }
+      return trackPx;
+    };
+
+    const collapsedSegments = segments.filter((s) => s.kind === 'collapsed');
+    const collapsedHoursTotal = collapsedSegments.reduce((sum, s) => sum + s.hours, 0);
+    const collapsibleHoursTotal = collapsibleBands.reduce((sum, b) => sum + b.hours, 0);
+    const firstActiveSeg = segments.find((s) => s.kind === 'active');
+    const emptyHintLeftPct = firstActiveSeg ? pct(firstActiveSeg.xStart) : '0.00';
+
+    // Build ruler ticks, collapsed column headers, and row gridlines / fold strips
+    const hourStep = hourPx >= 60 ? 1 : 2;
+    const rulerParts = [];
+    const gridParts = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (seg.kind === 'collapsed') {
+        const label = `${pad2(seg.startHr)}–${pad2(seg.endHr)}`;
+        const tip = `点击展开 ${pad2(seg.startHr)}:00–${pad2(seg.endHr)}:00（全日程空 ${seg.hours} 小时）`;
+        rulerParts.push(
+          `<button type="button" class="tr-tl-fold-head" data-act="plugin:travel/toggleTimelineHourBand" data-band="${h(seg.key)}" data-start-hr="${seg.startHr}" data-end-hr="${seg.endHr}" style="left:${pct(seg.xStart)}%;width:${pct(seg.widthPx)}%" title="${h(tip)}" aria-label="${h(tip)}"><span>${h(label)}</span></button>`,
+        );
+        gridParts.push(
+          `<button type="button" class="tr-tl-fold-band" data-act="plugin:travel/toggleTimelineHourBand" data-band="${h(seg.key)}" data-start-hr="${seg.startHr}" data-end-hr="${seg.endHr}" style="left:${pct(seg.xStart)}%;width:${pct(seg.widthPx)}%" title="${h(tip)}" aria-label="${h(tip)}"><span class="tr-tl-fold-dots" aria-hidden="true">⋯</span></button>`,
+        );
+        continue;
+      }
+      const prevCollapsed = i > 0 && segments[i - 1].kind === 'collapsed';
+      const nextCollapsed = i < segments.length - 1 && segments[i + 1].kind === 'collapsed';
+      for (let hr = seg.startHr; hr <= seg.endHr; hr++) {
+        const isStart = hr === seg.startHr;
+        const isEnd = hr === seg.endHr;
+        if (!isStart && !isEnd && hr % hourStep !== 0) continue;
+        // Skip end tick if the active segment is too narrow for both start & end labels
+        if (isEnd && seg.widthPx < 72) continue;
+        const xPx = seg.xStart + (hr - seg.startHr) * hourPx;
+        const alignClass =
+          isStart && (hr === 0 || prevCollapsed)
+            ? 'edge-start'
+            : isEnd && (hr === 24 || nextCollapsed)
+              ? 'edge-end'
+              : '';
+        rulerParts.push(
+          `<span class="tr-tl-tick ${alignClass}" style="left:${pct(xPx)}%">${pad2(hr)}:00</span>`,
+        );
+        if (hr > 0 && hr < 24 && !(isStart && prevCollapsed) && !(isEnd && nextCollapsed)) {
+          gridParts.push(`<span class="tr-tl-gridline" style="left:${pct(xPx)}%"></span>`);
+        }
+      }
+    }
+    const rulerHtml = rulerParts.join('');
+    const gridLinesHtml = gridParts.join('');
+
+    const rowsParts = [];
+    let prevDated = null;
+
+    for (const { day, timed, untimed } of dayPlans) {
+      // Auto-collapse empty gap days between non-consecutive active dates (e.g. Dec 20 prep -> Dec 31 trip)
+      if (prevDated && day.date) {
+        const gap = diffIsoDays(prevDated, day.date) - 1;
+        if (gap >= 1) {
+          const insertDate = addIsoDays(prevDated, 1);
+          rowsParts.push(`
+            <div class="tr-tl-gap">
+              <div class="tr-tl-gap-inner">
+                <span class="tr-tl-gap-label">⋯ 间隔 ${gap} 天</span>
+                <button type="button" class="tr-tl-gap-add" data-act="plugin:travel/openAddActivityDialog" data-date="${h(insertDate)}" data-kind="prep">＋ 插入活动</button>
+              </div>
+            </div>`);
+        }
+      }
+      if (day.date) prevDated = day.date;
+      else prevDated = null;
 
       // Overlap-based lane packing: duration bars occupy strictly their real time span [startMin, endMin],
       // while instant point-in-time pills reserve their pill footprint so badges never collide.
@@ -570,14 +682,23 @@
         } else {
           laneIntervals[lane].push([item.laneReserveStart, item.laneReserveEnd]);
         }
-        return { ...item, lane };
+        if (item.isInstant) {
+          return { ...item, lane };
+        }
+        const leftPx = minToPx(item.startMin);
+        const rightPx = minToPx(item.endMin);
+        const barPx = Math.max(0, rightPx - leftPx);
+        const leftPctNum = (leftPx / trackPx) * 100;
+        const widthPctNum = Math.min((barPx / trackPx) * 100, 100 - leftPctNum);
+        const label = resolveBarLabel(item.stop, barPx);
+        return { ...item, lane, leftPct: leftPctNum, widthPct: widthPctNum, label };
       });
       const laneCount = Math.max(1, laneIntervals.length);
       const trackHeight = Math.max(MIN_TRACK_HEIGHT, laneCount * LANE_STEP + TOP_PAD * 2);
 
       const barsHtml = placed
-        .map(({ stop, startMin, widthPct, label, isInstant, placeLeft, lane }) => {
-          const leftPct = (startMin / 1440) * 100;
+        .map(({ stop, startMin, leftPct, widthPct, label, isInstant, placeLeft, lane }) => {
+          const pointLeftPct = (minToPx(startMin) / trackPx) * 100;
           const laneTop = lane * LANE_STEP + TOP_PAD;
           const bg = KIND_COLORS[stop.kind] || dayColor(day.dayIndex);
           const selected = stop.id === selectedStopId;
@@ -588,8 +709,8 @@
           const tip = `${stop.name}${shortTag} (${timeRange})`;
           if (isInstant) {
             const instPosStyle = placeLeft
-              ? `right:${(100 - leftPct).toFixed(2)}%;`
-              : `left:${leftPct.toFixed(2)}%;`;
+              ? `right:${(100 - pointLeftPct).toFixed(2)}%;`
+              : `left:${pointLeftPct.toFixed(2)}%;`;
             return `
               <button type="button"
                 class="tr-tl-bar instant ${selected ? 'selected' : ''}"
@@ -655,7 +776,7 @@
             ${untimedHtml}
             <div class="tr-tl-track" style="height:${trackHeight}px">
               ${gridLinesHtml}
-              ${barsHtml || (untimed.length ? '' : '<span class="tr-tl-empty-hint">—</span>')}
+              ${barsHtml || (untimed.length ? '' : `<span class="tr-tl-empty-hint" style="left:${emptyHintLeftPct}%;margin-left:10px">—</span>`)}
             </div>
           </div>
         </div>`);
@@ -723,14 +844,27 @@
     }
 
     const initialScrollPx =
-      earliestStartMin != null ? Math.max(0, Math.floor(((Math.max(0, earliestStartMin - 45)) / 60) * hourPx)) : 0;
+      earliestStartMin != null
+        ? Math.max(0, Math.floor(minToPx(earliestStartMin) - Math.round((45 / 60) * hourPx)))
+        : 0;
+    const axisMapJson = JSON.stringify({
+      trackPx,
+      rulerMarginRight: 10,
+      segments: segments.map((s) => [s.startHr, s.endHr, s.xStart, s.widthPx]),
+    });
     const zoomTag = hourPx === 100 ? '1x' : `${(hourPx / 100).toFixed(1).replace(/\.0$/, '')}x`;
+    const foldToggleHtml = collapsibleBands.length
+      ? collapsedSegments.length === collapsibleBands.length
+        ? `<button type="button" class="tr-tl-fold-toggle" data-act="plugin:travel/toggleTimelineCollapseAll" data-mode="expand" title="展开全部 24 小时（当前已折叠 ${collapsedHoursTotal} 小时无安排时段）">展开 24h</button>`
+        : `<button type="button" class="tr-tl-fold-toggle active" data-act="plugin:travel/toggleTimelineCollapseAll" data-mode="collapse" title="折叠全日程无安排的连续空时段（共 ${collapsibleHoursTotal} 小时）">折叠空时段</button>`
+      : '';
 
     return `
       <div class="tr-tl-page">
         <div class="tr-panel-bar">
           ${renderRangePicker(props?.rangePicker)}
           <div class="tr-tl-bar-actions">
+            ${foldToggleHtml}
             <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放">
               <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度" aria-label="缩小时间刻度" ${hourPx <= 60 ? 'disabled' : ''}>－</button>
               <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复默认刻度">${h(zoomTag)}</button>
@@ -740,7 +874,7 @@
           </div>
         </div>
         <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
-          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}">
+          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}" data-axis-map="${h(axisMapJson)}">
             <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
               <div class="tr-tl-ruler-row">
                 <div class="tr-tl-day-corner">Day</div>

@@ -228,6 +228,9 @@ jobs:
     needs: [resolve, npm]
     if: github.repository == 'mindfn/Hostlet-plugins'
     runs-on: ubuntu-latest
+    concurrency:
+      group: plugin-catalog-refresh
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -235,7 +238,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Refresh plugins.json on the target GitHub Release
+      - name: Install catalog script dependencies
+        run: npm ci
+      - name: Refresh plugins.json and icons on the target GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.catalog_release_tag }}
@@ -245,6 +250,10 @@ jobs:
           if [ -z "$release_tag" ]; then
             release_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           fi
-          node scripts/build-catalog.mjs "$RUNNER_TEMP/plugins.json"
-          gh release upload --clobber -- "$release_tag" "$RUNNER_TEMP/plugins.json"
-          echo "Updated plugins.json on release $release_tag"
+          mkdir -p "$RUNNER_TEMP/catalog-assets"
+          node scripts/build-catalog.mjs \
+            "$RUNNER_TEMP/catalog-assets/plugins.json" \
+            --icon-dir "$RUNNER_TEMP/catalog-assets" \
+            --icon-base-url "https://github.com/${{ github.repository }}/releases/download/${release_tag}"
+          gh release upload --clobber -- "$release_tag" "$RUNNER_TEMP/catalog-assets/"*
+          echo "Updated plugins.json and icons on release $release_tag"

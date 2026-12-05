@@ -70,6 +70,7 @@ export interface AutoTrackRule {
   digestMinutes: number;
   digestMaxItems: number;
   autoReply: boolean;
+  sendInboxNotices: boolean | null;
 }
 
 export type AutoTrackRulePatch = Partial<AutoTrackRule>;
@@ -86,6 +87,7 @@ export function defaultIssueRule(selfLogin?: string | null, topicId?: string | n
     digestMinutes: 30,
     digestMaxItems: 10,
     autoReply: false,
+    sendInboxNotices: null,
   };
 }
 
@@ -101,6 +103,7 @@ export function defaultPrRule(selfLogin?: string | null, topicId?: string | null
     digestMinutes: 30,
     digestMaxItems: 10,
     autoReply: false,
+    sendInboxNotices: null,
   };
 }
 
@@ -108,7 +111,7 @@ export function normalizeAutoTrackRule(
   base: AutoTrackRule,
   patch?: AutoTrackRulePatch | null,
 ): AutoTrackRule {
-  if (!patch) return { ...base, mentionAccounts: [...base.mentionAccounts] };
+  if (!patch) return { ...base, mentionAccounts: [...base.mentionAccounts], sendInboxNotices: base.sendInboxNotices ?? null };
   const minutes = patch.digestMinutes !== undefined ? Number(patch.digestMinutes) : base.digestMinutes;
   const maxItems = patch.digestMaxItems !== undefined ? Number(patch.digestMaxItems) : base.digestMaxItems;
   return {
@@ -122,6 +125,9 @@ export function normalizeAutoTrackRule(
     digestMinutes: Number.isFinite(minutes) ? Math.max(5, Math.min(1440, Math.round(minutes))) : base.digestMinutes,
     digestMaxItems: Number.isFinite(maxItems) ? Math.max(1, Math.min(100, Math.round(maxItems))) : base.digestMaxItems,
     autoReply: patch.autoReply !== undefined ? Boolean(patch.autoReply) : base.autoReply,
+    sendInboxNotices: patch.sendInboxNotices === undefined
+      ? (base.sendInboxNotices ?? null)
+      : (patch.sendInboxNotices === null ? null : Boolean(patch.sendInboxNotices)),
   };
 }
 
@@ -199,7 +205,7 @@ export interface TrackingError {
 
 /**
  * Single canonical tracking binding per PR/Issue (`subjectKey` is PRIMARY KEY).
- * Supports per-item overrides for `onlyMentioned`, `mentionAccounts`, and `autoReply`.
+ * Supports per-item overrides for `onlyMentioned`, `mentionAccounts`, `autoReply`, and `sendInboxNotices`.
  */
 export interface TrackingBinding {
   subjectKey: string;
@@ -212,6 +218,7 @@ export interface TrackingBinding {
   onlyMentioned: boolean | null;
   mentionAccounts: string[] | null;
   autoReply: boolean;
+  sendInboxNotices: boolean | null;
   status: TrackingStatus;
   coalesceHeadWithCi: boolean;
   baseline: TrackingBaseline;

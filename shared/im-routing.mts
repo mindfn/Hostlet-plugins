@@ -5,6 +5,7 @@ const commandUsage = {
   help: '/help 查看支持的命令',
   where: '/where 查看当前主题',
   topics: '/topics 列出可选主题',
+  search: '/search <关键词> 搜索可选主题',
   use: '/use <序号或主题编号> 切换主题',
   new: '/new <标题> 新建并切换主题',
   members: '/members 查看当前主题可点名的成员',
@@ -135,13 +136,26 @@ export class TopicRouter {
     return this.host.topics.path(topicId).map(({ title }) => title).join(' › ');
   }
 
-  private choices() {
+  private choices(query?: string) {
+    const terms = query?.toLowerCase().split(/\s+/) ?? [];
     const recent = this.host.topics.list().filter((topic) => this.admitted(topic))
-      .sort((a, b) => b.lastActiveAt - a.lastActiveAt).slice(0, CHOICE_LIMIT);
-    this.route.setChoices(recent.map(({ id }) => id));
-    if (!recent.length) return '暂无可选主题，可发送 /new <标题> 新建。';
-    const rows = recent.map(({ id }, index) => `${index + 1}. ${this.path(id)}（${id}）`);
-    return ['最近活跃的主题', ...rows, '发送 /use <序号或主题编号> 切换。'].join('\n');
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    const choices: { id: string; path: string }[] = [];
+    for (const { id } of recent) {
+      const path = this.path(id);
+      const label = path.toLowerCase();
+      if (!terms.every((term) => label.includes(term))) continue;
+      choices.push({ id, path });
+      if (choices.length === CHOICE_LIMIT) break;
+    }
+    this.route.setChoices(choices.map(({ id }) => id));
+    if (!choices.length) {
+      return query ? '没有匹配的主题。可换个关键词，或发送 /topics 查看最近主题。' : '暂无可选主题，可发送 /new <标题> 新建。';
+    }
+    const rows = choices.map(({ id, path }, index) => `${index + 1}. ${path}（${id}）`);
+    const lines = [query ? '匹配的主题' : '最近活跃的主题', ...rows, '发送 /use <序号或主题编号> 切换。'];
+    if (!query) lines.push('发送 /search <关键词> 查找其他主题。');
+    return lines.join('\n');
   }
 
   unavailable(canSwitch = true) {
@@ -205,6 +219,8 @@ export class TopicRouter {
           return this.where(true);
         case 'topics':
           return this.choices();
+        case 'search':
+          return argument ? this.choices(argument) : '请发送 /search <关键词>。';
         case 'use': {
           if (!argument) return '请发送 /use <序号或主题编号>。';
           const id = /^\d+$/.test(argument) ? this.route.choice(Number(argument)) : argument;

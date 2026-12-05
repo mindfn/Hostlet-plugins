@@ -1,11 +1,11 @@
 pluginId: feishu
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
 name: 飞书 / Lark
 icon: icon.svg
 description:
   default: 把指定的飞书会话连接到主题，以会话成员身份收发文本、图片、文件及引用回复。
 steps:
-  - text: 点「生成二维码」，用飞书或 Lark 扫码确认。在机器人单聊里发 /topics 选主题、/use 切换，或在下方「当前主题」里选择。
+  - text: 点「生成二维码」，用飞书或 Lark 扫码确认。在机器人单聊里发 /topics 或 /search 关键词找主题，再用 /use 切换。也可在下方「当前主题」里选择。
   - text: 接入已有自建应用时填写 App ID 和 Secret，开启机器人，订阅 im.message.receive_v1，并授予接收、发送消息及获取与上传图片/文件资源（im:resource）的权限。
   - text: 手填私聊和群聊按绑定表接入。机主在设置中切换这些会话的主题，群内发言需点名机器人。
   - text: 在飞书选择长连接接收事件。

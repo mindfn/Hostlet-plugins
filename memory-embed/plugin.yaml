@@ -1,5 +1,5 @@
 pluginId: memory-embed
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
 icon: icon.svg
 name: 本地语义检索
 description: 在设备上运行嵌入模型，为记忆提供语义和混合检索。

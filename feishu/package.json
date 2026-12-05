@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/feishu",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Bridge Feishu and Lark conversations to Hostlet topics",
   "type": "module",
   "license": "MIT",

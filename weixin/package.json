@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/weixin",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -28,5 +28,6 @@
     "@types/node": "^24.3.0",
     "@types/qrcode": "^1.5.5",
     "typescript": "^5.9.2"
-  }
+  },
+  "license": "MIT"
 }

@@ -144,6 +144,12 @@ export class GitHubStore {
       CREATE INDEX IF NOT EXISTS idx_tracking_repo ON tracking(repo);
       CREATE INDEX IF NOT EXISTS idx_tracking_topic ON tracking(topic_id);
 
+      CREATE TABLE IF NOT EXISTS tracking_inbox_notices (
+        subject_key TEXT PRIMARY KEY REFERENCES tracking(subject_key) ON DELETE CASCADE,
+        send_inbox_notices INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS pending_digests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         repo TEXT NOT NULL,
@@ -575,6 +581,7 @@ export class GitHubStore {
       onlyMentioned: row.only_mentioned == null ? null : Number(row.only_mentioned) === 1,
       mentionAccounts: row.mention_accounts_json ? parseJson<string[] | null>(row.mention_accounts_json, null) : null,
       autoReply: Number(row.auto_reply ?? 0) === 1,
+      sendInboxNotices: row.send_inbox_notices == null ? null : Number(row.send_inbox_notices) === 1,
       status: String(row.status) as TrackingStatus,
       coalesceHeadWithCi: Number(row.coalesce_head_with_ci ?? 1) === 1,
       baseline: parseJson<TrackingBaseline>(row.baseline_json, emptyBaseline()),
@@ -588,53 +595,75 @@ export class GitHubStore {
   }
 
   getTracking(subjectKey: string): TrackingBinding | null {
-    const row = this.db.prepare('SELECT * FROM tracking WHERE subject_key = ?').get(subjectKey.toLowerCase()) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(`
+      SELECT t.*, n.send_inbox_notices
+      FROM tracking t
+      LEFT JOIN tracking_inbox_notices n ON n.subject_key = t.subject_key
+      WHERE t.subject_key = ?
+    `).get(subjectKey.toLowerCase()) as Record<string, unknown> | undefined;
     return row ? this.mapTracking(row) : null;
   }
 
   saveTracking(binding: TrackingBinding): TrackingBinding {
     const key = binding.subjectKey.toLowerCase();
-    this.db.prepare(`
-      INSERT INTO tracking(
-        subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply,
-        status, coalesce_head_with_ci, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(subject_key) DO UPDATE SET
-        topic_id = excluded.topic_id,
-        member_id = excluded.member_id,
-        note = excluded.note,
-        only_mentioned = excluded.only_mentioned,
-        mention_accounts_json = excluded.mention_accounts_json,
-        auto_reply = excluded.auto_reply,
-        status = excluded.status,
-        coalesce_head_with_ci = excluded.coalesce_head_with_ci,
-        baseline_json = excluded.baseline_json,
-        next_poll_at = excluded.next_poll_at,
-        consecutive_failures = excluded.consecutive_failures,
-        last_polled_at = excluded.last_polled_at,
-        last_error_json = excluded.last_error_json,
-        updated_at = excluded.updated_at
-    `).run(
-      key,
-      binding.repo,
-      binding.kind,
-      binding.number,
-      binding.topicId,
-      binding.memberId,
-      binding.note,
-      binding.onlyMentioned === null ? null : (binding.onlyMentioned ? 1 : 0),
-      binding.mentionAccounts === null ? null : JSON.stringify(binding.mentionAccounts),
-      binding.autoReply ? 1 : 0,
-      binding.status,
-      binding.coalesceHeadWithCi ? 1 : 0,
-      JSON.stringify(binding.baseline),
-      binding.nextPollAt,
-      binding.consecutiveFailures,
-      binding.lastPolledAt,
-      binding.lastError ? JSON.stringify(binding.lastError) : null,
-      binding.createdAt,
-      binding.updatedAt,
-    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO tracking(
+          subject_key, repo, kind, number, topic_id, member_id, note, only_mentioned, mention_accounts_json, auto_reply,
+          status, coalesce_head_with_ci, baseline_json, next_poll_at, consecutive_failures, last_polled_at, last_error_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(subject_key) DO UPDATE SET
+          topic_id = excluded.topic_id,
+          member_id = excluded.member_id,
+          note = excluded.note,
+          only_mentioned = excluded.only_mentioned,
+          mention_accounts_json = excluded.mention_accounts_json,
+          auto_reply = excluded.auto_reply,
+          status = excluded.status,
+          coalesce_head_with_ci = excluded.coalesce_head_with_ci,
+          baseline_json = excluded.baseline_json,
+          next_poll_at = excluded.next_poll_at,
+          consecutive_failures = excluded.consecutive_failures,
+          last_polled_at = excluded.last_polled_at,
+          last_error_json = excluded.last_error_json,
+          updated_at = excluded.updated_at
+      `).run(
+        key,
+        binding.repo,
+        binding.kind,
+        binding.number,
+        binding.topicId,
+        binding.memberId,
+        binding.note,
+        binding.onlyMentioned === null ? null : (binding.onlyMentioned ? 1 : 0),
+        binding.mentionAccounts === null ? null : JSON.stringify(binding.mentionAccounts),
+        binding.autoReply ? 1 : 0,
+        binding.status,
+        binding.coalesceHeadWithCi ? 1 : 0,
+        JSON.stringify(binding.baseline),
+        binding.nextPollAt,
+        binding.consecutiveFailures,
+        binding.lastPolledAt,
+        binding.lastError ? JSON.stringify(binding.lastError) : null,
+        binding.createdAt,
+        binding.updatedAt,
+      );
+      if (binding.sendInboxNotices === null) {
+        this.db.prepare('DELETE FROM tracking_inbox_notices WHERE subject_key = ?').run(key);
+      } else {
+        this.db.prepare(`
+          INSERT INTO tracking_inbox_notices(subject_key, send_inbox_notices, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(subject_key) DO UPDATE SET
+            send_inbox_notices = excluded.send_inbox_notices,
+            updated_at = excluded.updated_at
+        `).run(key, binding.sendInboxNotices ? 1 : 0, binding.updatedAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     return this.getTracking(key)!;
   }
 
@@ -650,9 +679,12 @@ export class GitHubStore {
     const map = new Map<string, TrackingBinding>();
     if (!keys.length) return map;
     const lowered = keys.map((k) => k.toLowerCase());
-    const rows = this.db.prepare(
-      `SELECT * FROM tracking WHERE subject_key IN (${lowered.map(() => '?').join(',')})`,
-    ).all(...lowered) as Record<string, unknown>[];
+    const rows = this.db.prepare(`
+      SELECT t.*, n.send_inbox_notices
+      FROM tracking t
+      LEFT JOIN tracking_inbox_notices n ON n.subject_key = t.subject_key
+      WHERE t.subject_key IN (${lowered.map(() => '?').join(',')})
+    `).all(...lowered) as Record<string, unknown>[];
     for (const r of rows) {
       const b = this.mapTracking(r);
       map.set(b.subjectKey, b);
@@ -662,9 +694,11 @@ export class GitHubStore {
 
   listDueTracking(now: number, limit = 25): TrackingBinding[] {
     const rows = this.db.prepare(`
-      SELECT * FROM tracking
-      WHERE status IN ('active', 'backing_off') AND next_poll_at <= ?
-      ORDER BY next_poll_at ASC, subject_key ASC
+      SELECT t.*, n.send_inbox_notices
+      FROM tracking t
+      LEFT JOIN tracking_inbox_notices n ON n.subject_key = t.subject_key
+      WHERE t.status IN ('active', 'backing_off') AND t.next_poll_at <= ?
+      ORDER BY t.next_poll_at ASC, t.subject_key ASC
       LIMIT ?
     `).all(now, Math.max(1, Math.min(50, limit))) as Record<string, unknown>[];
     return rows.map((r) => this.mapTracking(r));

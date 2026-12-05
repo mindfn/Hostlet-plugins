@@ -1,11 +1,11 @@
 pluginId: weixin
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
 name: 微信个人号
 icon: icon.svg
 description: 扫码连接微信私聊，在当前 Hostlet 主题双向收发文本、图片与文件。
 steps:
   - text: 点「生成二维码」并用微信扫码。微信显示验证码时在本页填写。
-  - text: 在微信发送 /help 查看命令，用 /topics 和 /use 选题。也可以在本页切换当前主题。
+  - text: 在微信发送 /help 查看命令，用 /topics 或 /search 关键词找主题，再用 /use 切换。也可以在本页切换当前主题。
   - text: 先从微信发一条消息，再在 Hostlet 对应楼内回复。需要从主题主动发送时，可开启下方的点名推送。
 configuration:
   - key: account

@@ -79,6 +79,7 @@ const autoTrackRuleSchema: Schema = object({
   digestMinutes: describe(integer, '摘要等待分钟数，默认为 30。'),
   digestMaxItems: describe(integer, '达到该条数立即发送摘要，默认为 10。'),
   autoReply: describe(boolean, '在通知中提示负责成员评估是否在 GitHub 回复。'),
+  sendInboxNotices: describe(nullableBoolean, '该仓库此类型规则的常规动态是否默认发送到机主收件箱（仅规则启用时生效）：true 启用通知，false 禁用通知，null 跟随全局默认。'),
 });
 
 function parseIgnorePatch(raw: Record<string, unknown> | undefined): IgnoreRulePatch | undefined {
@@ -133,6 +134,10 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       const ownerId = () => members.people()[0]?.id ?? 'owner';
       const readConfigAll = (): Record<string, unknown> => (ext?.config?.all?.() ?? {}) as Record<string, unknown>;
       const readDefaultIgnore = () => defaultGlobalIgnoreRules(readConfigAll());
+      const readGlobalInboxNotices = (): boolean => ext?.config?.get?.('sendInboxNotices') !== false;
+      ctx.on('config.changed', ({ scope }) => {
+        if (scope === 'plugin:github') publish();
+      });
 
       const api = testOpts.apiClient ?? new GitHubApiClient({
         store,
@@ -146,15 +151,43 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         if (writable && topic.archivedAt !== null) throw new Error('主题已归档');
         return topic;
       };
-      const sendTopicMessage: TrackerDelivery['sendTopicMessage'] = ({ topicId, memberId, noticeKey, noticeText, content, parts }) => {
+      const resolveRepoRuleInboxNotice = (repo?: string, kind?: ItemKind): boolean | null => {
+        if (!repo || !kind) return null;
+        const repoCfg = store.getRepo(repo);
+        if (!repoCfg) return null;
+        const rule = kind === 'issue' ? repoCfg.issueRule : repoCfg.prRule;
+        return rule.enabled ? (rule.sendInboxNotices ?? null) : null;
+      };
+      const resolveItemDefaultInboxNotice = (repo?: string, kind?: ItemKind): {
+        enabled: boolean;
+        source: 'repo_rule' | 'global';
+      } => {
+        const repoOverride = resolveRepoRuleInboxNotice(repo, kind);
+        if (repoOverride !== null) {
+          return { enabled: repoOverride, source: 'repo_rule' };
+        }
+        return { enabled: readGlobalInboxNotices(), source: 'global' };
+      };
+      const shouldSendInboxNotice = (opts?: {
+        repo?: string;
+        kind?: ItemKind;
+        itemOverrides?: readonly (boolean | null)[];
+      }): boolean => {
+        const defaultEnabled = resolveItemDefaultInboxNotice(opts?.repo, opts?.kind).enabled;
+        if (!opts?.itemOverrides?.length) return defaultEnabled;
+        return opts.itemOverrides.some((override) => (override !== null ? override : defaultEnabled));
+      };
+      const sendTopicMessage: TrackerDelivery['sendTopicMessage'] = ({ topicId, memberId, noticeKey, noticeText, repo, kind, inboxOverrides, content, parts }) => {
         const topic = topics.get(topicId);
         if (!activeTopic(topic)) return;
-        notices.add({
-          from: publisher.sender,
-          key: noticeKey,
-          open: `chat-${topicId}`,
-          text: noticeText,
-        });
+        if (shouldSendInboxNotice({ repo, kind, itemOverrides: inboxOverrides })) {
+          notices.add({
+            from: publisher.sender,
+            key: noticeKey,
+            open: `chat-${topicId}`,
+            text: noticeText,
+          });
+        }
         publisher.send({ topicId, content, parts, ...(memberId && { targets: [memberId] }) });
       };
 
@@ -164,6 +197,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         getDefaultIgnore: readDefaultIgnore,
         delivery: {
           sendTopicMessage,
+          // Permanent failure pause alerts require owner attention and do not post a topic message,
+          // so they always deliver to the inbox regardless of regular activity inbox-notice toggles.
           notifyPaused({ binding, error }) {
             const topic = topics.get(binding.topicId);
             if (!activeTopic(topic)) return;
@@ -235,6 +270,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
               memberId,
               noticeKey: `github:new:${item.subjectKey}`,
               noticeText: `${item.repo}#${item.number} 新增 ${label}：${item.title}`,
+              repo: item.repo,
+              kind: item.kind,
               content: lines.join('\n'),
               parts: item.body ? [{ type: 'excerpt', author: item.author, text: item.body, url: item.url }] : [],
             });
@@ -294,6 +331,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         bindingMap: ReadonlyMap<string, NonNullable<ReturnType<GitHubStore['getTracking']>>>,
       ) => {
         const tracking = bindingMap.get(item.subjectKey) ?? null;
+        const inheritedInbox = tracking ? resolveItemDefaultInboxNotice(item.repo, item.kind) : null;
         return {
           ...item,
           state: itemState(item),
@@ -305,6 +343,9 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             onlyMentioned: tracking.onlyMentioned,
             mentionAccounts: tracking.mentionAccounts,
             autoReply: tracking.autoReply,
+            sendInboxNotices: tracking.sendInboxNotices,
+            effectiveInboxNotices: tracking.sendInboxNotices ?? inheritedInbox!.enabled,
+            inheritedInboxNotices: inheritedInbox,
             status: tracking.status,
             lastError: tracking.lastError,
             baseline: tracking.baseline,
@@ -420,9 +461,12 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           }
         }
 
+        const inboxNotices = {
+          global: readGlobalInboxNotices(),
+        };
         const selfLogin = await api.getSelfLogin().then((r) => r.login).catch(() => null);
         const management = tab === 'repos'
-          ? { ...await scheduleTasks(), pendingDigests: store.listPendingDigests().length }
+          ? { ...await scheduleTasks(), inbox: inboxNotices, pendingDigests: store.listPendingDigests().length }
           : undefined;
 
         return {
@@ -432,6 +476,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           tab,
           selfLogin,
           defaultIgnore: readDefaultIgnore(),
+          inboxNotices,
           repos: allRepos.map((r) => ({
             ...r,
             issueTopicTitle: r.issueRule.topicId ? (topics.get(r.issueRule.topicId)?.title ?? r.issueRule.topicId) : null,
@@ -572,6 +617,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           onlyMentioned: describe(nullableBoolean, '是否只通知 @ 指定账号的评论，null 表示沿用仓库默认值。'),
           mentionAccounts: describe(nullableStrings, '此条目关注的 GitHub 账号。传 null 使用默认账号。'),
           autoReply: describe(boolean, '是否在通知中提示负责成员评估是否在 GitHub 回复。'),
+          sendInboxNotices: describe(nullableBoolean, '是否将该条目的常规动态同步发送到机主收件箱：true 启用通知，false 禁用通知，null 继承当前默认策略（启用的仓库 Issue / PR 规则 > 全局默认）。'),
           retry: describe(boolean, '重试暂停或退避中的跟踪，并立即检查一次。'),
         }),
         async (args: {
@@ -588,6 +634,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           onlyMentioned?: boolean | null;
           mentionAccounts?: string[] | null;
           autoReply?: boolean;
+          sendInboxNotices?: boolean | null;
           retry?: boolean;
         }, caller) => {
           const parsed = args.subjectKey !== undefined
@@ -606,7 +653,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             args.note !== undefined ||
             args.onlyMentioned !== undefined ||
             args.mentionAccounts !== undefined ||
-            args.autoReply !== undefined;
+            args.autoReply !== undefined ||
+            args.sendInboxNotices !== undefined;
           const existing = store.getTracking(key);
           const freshSnapshot = args.tracking !== false && wantsBind && !existing
             ? await tracker.prepareOpenSnapshot(parsed.repo, parsed.kind, parsed.number)
@@ -650,6 +698,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
                 ? (args.mentionAccounts === null ? null : splitTokens(args.mentionAccounts))
                 : existing?.mentionAccounts,
               autoReply: args.autoReply !== undefined ? args.autoReply : existing?.autoReply,
+              sendInboxNotices: args.sendInboxNotices !== undefined ? args.sendInboxNotices : existing?.sendInboxNotices,
               ...(freshSnapshot ? { snapshot: freshSnapshot } : {}),
             });
           }
@@ -680,10 +729,27 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             repos: store.listRepos({ topicIds: args.topicId ? [args.topicId] : undefined }),
             schedule: task,
             trackingSchedule: trackingTask,
+            inboxNotices: {
+              global: readGlobalInboxNotices(),
+            },
             pendingDigests: store.listPendingDigests().length,
           };
         },
         { agent: true },
+      );
+
+      op(
+        'inbox_notices_set',
+        ['POST', `${API}/inbox-notices`],
+        '更新 GitHub 常规动态的全局收件箱通知开关。',
+        object({
+          global: describe(nullableBoolean, '是否默认将常规动态同步发送到机主收件箱；传 null 恢复默认开启。'),
+        }, ['global']),
+        (args: { global: boolean | null }) => {
+          ext.config.set('sendInboxNotices', args.global);
+          publish();
+          return { inbox: { global: readGlobalInboxNotices() } };
+        },
       );
 
       op(

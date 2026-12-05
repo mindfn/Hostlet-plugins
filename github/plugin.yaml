@@ -1,7 +1,7 @@
 pluginId: github
-version: 0.1.0-alpha.1
-icon: icon.svg
+version: 0.1.0-alpha.2
 name: GitHub 协作
+icon: icon.svg
 description:
   default: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
   translations:
@@ -16,7 +16,7 @@ topic:
     panel: chat
 steps:
   - text: 本机已完成 `gh auth login` 时无需填写令牌，插件自动复用 `gh` 凭据；也可在下方填入个人访问令牌（PAT）覆盖。
-  - text: 在「GitHub」主题或关联仓库的项目主题中打开「仓库」页，添加 `owner/repo` 并配置 Issue / PR 通知规则。在同一页分别设置仓库扫描和已跟踪条目轮询的周期。
+  - text: 在「GitHub」主题或关联仓库的项目主题中打开「仓库」页，添加 `owner/repo` 并配置 Issue / PR 通知规则。在同一页设置仓库扫描、已跟踪条目轮询周期与收件箱通知。
   - text: 在看板点击「登记 PR / Issue」，粘贴完整 GitHub 链接即可设置跟踪主题与负责成员。
 configuration:
   - key: token
@@ -24,6 +24,12 @@ configuration:
     kind: secret
     required: false
     description: 留空则自动复用本机 `gh auth token`。填写后优先使用该令牌访问 GitHub API。
+  - key: sendInboxNotices
+    label: 发送动态到收件箱
+    kind: boolean
+    required: false
+    default: true
+    description: 开启后，新 PR / Issue、跟踪动态与聚合摘要发往主题时默认同步投递到机主收件箱；关闭后默认仅发往主题，可在具体仓库的「Issue / PR 通知」或单条 PR / Issue「编辑跟踪」中单独启用或禁用。跟踪出错暂停等需要人工处理的告警仍会发送到收件箱。
   - key: defaultIgnoreBots
     label: 新建仓库默认忽略 Bot
     kind: boolean

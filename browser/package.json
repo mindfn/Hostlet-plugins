@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/browser",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -13,5 +13,7 @@
   "dependencies": {
     "@playwright/mcp": "0.0.84"
   },
-  "bundleDependencies": ["@playwright/mcp"]
+  "bundleDependencies": [
+    "@playwright/mcp"
+  ]
 }

@@ -1,5 +1,5 @@
 pluginId: memory-atlas
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
 icon: icon.svg
 name: 认知图谱记忆
 description: 从出处组织人物画像、实体别名、认知事件时间线和交互知识图谱。

@@ -2869,6 +2869,7 @@ test('travel 0.3.0 review regressions: prep keeps return anchor, atomic stop val
         visibleDays: [{ dayIndex: 0, date: '2026-12-20', title: '筹备' }],
         selectedStopId: 's_node',
         detailStop: { id: 's_node', dayIndex: 0, kind: 'prep', name: '08:00 抢票节点', startTime: '08:00', endTime: '08:00', status: 'planned' },
+        collapseEmptyHours: false,
       });
       assert.match(tlHtml, /class="tr-tl-bar instant[\s\S]*?data-instant="true"/);
       assert.doesNotMatch(tlHtml, /width:66\.67%/, '08:00 instant point must NOT draw to midnight');
@@ -3036,6 +3037,7 @@ test('travel 0.3.0 r3 regressions: prep on departure/return keeps anchors, real 
           prepItems: [],
         },
         visibleDays: [{ dayIndex: 1, date: '2026-12-31', title: 'D1' }],
+        collapseEmptyHours: false,
       });
       assert.match(tlHtml, /left:43\.75%;width:0\.07%;top:10px;/, '10:30-10:31 must render at exact 0.07% width on lane 0');
       assert.match(tlHtml, /left:43\.82%;width:0\.07%;top:10px;/, 'adjacent non-overlapping 10:31-10:32 keeps exact 0.07% bar width and shares lane 0');
@@ -3488,6 +3490,7 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
       },
       visibleDays: [{ dayIndex: 2, date: '2027-01-02', title: '登山日' }],
       hourPx: 100,
+      collapseEmptyHours: false,
     });
     assert.match(denseHtml, /width:2488px;min-width:2488px/, 'default 100px/h canvas must be 2488px wide');
     assert.match(denseHtml, /data-initial-scroll-px="\d+"/, 'timeline main must expose initial horizontal scroll target');
@@ -3516,6 +3519,7 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
       },
       visibleDays: [{ dayIndex: 1, date: '2027-01-01', title: 'D1' }],
       hourPx: 100,
+      collapseEmptyHours: false,
     });
     assert.match(lateHtml, /data-stop-id="l1"[\s\S]*?left:77\.08%;width:10\.42%;top:10px;/, '18:30-21:00 stays on lane 0');
     assert.match(lateHtml, /data-stop-id="l2"\s+data-label-mode="short"[\s\S]*?left:83\.33%;width:2\.08%;top:46px;[\s\S]*?<span class="tr-tl-bar-label">参观<\/span>/, 'overlapping 20:00-20:30 moves to lane 1 and displays custom shortLabel inside bar');
@@ -5318,5 +5322,454 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
     }
   } finally {
     h.cleanup();
+  }
+});
+
+test('bundled skills.dirs exposes both travel and travel-research skills with valid Hostlet frontmatter and guardrails', () => {
+  const h = createHarness({});
+  try {
+    const skillDir = h.hooks.get('skills.dirs')?.() as string;
+    assert.ok(skillDir && existsSync(skillDir), 'skills.dirs hook should return an existing directory');
+
+    // Mirror Hostlet skills plugin frontmatter extraction (single-line name/description fields)
+    const parseFrontmatter = (text: string) => {
+      const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
+      const field = (key: string) =>
+        new RegExp(`^${key}:[ \\t]*(.+)$`, 'm').exec(head)?.[1]?.trim().replace(/^["']|["']$/g, '');
+      return { name: field('name'), description: field('description') ?? '' };
+    };
+
+    const folders = readdirSync(skillDir, { withFileTypes: true })
+      .filter((entry) => !entry.name.startsWith('.') && (entry.isDirectory() || entry.isSymbolicLink()))
+      .map((entry) => entry.name)
+      .sort();
+    assert.deepEqual(folders, ['travel', 'travel-research']);
+
+    const travelText = readFileSync(join(skillDir, 'travel', 'SKILL.md'), 'utf8');
+    const travelMeta = parseFrontmatter(travelText);
+    assert.equal(travelMeta.name, 'travel');
+    assert.ok(travelMeta.description.length > 10);
+    assert.match(travelText, /skill_read\(\{\s*name:\s*"travel-research"\s*\}\)/);
+    assert.match(travelText, /travel\.inspect_point/);
+    assert.match(travelText, /travel\.draft_marker_upsert/);
+    assert.match(travelText, /shortLabel/);
+
+    const researchText = readFileSync(join(skillDir, 'travel-research', 'SKILL.md'), 'utf8');
+    const researchMeta = parseFrontmatter(researchText);
+    assert.equal(researchMeta.name, 'travel-research');
+    assert.ok(researchMeta.description.length > 10);
+
+    // Safety & freshness veto guardrails (official advisories judged by active validity, not a 3-month cutoff)
+    assert.match(researchText, /中国领事服务网/);
+    assert.match(researchText, /US Department of State/);
+    assert.match(researchText, /UK FCDO/);
+    assert.match(researchText, /乌克兰/);
+    assert.match(researchText, /加沙/);
+    assert.match(researchText, /非洲/);
+    assert.match(researchText, /核验日期/);
+    assert.match(researchText, /绝不因发布或修订日期早于 3 个月而过滤仍有效的官方限制/);
+    assert.match(researchText, /单一有效官方警示即可独立触发前置否决并劝阻/);
+    assert.match(researchText, /独立第二来源用于补充核验/);
+
+    // Blocklist & authoritative source matrix
+    assert.match(researchText, /严禁使用百度百科/);
+    assert.match(researchText, /Wikipedia/);
+    assert.match(researchText, /Wikivoyage/);
+    assert.match(researchText, /文化和旅游局/);
+    assert.match(researchText, /国家公园/);
+
+    // Multi-source cross-verification & tool grounding
+    assert.match(researchText, /至少通过 2 个独立/);
+    assert.match(researchText, /travel\.search_poi/);
+    assert.match(researchText, /travel\.plan_route/);
+    assert.match(researchText, /travel\.weather/);
+    assert.match(researchText, /references/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour columns across visible days with per-band & global toggles', async () => {
+  const prevPDL = (globalThis as any).PDL_COMPONENTS;
+  const prevH = (globalThis as any).h;
+  (globalThis as any).PDL_COMPONENTS = {};
+  (globalThis as any).h = undefined;
+  try {
+    const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+    const cssCode = readFileSync(new URL('../console/components.css', import.meta.url), 'utf8');
+    new Function(compCode)();
+    const renderTl = (globalThis as any).PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+    // 1. Multi-day Northern Xinjiang-style schedule: 09-20 untimed prep + D1 07:00-21:30 + D2 08:00-11:50 & 13:00-20:00 + empty D3
+    // 00:00-07:00 (7h) and 22:00-24:00 (2h) are empty across ALL visible rows -> collapse to 56px each.
+    // 12:00-13:00 is empty on D2 but occupied on D1 (and even if 1h empty, <2h does not collapse).
+    const days = [
+      { dayIndex: 0, date: '2027-09-20', title: '行前筹备' },
+      { dayIndex: 1, date: '2027-09-28', title: '出发' },
+      { dayIndex: 2, date: '2027-09-29', title: '骑行' },
+      { dayIndex: 3, date: '2027-09-30', title: '休整' },
+    ];
+    const stops = [
+      { id: 'p0', dayIndex: 0, kind: 'prep', name: '托运摩托车', status: 'planned' },
+      { id: 'd1_am', dayIndex: 1, kind: 'transit_hub', name: '深圳飞乌鲁木齐', startTime: '07:00', endTime: '12:30', status: 'planned' },
+      { id: 'd1_pm', dayIndex: 1, kind: 'hotel', name: '乌鲁木齐酒店入住', startTime: '14:00', endTime: '21:30', status: 'planned' },
+      { id: 'd2_am', dayIndex: 2, kind: 'sight', name: '天山天池', startTime: '08:00', endTime: '11:50', status: 'planned' },
+      { id: 'd2_pm', dayIndex: 2, kind: 'sight', name: '独山子大峡谷', startTime: '13:10', endTime: '20:00', status: 'planned' },
+    ];
+    const foldedHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+    });
+    // Active hours = 07..22 (15h * 100 = 1500px) + 2 collapsed bands (2 * 56 = 112px) + 88px day col = 1700px
+    assert.match(foldedHtml, /width:1700px;min-width:1700px/, 'folded canvas should shrink from 2488px to 1700px');
+    assert.match(foldedHtml, /data-initial-scroll-px="0"/, 'leading folded band brings 07:00 immediately to initial viewport left');
+    assert.match(foldedHtml, /class="tr-tl-fold-head"[^>]*data-band="0-7"[^>]*><span>00–07<\/span>/, '00:00-07:00 folds into 00–07 header');
+    assert.match(foldedHtml, /class="tr-tl-fold-head"[^>]*data-band="22-24"[^>]*><span>22–24<\/span>/, '22:00-24:00 folds into 22–24 header');
+    assert.match(foldedHtml, /class="tr-tl-fold-band"[^>]*data-band="0-7"/, 'rows render clickable vertical fold strips');
+    assert.match(foldedHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="expand"[^>]*>展开 24h<\/button>/);
+    assert.match(foldedHtml, /class="tr-tl-gap-inner"/, 'horizontal gap label wraps inside sticky inner container');
+    assert.match(cssCode, /\.tr-tl-canvas\s*\{\s*min-width:\s*0;/, 'CSS .tr-tl-canvas must not force 2488px min-width floor');
+
+    // 2. Single-hour empty gap (<2h) must NOT collapse; cross-midnight stay (22:00-06:30) keeps 22:00-24:00 expanded!
+    const nightHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_night', title: '夜宿测试' },
+        days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+        stops: [
+          { id: 'n_am', dayIndex: 1, kind: 'sight', name: '上午参观', startTime: '08:00', endTime: '11:00', status: 'planned' },
+          { id: 'n_pm', dayIndex: 1, kind: 'food', name: '午后餐叙', startTime: '12:00', endTime: '22:00', status: 'planned' },
+          { id: 'n_stay', dayIndex: 1, kind: 'hotel', name: '夜宿营地', startTime: '22:00', endTime: '06:30', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+      hourPx: 100,
+    });
+    assert.match(nightHtml, /data-band="0-8"/, '00:00-08:00 collapses cleanly');
+    assert.doesNotMatch(nightHtml, /data-band="11-12"/, 'single 1-hour gap (11:00-12:00) must NOT collapse');
+    assert.doesNotMatch(nightHtml, /data-band="22-24"/, 'cross-midnight 22:00-06:30 stay keeps 22:00-24:00 expanded');
+
+    // 3. Instant point-in-time pill protects its visual footprint hours from collapsing!
+    const instantHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_inst', title: '节点保护' },
+        days: [{ dayIndex: 0, date: '2027-09-20', title: '筹备' }],
+        stops: [
+          { id: 'i1', dayIndex: 0, kind: 'prep', name: '上午九点半全员核对装备并办理托运手续', startTime: '09:30', endTime: '09:30', status: 'planned' },
+        ],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 0, date: '2027-09-20', title: '筹备' }],
+      hourPx: 100,
+    });
+    assert.match(instantHtml, /data-band="0-9"/, 'hours before 09:30 collapse cleanly');
+    assert.doesNotMatch(instantHtml, /data-band="10-24"/, 'hours overlapped by instant pill visual width must stay expanded');
+    assert.match(instantHtml, /data-band="12-24"/, 'empty hours after instant pill footprint collapse cleanly');
+
+    // 4. All-empty / untimed-only schedule must NOT collapse the 24h axis
+    const emptyHtml = renderTl({
+      bundle: {
+        trip: { id: 'trip_empty_sched', title: '全空日程' },
+        days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+        stops: [{ id: 'u1', dayIndex: 1, kind: 'prep', name: '待定事项', status: 'planned' }],
+        legs: [],
+        prepItems: [],
+      },
+      visibleDays: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }],
+      hourPx: 100,
+    });
+    assert.match(emptyHtml, /width:2488px;min-width:2488px/, 'schedule with zero timed activities keeps full 24h canvas');
+    assert.doesNotMatch(emptyHtml, /tr-tl-fold-head/, 'zero timed activities renders no collapsed hour bands');
+    assert.doesNotMatch(emptyHtml, /tr-tl-fold-toggle/, 'toolbar hides fold toggle when no collapsible bands exist');
+
+    // 5. Expanding a single band keeps other bands folded; expanding all shows 折叠空时段 button
+    const partialHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+      expandedHourBands: ['0-7'],
+    });
+    assert.doesNotMatch(partialHtml, /data-band="0-7"/, 'manually expanded 0-7 band renders full hours');
+    assert.match(partialHtml, /data-band="22-24"/, 'other empty band 22-24 remains collapsed');
+    assert.match(partialHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="collapse"[^>]*>折叠空时段<\/button>/, 'partial expand switches toolbar toggle to 1-click 折叠空时段');
+    assert.match(partialHtml, /width:2344px;min-width:2344px/, '0-7 expanded + 22-24 collapsed = 22*100 + 56 + 88 = 2344px');
+
+    const fullHtml = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+      collapseEmptyHours: false,
+    });
+    assert.match(fullHtml, /width:2488px;min-width:2488px/);
+    assert.doesNotMatch(fullHtml, /tr-tl-fold-head/);
+    assert.match(fullHtml, /data-act="plugin:travel\/toggleTimelineCollapseAll" data-mode="collapse"[^>]*>折叠空时段<\/button>/);
+
+    // 6. Filtering visibleDays recomputes empty bands for the filtered day subset only
+    const filteredD2Html = renderTl({
+      bundle: { trip: { id: 'trip_xj_fold', title: '北疆摩旅' }, days, stops, legs: [], prepItems: [] },
+      visibleDays: [days[2]],
+      hourPx: 100,
+    });
+    assert.match(filteredD2Html, /data-band="0-8"/, 'filtering to D2 (starts 08:00) collapses 00:00-08:00');
+    assert.match(filteredD2Html, /data-band="20-24"/, 'filtering to D2 (ends 20:00) collapses 20:00-24:00');
+  } finally {
+    (globalThis as any).PDL_COMPONENTS = prevPDL;
+    (globalThis as any).h = prevH;
+  }
+
+  // 7. Verify view.mjs actions toggleTimelineHourBand & toggleTimelineCollapseAll + trip-scoped isolation
+  const viewPath = new URL('../console/view.mjs', import.meta.url).href;
+  const viewMod = (await import(viewPath)).default;
+  const g = globalThis as any;
+  const prev = { S: g.S, HL: g.HL, VM: g.VM, render: g.render, window: g.window, document: g.document };
+  try {
+    g.S = { plug: {} };
+    g.HL = { topic: { id: 'top_fold_ui', title: '折叠交互测试' } };
+    g.render = () => {};
+    g.window = undefined;
+    g.document = undefined;
+
+    let activeTrip = { id: 'trip_A', title: 'A', region: 'cn', defaultProvider: 'amap' };
+    g.VM = {
+      plugin: () => ({
+        board: {
+          hasTrip: true,
+          activeTripId: activeTrip.id,
+          topicPlans: [{ id: activeTrip.id, title: activeTrip.title, isActive: true }],
+          trips: [],
+          mapConfig: {},
+          bundle: { trip: activeTrip, days: [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }], stops: [], legs: [], prepItems: [] },
+          mapData: { tripId: activeTrip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+        },
+        load: false,
+        pending: false,
+      }),
+    };
+    const ctrl = viewMod({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    ctrl.actions.toggleTimelineHourBand({ band: '0-7' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, ['0-7']);
+
+    ctrl.actions.toggleTimelineCollapseAll({ mode: 'expand' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, false);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    ctrl.actions.toggleTimelineCollapseAll({ mode: 'collapse' });
+    assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
+
+    // Trip switch isolates manually expanded bands
+    ctrl.actions.toggleTimelineHourBand({ band: '22-24' });
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, ['22-24']);
+    activeTrip = { id: 'trip_B', title: 'B', region: 'cn', defaultProvider: 'amap' };
+    assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, [], 'switching to another plan resets per-band expansions');
+
+    // 8. Regression for Dex's 4-fold zoom drift test (00-07, 11-13, 16-19, 22-24):
+    // Aligning 14:00 at 100px/h (scrollLeft=607) must keep 14:00 anchored at 150px/h (857), 240px/h (1307),
+    // and zooming back down 240 -> 150 -> 100 -> 60 (857 -> 607 -> 407) with ZERO drift, even if browser
+    // fires a clamping scroll event while shrinking the canvas!
+    const prevPDL2 = g.PDL_COMPONENTS;
+    const prevH2 = g.h;
+    const prevRaf2 = g.requestAnimationFrame;
+    g.PDL_COMPONENTS = {};
+    g.h = undefined;
+    try {
+      const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+      new Function(compCode)();
+      const renderTl2 = g.PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+      const fourFoldDays = [
+        { dayIndex: 1, date: '2027-10-01', title: 'D1' },
+        { dayIndex: 2, date: '2027-10-02', title: 'D2' },
+      ];
+      const fourFoldStops = [
+        { id: 'f1', dayIndex: 1, kind: 'sight', name: '早段', startTime: '07:00', endTime: '09:00', status: 'planned' },
+        { id: 'f2', dayIndex: 1, kind: 'sight', name: '午段', startTime: '13:00', endTime: '16:00', status: 'planned' },
+        { id: 'f3', dayIndex: 1, kind: 'food', name: '晚段', startTime: '19:00', endTime: '21:00', status: 'planned' },
+        { id: 'f4', dayIndex: 2, kind: 'sight', name: '次日早', startTime: '08:00', endTime: '11:00', status: 'planned' },
+        { id: 'f5', dayIndex: 2, kind: 'sight', name: '次日午', startTime: '14:00', endTime: '16:00', status: 'planned' },
+        { id: 'f6', dayIndex: 2, kind: 'lodging', name: '次日晚', startTime: '19:00', endTime: '22:00', status: 'planned' },
+      ];
+      activeTrip = { id: 'trip_4fold', title: '四段折叠缩放回归', region: 'cn', defaultProvider: 'amap' };
+      g.VM = {
+        plugin: () => ({
+          board: {
+            hasTrip: true,
+            activeTripId: activeTrip.id,
+            topicPlans: [{ id: activeTrip.id, title: activeTrip.title, isActive: true }],
+            trips: [],
+            mapConfig: {},
+            bundle: { trip: activeTrip, days: fourFoldDays, stops: fourFoldStops, legs: [], prepItems: [] },
+            mapData: { tripId: activeTrip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+          },
+          load: false,
+          pending: false,
+        }),
+      };
+
+      const extractAxisMap = (hourPx: number, expandedHourBands: string[] = []) => {
+        const html = renderTl2({
+          bundle: { trip: activeTrip, days: fourFoldDays, stops: fourFoldStops, legs: [], prepItems: [] },
+          visibleDays: fourFoldDays,
+          hourPx,
+          expandedHourBands,
+        });
+        const m = /data-axis-map="([^"]+)"/.exec(html);
+        assert.ok(m, `scheduleTimeline must emit data-axis-map at ${hourPx}px/h`);
+        return m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+      };
+
+      const attrs = new Map<string, string>([
+        ['data-initial-scroll-px', '0'],
+        ['data-axis-map', extractAxisMap(100)],
+      ]);
+      const listeners: Record<string, (() => void)[]> = {};
+      let rulerClientWidth = 1214; // 10*100 + 4*56 - 10
+      const mockEl: any = {
+        scrollLeft: 0,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        querySelector: (sel: string) => (sel === '.tr-tl-ruler' ? { clientWidth: rulerClientWidth } : null),
+        addEventListener: (ev: string, fn: () => void) => { (listeners[ev] ||= []).push(fn); },
+        triggerScroll(left: number) { this.scrollLeft = left; (listeners.scroll || []).forEach((fn) => fn()); },
+      };
+
+      g.S.plug.travel.top_fold_ui.tab = 'schedule';
+      g.S.plug.travel.top_fold_ui.tlHourPx = 100;
+      g.S.plug.travel.top_fold_ui.tlCollapseEmpty = true;
+      g.document = { querySelector: (sel: string) => (sel === '.tr-tl-main' ? mockEl : null) };
+      g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+
+      // Mount at 100px/h and align 14:00 (scrollLeft = 607)
+      ctrl.models.workbench();
+      mockEl.triggerScroll(607);
+
+      // Zoom 100 -> 150: 14:00 is at 50% of 1714 = 857 (NOT 911!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150));
+        rulerClientWidth = 1714;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.equal(mockEl.scrollLeft, 857, '100 -> 150px/h across 2 leading folded bands keeps 14:00 at exact 857px (0px drift)');
+
+      // Zoom 150 -> 240: 14:00 is at 50% of 2614 = 1307 (NOT 1458!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(240));
+        rulerClientWidth = 2614;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.equal(mockEl.scrollLeft, 1307, '150 -> 240px/h keeps 14:00 at exact 1307px (0px drift)');
+
+      // Zoom 240 -> 150 while simulating a browser shrink-clamp scroll event before rAF!
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150));
+        rulerClientWidth = 1714;
+        mockEl.triggerScroll(900); // synthetic browser clamp during shrink must be ignored!
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 857, '240 -> 150px/h ignores synthetic shrink clamp and anchors 14:00 at exact 857px');
+
+      // Zoom 150 -> 100 -> 60: 607 -> 407
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100));
+        rulerClientWidth = 1214;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 607, '150 -> 100px/h returns 14:00 to exact 607px');
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(60));
+        rulerClientWidth = 814;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 407, '100 -> 60px/h anchors 14:00 at exact 407px (0px drift)');
+
+      // 9. Regression for Dex's r2 finding (single-band expand at scrollLeft=35 -> zoom in/out):
+      // Scroll to 35px while 00-07 is folded (~04:25), click to expand 00-07 (scrollLeft stays 35px -> ~00:21),
+      // then zoom in (100 -> 150 -> 240) and out (240 -> 150 -> 100 -> 60): must stay anchored at ~00:21,
+      // NEVER jump to 04:25 (~659px)!
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100));
+        rulerClientWidth = 1214;
+        ctrl.models.workbench();
+      };
+      ctrl.actions.resetTimelineZoom();
+      mockEl.triggerScroll(35);
+
+      // Expand 00-07: active hours become 17h (0..11, 13..16, 19..22) + 3 folds (168px) -> trackPx = 17*hourPx + 168
+      const rulerWPartial = (hrPx: number) => 17 * hrPx + 3 * 56 - 10;
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100, ['0-7']));
+        rulerClientWidth = rulerWPartial(100);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.toggleTimelineHourBand({ band: '0-7' });
+      assert.equal(mockEl.scrollLeft, 35, 'single-band expand keeps scrollLeft at 35px (~00:21)');
+
+      // Zoom 100 -> 150 directly after single-band expand: 35px at 100px/h (~21.1 min) -> ~53px at 150px/h (NOT 659px!)
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150, ['0-7']));
+        rulerClientWidth = rulerWPartial(150);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.ok(mockEl.scrollLeft >= 52 && mockEl.scrollLeft <= 54, `expected ~53px (~00:21) at 150px/h, got ${mockEl.scrollLeft}`);
+
+      // Zoom 150 -> 240: ~21.1 min -> ~84px at 240px/h
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(240, ['0-7']));
+        rulerClientWidth = rulerWPartial(240);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineIn();
+      assert.ok(mockEl.scrollLeft >= 83 && mockEl.scrollLeft <= 86, `expected ~84px (~00:21) at 240px/h, got ${mockEl.scrollLeft}`);
+
+      // Zoom back down 240 -> 150 -> 100 -> 60: returns cleanly to 53 -> 35 -> 21
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(150, ['0-7']));
+        rulerClientWidth = rulerWPartial(150);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.ok(mockEl.scrollLeft >= 52 && mockEl.scrollLeft <= 54, `expected ~53px returning to 150px/h, got ${mockEl.scrollLeft}`);
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(100, ['0-7']));
+        rulerClientWidth = rulerWPartial(100);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.equal(mockEl.scrollLeft, 35, 'returning to 100px/h restores exact 35px (~00:21)');
+
+      g.render = () => {
+        attrs.set('data-axis-map', extractAxisMap(60, ['0-7']));
+        rulerClientWidth = rulerWPartial(60);
+        ctrl.models.workbench();
+      };
+      ctrl.actions.zoomTimelineOut();
+      assert.ok(mockEl.scrollLeft >= 20 && mockEl.scrollLeft <= 22, `expected ~21px (~00:21) at 60px/h, got ${mockEl.scrollLeft}`);
+    } finally {
+      g.PDL_COMPONENTS = prevPDL2;
+      g.h = prevH2;
+      g.requestAnimationFrame = prevRaf2;
+    }
+  } finally {
+    g.S = prev.S;
+    g.HL = prev.HL;
+    g.VM = prev.VM;
+    g.render = prev.render;
+    g.window = prev.window;
+    g.document = prev.document;
   }
 });

@@ -1,5 +1,5 @@
 pluginId: browser
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
 icon: icon.svg
 name: 共享浏览器
 description: 为成员提供常驻共享浏览器（Playwright MCP），按主题隔离标签页并保留登录态。

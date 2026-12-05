@@ -233,10 +233,13 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const quoteTarget = members().save({ name: 'Quote target', handle: 'quoted', adapter: 'echo' });
     const quoteText = '@quoted Quoted from WeChat';
     provider.batches.set('cursor-two', { cursor: 'cursor-three', messages: [
+      inbound('10', '/search wechat acceptance', 'context-three'),
       inbound('11', quoteText, 'context-three', {
         item_list: [{ type: 1, text_item: { text: quoteText }, ref_msg: { svr_id: quoteAnchor } }],
       }),
     ] });
+    await until(() => provider.sent.some((message) => /^匹配的主题\n1\. WeChat acceptance/.test(sentText(message))),
+      'search works with the binding that survived the archive overwrite');
     await until(() => messages().page(target.id).some((message) => message.content === quoteText), 'quoted reply after restart');
     const quoted = messages().page(target.id).find((message) => message.content === quoteText)!;
     assert.deepEqual([quoted.from.id, quoted.thread, quoted.replyTo, quoted.read], [
@@ -409,17 +412,19 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.match(await avatar.text(), /微信客户端图标/);
 
     batch('', 'route1', inbound('51', '未选主题时的普通来信', 'start'), inbound('52', '/topics', 'start'),
-      inbound('60', '/help', 'start'));
+      inbound('60', '/help', 'start'), inbound('64', '/search 接入前', 'start'));
     const missingRoute = /^当前主题不可用。\n最近活跃的主题/;
-    await until(() => sent(missingRoute) && sent(/^最近活跃的主题/) && sent(/^支持的命令[\s\S]*\/members/), 'unbound conversation answers in WeChat');
+    const matchingTopic = /^匹配的主题\n1\. 接入前的主题/;
+    await until(() => sent(missingRoute) && sent(/^最近活跃的主题/) &&
+      sent(/^支持的命令[\s\S]*\/search <关键词>[\s\S]*\/members/) && sent(matchingTopic), 'an unbound conversation can list and search topics');
     assert.doesNotMatch(sent(missingRoute)!, /不可接入的主题/);
+    assert.doesNotMatch(sent(matchingTopic)!, /接入后的主题|不可接入的主题/);
+    assert.equal((await status()).topicId, undefined);
     assert.deepEqual(messages(before.id), []);
     assert.deepEqual(messages(after.id), []);
-    const ordinal = sent(/^最近活跃的主题/)!.match(/(\d+)\. 接入前的主题/)?.[1];
-    assert.ok(ordinal);
     const ordinary = '/useful 是普通消息';
     const named = '@design 行首点名\n!say 显式点名回信';
-    batch('route1', 'route2', inbound('53', '/use ' + ordinal, 'old-context'),
+    batch('route1', 'route2', inbound('53', '/use 1', 'old-context'),
       inbound('54', ordinary, 'old-context'), inbound('61', '/members', 'old-context'), inbound('62', named, 'old-context'));
     await until(() => sent(/^已切到「接入前的主题」$/) && sent(/^【示例成员】[\s\S]*\/useful 是普通消息/) &&
       sent(/^【指定成员】\n显式点名回信$/), '/use takes effect in the same batch, with default and explicit replies');

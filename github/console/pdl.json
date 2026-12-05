@@ -31,6 +31,14 @@
       "emptyRepos": "还没有配置 GitHub 仓库，点击右上角「添加仓库」开始。",
       "repositoryScan": "仓库扫描",
       "trackingPoll": "已跟踪条目轮询",
+      "inboxNotices": "收件箱通知",
+      "inboxNoticesHelp": "全局控制是否将常规动态（新条目、评论、状态变化与摘要）同步发送到机主收件箱；可在具体仓库的「Issue / PR 通知」或单条 PR / Issue「编辑跟踪」中单独覆盖。跟踪出错暂停告警始终发送。",
+      "inboxInheritGlobal": "跟随全局（{0}）",
+      "inboxInheritRepo": "跟随仓库（{0}）",
+      "inboxOn": "启用通知",
+      "inboxOff": "禁用通知",
+      "inboxStateOn": "开",
+      "inboxStateOff": "关",
       "scheduleMissing": "未登记",
       "openTopic": "打开主题",
       "edit": "编辑",
@@ -92,6 +100,14 @@
       "emptyRepos": "No repositories configured yet.",
       "repositoryScan": "Repository scan",
       "trackingPoll": "Tracked item polling",
+      "inboxNotices": "Inbox notifications",
+      "inboxNoticesHelp": "Send regular activity (new items, comments, state changes and digests) to the owner inbox by default; can be overridden per repository Issue / PR rule or per tracked PR / Issue. Tracking-paused error alerts are always delivered.",
+      "inboxInheritGlobal": "Follow global ({0})",
+      "inboxInheritRepo": "Follow repo ({0})",
+      "inboxOn": "Enable notifications",
+      "inboxOff": "Disable notifications",
+      "inboxStateOn": "On",
+      "inboxStateOff": "Off",
       "scheduleMissing": "Not registered",
       "openTopic": "Open topic",
       "edit": "Edit",
@@ -185,7 +201,7 @@
       },
       "acts": [
         { "icon": "pen", "label": "t:github.editRepo", "act": "plugin:github/editRepo", "args": { "repo": "@repo" } },
-        { "icon": "pause", "label": "@toggleLabel", "act": "plugin:github/toggleRepo", "args": { "repo": "@repo", "enabled": "@nextEnabled" } },
+        { "icon": "@toggleIcon", "label": "@toggleLabel", "act": "plugin:github/toggleRepo", "args": { "repo": "@repo", "enabled": "@nextEnabled" } },
         { "icon": "delete", "label": "t:github.deleteRepo", "act": "plugin:github/deleteRepo", "args": { "repo": "@repo" } }
       ]
     },
@@ -270,16 +286,32 @@
           ]
         },
         {
-          "type": "view",
-          "id": "schedule.taskSettings",
-          "data": "$.management.schedule",
-          "when": ["!$.detailOpen", "$.showRepos", "$.management"]
-        },
-        {
-          "type": "view",
-          "id": "schedule.taskSettings",
-          "data": "$.management.trackingSchedule",
-          "when": ["!$.detailOpen", "$.showRepos", "$.management"]
+          "type": "settings",
+          "when": ["!$.detailOpen", "$.showRepos", "$.management"],
+          "rows": [
+            {
+              "blocks": [
+                { "type": "view", "id": "schedule.taskSettings", "data": "$.management.schedule" }
+              ]
+            },
+            {
+              "blocks": [
+                { "type": "view", "id": "schedule.taskSettings", "data": "$.management.trackingSchedule" }
+              ]
+            },
+            {
+              "label": "t:github.inboxNotices",
+              "help": "t:github.inboxNoticesHelp",
+              "ctls": [
+                {
+                  "type": "switch",
+                  "label": "t:github.inboxNotices",
+                  "value": "$.management.globalInbox",
+                  "act": "plugin:github/toggleGlobalInbox"
+                }
+              ]
+            }
+          ]
         },
         {
           "type": "list",
