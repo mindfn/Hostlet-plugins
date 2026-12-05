@@ -414,7 +414,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
   }
 });
 
-test('inbox notice settings: global default, topic/ancestor precedence, paused alerts always delivered, and config.changed sync', async () => {
+test('inbox notice settings: global default, repo rule & per-item precedence, paused alerts always delivered, and config.changed sync', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-gh-inbox-test-'));
   try {
     const topicsMap = new Map<string, Topic>();
@@ -578,58 +578,22 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     await setInbox.run({ global: false }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
 
-    // 3. Ancestor topic override=true beats global=false -> inbox notice sent in child topic.
-    await setInbox.run({ topicId: parentTopic.id, enabled: true }, caller);
-    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
-
-    // 4. Direct child topic override=false beats ancestor topic=true -> inbox notice suppressed.
-    await setInbox.run({ topicId: childTopic.id, enabled: false }, caller);
-    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
-
-    // 5. Inspect board_view management.inbox & repos_list inboxNotices.
+    // Inspect board_view management.inbox & repos_list inboxNotices (same global switch everywhere).
     const childBoard = await boardView.run({ tab: 'repos', topicId: childTopic.id }, caller) as {
-      management: {
-        inbox: {
-          global: boolean;
-          isHub: boolean;
-          topicOverride: boolean | null;
-          inherited: { source: string; enabled: boolean; topicId?: string };
-          effective: boolean;
-          topicOverrides: Array<{ topicId: string; enabled: boolean }>;
-        };
-      };
+      inboxNotices: { global: boolean };
+      management: { inbox: { global: boolean } };
     };
+    assert.equal(childBoard.inboxNotices.global, false);
     assert.equal(childBoard.management.inbox.global, false);
-    assert.equal(childBoard.management.inbox.isHub, false);
-    assert.equal(childBoard.management.inbox.topicOverride, false);
-    assert.equal(childBoard.management.inbox.inherited.source, 'ancestor_topic');
-    assert.equal(childBoard.management.inbox.inherited.enabled, true);
-    assert.equal(childBoard.management.inbox.inherited.topicId, parentTopic.id);
-    assert.equal(childBoard.management.inbox.effective, false);
-    assert.equal(childBoard.management.inbox.topicOverrides.length, 2);
-
-    const listed = await reposList.run({}, caller) as {
-      inboxNotices: { global: boolean; topicOverrides: Array<{ topicId: string; enabled: boolean }> };
-    };
+    const listed = await reposList.run({}, caller) as { inboxNotices: { global: boolean } };
     assert.equal(listed.inboxNotices.global, false);
-    assert.equal(listed.inboxNotices.topicOverrides.length, 2);
 
-    // 6. Clear child topic override -> falls back to ancestor=true.
-    await setInbox.run({ topicId: childTopic.id, enabled: null }, caller);
-    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
-
-    // 7. Clear ancestor override -> falls back to global=false.
-    await setInbox.run({ topicId: parentTopic.id, enabled: null }, caller);
-    assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
-
-    // 8. Per-item sendInboxNotices=true beats global=false AND topic=false.
-    await setInbox.run({ topicId: childTopic.id, enabled: false }, caller);
+    // 3. Per-item sendInboxNotices=true beats global=false.
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: true }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
 
-    // Inspect detail tracking metadata & top-level board_view inboxNotices.
     const detailBoard = await boardView.run({ tab: 'board', topicId: childTopic.id, selected: 'pr:acme/demo#1' }, caller) as {
-      inboxNotices: { global: boolean; topicOverrides: Array<{ topicId: string; enabled: boolean }> };
+      inboxNotices: { global: boolean };
       detail: {
         tracking: {
           sendInboxNotices: boolean | null;
@@ -639,24 +603,22 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
       };
     };
     assert.equal(detailBoard.inboxNotices.global, false);
-    assert.equal(detailBoard.inboxNotices.topicOverrides.length, 1);
     assert.equal(detailBoard.detail.tracking.sendInboxNotices, true);
     assert.equal(detailBoard.detail.tracking.effectiveInboxNotices, true);
-    assert.equal(detailBoard.detail.tracking.inheritedInboxNotices.source, 'topic');
+    assert.equal(detailBoard.detail.tracking.inheritedInboxNotices.source, 'global');
     assert.equal(detailBoard.detail.tracking.inheritedInboxNotices.enabled, false);
 
-    // 9. Per-item sendInboxNotices=false beats global=true AND topic=true.
-    await setInbox.run({ global: true, topicId: childTopic.id, enabled: true }, caller);
+    // 4. Per-item sendInboxNotices=false beats global=true.
+    await setInbox.run({ global: true }, caller);
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
 
-    // 10. Clear per-item override (null) -> falls back to topic=true.
+    // 5. Clear per-item override (null) -> falls back to global=true.
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
 
-    // 11. Repo rule (prRule.sendInboxNotices) sits between per-item and topic/global when enabled.
-    await setInbox.run({ global: false, topicId: childTopic.id, enabled: false }, caller);
-    await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
+    // 6. Repo rule (prRule.sendInboxNotices) sits between per-item and global when enabled.
+    await setInbox.run({ global: false }, caller);
     await repoUpdate.run({
       repo: 'acme/demo',
       syncNow: false,
@@ -682,7 +644,7 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
 
-    // Disabling prRule stops applying its sendInboxNotices override (falls back to topic/global=false).
+    // Disabling prRule stops applying its sendInboxNotices override (falls back to global=false).
     await repoUpdate.run({
       repo: 'acme/demo',
       syncNow: false,
@@ -690,13 +652,17 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 0 });
 
-    // 12. Digest mode respects per-item override when global is off.
+    // Resetting global with null restores default true.
+    await setInbox.run({ global: null }, caller);
+    assert.equal((await reposList.run({}, caller) as { inboxNotices: { global: boolean } }).inboxNotices.global, true);
+
+    // 7. Digest mode respects per-item override when global is off.
     await repoUpdate.run({
       repo: 'acme/demo',
       syncNow: false,
       prRule: { enabled: true, sendInboxNotices: null, notifyMode: 'digest', digestMinutes: 60, digestMaxItems: 1 },
     }, caller);
-    await setInbox.run({ global: false, topicId: childTopic.id, enabled: null }, caller);
+    await setInbox.run({ global: false }, caller);
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: true }, caller);
     assert.deepEqual(await triggerPoll(), { messagesAdded: 1, noticesAdded: 1 });
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: null }, caller);
@@ -707,22 +673,9 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
       prRule: { enabled: true, notifyMode: 'immediate' },
     }, caller);
 
-    // 13. inbox_notices_set validates all fields before mutating global or topic settings.
-    const hubTopic = [...topicsMap.values()].find((topic) => topic.plugin === 'github')!;
-    await setInbox.run({ global: true }, caller);
-    assert.throws(
-      () => setInbox.run({ global: false, topicId: hubTopic.id, enabled: false }, caller),
-      /global/,
-    );
-    assert.equal((await reposList.run({}, caller) as { inboxNotices: { global: boolean } }).inboxNotices.global, true);
-    assert.throws(
-      () => setInbox.run({ global: false, topicId: 'top_missing_xyz', enabled: false }, caller),
-      /没有这个主题/,
-    );
-    assert.equal((await reposList.run({}, caller) as { inboxNotices: { global: boolean } }).inboxNotices.global, true);
-
-    // 14. Permanent failure pause alert ALWAYS sends an inbox notice even when global, topic, and item are all false.
-    await setInbox.run({ global: false, topicId: childTopic.id, enabled: false }, caller);
+    // 8. Permanent failure pause alert ALWAYS sends an inbox notice even when global, repo rule, and item are all false.
+    await setInbox.run({ global: false }, caller);
+    await repoUpdate.run({ repo: 'acme/demo', syncNow: false, prRule: { enabled: true, sendInboxNotices: false } }, caller);
     await itemUpdate.run({ subjectKey: 'pr:acme/demo#1', sendInboxNotices: false }, caller);
     failPermanently = true;
     const noticesBeforePause = sentNotices.length;
@@ -732,7 +685,7 @@ test('inbox notice settings: global default, topic/ancestor precedence, paused a
     assert.equal(sentNotices.length, noticesBeforePause + 1);
     assert.equal(sentNotices.at(-1)!.key, 'github:paused:pr:acme/demo#1');
 
-    // 14. External config.changed for plugin:github publishes github.changed.
+    // 9. External config.changed for plugin:github publishes github.changed.
     const pushedBefore = pushedEvents.length;
     for (const listener of configListeners) listener({ scope: 'plugin:github', key: 'sendInboxNotices' });
     assert.equal(pushedEvents.length, pushedBefore + 1);

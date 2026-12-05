@@ -1,5 +1,5 @@
 pluginId: github
-version: 0.1.0-alpha.4
+version: 0.1.0-alpha.5
 name: GitHub 协作
 description:
   default: 查看 GitHub PR 和 Issue，按条目关联跟踪主题并接收更新通知。
@@ -28,7 +28,7 @@ configuration:
     kind: boolean
     required: false
     default: true
-    description: 开启后，新 PR / Issue、跟踪动态与聚合摘要发往主题时默认同步投递到机主收件箱；关闭后默认仅发往主题，可在具体主题「仓库」页、仓库编辑的「Issue / PR 通知」或单条 PR / Issue「编辑跟踪」中单独启用或禁用。跟踪出错暂停等需要人工处理的告警仍会发送到收件箱。
+    description: 开启后，新 PR / Issue、跟踪动态与聚合摘要发往主题时默认同步投递到机主收件箱；关闭后默认仅发往主题，可在具体仓库的「Issue / PR 通知」或单条 PR / Issue「编辑跟踪」中单独启用或禁用。跟踪出错暂停等需要人工处理的告警仍会发送到收件箱。
   - key: defaultIgnoreBots
     label: 新建仓库默认忽略 Bot
     kind: boolean
