@@ -79,7 +79,7 @@ const autoTrackRuleSchema: Schema = object({
   digestMinutes: describe(integer, '摘要等待分钟数，默认为 30。'),
   digestMaxItems: describe(integer, '达到该条数立即发送摘要，默认为 10。'),
   autoReply: describe(boolean, '在通知中提示负责成员评估是否在 GitHub 回复。'),
-  sendInboxNotices: describe(nullableBoolean, '该仓库此类型规则的常规动态是否默认发送到机主收件箱：true 启用通知，false 禁用通知，null 跟随主题/全局设置。'),
+  sendInboxNotices: describe(nullableBoolean, '该仓库此类型规则的常规动态是否默认发送到机主收件箱（仅规则启用时生效）：true 启用通知，false 禁用通知，null 继承当前主题、上级主题或全局默认。'),
 });
 
 function parseIgnorePatch(raw: Record<string, unknown> | undefined): IgnoreRulePatch | undefined {
@@ -684,7 +684,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           onlyMentioned: describe(nullableBoolean, '是否只通知 @ 指定账号的评论，null 表示沿用仓库默认值。'),
           mentionAccounts: describe(nullableStrings, '此条目关注的 GitHub 账号。传 null 使用默认账号。'),
           autoReply: describe(boolean, '是否在通知中提示负责成员评估是否在 GitHub 回复。'),
-          sendInboxNotices: describe(nullableBoolean, '是否将该条目的常规动态同步发送到机主收件箱：true 启用通知，false 禁用通知，null 跟随主题/全局设置。'),
+          sendInboxNotices: describe(nullableBoolean, '是否将该条目的常规动态同步发送到机主收件箱：true 启用通知，false 禁用通知，null 继承当前默认策略（启用的仓库 Issue / PR 规则 > 当前主题 > 上级主题 > 全局默认）。'),
           retry: describe(boolean, '重试暂停或退避中的跟踪，并立即检查一次。'),
         }),
         async (args: {
