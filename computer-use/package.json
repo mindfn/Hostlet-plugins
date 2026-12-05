@@ -20,5 +20,14 @@
     "prepack": "npm run build",
     "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test tests/*.test.ts",
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "computer-use"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }

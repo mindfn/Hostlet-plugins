@@ -29,5 +29,14 @@
     "@types/qrcode": "^1.5.5",
     "typescript": "^5.9.2"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "weixin"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
+  }
 }

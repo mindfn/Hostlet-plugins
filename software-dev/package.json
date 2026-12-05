@@ -17,5 +17,14 @@
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
     "test": "node --conditions=source --test --test-timeout=300000 tests/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "software-dev"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }
