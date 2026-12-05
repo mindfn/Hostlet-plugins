@@ -19,7 +19,7 @@ test('all actions must fit the stated batch before any input starts', () => {
 
 test('installed entry operations obey topic isolation, owner approval and plugin lifecycle', { skip: process.platform !== 'darwin' }, async t => {
   const dir = testDirectory('computer-use-fixture-');
-  for (const file of ['index.ts', 'actions.ts', 'package.json', 'plugin.yaml', 'skills']) cpSync(file, join(dir, file), { recursive: true });
+  for (const file of ['index.ts', 'actions.ts', 'package.json', 'plugin.yaml', 'icon.svg', 'skills']) cpSync(file, join(dir, file), { recursive: true });
   mkdirSync(join(dir, 'bin'));
   cpSync('tests/fixture-desktop.mjs', join(dir, 'bin/desktop'));
   chmodSync(join(dir, 'bin/desktop'), 0o755);
