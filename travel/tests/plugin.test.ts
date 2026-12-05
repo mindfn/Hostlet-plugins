@@ -5355,7 +5355,7 @@ test('bundled skills.dirs exposes both travel and travel-research skills with va
     assert.equal(researchMeta.name, 'travel-research');
     assert.ok(researchMeta.description.length > 10);
 
-    // Safety & freshness veto guardrails
+    // Safety & freshness veto guardrails (official advisories judged by active validity, not a 3-month cutoff)
     assert.match(researchText, /中国领事服务网/);
     assert.match(researchText, /US Department of State/);
     assert.match(researchText, /UK FCDO/);
@@ -5363,6 +5363,9 @@ test('bundled skills.dirs exposes both travel and travel-research skills with va
     assert.match(researchText, /加沙/);
     assert.match(researchText, /非洲/);
     assert.match(researchText, /核验日期/);
+    assert.match(researchText, /绝不因发布或修订日期早于 3 个月而过滤仍有效的官方限制/);
+    assert.match(researchText, /单一有效官方警示即可独立触发前置否决并劝阻/);
+    assert.match(researchText, /独立第二来源用于补充核验/);
 
     // Blocklist & authoritative source matrix
     assert.match(researchText, /严禁使用百度百科/);
