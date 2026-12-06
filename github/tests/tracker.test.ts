@@ -36,6 +36,7 @@ function baseSnapshot(overrides: Partial<SubjectSnapshot> = {}): SubjectSnapshot
     commentCount: 0,
     createdAt: now - 10_000,
     updatedAt: now,
+    closedAt: null,
     observedAt: now,
     ...overrides,
   };
@@ -145,7 +146,7 @@ test('tracker: single canonical binding per subject, dual cursors, structured in
   store.close();
 });
 
-test('tracker: auto-untracks closed issues immediately (bypassing digest) and rejects binding closed/merged items', async () => {
+test('tracker: ends tracking of an Issue past the close window and rejects binding closed/merged items', async () => {
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
@@ -160,6 +161,7 @@ test('tracker: auto-untracks closed issues immediately (bypassing digest) and re
       subjectKey: `${kind}:acme/demo#${number}`,
       url: `https://github.com/acme/demo/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
       state: kind === 'pr' ? 'merged' : issueState,
+      closedAt: issueState === 'closed' ? Date.now() - 10 * 60_000 : null,
       headSha: kind === 'pr' ? 'aaaa1111' : null,
       ciStatus: kind === 'pr' ? 'pass' : 'unknown',
       ciFingerprint: kind === 'pr' ? 'aaaa1111:pass:0' : null,
@@ -198,6 +200,63 @@ test('tracker: auto-untracks closed issues immediately (bypassing digest) and re
   assert.equal(store.getItem('pr:acme/demo#16')?.state, 'merged');
 
   store.close();
+});
+
+test('tracker: keeps recently closed Issue until it can include the fix comment in the terminal message', async (t) => {
+  let now = Date.parse('2026-12-06T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const iso = () => new Date(now).toISOString();
+  const store = new GitHubStore(':memory:');
+  t.after(() => store.close());
+  const sent: TopicNotification[] = [];
+  let closedAt: string | null = null;
+  let commentReadMs = 0;
+  const comments = [{ id: 100, body: 'Already seen', created_at: iso(), user: { login: 'maintainer' } }];
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'test-token',
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/user') return Response.json({ login: 'reporter' });
+      if (url.pathname === '/repos/acme/demo/issues/42/comments') {
+        now += commentReadMs;
+        return Response.json(comments);
+      }
+      assert.equal(url.pathname, '/repos/acme/demo/issues/42');
+      return Response.json({ number: 42, state: closedAt ? 'closed' : 'open', closed_at: closedAt, comments: comments.length });
+    },
+  });
+  const tracker = new GitHubTracker({
+    store, api,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
+  });
+  const key = 'issue:acme/demo#42';
+  await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 42, topicId: 'top_report', memberId: '@reporter' });
+
+  now += 1000;
+  comments.push({ id: 101, body: 'Merged the fix', created_at: iso(), user: { login: 'maintainer' } });
+  closedAt = iso();
+  assert.equal((await tracker.pollDueBatch()).polled, 1);
+  assert.equal(store.getItem(key)?.state, 'closed');
+  assert.equal(store.getTracking(key)?.baseline.conversationCommentCursor, 100);
+  assert.equal(sent.length, 0);
+  now += 60_000;
+  comments.push({ id: 102, body: 'Fixed in release 1.2.3', created_at: iso(), user: { login: 'maintainer' } });
+  assert.equal((await tracker.pollDueBatch()).polled, 0);
+  now += 59_999;
+  commentReadMs = 1_000;
+  const beforeDeadline = store.getTracking(key);
+  assert.ok(beforeDeadline);
+  assert.equal((await tracker.pollOne(beforeDeadline)).delivered, 0, 'read again if the request started before the window ended');
+  commentReadMs = 0;
+  assert.equal((await tracker.pollDueBatch()).delivered, 3);
+  assert.equal(store.getTracking(key), null);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.topicId, 'top_report');
+  assert.equal(sent[0]!.memberId, '@reporter');
+  assert.match(sent[0]!.content, /已关闭（跟踪自动结束）/);
+  assert.deepEqual(sent[0]!.parts.map((part) => part.type === 'excerpt' && part.text), ['Merged the fix', 'Fixed in release 1.2.3']);
+  assert.equal((await tracker.pollDueBatch()).polled, 0);
 });
 
 test('tracker: stale poll after unbind/rebind does not delete new binding, overwrite open state, or notify old topic; concurrent polls send terminal notice once', async () => {

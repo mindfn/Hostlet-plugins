@@ -34,6 +34,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         lastActiveAt: Date.now(),
         archivedAt: null,
         deletedAt: null,
+        ...(input.defaultMember ? { defaultMember: input.defaultMember } : {}),
       };
       topicsMap.set(id, topic);
       return topic;
@@ -41,8 +42,24 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
 
     let boardFetchRound = 0;
     let detailLoads = 0;
+    let createdDetailLoads = 0;
+    let issuePosts = 0;
+    let archiveAfterCreate: Topic | null = null;
     const fakeApi = {
       getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+      createIssue: async (repo: string, { title, body }: { title: string; body?: string }): Promise<SubjectSnapshot> => {
+        const now = Date.now();
+        const number = ++issuePosts;
+        if (archiveAfterCreate) archiveAfterCreate.archivedAt = now;
+        return {
+          repo, kind: 'issue', number, subjectKey: `issue:${repo.toLowerCase()}#${number}`,
+          title, body: body ?? '', url: `https://github.com/${repo}/issues/${number}`, author: 'mindfn',
+          state: 'open', draft: false, labels: [], headSha: null, mergeableState: null,
+          ciStatus: 'unknown', ciBlockers: 0, ciFingerprint: null, reviewDecision: null,
+          reviews: [], reviewThreads: {}, unresolvedThreads: 0, conversationComments: [], inlineComments: [],
+          commentCount: 0, createdAt: now, updatedAt: now, closedAt: null, observedAt: now,
+        };
+      },
       fetchRepoBoardItems: async (repo: string): Promise<{ items: RepoItemSummary[]; notModified: boolean }> => {
         if (repo === 'acme/paged') {
           const items: RepoItemSummary[] = Array.from({ length: 42 }, (_, index) => ({
@@ -96,6 +113,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       },
       fetchSubjectSnapshot: async (repo: string, kind: 'pr' | 'issue', number: number): Promise<SubjectSnapshot> => {
         if (repo === 'acme/demo' && number === 12) detailLoads++;
+        if (repo === 'acme/submissions') createdDetailLoads++;
         const now = Date.now();
         const comments = number === 12
           ? Array.from({ length: 25 }, (_, i) => ({
@@ -115,7 +133,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           ciFingerprint: kind === 'pr' ? '11112222:pass:0' : null,
           reviewDecision: null, reviews: [], reviewThreads: {}, unresolvedThreads: 0,
           conversationComments: comments, inlineComments: [], commentCount: comments.length,
-          createdAt: 1000, updatedAt: now, observedAt: now,
+          createdAt: 1000, updatedAt: now, closedAt: null, observedAt: now,
         };
       },
     } as unknown as GitHubApiClient;
@@ -196,14 +214,14 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const hub = [...topicsMap.values()].find((topic) => topic.plugin === 'github');
     assert.ok(hub, 'the hub topic comes from ext.topic()');
 
-    const agentOps = [...ops.values()].filter((op) => op.agent === true);
+    const agentOps = [...ops.values()].filter((op) => op.agent);
     const checkDescriptions = (schema: Schema) => {
       for (const [name, field] of Object.entries(schema.properties ?? {})) {
         assert.ok(field.description && field.type, name);
         checkDescriptions(field);
       }
     };
-    assert.equal(agentOps.length, 8);
+    assert.equal(agentOps.length, 9);
     for (const op of agentOps) {
       assert.equal(op.tool, undefined, `${op.name} should be exposed via host_invoke only`);
       checkDescriptions(op.input!);
@@ -408,6 +426,50 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
     assert.equal(closedGet.item.tracking, null);
 
+    const create = ops.get('github.issue_create')!;
+    assert.equal(create.agent, 'approve');
+    assert.equal(create.topic, 'topicId');
+    assert.deepEqual(create.http, ['POST', '/api/plugins/github/issues']);
+    const project = makeTopic({ title: 'Issue reports', defaultMember: '@agy' });
+    const agent = { ...caller, topicId: project.id };
+    const issueArgs = { repo: 'https://github.com/acme/submissions.git', title: '  New bug  ', body: 'Reproduction steps' };
+    const normalized = create.normalize!(issueArgs, agent);
+    const receipt = create.approval!(normalized, issueArgs, agent);
+    assert.equal(receipt?.target, 'acme/submissions');
+    assert.match(receipt?.impact ?? '', /New bug/);
+    assert.throws(() => create.normalize!({ ...issueArgs, title: '  ' }, agent), /请填写 Issue 标题/);
+    assert.throws(() => create.normalize!({ ...issueArgs, repo: 'acme/..' }, agent), /无效仓库地址/);
+    assert.throws(() => create.validate!({ ...normalized, topicId: 'top_missing' }, agent), /没有这个主题/);
+    assert.equal(issuePosts, 0);
+
+    create.validate!(normalized, agent);
+    const created = await create.run(normalized, agent) as { subjectKey: string; url: string; tracking: unknown };
+    assert.equal(created.url, 'https://github.com/acme/submissions/issues/1');
+    assert.deepEqual(created.tracking, { topicId: project.id, memberId: '@agy' });
+    const cached = await get.run({ subjectKey: created.subjectKey }, agent) as {
+      item: { title: string; body: string; tracking: { onlyMentioned: boolean } };
+    };
+    assert.equal(cached.item.title, 'New bug');
+    assert.equal(cached.item.body, 'Reproduction steps');
+    assert.equal(cached.item.tracking.onlyMentioned, false);
+    assert.equal(createdDetailLoads, 0, 'the created Issue response is the initial tracking snapshot');
+
+    const owner = await create.run({ ...normalized, topicId: project.id }, {}) as { tracking: unknown };
+    assert.deepEqual(owner.tracking, { topicId: project.id, memberId: '@agy' });
+    const optedOut = await create.run({ ...normalized, topicId: project.id, tracking: false }, {}) as { tracking: unknown };
+    assert.equal(optedOut.tracking, null);
+
+    archiveAfterCreate = project;
+    create.validate!(normalized, agent);
+    const partial = await create.run(normalized, agent) as { subjectKey: string; url: string; tracking: unknown; localError: string };
+    assert.equal(partial.url, 'https://github.com/acme/submissions/issues/4');
+    assert.equal(partial.tracking, null);
+    assert.match(partial.localError, /关联主题已不可用/);
+    const stillCached = await get.run({ subjectKey: partial.subjectKey }, {}) as { item: { tracking: unknown } };
+    assert.equal(stillCached.item.tracking, null);
+    assert.equal(issuePosts, 4);
+    assert.equal(createdDetailLoads, 0);
+
     for (const d of disposers) d();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -474,7 +536,7 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
             createdAt: now, updatedAt: now,
           }],
           inlineComments: [], commentCount: 1,
-          createdAt: 1000, updatedAt: now, observedAt: now,
+          createdAt: 1000, updatedAt: now, closedAt: null, observedAt: now,
         };
       },
     } as unknown as GitHubApiClient;

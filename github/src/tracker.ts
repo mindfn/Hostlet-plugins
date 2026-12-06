@@ -53,6 +53,7 @@ export interface TrackerDelivery {
 
 const PERMANENT_PAUSE_THRESHOLD = 3;
 const MAX_BACKOFF_MS = 15 * 60_000;
+const ISSUE_CLOSE_GRACE_MS = 2 * 60_000;
 
 export function baselineFromSnapshot(snapshot: SubjectSnapshot, prev?: TrackingBaseline): TrackingBaseline {
   const base = prev
@@ -519,6 +520,25 @@ export class GitHubTracker {
       const current = this.store.getTracking(binding.subjectKey);
       if (!current || current.createdAt !== binding.createdAt) {
         return { binding: current, delivered: 0, queuedDigest: 0, ignored: 0 };
+      }
+
+      if (snapshot.kind === 'issue' && snapshot.state === 'closed' && snapshot.closedAt !== null) {
+        const finishAfter = snapshot.closedAt + ISSUE_CLOSE_GRACE_MS;
+        if (snapshot.observedAt < finishAfter) {
+          // Keep the cursor so the terminal message includes comments from both sides of the close.
+          this.persistSnapshotToBoard(snapshot);
+          const updated = this.store.saveTracking({
+            ...current,
+            status: 'active',
+            nextPollAt: finishAfter,
+            consecutiveFailures: 0,
+            lastPolledAt: now,
+            lastError: null,
+            updatedAt: now,
+          });
+          this.delivery.onChanged?.();
+          return { binding: updated, delivered: 0, queuedDigest: 0, ignored: 0 };
+        }
       }
 
       const repoCfg = this.store.getRepo(current.repo);

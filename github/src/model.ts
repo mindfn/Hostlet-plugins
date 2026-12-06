@@ -301,7 +301,9 @@ export function normalizeRepo(repo: string): string {
     .split('/')
     .slice(0, 2)
     .join('/');
-  if (!REPO_RE.test(trimmed)) throw new Error(`无效仓库地址（示例：https://github.com/xx/xxx.git 或 owner/repo）：${repo}`);
+  if (!REPO_RE.test(trimmed) || trimmed.split('/').some((part) => part === '.' || part === '..')) {
+    throw new Error(`无效仓库地址（示例：https://github.com/xx/xxx.git 或 owner/repo）：${repo}`);
+  }
   return trimmed;
 }
 

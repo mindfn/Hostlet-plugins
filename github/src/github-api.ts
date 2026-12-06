@@ -75,6 +75,7 @@ export interface SubjectSnapshot {
   commentCount: number;
   createdAt: number;
   updatedAt: number;
+  closedAt: number | null;
   observedAt: number;
 }
 
@@ -129,10 +130,63 @@ interface RawReview {
   submitted_at?: string;
 }
 
+interface RawItem {
+  number: number;
+  title?: string;
+  body?: string;
+  html_url?: string;
+  state?: string;
+  draft?: boolean;
+  closed_at?: string | null;
+  merged_at?: string | null;
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
+  comments?: number;
+  review_comments?: number;
+  user?: { login?: string };
+  labels?: Array<{ name?: string }>;
+  head?: { sha?: string };
+  created_at?: string;
+  updated_at?: string;
+}
+
 function parseTime(iso: string | null | undefined, fallback = Date.now()): number {
   if (!iso) return fallback;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : fallback;
+}
+
+function snapshotFromMetadata(repo: string, kind: ItemKind, meta: RawItem, observedAt: number): SubjectSnapshot {
+  const number = meta.number;
+  return {
+    repo,
+    kind,
+    number,
+    subjectKey: subjectKeyOf(kind, repo, number),
+    title: sanitizeExternalText(meta.title) || `#${number}`,
+    body: sanitizeExternalText(meta.body),
+    url: safeExternalUrl(meta.html_url) ?? `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+    author: meta.user?.login ?? 'unknown',
+    state: meta.merged_at ? 'merged' : meta.state === 'closed' ? 'closed' : 'open',
+    draft: meta.draft === true,
+    labels: (meta.labels ?? []).map((l) => l.name ?? '').filter(Boolean),
+    headSha: kind === 'pr' ? (meta.head?.sha ?? null) : null,
+    mergeableState: meta.mergeable == null ? meta.mergeable_state?.toUpperCase() ?? null : meta.mergeable ? 'CLEAN' : 'DIRTY',
+    ciStatus: 'unknown',
+    ciBlockers: 0,
+    ciFingerprint: null,
+    reviewDecision: null,
+    reviews: [],
+    reviewThreads: {},
+    unresolvedThreads: 0,
+    conversationComments: [],
+    inlineComments: [],
+    commentCount: (meta.comments ?? 0) + (meta.review_comments ?? 0),
+    createdAt: parseTime(meta.created_at, observedAt),
+    updatedAt: parseTime(meta.updated_at, observedAt),
+    closedAt: parseTime(meta.closed_at, 0) || null,
+    observedAt,
+  };
 }
 
 function parseLastPage(linkHeader: string | null): number | null {
@@ -350,6 +404,19 @@ export class GitHubApiClient {
     return { login, source };
   }
 
+  async createIssue(repo: string, input: { title: string; body?: string }): Promise<SubjectSnapshot> {
+    const { data } = await this.getJson<RawItem>(`/repos/${repo}/issues`, { method: 'POST', body: input }).catch((error: unknown) => {
+      if (error instanceof GitHubApiError && (error.status === null || error.status >= 500)) {
+        throw new Error(`${error.message}。请先在目标仓库确认 Issue 是否已创建，再提交。`, { cause: error });
+      }
+      throw error;
+    });
+    if (!data) {
+      throw new Error('GitHub 未返回创建结果，请先到仓库确认 Issue 是否已创建。');
+    }
+    return snapshotFromMetadata(repo, 'issue', data, Date.now());
+  }
+
   /**
    * True bounded pagination for comment endpoints:
    * - Incremental mode (sinceId > 0): sends `since=(sinceIso - 1s)` when available and scans up to `maxPages`.
@@ -367,6 +434,7 @@ export class GitHubApiClient {
       sinceIso?: string | null;
       maxPages?: number;
       tailOnly?: boolean;
+      includeLatest?: boolean;
       signal?: AbortSignal;
     } = {},
   ): Promise<{ comments: CachedComment[]; reachedEnd: boolean; pagesFetched: number }> {
@@ -404,9 +472,15 @@ export class GitHubApiClient {
     const collected: CachedComment[] = [];
     let pagesFetched = 0;
     let reachedEnd = false;
+    let pageOffset = 0;
     for (let page = 1; page <= maxPages; page++) {
-      const path = `${endpoint}${sep}per_page=100&page=${page}${sinceQuery}`;
-      const { data } = await this.getJson<RawComment[]>(path, { signal: opts.signal });
+      const requestedPage = page + pageOffset;
+      const path = `${endpoint}${sep}per_page=100&page=${requestedPage}${sinceQuery}`;
+      const { data, headers } = await this.getJson<RawComment[]>(path, { signal: opts.signal });
+      if (page === 1 && opts.includeLatest) {
+        // Closing drops the cursor. Use the remaining budget for the pages with the newest replies.
+        pageOffset = Math.max(0, (parseLastPage(headers.get('link')) ?? 0) - maxPages);
+      }
       pagesFetched++;
       const rows = data ?? [];
       for (const raw of rows) {
@@ -551,31 +625,13 @@ export class GitHubApiClient {
   ): Promise<SubjectSnapshot> {
     const observedAt = Date.now();
     const endpoint = kind === 'pr' ? `/repos/${repo}/pulls/${number}` : `/repos/${repo}/issues/${number}`;
-    const { data: meta } = await this.getJson<{
-      number: number;
-      title?: string;
-      body?: string;
-      html_url?: string;
-      state?: string;
-      draft?: boolean;
-      merged_at?: string | null;
-      mergeable?: boolean | null;
-      mergeable_state?: string | null;
-      comments?: number;
-      review_comments?: number;
-      user?: { login?: string };
-      labels?: Array<{ name?: string }>;
-      head?: { sha?: string };
-      created_at?: string;
-      updated_at?: string;
-    }>(endpoint, { signal: opts.signal });
+    const { data: meta } = await this.getJson<RawItem>(endpoint, { signal: opts.signal });
 
     if (!meta) {
       throw new GitHubApiError({ status: 404, kind: 'permanent', code: 'not_found', message: `未找到 ${repo}#${number}` });
     }
 
-    const state: ProviderState = meta.merged_at ? 'merged' : meta.state === 'closed' ? 'closed' : 'open';
-    const headSha = kind === 'pr' ? (meta.head?.sha ?? null) : null;
+    const snapshot = snapshotFromMetadata(repo, kind, meta, observedAt);
     const convRes = await this.fetchCommentsBounded(
       `/repos/${repo}/issues/${number}/comments`,
       repo,
@@ -586,18 +642,12 @@ export class GitHubApiClient {
         sinceId: opts.conversationCursor ?? 0,
         sinceIso: opts.conversationSince ?? null,
         tailOnly: opts.tailOnly,
+        includeLatest: kind === 'issue' && snapshot.state === 'closed',
         signal: opts.signal,
       },
     );
 
-    let inlineComments: CachedComment[] = [];
-    let reviews: ReviewFact[] = [];
-    let ciStatus: CiStatus = 'unknown';
-    let ciBlockers = 0;
-    let ciFingerprint: string | null = null;
-    let reviewThreads: Record<string, ReviewThreadSnapshot> = {};
-    let unresolvedThreads = 0;
-    let reviewDecision: string | null = null;
+    snapshot.conversationComments = convRes.comments;
 
     if (kind === 'pr') {
       const [inlineRes, fetchedReviews, ciRes, threadsRes] = await Promise.all([
@@ -615,57 +665,32 @@ export class GitHubApiClient {
           },
         ),
         this.fetchReviewsBounded(repo, number, { signal: opts.signal }),
-        headSha ? this.fetchCiSummary(repo, headSha, opts.signal) : Promise.resolve({ ciStatus: 'unknown' as CiStatus, ciBlockers: 0, ciFingerprint: '' }),
+        snapshot.headSha
+          ? this.fetchCiSummary(repo, snapshot.headSha, opts.signal)
+          : Promise.resolve({ ciStatus: 'unknown' as CiStatus, ciBlockers: 0, ciFingerprint: '' }),
         this.fetchPrReviewThreads(repo, number, opts.signal),
       ]);
-      inlineComments = inlineRes.comments;
-      reviews = fetchedReviews;
-      ciStatus = ciRes.ciStatus;
-      ciBlockers = ciRes.ciBlockers;
-      ciFingerprint = ciRes.ciFingerprint || null;
-      reviewThreads = threadsRes.threads;
-      unresolvedThreads = threadsRes.unresolvedThreads;
+      snapshot.inlineComments = inlineRes.comments;
+      snapshot.reviews = fetchedReviews;
+      snapshot.ciStatus = ciRes.ciStatus;
+      snapshot.ciBlockers = ciRes.ciBlockers;
+      snapshot.ciFingerprint = ciRes.ciFingerprint || null;
+      snapshot.reviewThreads = threadsRes.threads;
+      snapshot.unresolvedThreads = threadsRes.unresolvedThreads;
 
       // Derive latest formal review decision per reviewer.
       const latestByReviewer = new Map<string, string>();
-      for (const r of reviews) {
+      for (const r of fetchedReviews) {
         if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED') {
           latestByReviewer.set(r.author.toLowerCase(), r.state);
         }
       }
       const states = [...latestByReviewer.values()];
-      if (states.includes('CHANGES_REQUESTED')) reviewDecision = 'CHANGES_REQUESTED';
-      else if (states.includes('APPROVED')) reviewDecision = 'APPROVED';
+      if (states.includes('CHANGES_REQUESTED')) snapshot.reviewDecision = 'CHANGES_REQUESTED';
+      else if (states.includes('APPROVED')) snapshot.reviewDecision = 'APPROVED';
     }
 
-    return {
-      repo,
-      kind,
-      number,
-      subjectKey: subjectKeyOf(kind, repo, number),
-      title: sanitizeExternalText(meta.title) || `#${number}`,
-      body: sanitizeExternalText(meta.body),
-      url: safeExternalUrl(meta.html_url) ?? `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
-      author: meta.user?.login ?? 'unknown',
-      state,
-      draft: meta.draft === true,
-      labels: (meta.labels ?? []).map((l) => l.name ?? '').filter(Boolean),
-      headSha,
-      mergeableState: meta.mergeable == null ? meta.mergeable_state?.toUpperCase() ?? null : meta.mergeable ? 'CLEAN' : 'DIRTY',
-      ciStatus,
-      ciBlockers,
-      ciFingerprint,
-      reviewDecision,
-      reviews,
-      reviewThreads,
-      unresolvedThreads,
-      conversationComments: convRes.comments,
-      inlineComments,
-      commentCount: (meta.comments ?? 0) + (meta.review_comments ?? 0),
-      createdAt: parseTime(meta.created_at),
-      updatedAt: parseTime(meta.updated_at),
-      observedAt,
-    };
+    return snapshot;
   }
 
   // The Issues endpoint lists both kinds and includes the conversation comment count for PRs.

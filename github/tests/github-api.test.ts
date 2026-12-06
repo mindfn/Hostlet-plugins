@@ -10,6 +10,47 @@ function jsonResponse(body: unknown, opts: { status?: number; headers?: Record<s
   });
 }
 
+test('github-api: createIssue publishes once and returns an initial snapshot from the response', async () => {
+  const body = { title: 'Fixture issue', body: 'Steps\n\n1. Open **the board**' };
+  let posts = 0;
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'test-token',
+    fetchImpl: async (input, init) => {
+      posts++;
+      assert.equal(String(input), 'https://api.github.com/repos/acme/demo/issues');
+      assert.equal(init?.method, 'POST');
+      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer test-token');
+      assert.deepEqual(JSON.parse(String(init?.body)), body);
+      return jsonResponse({
+        ...body, number: 73, user: { login: 'reporter' }, state: 'open',
+        html_url: 'https://github.com/acme/demo/issues/73', closed_at: null,
+      }, { status: 201 });
+    },
+  });
+
+  const issue = await api.createIssue('acme/demo', body);
+  assert.equal(posts, 1);
+  assert.equal(issue.subjectKey, 'issue:acme/demo#73');
+  assert.equal(issue.author, 'reporter');
+  assert.equal(issue.url, 'https://github.com/acme/demo/issues/73');
+  assert.equal(issue.state, 'open');
+  assert.equal(issue.closedAt, null);
+  assert.deepEqual(issue.conversationComments, []);
+});
+
+test('github-api: a failed issue creation is not retried on network error', async () => {
+  let attempts = 0;
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'test-token',
+    fetchImpl: async () => {
+      attempts++;
+      throw new Error('connection dropped');
+    },
+  });
+  await assert.rejects(() => api.createIssue('acme/demo', { title: 'Fixture issue' }), /connection dropped.*确认 Issue 是否已创建/);
+  assert.equal(attempts, 1);
+});
+
 test('github-api: tailOnly baseline jumps straight to rel="last" page on huge comment threads', async () => {
   const urls: string[] = [];
   const api = new GitHubApiClient({
@@ -66,6 +107,33 @@ test('github-api: incremental comments enforce since=(created_at-1s), id>sinceId
   assert.equal(res.reachedEnd, false);
   assert.ok(urls[0]!.includes('since=2026-11-27T02%3A00%3A04.000Z'));
   assert.ok(res.comments.every((c) => c.id > 150));
+});
+
+test('github-api: a closed Issue pulls the latest comments within the pagination limit', async () => {
+  const pages: number[] = [];
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'test-token',
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      if (!url.pathname.endsWith('/comments')) {
+        return jsonResponse({ number: 11, state: 'closed', closed_at: '2026-12-06T11:00:00Z' });
+      }
+      const page = Number(url.searchParams.get('page'));
+      pages.push(page);
+      const count = page === 10 ? 1 : 100;
+      const rows = Array.from({ length: count }, (_, index) => ({
+        id: (page - 1) * 100 + index + 1,
+        body: page === 10 ? 'Final repair note' : 'Earlier reply',
+        created_at: '2026-12-06T11:01:00Z',
+      }));
+      return jsonResponse(rows, { headers: { link: '<https://api.github.com/repos/acme/demo/issues/11/comments?per_page=100&page=10>; rel="last"' } });
+    },
+  });
+
+  const snapshot = await api.fetchSubjectSnapshot('acme/demo', 'issue', 11, { conversationCursor: 1 });
+  assert.deepEqual(pages, [1, 7, 8, 9, 10]);
+  assert.equal(snapshot.conversationComments.at(-1)?.body, 'Final repair note');
+  assert.equal(snapshot.closedAt, Date.parse('2026-12-06T11:00:00Z'));
 });
 
 test('github-api: the repo list includes PR state, draft, author and discussion count and honors 304', async () => {

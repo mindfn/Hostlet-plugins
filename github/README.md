@@ -6,12 +6,13 @@ Hostlet 独立外部插件：轻量化 GitHub 仓库看板与单归属 PR / Issu
 
 - **两层视图（看板 / 仓库）**：看板默认显示当前主题关联的开放条目，点筛选标签的「×」可放宽范围。列表按 GitHub 主状态分组，每页 20 条，显示作者和评论数。点进详情按需获取 CI、冲突与审查状态。仓库页用于添加仓库和设置拉取周期。
 - **登记 PR / Issue**：粘贴完整 GitHub 链接并继续，打开条目详情和与编辑共用的跟踪表单。可单独跟踪尚未添加到仓库页的条目。
+- 从看板或 `github.issue_create` 使用当前 GitHub 凭据新建 Issue，默认跟踪到当前主题。Issue 关闭两分钟后的首次轮询会读取补充评论并完成跟踪。
 - **每条 PR / Issue 唯一 Tracking 归属**：数据库主键约束唯一的主题、负责成员和备注。看板可直接打开跟踪主题，完整讨论可在 GitHub 或用评论工具分页阅读。
 - **Maintainer 级仓库扩展配置**：
   - 独立启禁「Issue 通知」与「PR 通知」，分别配置关联主题或新建主题、默认负责成员、触发范围与通知策略。
   - 仓库级 Ignore 规则（黑/白名单、Bot 忽略与放行、自身回声、正文正则），过滤只作用于通知不阻断游标。
 - 「仓库」页通过 Hostlet 原生定时任务分别管理仓库扫描和已跟踪条目轮询。新安装时仓库扫描默认每 30 分钟运行，供看板刷新和发现新 PR / Issue。跟踪轮询默认每 5 分钟检查已跟踪条目的评论、评审、CI 和状态。覆盖安装时仓库扫描沿用原任务的周期和启停。
-- **精简统一接口**：8 个正交宿主接口（`github.items_query`、`github.item_get`、`github.item_comments`、`github.item_update`、`github.repos_list`、`github.repo_update`、`github.repo_delete`、`github.sync`），统一经 `host_apis / host_api_info / host_invoke` 调用（零常驻 MCP 工具开销），全链路真分页与 64KB 预算保护。
+- 成员通过 `host_apis / host_api_info / host_invoke` 查看、创建、跟踪和同步 GitHub 条目。发布 Issue 走宿主审批，列表和评论支持分页与 64 KB 预算。
 
 ## 开发与验证
 

@@ -743,6 +743,43 @@ export default function (ui) {
           await ui.request('POST', endpoint('repos/delete'), { repo });
         });
       },
+      openCreateIssue() {
+        const topicId = ui.topic().id;
+        const st = stateFor(topicId);
+        const tracking = { id: 'gh-issue-tracking', label: t('issueTracking'), type: 'switch', value: true };
+        ui.dialog({
+          title: t('createIssue'),
+          ok: t('submitIssue'),
+          fields: [
+            { id: 'gh-issue-repo', label: t('filterRepo'), value: st.repo || '', placeholder: 'owner/repo', req: true },
+            { id: 'gh-issue-title', label: t('issueTitle'), req: true },
+            { id: 'gh-issue-body', label: t('issueBody'), area: true, rows: 6 },
+            tracking,
+          ],
+          on: async () => {
+            const issue = await ui.request('POST', endpoint('issues'), {
+              repo: ui.val('gh-issue-repo'),
+              title: ui.val('gh-issue-title'),
+              body: ui.val('gh-issue-body', true),
+              tracking: tracking.value,
+              topicId,
+            });
+            st.selected = issue.subjectKey;
+            if (ui.topic()?.id !== topicId) return;
+            if (issue.localError) {
+              ui.dialog({
+                title: t('issueCreated'),
+                ok: ui.tc('hl.common.ok'),
+                ack: true,
+                foot: { text: issue.localError, links: [{ label: t('openGithub'), href: issue.url }] },
+              });
+            } else {
+              ui.toast(t('issueCreated'));
+            }
+            ui.render();
+          },
+        });
+      },
       openRegisterDialog() {
         const topicId = HL.topic.id;
         const st = stateFor(topicId);

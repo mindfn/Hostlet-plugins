@@ -103,6 +103,14 @@ export interface GitHubPluginOptions {
   disableAutoBoardRefresh?: boolean;
 }
 
+interface CreateIssueInput {
+  repo: string;
+  title: string;
+  body?: string;
+  tracking?: boolean;
+  topicId?: string;
+}
+
 export default function githubPlugin(home: Home, ext: ExternalPluginContext, testOpts: GitHubPluginOptions = {}): Plugin {
   return {
     name: 'github',
@@ -300,7 +308,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       ctx.effect(() => unregisterConsole?.());
 
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
-      ctx.effect(entry.group('github', 'GitHub PR/Issue 看板、单归属跟踪与仓库配置'));
+      ctx.effect(entry.group('github', 'GitHub PR/Issue 看板、创建 Issue、单归属跟踪与仓库配置'));
 
       const op = (
         name: string,
@@ -598,6 +606,64 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         },
         { agent: true },
       );
+
+      ctx.effect(entry.op({
+        name: 'github.issue_create',
+        http: ['POST', `${API}/issues`],
+        about: '在 GitHub 创建 Issue，默认关联当前主题并开启跟踪。',
+        agent: 'approve',
+        workload: 'external',
+        topic: 'topicId',
+        input: object({
+          repo: repoInput,
+          title: describe(string, 'Issue 标题。'),
+          body: describe(string, 'Issue 正文（支持 Markdown）。'),
+          tracking: describe(boolean, '默认开启跟踪。传 false 仅创建 Issue。'),
+          topicId: describe(string, '开启跟踪时的关联主题。'),
+        }, ['repo', 'title']),
+        normalize(args: CreateIssueInput) {
+          const title = args.title.trim();
+          if (!title) throw new Error('请填写 Issue 标题');
+          return { ...args, repo: normalizeRepo(args.repo), title };
+        },
+        validate(args: CreateIssueInput, caller) {
+          if (args.tracking !== false) needTopic(args.topicId ?? caller.topicId ?? hubId, true);
+        },
+        approval(args: CreateIssueInput) {
+          return {
+            title: '在 GitHub 创建 Issue',
+            target: args.repo,
+            impact: `使用当前 GitHub 凭据发布「${singleLine(args.title)}」。${args.tracking === false ? '' : '创建后开启跟踪。'}`,
+            risk: '仓库有访问权限的人可见，GitHub 可能通知订阅者。',
+          };
+        },
+        async run(args: CreateIssueInput, caller) {
+          const topicId = args.tracking === false ? null : (args.topicId ?? caller.topicId ?? hubId);
+          const snapshot = await api.createIssue(args.repo, { title: args.title, body: args.body });
+          const { subjectKey, repo, number, title, url } = snapshot;
+          const created = { subjectKey, repo, number, title, url };
+          try {
+            const topic = topicId ? topics.get(topicId) : undefined;
+            if (topic && activeTopic(topic)) {
+              const { binding } = await tracker.bind({
+                repo, kind: 'issue', number, topicId: topic.id, snapshot,
+                memberId: caller.member?.id ?? topic.defaultMember ?? null,
+                onlyMentioned: false,
+              });
+              return { ...created, tracking: { topicId: binding.topicId, memberId: binding.memberId } };
+            }
+            tracker.persistSnapshotToBoard(snapshot);
+            publish();
+            return {
+              ...created, tracking: null,
+              ...(topicId ? { localError: '关联主题已不可用，请用 Issue 链接重新登记跟踪。' } : {}),
+            };
+          } catch (error) {
+            // The GitHub write succeeded. Return the link so a local failure can be retried via item_update.
+            return { ...created, tracking: null, localError: redactErrorMessage(error) };
+          }
+        },
+      }));
 
       op(
         'item_update',
