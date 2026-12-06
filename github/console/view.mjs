@@ -764,14 +764,15 @@ export default function (ui) {
               tracking: tracking.value,
               topicId,
             });
-            st.selected = issue.subjectKey;
+            if (!issue.localError) st.selected = issue.subjectKey;
             if (ui.topic()?.id !== topicId) return;
             if (issue.localError) {
               ui.dialog({
                 title: t('issueCreated'),
                 ok: ui.tc('hl.common.ok'),
                 ack: true,
-                foot: { text: issue.localError, links: [{ label: t('openGithub'), href: issue.url }] },
+                error: issue.localError,
+                foot: { links: [{ label: t('openGithub'), href: issue.url }] },
               });
             } else {
               ui.toast(t('issueCreated'));
