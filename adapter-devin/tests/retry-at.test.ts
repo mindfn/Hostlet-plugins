@@ -35,6 +35,7 @@ test('devinRetryAt rejects malformed, expired and unrelated reset messages', () 
     limited('Provider unavailable. Retry at 20:10 UTC.'),
     limited(`${prefix} (at 20:10).`),
     limited('You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 5 minutes.'),
+    limited('You have reached the rate limit for this model.'),
   ];
   for (const error of invalid) assert.equal(devinRetryAt(error, now), undefined, error.message);
 });

@@ -3,6 +3,7 @@ import modelLimits from './model-limit.json' with { type: 'json' };
 
 const sessionId = 'fixture-session';
 const held = [];
+let limited = false;
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const reply = (id, result) => send({ id, result });
 const update = (sessionUpdate, fields) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...fields } } });
@@ -20,12 +21,19 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (method !== 'session/prompt') continue;
   const body = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0];
-  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain|model-limit)\b/g)?.at(-1);
-  if (command === '!model-limit') {
-    const date = new Date(Date.now() + 5 * 60_000);
-    const stamp = `${date.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })} ${date.getUTCDate()} ${date.toISOString().slice(11,16)} UTC`;
-    const sample = modelLimits[0].error;
-    send({ id, error: { ...sample, message: sample.message.replace('20:01 UTC', stamp) } });
+  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain|model-limit|provider-down|limit-no-time)\b/g)?.at(-1);
+  const sample = modelLimits[0].error;
+  if (command === '!provider-down') {
+    send({ id, error: { ...sample, message: 'Upstream service unavailable.' } });
+    continue;
+  }
+  if (command === '!limit-no-time') {
+    send({ id, error: { ...sample, message: 'You have reached the rate limit for this model.' } });
+    continue;
+  }
+  if (command === '!model-limit' && !limited) {
+    limited = true;
+    send({ id, error: sample });
     continue;
   }
   if (command === '!draft' || command === '!further') {
