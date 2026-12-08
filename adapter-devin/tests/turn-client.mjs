@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline';
+import modelLimits from './model-limit.json' with { type: 'json' };
 
 const sessionId = 'fixture-session';
 const held = [];
@@ -19,7 +20,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (method !== 'session/prompt') continue;
   const body = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0];
-  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain)\b/g)?.at(-1);
+  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain|model-limit)\b/g)?.at(-1);
+  if (command === '!model-limit') {
+    const date = new Date(Date.now() + 5 * 60_000);
+    const stamp = `${date.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })} ${date.getUTCDate()} ${date.toISOString().slice(11,16)} UTC`;
+    const sample = modelLimits[0].error;
+    send({ id, error: { ...sample, message: sample.message.replace('20:01 UTC', stamp) } });
+    continue;
+  }
   if (command === '!draft' || command === '!further') {
     held.push(id);
     text(held.length === 1 ? '草稿 [link](/part%' : 'Another unfinished sentence');

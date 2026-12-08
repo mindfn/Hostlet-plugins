@@ -145,6 +145,25 @@ test('multiple appends separate interrupted drafts even without an echoed user m
   }
 });
 
+test('a registered Devin adapter records the UTC reset time from a model rate-limit failure', async (t) => {
+  const { h } = await installedHost(t);
+  const script = realpathSync(new URL('./turn-client.mjs', import.meta.url));
+  const member = h.members.save({ name: 'Rate limited', adapter: 'devin', options: { command: `"${process.execPath}" "${script}"` } });
+  const topic = h.topics.create({ title: 'Model rate limit' }).id;
+  h.say(topic, mention(member.handle) + '\n!model-limit');
+  await until(() => !!h.a2a.turns(topic)[0]?.endedAt, 'the model-limit failure to settle');
+  const turn = h.a2a.turns(topic)[0]!;
+  assert.equal(turn.status, 'failed');
+  assert.equal(turn.failure, 'provider');
+  assert.ok(Number.isFinite(turn.retryAt));
+  const at = /\(at (?:[A-Z][a-z]{2} \d+ )?((?:[01]\d|2[0-3]):[0-5]\d) UTC\)/.exec(turn.error ?? '');
+  assert.ok(at, turn.error);
+  assert.equal(new Date(turn.retryAt!).toISOString().slice(11, 16), at[1]);
+  const remaining = turn.retryAt! - Date.now();
+  assert.ok(remaining > 0, `retryAt must be in the future: ${remaining}`);
+  assert.ok(remaining <= 5 * 60_000, `retryAt must be within about five minutes: ${remaining}`);
+});
+
 test('devinQuotaWindows reads Devin Max weekly quota and hides the daily window', () => {
   assert.deepEqual(devinQuotaWindows(payload({
     planInfo: { billingStrategy: 'BILLING_STRATEGY_QUOTA', hideDailyQuota: true },
