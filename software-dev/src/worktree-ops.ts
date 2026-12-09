@@ -63,7 +63,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * Inspect worktrees. `topicId` limits to worktrees under that topic's tmp/; `paths` to those worktrees (idle time is
    * then not required); `exempt` is the one turn that may still be live in the owning topic (the requester's).
    */
-  async function inventory({ topicId, only, exempt }: { topicId?: string; only?: string[]; exempt?: string }): Promise<Found[]> {
+  async function inventory({ topicId, only, exempt, processes = true }: { topicId?: string; only?: string[]; exempt?: string; processes?: boolean }): Promise<Found[]> {
     const all = places();
     const scope = topicId ? all.filter((place) => place.topic.id === topicId) : all;
     if (topicId && !scope.length) throw new HttpError(404, '找不到这个主题，或它已归档');
@@ -113,12 +113,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       }
     }
     const open = found.filter((one) => !one.reasons.length);
-    if (open.length) {
+    if (processes && open.length) {
       const held = holders(open.map((one) => one.path));
-      for (const one of open) {
-        if (!held) one.reasons.push('无法确认是否有进程占用');
-        else if (held.get(one.path)) one.reasons.push('有进程正在使用其中的目录或文件');
-      }
+      for (const one of open) one.reasons.push(...occupied(held, one.path));
     }
     for (const one of found) one.action = one.reasons.length ? 'kept' : 'removable';
     if (wanted) {
@@ -131,6 +128,26 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
     }
     return found;
   }
+
+  const occupied = (held: ReturnType<typeof holders>, path: string) => {
+    const count = held?.get(path);
+    return count === undefined ? ['无法确认是否有进程占用'] : count ? ['有进程正在使用其中的目录或文件'] : [];
+  };
+
+  /**
+   * The last check before one removal, synchronous so nothing can change between it and `git worktree remove`:
+   * the same worktree instance and commit as approved, nothing unsaved, merged, and no process inside.
+   */
+  const lastLook = (one: Found, bound: Snapshot): string | undefined => {
+    if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
+    const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === one.path);
+    if (!tree) return 'worktree 已不在';
+    if (!merged(one.mainDir, tree.head)) return '提交还没有合入 main';
+    // The process scan takes a while; read the worktree's own state after it, right before removing.
+    const busy = occupied(holders([one.path]), one.path);
+    const reasons = [...busy, ...unsaved(one.path, one.mainDir, tree.locked)];
+    return reasons.length ? reasons.join('；') : undefined;
+  };
 
   const shown = ({ mainDir: _m, repoKey: _k, instance: _i, ...item }: Found): Item => item;
   const snapshot = (one: Found): Snapshot | undefined => one.instance && {
@@ -180,10 +197,19 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       if (commitOf(repo.dir, ref)) throw new HttpError(409, `分支 ${branch} 已存在`);
       const commit = commitOf(repo.dir, base);
       if (!commit) throw new ArgsError(`无法把 ${base} 解析成提交`);
+      // A base that tracks node_modules brings its own; only an untracked one is linked from the main checkout.
+      const tracked = git(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules']).stdout?.trim();
       const added = git(repo.dir, ['worktree', 'add', '-b', branch, path, commit], { timeout: 300_000 });
       if (added.status !== 0) throw new HttpError(409, added.stderr?.trim() || 'git worktree add 失败');
-      linkDependencies(repo.dir, path);
-      return { path, branch, base, commit };
+      try {
+        if (!tracked) linkDependencies(repo.dir, path);
+      } catch (error) {
+        // Undo only what this call just made: the fresh worktree (nothing in it is anyone's work) and its new branch.
+        git(repo.dir, ['worktree', 'remove', '--force', path], { timeout: 120_000 });
+        git(repo.dir, ['update-ref', '-d', ref, commit]);
+        throw new HttpError(409, '接入依赖失败，已撤销新建的 worktree 和分支：' + (error as Error).message);
+      }
+      return { path, branch, base, commit, dependencies: tracked ? 'tracked' : 'linked' };
     },
   }));
 
@@ -236,8 +262,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       if (missing.length) throw new HttpError(409, '这些不是可识别的 worktree：' + missing.join('、'));
       if (caller.member) {
         const place = places().find((one) => one.topic.id === caller.topicId);
-        const outside = list.filter((path) => !place || !within(place.tmp, real(path)!) || real(path) === place.tmp);
-        if (outside.length) throw new HttpError(403, '只能回收所在主题 tmp/ 下的 worktree：' + outside.join('、'));
+        const outside = list.filter((path) => !place || !within(place.tmp, real(path)!) || real(path) === place.tmp
+          || !place.repos.has(identify(path)!.repo));
+        if (outside.length) throw new HttpError(403, '只能回收所在主题 tmp/ 下、来自本主题引用仓库的 worktree：' + outside.join('、'));
       }
     },
     bind: ({ paths: list }) => keyOf(list),
@@ -247,49 +274,55 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       impact: '用 git worktree remove（不带 --force）删除这些目录；本地分支保留，之后列出供 git branch -d 删除',
     }),
     async run({ paths: list }, caller) {
-      if (caller.member && !caller.approved) throw new HttpError(403, '回收须经机主批准');
-      let bound: Snapshot[] | undefined;
-      if (caller.approved) {
-        if (!caller.grant) throw new HttpError(409, '审批卡没有绑定要删除的 worktree，请重新提请');
-        bound = JSON.parse(caller.grant) as Snapshot[];
-      }
+      // Every removal needs an approval card that froze these exact worktrees: no path-only calls (schedules, console).
+      if (!caller.approved || !caller.grant) throw new HttpError(409, '回收须经过绑定了具体 worktree 的审批卡，请由成员用 worktree.sweep 提请');
+      const bound = JSON.parse(caller.grant) as Snapshot[];
+      if (bound.length !== list.length || bound.some((one, i) => one?.path !== list[i])) throw new HttpError(409, '审批卡绑定的 worktree 与这次参数不一致');
+      // Only the turn the card recorded may still be live; without one, every live turn counts.
       const card = caller.approvalCard ? cards.get(caller.approvalCard)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card') : undefined;
-      const exempt = (card?.data as { turnId?: string } | undefined)?.turnId ?? roundOf(caller);
+      const exempt = (card?.data as { turnId?: string } | undefined)?.turnId;
       const scope = caller.member ? caller.topicId : undefined;
-      const check = async (path: string) => (await inventory({ topicId: scope, only: [path], exempt }))[0]!;
-      const first = await Promise.all(list.map(check));
-      const blocked = first.filter((one, i) => one.action === 'kept' || (bound && !same(snapshot(one), bound[i])));
+      const first = await inventory({ topicId: scope, only: list, exempt });
+      const at = (path: string) => first.find((one) => one.path === path)!;
+      const blocked = list.map(at).filter((one, i) => one.action === 'kept' || !same(snapshot(one), bound[i]));
       if (blocked.length) {
         throw new HttpError(409, '没有回收任何 worktree，这些不满足条件或已变化：\n'
           + blocked.map((one) => `- ${one.path}：${one.reasons.join('；') || '和批准时不是同一个 worktree 或提交已变'}`).join('\n'));
       }
       const removed: Item[] = [];
-      const stop = (one: Found, why: string) => new HttpError(409, `已回收 ${removed.length} 个：${removed.map((r) => r.path).join('、') || '无'}；`
-        + `${one.path} 停止：${why}`);
-      for (const [i, path] of list.entries()) {
-        const one = await check(path);
-        if (one.action === 'kept') throw stop(one, one.reasons.join('；'));
-        if (bound && !same(snapshot(one), bound[i])) throw stop(one, '和批准时不是同一个 worktree 或提交已变');
-        const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
-        if (out.status !== 0) throw stop(one, out.stderr?.trim() || 'git worktree remove 失败');
-        removed.push(shown(one));
+      let failure: string | undefined;
+      try {
+        for (const [i, path] of list.entries()) {
+          const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
+          const why = one.action === 'kept' ? one.reasons.join('；') : lastLook(one, bound[i]!);
+          if (why) throw new HttpError(409, `${path} 停止：${why}`);
+          const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
+          if (out.status !== 0) throw new HttpError(409, `${path} 停止：${out.stderr?.trim() || 'git worktree remove 失败'}`);
+          removed.push(shown(one));
+        }
+      } catch (error) {
+        failure = (error as Error).message;
+        throw new HttpError(409, `已回收 ${removed.length} 个：${removed.map((r) => r.path).join('、') || '无'}；${failure}`);
+      } finally {
+        const branches = removed.flatMap((one) => one.branch ? [{ repo: one.repo, branch: one.branch, head: one.head }] : []);
+        if (!home.checkOnly) {
+          mkdirSync(join(log, '..'), { recursive: true });
+          appendFileSync(log, JSON.stringify({ at: Date.now(), by: caller.member?.id ?? 'owner', card: caller.approvalCard ?? null,
+            removed: removed.map((one) => one.path), branches, ...(failure ? { failure } : {}) }) + '\n');
+        }
+        if (removed.length) deliver({ removed: removed.map((one) => one.path), branches }, caller, removed, failure);
       }
       const branches = removed.flatMap((one) => one.branch ? [{ repo: one.repo, branch: one.branch, head: one.head }] : []);
-      const result = { removed: removed.map((one) => one.path), branches };
-      if (!home.checkOnly) {
-        mkdirSync(join(log, '..'), { recursive: true });
-        appendFileSync(log, JSON.stringify({ at: Date.now(), by: caller.member?.id ?? 'owner', card: caller.approvalCard ?? null, ...result }) + '\n');
-      }
-      deliver(result, caller, removed);
-      return result;
+      return { removed: removed.map((one) => one.path), branches };
     },
   }));
 
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
-  const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[]) => {
+  const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[], failure?: string) => {
     const topicId = caller.topicId ?? removed[0]?.topic;
     if (!topicId) return;
     const lines = [`已回收 ${result.removed.length} 个 worktree：`, ...result.removed.map((path) => `- ${path}`)];
+    if (failure) lines.push('', `其余未回收：${failure}`);
     if (result.branches.length) {
       lines.push('', '本地分支已保留。确认不再需要后，可在主仓删除（Git 会拒绝删除未合入或仍在使用的分支）：',
         ...result.branches.map(({ repo, branch }) => `- \`git -C ${repo} branch -d ${branch}\``));

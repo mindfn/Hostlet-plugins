@@ -155,18 +155,24 @@ export function idleHours(gitdir: string, now = Date.now()) {
 }
 
 /**
- * Paths some process has as its working directory or has open, for each folder asked about. `undefined` when this
- * platform cannot tell (no `lsof`), so callers keep what they cannot check.
+ * How many open paths (working directories and files) of any process fall in each folder, from one `lsof` scan.
+ * A folder maps to `undefined` when its path cannot be matched reliably against `lsof` output (lsof escapes control
+ * characters, backslashes and, depending on locale, non-ASCII bytes); the whole result is `undefined` when this
+ * platform cannot tell. Callers keep what they cannot check.
  */
-export function holders(folders: string[]): Map<string, number> | undefined {
+export function holders(folders: string[]): Map<string, number | undefined> | undefined {
   if (process.platform === 'win32') return undefined;
   const output = spawnSync('lsof', ['-n', '-w', '-Fn'], { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout: 60_000 });
-  if (output.error || !output.stdout) return undefined;
-  const counts = new Map(folders.map((folder) => [folder, 0]));
+  if (output.error || output.signal || !output.stdout) return undefined;
+  const plain = (path: string) => /^[\x20-\x5b\x5d-\x7e]+$/.test(path);
+  const counts = new Map<string, number | undefined>(folders.map((folder) => [folder, plain(folder) ? 0 : undefined]));
   for (const line of output.stdout.split('\n')) {
     if (line[0] !== 'n') continue;
     const name = line.slice(1);
-    for (const folder of folders) if (name === folder || name.startsWith(folder + sep)) counts.set(folder, counts.get(folder)! + 1);
+    for (const folder of folders) {
+      const count = counts.get(folder);
+      if (count !== undefined && (name === folder || name.startsWith(folder + sep))) counts.set(folder, count + 1);
+    }
   }
   return counts;
 }

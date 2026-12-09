@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
-import { dependencyLayout, linkDependencies, mergedBy, unsaved, worktrees } from '../src/worktree.ts';
+import { dependencyLayout, holders, linkDependencies, mergedBy, unsaved, worktrees } from '../src/worktree.ts';
 import { devHost } from './dev-host.ts';
+
+const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
 
 /** A repository with installed dependencies, including a `file:` package with a command, as Hostlet has. */
 function fixtureRepo() {
@@ -213,4 +215,83 @@ test('a worktree is not created through a tmp/ that leads out of the topic', { t
   await assert.rejects(t.create('escape'), /主题目录以外/);
   assert.equal(existsSync(join(outside, 'escape')), false);
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/escape'));
+});
+
+test('lsof output is not trusted for a folder name it would escape', () => {
+  const dir = realpathSync(testDirectory('odd-'));
+  const odd = join(dir, 'line\nbreak');
+  mkdirSync(odd);
+  const held = holders([odd, dir]);
+  if (!held) return; // No lsof here: everything is kept anyway.
+  assert.equal(held.get(odd), undefined);
+  assert.equal(typeof held.get(dir), 'number');
+});
+
+test('removal needs a card that bound the worktree, and only the card turn is exempt', { timeout: 120_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const one = await t.create('path-only');
+  await assert.rejects(t.entry.invoke('worktree.sweep', { paths: [one.path] }), /绑定了具体 worktree 的审批卡/);
+  const task = await t.entry.invoke('schedule.create', { when: { kind: 'once', at: Date.now() + 60_000 }, op: 'worktree.sweep', args: { paths: [one.path] } }) as { id: string };
+  await t.entry.invoke('schedule.run', { id: task.id }).catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(existsSync(one.path), true, 'a schedule with only a path removes nothing');
+
+  // A member asking outside a turn: the card records no turn, so any live turn at approval keeps the worktree.
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' }) as Member;
+  await t.entry.say('worktree.sweep', { paths: [one.path] }, { member: bob, topicId: t.topic.id, why: '收尾' });
+  const id = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
+  assert.equal((t.cards.get(id)!.parts[0] as Card).data!.turnId, undefined);
+  const outcome = await t.approve(id);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /归属主题有进行中的回合/);
+  assert.equal(existsSync(one.path), true);
+});
+
+test('a card is not sent for a worktree of a repository the topic does not reference', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const other = fixtureRepo();
+  const path = join(t.topic.dir, 'tmp', 'foreign');
+  other.git('worktree', 'add', '-b', 'foreign', path, 'main');
+  await assert.rejects(t.entry.say('worktree.sweep', { paths: [path] }, t.caller), /来自本主题引用仓库/);
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0);
+});
+
+test('the last look before each removal sees what arrived during the checks, and a partial run is logged', { timeout: 120_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const first = await t.create('first'), second = await t.create('second');
+  const id = await t.ask([first.path, second.path]);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let checks = 0;
+  service.protection = async (topicId, resource) => {
+    const result = await original(topicId, resource);
+    // The second worktree's own per-path check: write an ignored log while the protection query is in flight.
+    if (resource.endsWith('/tmp/second') && ++checks === 2) writeFileSync(join(second.path, 'late.log'), 'late\n');
+    return result;
+  };
+  suite.after(() => { service.protection = original; });
+  a2a(t).live = () => [];
+  const outcome = await t.approve(id);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /已回收 1 个[\s\S]*second 停止：有被忽略的内容：late.log/);
+  assert.equal(existsSync(first.path), false);
+  assert.equal(existsSync(join(second.path, 'late.log')), true);
+  const entries = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(entries.at(-1).removed, [first.path]);
+  assert.match(entries.at(-1).failure, /late.log/);
+});
+
+test('a base that tracks node_modules gets no links', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  mkdirSync(join(t.r.dir, 'vendored'), { recursive: true });
+  writeFileSync(join(t.r.dir, '.gitignore'), '*.log\n');
+  t.r.git('add', '-f', '.gitignore', 'node_modules/dep/index.js');
+  t.r.git('commit', '-m', 'vendor');
+  const made = await t.entry.invoke('worktree.create', { dir: t.r.dir, name: 'vendored' }, t.caller) as { path: string; dependencies: string };
+  assert.equal(made.dependencies, 'tracked');
+  assert.equal(readFileSync(join(made.path, 'node_modules/dep/index.js'), 'utf8'), 'module.exports = 1;\n');
 });
