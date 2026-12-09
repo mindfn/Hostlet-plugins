@@ -461,3 +461,39 @@ test('a nested repository named .GIT counts', () => {
   mkdirSync(join(dir, 'sub', '.GIT'), { recursive: true });
   assert.match(nestedGit(dir).join(), /里面还有别的 Git 仓库或检出：sub/);
 });
+
+test('nothing on the host runs between the last look and the removal', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('final-await');
+  const id = await t.ask([made.path]);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let checks = 0, wrote = false;
+  service.protection = async (topicId, resource) => {
+    const result = await original(topicId, resource);
+    if (resource.endsWith('/tmp/final-await') && ++checks === 3) {
+      // A competing continuation queued as the last protection query returns.
+      queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
+        if (existsSync(made.path)) { writeFileSync(join(made.path, 'arrived.log'), 'draft\n'); wrote = true; }
+      })));
+    }
+    return result;
+  };
+  suite.after(() => { service.protection = original; });
+  const outcome = await t.approve(id);
+  assert.equal(checks, 3);
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.equal(wrote, false, 'the removal happened in the same synchronous stretch as the last look');
+});
+
+test('undoing a failed dependency link keeps the branch', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  hook(t.r.dir, 'mkdir node_modules');
+  const path = join(realpathSync.native(t.topic.dir), 'tmp', 'link-fails');
+  await assert.rejects(t.create('link-fails'), /接入依赖失败[\s\S]*已撤销新建的 worktree；分支 link-fails 保留（仍在起点提交）/);
+  assert.equal(existsSync(path), false);
+  assert.equal(t.r.git('rev-parse', 'refs/heads/link-fails'), t.r.git('rev-parse', 'main'));
+});

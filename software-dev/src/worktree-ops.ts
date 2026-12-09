@@ -141,9 +141,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * The last check before one removal, synchronous so nothing can change between it and `git worktree remove`:
    * the same worktree instance and commit as approved, nothing unsaved, merged, and no process inside.
    */
-  const lastLook = async (one: Found, bound: Snapshot, exempt: string | undefined): Promise<string | undefined> => {
-    // The host's protection is the last await. Everything after it, process scan included, runs synchronously and
-    // the caller removes right after, so nothing can start between the last look and the removal.
+  const lookAndRemove = async (one: Found, bound: Snapshot, exempt: string | undefined): Promise<string | undefined> => {
+    // The host's protection is the last await. Everything after it, process scan included, and the removal itself
+    // run in one synchronous stretch, so nothing on the host can run between the last look and the removal.
     const owner = one.topic ? topics.get(one.topic) : undefined;
     const topicDir = owner && real(owner.dir);
     if (!owner || !topicDir) return '归属主题已不在';
@@ -160,7 +160,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       if (ctx.runtime.has('background') && ctx.get('background').running(one.topic).length) return '归属主题有在跑的后台作业';
     }
     const reasons = [...unsaved(one.path, one.mainDir, tree.locked), ...nestedGit(one.path)];
-    return reasons.length ? reasons.join('；') : undefined;
+    if (reasons.length) return reasons.join('；');
+    const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
+    return out.status === 0 ? undefined : (out.stderr?.trim() || 'git worktree remove 失败');
   };
 
   const shown = ({ mainDir: _m, repoKey: _k, instance: _i, ...item }: Found): Item => item;
@@ -203,9 +205,10 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
     if (left.length) return `新建的 worktree 未撤销（${left.join('；')}），目录和分支都保留，请检查后处理`;
     const removed = git(repo.dir, ['worktree', 'remove', path], { timeout: 120_000 });
     if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
-    if (commitOf(repo.dir, ref) !== commit) return '已撤销新建的 worktree；分支不在或已变化，保留';
-    const dropped = git(repo.dir, ['branch', '-D', ref.slice('refs/heads/'.length)]);
-    return dropped.status === 0 ? '已撤销新建的 worktree 和分支' : `已撤销新建的 worktree；分支未删除（${dropped.stderr?.trim()}）`;
+    // Branches are never deleted here (another process may already have moved it); say where it stands.
+    const branch = ref.slice('refs/heads/'.length);
+    const tip = commitOf(repo.dir, ref);
+    return `已撤销新建的 worktree；分支 ${branch} 保留（${tip === commit ? '仍在起点提交' : tip ? '已指向 ' + tip.slice(0, 12) : '已不在'}），确认不需要后可用 git branch -d ${branch} 删除`;
   };
 
   ctx.effect(entry.op({
@@ -341,10 +344,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       try {
         for (const [i, path] of list.entries()) {
           const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
-          const why = one.action === 'kept' ? one.reasons.join('；') : await lastLook(one, bound[i]!, exempt);
+          const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound[i]!, exempt);
           if (why) throw new HttpError(409, `${path} 停止：${why}`);
-          const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
-          if (out.status !== 0) throw new HttpError(409, `${path} 停止：${out.stderr?.trim() || 'git worktree remove 失败'}`);
           removed.push(shown(one));
         }
       } catch (error) {
