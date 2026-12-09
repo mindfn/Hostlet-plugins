@@ -417,6 +417,29 @@ export class GitHubApiClient {
     return snapshotFromMetadata(repo, 'issue', data, Date.now());
   }
 
+  async createPullRequest(
+    repo: string,
+    input: { title: string; head: string; base: string; body?: string; draft?: boolean },
+  ): Promise<SubjectSnapshot> {
+    const body = {
+      title: input.title,
+      head: input.head,
+      base: input.base,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.draft !== undefined ? { draft: input.draft } : {}),
+    };
+    const { data } = await this.getJson<RawItem>(`/repos/${repo}/pulls`, { method: 'POST', body }).catch((error: unknown) => {
+      if (error instanceof GitHubApiError && (error.status === null || error.status >= 500)) {
+        throw new Error(`${error.message}。请先在目标仓库确认 PR 是否已创建，再提交。`, { cause: error });
+      }
+      throw error;
+    });
+    if (!data) {
+      throw new Error('GitHub 未返回创建结果，请先到仓库确认 PR 是否已创建。');
+    }
+    return snapshotFromMetadata(repo, 'pr', data, Date.now());
+  }
+
   /**
    * True bounded pagination for comment endpoints:
    * - Incremental mode (sinceId > 0): sends `since=(sinceIso - 1s)` when available and scans up to `maxPages`.

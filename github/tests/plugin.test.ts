@@ -44,7 +44,11 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     let detailLoads = 0;
     let createdDetailLoads = 0;
     let issuePosts = 0;
+    let prPosts = 0;
     let archiveAfterCreate: Topic | null = null;
+    const hooks = new Map<string, Array<(arg: unknown) => unknown>>();
+    const disabledTopics = new Set<string>();
+    let currentLang: 'zh' | 'en' = 'zh';
     const fakeApi = {
       getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
       createIssue: async (repo: string, { title, body }: { title: string; body?: string }): Promise<SubjectSnapshot> => {
@@ -55,6 +59,22 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           repo, kind: 'issue', number, subjectKey: `issue:${repo.toLowerCase()}#${number}`,
           title, body: body ?? '', url: `https://github.com/${repo}/issues/${number}`, author: 'mindfn',
           state: 'open', draft: false, labels: [], headSha: null, mergeableState: null,
+          ciStatus: 'unknown', ciBlockers: 0, ciFingerprint: null, reviewDecision: null,
+          reviews: [], reviewThreads: {}, unresolvedThreads: 0, conversationComments: [], inlineComments: [],
+          commentCount: 0, createdAt: now, updatedAt: now, closedAt: null, observedAt: now,
+        };
+      },
+      createPullRequest: async (
+        repo: string,
+        { title, head, base, body, draft }: { title: string; head: string; base: string; body?: string; draft?: boolean },
+      ): Promise<SubjectSnapshot> => {
+        const now = Date.now();
+        const number = ++prPosts;
+        if (archiveAfterCreate) archiveAfterCreate.archivedAt = now;
+        return {
+          repo, kind: 'pr', number, subjectKey: `pr:${repo.toLowerCase()}#${number}`,
+          title, body: body ?? `${head}->${base}`, url: `https://github.com/${repo}/pull/${number}`, author: 'mindfn',
+          state: 'open', draft: draft === true, labels: [], headSha: `sha_${head}_${number}`, mergeableState: 'CLEAN',
           ciStatus: 'unknown', ciBlockers: 0, ciFingerprint: null, reviewDecision: null,
           reviews: [], reviewThreads: {}, unresolvedThreads: 0, conversationComments: [], inlineComments: [],
           commentCount: 0, createdAt: now, updatedAt: now, closedAt: null, observedAt: now,
@@ -152,7 +172,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         scopeIds: (id: string) => topicsMap.has(id) ? [id] : [],
         create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
         update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
+        uses: (id: string, cap: string, fallback: boolean) => (cap === 'plugin:github' && disabledTopics.has(id) ? false : fallback),
       },
+      i18n: { lang: () => currentLang },
       members: {
         people: () => [{ id: '@lang', name: 'lang', handle: 'lang', kind: 'person', adapter: '', options: {}, enabled: true }],
         owner: () => ({ name: 'lang', handle: 'lang' }),
@@ -184,7 +206,13 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       get: (name: string) => services[name],
       effect: (fn: () => void) => { disposers.push(fn); },
       on: () => () => {},
-      hook: () => () => {},
+      note: () => {},
+      hook: (name: string, fn: (arg: unknown) => unknown) => {
+        const list = hooks.get(name) ?? [];
+        list.push(fn);
+        hooks.set(name, list);
+        return () => {};
+      },
     } as unknown as Ctx;
 
     const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;
@@ -221,7 +249,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         checkDescriptions(field);
       }
     };
-    assert.equal(agentOps.length, 9);
+    assert.equal(agentOps.length, 10);
     for (const op of agentOps) {
       assert.equal(op.tool, undefined, `${op.name} should be exposed via host_invoke only`);
       checkDescriptions(op.input!);
@@ -469,6 +497,79 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(stillCached.item.tracking, null);
     assert.equal(issuePosts, 4);
     assert.equal(createdDetailLoads, 0);
+
+    // 8. github.pr_create: symmetric approval, minimal gh-aligned args, auto-tracking & partial failure receipt.
+    archiveAfterCreate = null;
+    const prCreate = ops.get('github.pr_create')!;
+    assert.equal(prCreate.agent, 'approve');
+    assert.equal(prCreate.workload, 'external');
+    assert.equal(prCreate.topic, 'topicId');
+    assert.deepEqual(prCreate.http, ['POST', '/api/plugins/github/pulls']);
+    const prProject = makeTopic({ title: 'PR submissions', defaultMember: '@agy' });
+    const prAgent = { ...caller, topicId: prProject.id };
+    const prArgs = {
+      repo: 'https://github.com/acme/submissions.git',
+      head: '  feat/pr-create  ',
+      base: '  main  ',
+      title: '  Add github.pr_create  ',
+      body: 'Summary of changes',
+      draft: true,
+    };
+    const prNorm = prCreate.normalize!(prArgs, prAgent);
+    const prReceipt = prCreate.approval!(prNorm, prArgs, prAgent);
+    assert.equal(prReceipt?.title, '在 GitHub 创建草稿 PR');
+    assert.equal(prReceipt?.target, 'acme/submissions');
+    assert.match(prReceipt?.impact ?? '', /feat\/pr-create.*main.*Add github\.pr_create/);
+    assert.throws(() => prCreate.normalize!({ ...prArgs, head: ' ' }, prAgent), /请填写源分支 head/);
+    assert.throws(() => prCreate.normalize!({ ...prArgs, base: ' ' }, prAgent), /请填写目标分支 base/);
+    assert.throws(() => prCreate.normalize!({ ...prArgs, title: ' ' }, prAgent), /请填写 PR 标题/);
+    assert.throws(() => prCreate.validate!({ ...prNorm, topicId: 'top_missing' }, prAgent), /没有这个主题/);
+    assert.equal(prPosts, 0);
+
+    prCreate.validate!(prNorm, prAgent);
+    const createdPr = await prCreate.run(prNorm, prAgent) as {
+      subjectKey: string; url: string; draft: boolean; tracking: unknown;
+    };
+    assert.equal(createdPr.url, 'https://github.com/acme/submissions/pull/1');
+    assert.equal(createdPr.draft, true);
+    assert.deepEqual(createdPr.tracking, { topicId: prProject.id, memberId: '@agy' });
+    const cachedPr = await get.run({ subjectKey: createdPr.subjectKey }, prAgent) as {
+      item: { title: string; draft: boolean; headSha: string | null; tracking: { onlyMentioned: boolean } };
+    };
+    assert.equal(cachedPr.item.title, 'Add github.pr_create');
+    assert.equal(cachedPr.item.draft, true);
+    assert.equal(cachedPr.item.headSha, 'sha_feat/pr-create_1');
+    assert.equal(cachedPr.item.tracking.onlyMentioned, false);
+    assert.equal(createdDetailLoads, 0, 'the created PR response is the initial tracking snapshot');
+
+    const prOptedOut = await prCreate.run({ ...prNorm, topicId: prProject.id, tracking: false, draft: false }, {}) as {
+      draft: boolean; tracking: unknown;
+    };
+    assert.equal(prOptedOut.draft, false);
+    assert.equal(prOptedOut.tracking, null);
+
+    archiveAfterCreate = prProject;
+    prCreate.validate!(prNorm, prAgent);
+    const partialPr = await prCreate.run(prNorm, prAgent) as {
+      subjectKey: string; url: string; tracking: unknown; localError: string;
+    };
+    assert.equal(partialPr.url, 'https://github.com/acme/submissions/pull/3');
+    assert.equal(partialPr.tracking, null);
+    assert.match(partialPr.localError, /关联主题已不可用.*PR/);
+    assert.equal(prPosts, 3);
+    assert.equal(createdDetailLoads, 0);
+
+    // 9. session.init standing prompt hint respects plugin:github topic switch and i18n language.
+    const sessionInitHooks = hooks.get('session.init') ?? [];
+    assert.equal(sessionInitHooks.length, 1);
+    const zhHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
+    assert.match(zhHint, /github\.issue_create/);
+    assert.match(zhHint, /github\.pr_create/);
+    currentLang = 'en';
+    const enHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
+    assert.match(enHint, /github\.pr_create/);
+    disabledTopics.add(prProject.id);
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
 
     for (const d of disposers) d();
   } finally {

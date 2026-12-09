@@ -1,6 +1,6 @@
 ---
 name: github
-description: 在 Hostlet 提 GitHub Issue 并跟踪，查看或登记 PR / Issue，监看仓库新增条目并向发起人汇报后续动态。
+description: 在 Hostlet 提 GitHub Issue / PR 并自动跟踪，查看或登记 PR / Issue，监看仓库新增条目并向发起人汇报后续动态。
 ---
 
 # GitHub 协作
@@ -15,7 +15,8 @@ description: 在 Hostlet 提 GitHub Issue 并跟踪，查看或登记 PR / Issue
 ## 代为提交并跟踪后续
 
 - 用户请你提 Issue 时，核对目标仓库和可公开的正文，用 `github.issue_create` 传 `repo`、`title`、`body`。经宿主审批执行后，回执会给出 Issue 链接和跟踪归属。此操作默认跟踪到当前主题和调用成员，用户明确要求只发布时传 `tracking: false`。
-- 通过 `gh` 创建 Issue 或 PR 后，默认用创建结果的完整链接调用 `github.item_update`，传 `url`、`tracking: true`、`topicId` 为当前主题、`memberId` 为自己，并传 `onlyMentioned: false`，这样维护者无需 @ 就能触发跟进。用户要求只发布时跳过登记。插件已完成绑定时直接用回执。若回执含 `localError`，用已返回的链接补登记。提交结果不明确时先查 GitHub 是否已创建。发布完成后在发起楼回复完整链接和跟踪结果。
+- 用户请你提 PR 时，先推送分支并核对目标仓库与可公开的正文，优先用 `github.pr_create` 传 `repo`、`head`（跨 fork 时写 `owner:branch`）、`base`、`title`、可选 `body` 和 `draft`。经宿主审批执行后，回执会给出 PR 链接和跟踪归属；默认在当前主题和调用成员下开启 `onlyMentioned: false` 跟踪，仅发布不跟踪时传 `tracking: false`。
+- 若因特殊场景经 `gh` 创建 Issue 或 PR，默认用创建结果的完整链接调用 `github.item_update`，传 `url`、`tracking: true`、`topicId` 为当前主题、`memberId` 为自己，并传 `onlyMentioned: false`，这样维护者无需 @ 就能触发跟进。用户要求只发布时跳过登记。插件已完成绑定时直接用回执。若回执含 `localError`，用已返回的链接补登记。提交结果不明确时先查 GitHub 是否已创建。发布完成后在发起楼回复完整链接和跟踪结果。
 - 收到代提条目的维护者补充询问、实质回复或关闭通知时，按完整链接在当前主题定位创建回执和原请求。核对最新评论和状态后，用 `post_message` 回复原请求并把发起人列入 `targets`（机主用 `owner`）。简述变化并附上相关评论或修复链接。需要补充时列出具体问题。通过看板创建且无原请求楼时，在通知所在主题回复机主。关闭时根据评论或链接判断是否修复，并在证据不足时直接报告关闭状态。
 
 ## 为维护者监看多个仓库
@@ -44,6 +45,7 @@ description: 在 Hostlet 提 GitHub Issue 并跟踪，查看或登记 PR / Issue
 | `github.item_get` | 查单条详情和跟踪归属 |
 | `github.item_comments` | 分页读讨论和审查评论 |
 | `github.issue_create` | 发布 Issue，默认在当前主题跟踪 |
+| `github.pr_create` | 发布 PR，默认在当前主题跟踪 |
 | `github.item_update` | 登记、改派、重试或结束单条跟踪 |
 | `github.repos_list` | 查仓库、通知规则和定时任务 |
 | `github.repo_update` | 新增、修改或暂停仓库 |

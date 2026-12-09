@@ -197,3 +197,62 @@ test('github-api: classifies 401/403/404 permanent vs 403-ratelimit/429/503 tran
     (e: unknown) => e instanceof GitHubApiError && e.kind === 'transient' && e.code === 'server_error',
   );
 });
+
+test('github-api: createPullRequest posts to /pulls and maps PR snapshot with retry guidance on 5xx', async () => {
+  let seenUrl = '';
+  let seenMethod = '';
+  let seenBody: Record<string, unknown> | null = null;
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async (input, init) => {
+      seenUrl = String(input);
+      seenMethod = init?.method ?? 'GET';
+      seenBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return jsonResponse({
+        number: 77,
+        title: 'Add pr_create',
+        body: 'Implements github.pr_create',
+        html_url: 'https://github.com/acme/demo/pull/77',
+        state: 'open',
+        draft: true,
+        user: { login: 'mindfn' },
+        head: { sha: 'deadbeef1234' },
+        comments: 0,
+        review_comments: 0,
+        created_at: '2026-12-08T10:00:00Z',
+        updated_at: '2026-12-08T10:00:00Z',
+      });
+    },
+  });
+
+  const snap = await api.createPullRequest('acme/demo', {
+    title: 'Add pr_create',
+    head: 'feat/pr-create',
+    base: 'main',
+    body: 'Implements github.pr_create',
+    draft: true,
+  });
+  assert.equal(seenMethod, 'POST');
+  assert.match(seenUrl, /\/repos\/acme\/demo\/pulls$/);
+  assert.deepEqual(seenBody, {
+    title: 'Add pr_create',
+    head: 'feat/pr-create',
+    base: 'main',
+    body: 'Implements github.pr_create',
+    draft: true,
+  });
+  assert.equal(snap.subjectKey, 'pr:acme/demo#77');
+  assert.equal(snap.kind, 'pr');
+  assert.equal(snap.draft, true);
+  assert.equal(snap.headSha, 'deadbeef1234');
+  assert.equal(snap.url, 'https://github.com/acme/demo/pull/77');
+
+  const flaky = new GitHubApiClient({
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async () => jsonResponse({ message: 'Bad Gateway' }, { status: 502 }),
+  });
+  await assert.rejects(
+    () => flaky.createPullRequest('acme/demo', { title: 'x', head: 'feat/x', base: 'main' }),
+    /请先在目标仓库确认 PR 是否已创建/,
+  );
+});
