@@ -163,7 +163,8 @@ export function idleHours(gitdir: string, now = Date.now()) {
 export function holders(folders: string[]): Map<string, number | undefined> | undefined {
   if (process.platform === 'win32') return undefined;
   const output = spawnSync('lsof', ['-n', '-w', '-Fn'], { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout: 60_000 });
-  if (output.error || output.signal || !output.stdout) return undefined;
+  // Anything but a clean, complete scan is "cannot tell".
+  if (output.error || output.signal || output.status !== 0 || !output.stdout) return undefined;
   const plain = (path: string) => /^[\x20-\x5b\x5d-\x7e]+$/.test(path);
   const counts = new Map<string, number | undefined>(folders.map((folder) => [folder, plain(folder) ? 0 : undefined]));
   for (const line of output.stdout.split('\n')) {

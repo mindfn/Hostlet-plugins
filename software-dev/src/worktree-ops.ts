@@ -138,14 +138,19 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * The last check before one removal, synchronous so nothing can change between it and `git worktree remove`:
    * the same worktree instance and commit as approved, nothing unsaved, merged, and no process inside.
    */
-  const lastLook = (one: Found, bound: Snapshot): string | undefined => {
+  const lastLook = (one: Found, bound: Snapshot, exempt: string | undefined): string | undefined => {
+    // The process scan is the slow part: everything else is read after it, synchronously, right before removing.
+    const busy = occupied(holders([one.path]), one.path);
+    if (busy.length) return busy.join('；');
     if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
     const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === one.path);
     if (!tree) return 'worktree 已不在';
     if (!merged(one.mainDir, tree.head)) return '提交还没有合入 main';
-    // The process scan takes a while; read the worktree's own state after it, right before removing.
-    const busy = occupied(holders([one.path]), one.path);
-    const reasons = [...busy, ...unsaved(one.path, one.mainDir, tree.locked)];
+    if (one.topic) {
+      if (a2a.live(one.topic).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
+      if (ctx.runtime.has('background') && ctx.get('background').running(one.topic).length) return '归属主题有在跑的后台作业';
+    }
+    const reasons = unsaved(one.path, one.mainDir, tree.locked);
     return reasons.length ? reasons.join('；') : undefined;
   };
 
@@ -171,6 +176,27 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
   const listed = (items: Found[]) => items.map((one) => `- ${one.path}：${one.reasons.join('；') || '可回收'}`).join('\n');
 
   ctx.effect(entry.group('worktree', '在主题 tmp/ 下建隔离 worktree，盘点并回收已合入的 worktree'));
+
+  /**
+   * Undo what a failed create left, as far as Git allows, and say what actually happened. The folder goes only with
+   * a single --force (Git still refuses a locked worktree); the branch only if the folder went, the branch still points
+   * at the commit it was made at, and Git agrees it is checked out nowhere.
+   */
+  const undo = (repo: Repository, path: string, ref: string, commit: string) => {
+    const listed = worktrees(repo.dir).some((one) => !one.main && real(one.path) === real(path));
+    if (listed) {
+      const removed = git(repo.dir, ['worktree', 'remove', '--force', path], { timeout: 120_000 });
+      if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
+    } else if (lstatSync(path, { throwIfNoEntry: false })) {
+      return '目录已存在但不是这个仓库的 worktree，目录和分支都保留，请检查后处理';
+    }
+    if (commitOf(repo.dir, ref) !== commit) return listed ? '已撤销新建的 worktree；分支不在或已变化，保留' : '没有建出 worktree；分支不在或已变化，保留';
+    const branch = ref.slice('refs/heads/'.length);
+    const dropped = git(repo.dir, ['branch', '-D', branch]);
+    return dropped.status === 0
+      ? (listed ? '已撤销新建的 worktree 和分支' : '没有建出 worktree，已删除新分支')
+      : `${listed ? '已撤销新建的 worktree' : '没有建出 worktree'}；分支未删除（${dropped.stderr?.trim()}）`;
+  };
 
   ctx.effect(entry.op({
     name: 'worktree.create',
@@ -200,15 +226,11 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       // A base that tracks node_modules brings its own; only an untracked one is linked from the main checkout.
       const tracked = git(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules']).stdout?.trim();
       const added = git(repo.dir, ['worktree', 'add', '-b', branch, path, commit], { timeout: 300_000 });
-      if (added.status !== 0) throw new HttpError(409, added.stderr?.trim() || 'git worktree add 失败');
-      try {
-        if (!tracked) linkDependencies(repo.dir, path);
-      } catch (error) {
-        // Undo only what this call just made: the fresh worktree (nothing in it is anyone's work) and its new branch.
-        git(repo.dir, ['worktree', 'remove', '--force', path], { timeout: 120_000 });
-        git(repo.dir, ['update-ref', '-d', ref, commit]);
-        throw new HttpError(409, '接入依赖失败，已撤销新建的 worktree 和分支：' + (error as Error).message);
+      let failure = added.status !== 0 ? (added.stderr?.trim() || 'git worktree add 失败') : undefined;
+      if (!failure && !tracked) {
+        try { linkDependencies(repo.dir, path); } catch (error) { failure = '接入依赖失败：' + (error as Error).message; }
       }
+      if (failure) throw new HttpError(409, failure + '；' + undo(repo, path, ref, commit));
       return { path, branch, base, commit, dependencies: tracked ? 'tracked' : 'linked' };
     },
   }));
@@ -294,7 +316,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       try {
         for (const [i, path] of list.entries()) {
           const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
-          const why = one.action === 'kept' ? one.reasons.join('；') : lastLook(one, bound[i]!);
+          const why = one.action === 'kept' ? one.reasons.join('；') : lastLook(one, bound[i]!, exempt);
           if (why) throw new HttpError(409, `${path} 停止：${why}`);
           const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
           if (out.status !== 0) throw new HttpError(409, `${path} 停止：${out.stderr?.trim() || 'git worktree remove 失败'}`);

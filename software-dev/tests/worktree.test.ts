@@ -295,3 +295,82 @@ test('a base that tracks node_modules gets no links', { timeout: 60_000 }, async
   assert.equal(made.dependencies, 'tracked');
   assert.equal(readFileSync(join(made.path, 'node_modules/dep/index.js'), 'utf8'), 'module.exports = 1;\n');
 });
+
+/** Run `check` with a fake `lsof` first on PATH. */
+async function withLsof<T>(script: string, env: Record<string, string>, check: () => T | Promise<T>): Promise<T> {
+  const bin = realpathSync(testDirectory('lsof-'));
+  writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nset -eu\n' + script + '\n', { mode: 0o755 });
+  const patch: Record<string, string> = { ...env, PATH: bin + ':' + process.env.PATH };
+  const before = Object.fromEntries(Object.keys(patch).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, patch);
+  try { return await check(); } finally {
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const hook = (repo: string, body: string) => {
+  mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
+  writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 });
+};
+
+test('a failed create undoes only what Git lets it, and says what is left', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  // The checkout hook makes node_modules and locks the worktree: linking fails, and the lock keeps folder and branch.
+  hook(t.r.dir, 'mkdir node_modules\nprintf data > node_modules/local.txt\ngit worktree lock "$PWD"');
+  const locked = join(realpathSync.native(t.topic.dir), 'tmp', 'locked');
+  await assert.rejects(t.create('locked'), /接入依赖失败[\s\S]*未能撤销[\s\S]*目录和分支都保留/);
+  assert.equal(readFileSync(join(locked, 'node_modules/local.txt'), 'utf8'), 'data');
+  assert.equal(t.r.at(locked, 'rev-parse', 'HEAD'), t.r.git('rev-parse', 'refs/heads/locked'));
+  // A failing hook: Git made the worktree and branch, then reported failure. Both are undone and the name is free again.
+  hook(t.r.dir, 'echo hook-failed >&2\nexit 7');
+  const failed = join(realpathSync.native(t.topic.dir), 'tmp', 'failed');
+  await assert.rejects(t.create('failed'), /hook-failed[\s\S]*已撤销新建的 worktree 和分支/);
+  assert.equal(existsSync(failed), false);
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/failed'));
+  rmSync(join(t.r.dir, '.git', 'hooks', 'post-checkout'));
+  assert.equal((await t.create('failed')).path, failed);
+});
+
+test('the last look reads HEAD, merge state and turns after the slow checks', { timeout: 120_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  // A detached commit made while lsof runs for the last look.
+  const detached = join(realpathSync.native(t.topic.dir), 'tmp', 'detached');
+  t.r.git('worktree', 'add', '--detach', detached, 'main');
+  const id = await t.ask([detached]);
+  const mark = join(realpathSync(testDirectory('scan-')), 'scan');
+  const outcome = await withLsof(
+    'if test -f "$SCAN"; then git -C "$TREE" commit -q --allow-empty -m late; else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"',
+    { SCAN: mark, TREE: detached }, () => t.approve(id));
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /detached 停止：和批准时不是同一个 worktree 或提交已变/);
+  assert.equal(existsSync(detached), true);
+
+  // A turn that starts while protection is being checked.
+  const busy = await t.create('busy-turn');
+  const card = await t.ask([busy.path]);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let checks = 0, live = false;
+  a2a(t).live = () => live ? [{ turnId: 'turn_late' } as LiveTurn] : [];
+  service.protection = async (topicId, resource) => {
+    const result = await original(topicId, resource);
+    if (resource.endsWith('/tmp/busy-turn') && ++checks === 2) live = true;
+    return result;
+  };
+  suite.after(() => { service.protection = original; });
+  const refused = await t.approve(card);
+  assert.equal(refused.ok, false);
+  assert.match(refused.text!, /busy-turn 停止：归属主题有进行中的回合/);
+  assert.equal(existsSync(busy.path), true);
+});
+
+test('an lsof that exits nonzero counts as cannot tell', async () => {
+  const dir = realpathSync(testDirectory('occupancy-'));
+  await withLsof('printf "p42\\nn/elsewhere\\n"\nexit 2', {}, () => assert.equal(holders([dir]), undefined));
+});
