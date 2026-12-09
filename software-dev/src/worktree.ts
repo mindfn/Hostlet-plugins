@@ -137,7 +137,8 @@ export function nestedGit(worktree: string): string[] {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return ['无法读取目录：' + relative(worktree, dir)]; }
     for (const entry of entries) {
-      if (entry.name === '.git') {
+      // Case-folded: on case-insensitive file systems Git also takes `.GIT` for a repository.
+      if (entry.name.toLowerCase() === '.git') {
         if (dir !== worktree) return ['里面还有别的 Git 仓库或检出：' + relative(worktree, dir)];
         continue;
       }

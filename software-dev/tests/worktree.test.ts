@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
-import { dependencyLayout, holders, linkDependencies, mergedBy, unsaved, worktrees } from '../src/worktree.ts';
+import { dependencyLayout, holders, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
 import { devHost } from './dev-host.ts';
 
 const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
@@ -296,10 +296,11 @@ test('a base that tracks node_modules gets no links', { timeout: 60_000 }, async
   assert.equal(readFileSync(join(made.path, 'node_modules/dep/index.js'), 'utf8'), 'module.exports = 1;\n');
 });
 
-/** Run `check` with a fake `lsof` first on PATH. */
-async function withLsof<T>(script: string, env: Record<string, string>, check: () => T | Promise<T>): Promise<T> {
-  const bin = realpathSync(testDirectory('lsof-'));
-  writeFileSync(join(bin, 'lsof'), '#!/bin/sh\nset -eu\n' + script + '\n', { mode: 0o755 });
+/** Run `check` with a fake command first on PATH. */
+const withLsof = <T>(script: string, env: Record<string, string>, check: () => T | Promise<T>) => withTool('lsof', script, env, check);
+async function withTool<T>(tool: string, script: string, env: Record<string, string>, check: () => T | Promise<T>): Promise<T> {
+  const bin = realpathSync(testDirectory('tool-'));
+  writeFileSync(join(bin, tool), '#!/bin/sh\nset -eu\n' + script + '\n', { mode: 0o755 });
   const patch: Record<string, string> = { ...env, PATH: bin + ':' + process.env.PATH };
   const before = Object.fromEntries(Object.keys(patch).map((key) => [key, process.env[key]]));
   Object.assign(process.env, patch);
@@ -325,14 +326,13 @@ test('a failed create undoes only what Git lets it, and says what is left', { ti
   await assert.rejects(t.create('locked'), /接入依赖失败[\s\S]*未撤销（已用 git worktree lock 锁定[\s\S]*目录和分支都保留/);
   assert.equal(readFileSync(join(locked, 'node_modules/local.txt'), 'utf8'), 'data');
   assert.equal(t.r.at(locked, 'rev-parse', 'HEAD'), t.r.git('rev-parse', 'refs/heads/locked'));
-  // A failing hook: Git made the worktree and branch, then reported failure. Both are undone and the name is free again.
+  // A failing hook: Git made the worktree and branch, then reported failure.
   hook(t.r.dir, 'echo hook-failed >&2\nexit 7');
   const failed = join(realpathSync.native(t.topic.dir), 'tmp', 'failed');
-  await assert.rejects(t.create('failed'), /hook-failed[\s\S]*已撤销新建的 worktree 和分支/);
-  assert.equal(existsSync(failed), false);
-  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/failed'));
-  rmSync(join(t.r.dir, '.git', 'hooks', 'post-checkout'));
-  assert.equal((await t.create('failed')).path, failed);
+  // Git reported failure: nothing is undone, only what is there is reported.
+  await assert.rejects(t.create('failed'), /hook-failed[\s\S]*未做任何撤销，现有：tmp\/failed 有 worktree 登记、分支 failed 存在/);
+  assert.equal(existsSync(failed), true);
+  assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/failed'));
 });
 
 test('the last look reads HEAD, merge state and turns after the slow checks', { timeout: 120_000 }, async (suite) => {
@@ -393,7 +393,7 @@ test('create leaves an older registration, and anything a checkout hook brought 
   const holding = join(realpathSync(testDirectory('draft-')), 'only-copy.txt');
   writeFileSync(holding, 'draft\n');
   hook(t.r.dir, `mv "${holding}" ./draft.txt\necho hook-failed >&2\nexit 7`);
-  await assert.rejects(t.create('draft'), /hook-failed[\s\S]*未撤销[\s\S]*目录和分支都保留/);
+  await assert.rejects(t.create('draft'), /hook-failed[\s\S]*未做任何撤销/);
   assert.equal(readFileSync(join(tmp, 'draft', 'draft.txt'), 'utf8'), 'draft\n');
   assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/draft'));
 });
@@ -413,4 +413,51 @@ test('a repository that appears inside during the last process scan stops the re
   assert.equal(outcome.ok, false);
   assert.match(outcome.text!, /nested-late 停止：里面还有别的 Git 仓库/);
   assert.equal(existsSync(join(inner, '.git')), true);
+});
+
+test('a create that Git refuses undoes nothing, even what a competing process made', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+  // Another process creates the branch, or the whole worktree, between our checks and our `git worktree add`.
+  const shim = 'if test "$#" -ge 8 && test "$1" = -C && test "$3" = worktree && test "$4" = add && test "$5" = -b; then\n'
+    + '  if test "$MODE" = branch; then "$REAL" -C "$2" branch "$6" "$8"; else "$REAL" "$@"; fi\nfi\nexec "$REAL" "$@"';
+  for (const mode of ['branch', 'worktree']) {
+    const name = 'race-' + mode;
+    await withTool('git', shim, { MODE: mode, REAL: realGit }, () => assert.rejects(t.create(name), /already exists[\s\S]*未做任何撤销/));
+    assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/' + name), mode);
+    if (mode === 'worktree') assert.equal(existsSync(join(t.topic.dir, 'tmp', name)), true);
+  }
+});
+
+test('a process that enters during the last protection query stops the removal', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('late-occupant');
+  const id = await t.ask([made.path]);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let checks = 0;
+  let child: ReturnType<typeof spawn> | undefined;
+  service.protection = async (topicId, resource) => {
+    const result = await original(topicId, resource);
+    if (resource.endsWith('/tmp/late-occupant') && ++checks === 3) {
+      child = spawn('/bin/sleep', ['30'], { cwd: made.path, stdio: 'ignore' });
+      await once(child, 'spawn');
+    }
+    return result;
+  };
+  suite.after(() => { service.protection = original; child?.kill(); });
+  const outcome = await t.approve(id);
+  assert.equal(checks, 3);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /late-occupant 停止：有进程正在使用/);
+  assert.equal(existsSync(made.path), true);
+});
+
+test('a nested repository named .GIT counts', () => {
+  const dir = realpathSync(testDirectory('upper-'));
+  mkdirSync(join(dir, 'sub', '.GIT'), { recursive: true });
+  assert.match(nestedGit(dir).join(), /里面还有别的 Git 仓库或检出：sub/);
 });

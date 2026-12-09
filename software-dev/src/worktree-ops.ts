@@ -142,14 +142,15 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * the same worktree instance and commit as approved, nothing unsaved, merged, and no process inside.
    */
   const lastLook = async (one: Found, bound: Snapshot, exempt: string | undefined): Promise<string | undefined> => {
-    // Slow parts first (process scan, then the host's protection), then everything else synchronously, right before removing.
-    const busy = occupied(holders([one.path]), one.path);
-    if (busy.length) return busy.join('；');
+    // The host's protection is the last await. Everything after it, process scan included, runs synchronously and
+    // the caller removes right after, so nothing can start between the last look and the removal.
     const owner = one.topic ? topics.get(one.topic) : undefined;
     const topicDir = owner && real(owner.dir);
     if (!owner || !topicDir) return '归属主题已不在';
     const guard = await guarded(owner.id, topicDir, one.path);
     if (guard.length) return guard.join('；');
+    const busy = occupied(holders([one.path]), one.path);
+    if (busy.length) return busy.join('；');
     if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
     const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === one.path);
     if (!tree) return 'worktree 已不在';
@@ -190,24 +191,21 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * a single --force (Git still refuses a locked worktree); the branch only if the folder went, the branch still points
    * at the commit it was made at, and Git agrees it is checked out nowhere.
    */
-  const undo = (repo: Repository, path: string, ref: string, commit: string, before: Set<string>) => {
-    const made = worktrees(repo.dir).find((one) => !one.main && !before.has(one.path) && (one.path === path || real(one.path) === path));
-    if (made) {
-      // Only a registration this call added, still on the commit it started from, with nothing anyone put in it.
-      const left = [...unsaved(path, repo.dir, made.locked), ...nestedGit(path)];
-      if (made.head !== commit) left.push('HEAD 已不是起点提交');
-      if (left.length) return `新建的 worktree 未撤销（${left.join('；')}），目录和分支都保留，请检查后处理`;
-      const removed = git(repo.dir, ['worktree', 'remove', path], { timeout: 120_000 });
-      if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
-    } else if (lstatSync(path, { throwIfNoEntry: false })) {
-      return '目录存在但不是本次建立的 worktree，目录和分支都保留，请检查后处理';
+  const undo = (repo: Repository, path: string, ref: string, commit: string, made: Instance | undefined) => {
+    const now = instanceOf(path);
+    const tree = worktrees(repo.dir).find((one) => !one.main && (one.path === path || real(one.path) === path));
+    if (!made || !now || !tree || JSON.stringify(now) !== JSON.stringify(made)) {
+      return '无法确认现在的 worktree 就是本次建立的那个，目录和分支都保留，请检查后处理';
     }
-    if (commitOf(repo.dir, ref) !== commit) return made ? '已撤销新建的 worktree；分支不在或已变化，保留' : '没有建出 worktree；分支不在或已变化，保留';
-    const branch = ref.slice('refs/heads/'.length);
-    const dropped = git(repo.dir, ['branch', '-D', branch]);
-    return dropped.status === 0
-      ? (made ? '已撤销新建的 worktree 和分支' : '没有建出 worktree，已删除新分支')
-      : `${made ? '已撤销新建的 worktree' : '没有建出 worktree'}；分支未删除（${dropped.stderr?.trim()}）`;
+    // Only what this call made, still on the commit it started from, with nothing anyone put in it.
+    const left = [...unsaved(path, repo.dir, tree.locked), ...nestedGit(path)];
+    if (tree.head !== commit) left.push('HEAD 已不是起点提交');
+    if (left.length) return `新建的 worktree 未撤销（${left.join('；')}），目录和分支都保留，请检查后处理`;
+    const removed = git(repo.dir, ['worktree', 'remove', path], { timeout: 120_000 });
+    if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
+    if (commitOf(repo.dir, ref) !== commit) return '已撤销新建的 worktree；分支不在或已变化，保留';
+    const dropped = git(repo.dir, ['branch', '-D', ref.slice('refs/heads/'.length)]);
+    return dropped.status === 0 ? '已撤销新建的 worktree 和分支' : `已撤销新建的 worktree；分支未删除（${dropped.stderr?.trim()}）`;
   };
 
   ctx.effect(entry.op({
@@ -235,7 +233,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       if (worktrees(repo.dir).some((one) => one.path === path || real(one.path) === path)) {
         throw new HttpError(409, `tmp/${name} 已有一条 worktree 登记（目录可能已移走），请先处理那条登记`);
       }
-      const before = new Set(worktrees(repo.dir).map((one) => one.path));
+
       const ref = branchRef(repo.dir, branch);
       if (commitOf(repo.dir, ref)) throw new HttpError(409, `分支 ${branch} 已存在`);
       const commit = commitOf(repo.dir, base);
@@ -243,11 +241,21 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       // A base that tracks node_modules brings its own; only an untracked one is linked from the main checkout.
       const tracked = git(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules']).stdout?.trim();
       const added = git(repo.dir, ['worktree', 'add', '-b', branch, path, commit], { timeout: 300_000 });
-      let failure = added.status !== 0 ? (added.stderr?.trim() || 'git worktree add 失败') : undefined;
-      if (!failure && !tracked) {
-        try { linkDependencies(repo.dir, path); } catch (error) { failure = '接入依赖失败：' + (error as Error).message; }
+      if (added.status !== 0) {
+        // Git said no: what is there now may be another process's work, so nothing is undone, only reported.
+        const left = [
+          ...(worktrees(repo.dir).some((one) => !one.main && (one.path === path || real(one.path) === path)) ? [`tmp/${name} 有 worktree 登记`] : []),
+          ...(commitOf(repo.dir, ref) ? [`分支 ${branch} 存在`] : []),
+        ];
+        throw new HttpError(409, (added.stderr?.trim() || 'git worktree add 失败') + '；未做任何撤销' + (left.length ? `，现有：${left.join('、')}，请检查后处理` : ''));
       }
-      if (failure) throw new HttpError(409, failure + '；' + undo(repo, path, ref, commit, before));
+      // Git made it: remember exactly which registration, so an undo can only touch this one.
+      const made = instanceOf(path);
+      if (!tracked) {
+        try { linkDependencies(repo.dir, path); } catch (error) {
+          throw new HttpError(409, '接入依赖失败：' + (error as Error).message + '；' + undo(repo, path, ref, commit, made));
+        }
+      }
       return { path, branch, base, commit, dependencies: tracked ? 'tracked' : 'linked' };
     },
   }));
