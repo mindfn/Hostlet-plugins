@@ -1,6 +1,6 @@
 # 协作开发（software-dev）
 
-面向多成员软件工程协作的外部插件。当前提供跨系列复核签名，以及本地 Git 合入门禁。启用后，成员可调用 `review.*` 操作。门禁的 HTTP 接口位于 `/api/plugins/review/`。
+面向多成员软件工程协作的外部插件，提供跨系列复核签名、本地 Git 合入门禁，以及主题 `tmp/` 下隔离 worktree 的创建与回收。启用后，成员可调用 `review.*` 操作。门禁的 HTTP 接口位于 `/api/plugins/review/`。
 
 插件把账本保存在 `data/software-dev/reviews.json`。宿主 SDK 定义了可选的 `review` 服务契约，`model-profiles` 通过它读取复核记录；未安装本插件时，`model-profiles` 跳过复核来源。
 
@@ -27,6 +27,25 @@ node <插件目录>/scripts/hooks/review-gate.mjs install
 5. 钩子确认 Git 实际更新后，脚本在本地挂上 `refs/notes/review` 并只推送 `main` 到 `origin`（避免向公开仓推送内部评审元数据；私有仓如需同步 notes，可显式设置 `git config hostlet.pushReviewNotes true`）。需要回查时用 `review.merged`。
 
 如果验证期间 main 前进了，就重新运行准备阶段。如果 Git 已更新而推送失败，可以沿用同一份验证文件和凭据重跑 apply。
+
+## 隔离 worktree
+
+worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那个主题。插件不另建登记表，也不替任何人加保留标记。用法写在随包技能 `software-dev` 里。
+
+- `worktree.create { dir, name, branch?, base? }`：在当前主题的 `tmp/<name>` 下建 worktree 和新分支。如果 `tmp/` 实际指向主题以外，直接拒绝。主仓已安装的依赖以链接方式接入，不复制；仓内本地包及其 `.bin` 命令指向新检出。
+- `worktree.list { scope?, paths?, notify? }`：只读盘点，逐个说明能不能回收、为什么。成员只能看所在主题，也不能发知会。
+- `worktree.sweep { paths }`：每次都要机主批准（不可放宽到免批）。审批卡绑定仓库、worktree 实例和 HEAD。执行前会对所有 worktree 统一检查一次，每删一个之前再单独检查；删除用 `git worktree remove`，不带 `--force`。本地分支一律保留，结果会回到审批卡所在的楼里，并列出建议执行的 `git branch -d` 命令。
+
+能回收的条件：
+- 已合入 main；
+- 没有未提交、未跟踪的改动，也没有带 skip-worktree 或 assume-unchanged 标记的文件；
+- 被忽略的内容只有生成的依赖链接；
+- 没有加锁，内部也没有其他 Git 仓库；
+- 没有被保留、置顶，也没有被挂载（通过宿主的 `storage.topicResources.protection()` 查询）；
+- 归属主题里没有其他进行中的回合或后台作业；
+- 没有进程占用。
+
+插件每天 04:00 在日程里盘点一次，只发知会，不删除任何东西；时间和开关在「日程」里调整。`merge-loop.sh --apply` 合入成功后，会在标准错误输出里列出这次合入涉及的 worktree。设 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可以关掉这份列表。
 
 ## 停机与急救
 

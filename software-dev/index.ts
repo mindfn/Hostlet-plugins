@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
 import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
 import type { Repository } from './src/git.ts';
+import { worktreeOps } from './src/worktree-ops.ts';
 
 const requestName = 'review.request';
 const text = { type: 'string', minLength: 1 } as const;
@@ -75,7 +77,7 @@ const commitAt = (dir: string, ref: string) => {
 export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id,
-    needs: ['entry', 'topics', 'plans', 'cards', 'models', 'a2a'],
+    needs: ['entry', 'topics', 'plans', 'cards', 'models', 'a2a', 'messages', 'notices'],
     start(ctx) {
       const entry = ctx.get('entry'), topics = ctx.get('topics'), plans = ctx.get('plans');
       const cards = ctx.get('cards'), models = ctx.get('models'), a2a = ctx.get('a2a');
@@ -200,6 +202,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         save({ ...ledger, reviews: ledger.reviews.map((row) => row.card === event.card
           ? { ...row, decision: { resolution, via, answer, note } } : row) });
       });
+      worktreeOps(ctx, { home, ext, scoped, locate, roundOf });
+      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
       ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
       ctx.effect(entry.op({
         name: requestName, about: '请一位跨系列成员复核候选提交。通过后可用于本地 Git 合入。',

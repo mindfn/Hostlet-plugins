@@ -140,6 +140,23 @@ async function apply(receiptFile) {
   const push = runGit(dir, 'push', '--atomic', 'origin', ...pushRefs);
   if (push) process.stdout.write(push + '\n');
   process.stdout.write(JSON.stringify(update) + '\n');
+  await mergedWorktrees(dir, old, next);
+}
+
+/** List, never remove, the worktrees this merge made obsolete; the host checks place, protection and turns. */
+async function mergedWorktrees(dir, old, next) {
+  if (process.env.HOSTLET_REVIEW_KEEP_WORKTREES === '1') return;
+  try {
+    // Loaded here: hook snapshots carry only what the hook phase needs.
+    const { mergedBy } = await import('../../src/worktree.ts');
+    const trees = mergedBy(dir, old, next);
+    if (!trees.length) return;
+    const paths = trees.map((tree) => tree.path);
+    process.stderr.write(['这次合入涉及的 worktree（待宿主核对后回收）：', ...paths.map((path) => '- ' + path),
+      '核对：worktree.list ' + JSON.stringify({ paths }), '回收：worktree.sweep ' + JSON.stringify({ paths })].join('\n') + '\n');
+  } catch (error) {
+    process.stderr.write('列出相关 worktree 失败：' + (error?.message ?? error) + '\n');
+  }
 }
 
 const [mode, ...args] = process.argv.slice(2);
