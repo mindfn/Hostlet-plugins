@@ -129,6 +129,24 @@ export function unsaved(worktree: string, mainDir: string, locked: boolean): str
   return reasons;
 }
 
+/** Any other repository or checkout inside the worktree (a `.git` below its root), found without following links. */
+export function nestedGit(worktree: string): string[] {
+  const stack = [worktree];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return ['无法读取目录：' + relative(worktree, dir)]; }
+    for (const entry of entries) {
+      if (entry.name === '.git') {
+        if (dir !== worktree) return ['里面还有别的 Git 仓库或检出：' + relative(worktree, dir)];
+        continue;
+      }
+      if (entry.isDirectory()) stack.push(join(dir, entry.name));
+    }
+  }
+  return [];
+}
+
 /** Merged: the worktree's commit is already in the local or remote main. */
 export function merged(mainDir: string, head: string | undefined) {
   return !!head && (ancestor(mainDir, head, 'refs/heads/main') || ancestor(mainDir, head, 'refs/remotes/origin/main'));

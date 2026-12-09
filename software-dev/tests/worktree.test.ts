@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
@@ -322,7 +322,7 @@ test('a failed create undoes only what Git lets it, and says what is left', { ti
   // The checkout hook makes node_modules and locks the worktree: linking fails, and the lock keeps folder and branch.
   hook(t.r.dir, 'mkdir node_modules\nprintf data > node_modules/local.txt\ngit worktree lock "$PWD"');
   const locked = join(realpathSync.native(t.topic.dir), 'tmp', 'locked');
-  await assert.rejects(t.create('locked'), /接入依赖失败[\s\S]*未能撤销[\s\S]*目录和分支都保留/);
+  await assert.rejects(t.create('locked'), /接入依赖失败[\s\S]*未撤销（已用 git worktree lock 锁定[\s\S]*目录和分支都保留/);
   assert.equal(readFileSync(join(locked, 'node_modules/local.txt'), 'utf8'), 'data');
   assert.equal(t.r.at(locked, 'rev-parse', 'HEAD'), t.r.git('rev-parse', 'refs/heads/locked'));
   // A failing hook: Git made the worktree and branch, then reported failure. Both are undone and the name is free again.
@@ -373,4 +373,44 @@ test('the last look reads HEAD, merge state and turns after the slow checks', { 
 test('an lsof that exits nonzero counts as cannot tell', async () => {
   const dir = realpathSync(testDirectory('occupancy-'));
   await withLsof('printf "p42\\nn/elsewhere\\n"\nexit 2', {}, () => assert.equal(holders([dir]), undefined));
+});
+
+test('create leaves an older registration, and anything a checkout hook brought in, untouched', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  // An older detached worktree whose folder was moved away still has its registration and local commit.
+  const tmp = join(realpathSync.native(t.topic.dir), 'tmp');
+  const stale = join(tmp, 'stale');
+  t.r.git('worktree', 'add', '--detach', stale, 'main');
+  t.r.at(stale, 'commit', '-q', '--allow-empty', '-m', 'local only');
+  const admin = t.r.at(stale, 'rev-parse', '--absolute-git-dir');
+  const moved = join(realpathSync(testDirectory('moved-')), 'checkout');
+  renameSync(stale, moved);
+  await assert.rejects(t.create('stale'), /已有一条 worktree 登记/);
+  assert.equal(existsSync(admin), true);
+  assert.match(t.r.git('worktree', 'list', '--porcelain'), new RegExp('worktree ' + stale));
+  // A failing hook that moved the only copy of a draft into the new checkout: nothing is undone and the draft stays.
+  const holding = join(realpathSync(testDirectory('draft-')), 'only-copy.txt');
+  writeFileSync(holding, 'draft\n');
+  hook(t.r.dir, `mv "${holding}" ./draft.txt\necho hook-failed >&2\nexit 7`);
+  await assert.rejects(t.create('draft'), /hook-failed[\s\S]*未撤销[\s\S]*目录和分支都保留/);
+  assert.equal(readFileSync(join(tmp, 'draft', 'draft.txt'), 'utf8'), 'draft\n');
+  assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/draft'));
+});
+
+test('a repository that appears inside during the last process scan stops the removal', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('nested-late');
+  const id = await t.ask([made.path]);
+  const mark = join(realpathSync(testDirectory('scan-')), 'scan');
+  const inner = join(made.path, 'packages');
+  const outcome = await withLsof('if test -f "$SCAN"; then\n'
+    + '  git -C "$INNER" init -q\n  git -C "$INNER" add -A\n'
+    + '  git -C "$INNER" -c user.name=F -c user.email=f@example.invalid commit -q -m nested\n'
+    + 'else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"', { SCAN: mark, INNER: inner }, () => t.approve(id));
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /nested-late 停止：里面还有别的 Git 仓库/);
+  assert.equal(existsSync(join(inner, '.git')), true);
 });
