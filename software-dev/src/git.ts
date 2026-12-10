@@ -1,6 +1,7 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export interface Repository {
   dir: string;
@@ -92,4 +93,120 @@ export function sawUpdate(dir: string, old: string, next: string, offset: number
   const prefix = old + ' ' + next + ' ';
   return log.subarray(offset).toString().split('\n').some((line) => line.startsWith(prefix)
     && (action === undefined || line.slice(line.indexOf('\t') + 1).startsWith(action + ':')));
+}
+
+// ── Asynchronous Git, for code running inside the host. The synchronous `git()` above is for the merge helper and the
+// hook, which are separate processes. Inside the host, nothing here blocks the event loop.
+
+const gitEnv = () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' };
+  for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'] as const) delete env[key];
+  return env;
+};
+
+export interface Ran { status: number | null; stdout: string; stderr: string; error?: Error }
+
+/** Run a command without blocking; resolves with its exit status and output, never rejects. */
+export function run(command: string, args: string[], cwd?: string): Promise<Ran> {
+  return new Promise((resolve) => {
+    execFile(command, args, { env: gitEnv(), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...(cwd ? { cwd } : {}) },
+      (error, stdout, stderr) => {
+        const code = (error as { code?: unknown } | null)?.code;
+        const status = !error ? 0 : typeof code === 'number' ? code : null;
+        resolve({ status, stdout: stdout ?? '', stderr: stderr ?? '', ...(status === null && error ? { error } : {}) });
+      });
+  });
+}
+
+export const gitAsync = (dir: string, args: string[]) => run('git', ['-C', dir, ...args]);
+
+async function resultAsync(dir: string, ...args: string[]) {
+  const output = await gitAsync(dir, args);
+  if (output.error) throw output.error;
+  if (output.status !== 0) throw new Error(output.stderr.trim() || 'Git 查询失败');
+  return output.stdout.trimEnd();
+}
+
+export async function repositoryAsync(dir: string): Promise<Repository> {
+  const inDir = await realpath(dir);
+  const common = await resultAsync(inDir, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  const [first] = (await resultAsync(inDir, 'worktree', 'list', '--porcelain', '-z')).split('\0');
+  if (!first?.startsWith('worktree ')) throw new Error('找不到仓库的主工作区');
+  return { dir: await realpath(first.slice('worktree '.length)), key: await realpath(common) };
+}
+
+export async function commitOfAsync(dir: string, name: string) {
+  const output = await gitAsync(dir, ['rev-parse', '--verify', '--end-of-options', name + '^{commit}']);
+  const commit = output.stdout.trim();
+  return output.status === 0 && oid.test(commit) ? commit : undefined;
+}
+
+export async function ancestorAsync(dir: string, old: string, next: string) {
+  return (await gitAsync(dir, ['merge-base', '--is-ancestor', old, next])).status === 0;
+}
+
+export async function branchRefAsync(dir: string, branch: string) {
+  const ref = 'refs/heads/' + branch;
+  if (!branch || (await gitAsync(dir, ['check-ref-format', ref])).status !== 0) throw new Error('目标分支名无效');
+  return ref;
+}
+
+export async function fromOriginAsync(dir: string, next: string) {
+  if (!oid.test(next) || next === zero) return false;
+  const remote = await commitOfAsync(dir, 'refs/remotes/origin/main');
+  return !!remote && await ancestorAsync(dir, next, remote);
+}
+
+// ── Reading a repository's own files, for checks that must not yield: no child process at all.
+
+const readText = (path: string) => { try { return readFileSync(path, 'utf8'); } catch { return undefined; } };
+
+/** The worktree's admin folder and the repository's common folder, read from the `.git` file at its root. */
+export function gitDirs(worktree: string): { gitdir: string; common: string } | undefined {
+  const pointer = readText(join(worktree, '.git'))?.match(/^gitdir: (.+)$/m)?.[1]?.trim();
+  if (!pointer) return undefined;
+  try {
+    const gitdir = realpathSync.native(resolve(worktree, pointer));
+    const common = realpathSync.native(resolve(gitdir, (readText(join(gitdir, 'commondir')) ?? '.').trim()));
+    return { gitdir, common };
+  } catch { return undefined; }
+}
+
+/** The repository key (real common folder) for any path inside a checkout, found by walking up to its `.git`. */
+export function repoKeyOf(path: string): string | undefined {
+  for (let dir = path; ; dir = dirname(dir)) {
+    const marker = join(dir, '.git');
+    const stat = statSync(marker, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) { try { return realpathSync.native(marker); } catch { return undefined; } }
+    if (stat?.isFile()) return gitDirs(dir)?.common;
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
+/**
+ * A ref's commit from loose and packed refs. Undefined when it is not there or not in a form read here (reftable,
+ * a symbolic chain): callers keep what they cannot read.
+ */
+export function refAt(common: string, ref: string): string | undefined {
+  if (statSync(join(common, 'reftable'), { throwIfNoEntry: false })) return undefined;
+  const loose = readText(join(common, ref))?.trim();
+  if (loose !== undefined) return oid.test(loose) ? loose : undefined;
+  for (const line of (readText(join(common, 'packed-refs')) ?? '').split('\n')) {
+    if (line.endsWith(' ' + ref)) {
+      const commit = line.slice(0, 40);
+      return oid.test(commit) ? commit : undefined;
+    }
+  }
+  return undefined;
+}
+
+/** HEAD of one worktree read from its admin folder: a detached commit, or its branch resolved in the common folder. */
+export function headAt(gitdir: string, common: string): { head: string; branch?: string } | undefined {
+  const head = readText(join(gitdir, 'HEAD'))?.trim();
+  if (!head) return undefined;
+  if (oid.test(head)) return { head };
+  const ref = head.match(/^ref: (refs\/heads\/.+)$/)?.[1];
+  const commit = ref ? refAt(common, ref) : undefined;
+  return commit ? { head: commit, branch: ref!.slice('refs/heads/'.length) } : undefined;
 }

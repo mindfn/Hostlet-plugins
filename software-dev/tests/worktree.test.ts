@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
-import { dependencyLayout, holders, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
+import { dependencyLayout, inUse, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
 import { devHost, installDev } from './dev-host.ts';
 
 const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
@@ -51,31 +51,31 @@ test('linked dependencies point local packages and their commands at the new che
   assert.equal(dependencyLayout(wt, r.dir), 'node_modules/.bin/real-dir');
 });
 
-test('unsaved work is found even when Git is told to hide it', () => {
+test('unsaved work is found even when Git is told to hide it', async () => {
   const r = fixtureRepo();
   const wt = join(r.root, 'wt');
   r.git('worktree', 'add', '-b', 'wt', wt, 'main');
   linkDependencies(r.dir, wt);
-  assert.deepEqual(unsaved(wt, r.dir, false), []);
+  assert.deepEqual(await unsaved(wt, r.dir, false), []);
   r.at(wt, 'config', 'status.showUntrackedFiles', 'no');
   writeFileSync(join(wt, 'draft.md'), 'draft\n');
-  assert.match(unsaved(wt, r.dir, false).join(), /未提交或未跟踪/);
+  assert.match((await unsaved(wt, r.dir, false)).join(), /未提交或未跟踪/);
   r.at(wt, 'config', '--unset', 'status.showUntrackedFiles');
   execFileSync('rm', [join(wt, 'draft.md')]);
   writeFileSync(join(wt, 'debug.log'), 'log\n');
-  assert.match(unsaved(wt, r.dir, false).join(), /被忽略的内容：debug.log/);
+  assert.match((await unsaved(wt, r.dir, false)).join(), /被忽略的内容：debug.log/);
   execFileSync('rm', [join(wt, 'debug.log')]);
   for (const flag of ['--skip-worktree', '--assume-unchanged']) {
     r.at(wt, 'update-index', flag, 'tracked.txt');
     writeFileSync(join(wt, 'tracked.txt'), 'hidden change\n');
-    assert.deepEqual(unsaved(wt, r.dir, false), ['有 skip-worktree 或 assume-unchanged 标记的文件'], flag);
+    assert.deepEqual(await unsaved(wt, r.dir, false), ['有 skip-worktree 或 assume-unchanged 标记的文件'], flag);
     r.at(wt, 'update-index', flag.replace('--', '--no-'), 'tracked.txt');
     r.at(wt, 'checkout', '--', 'tracked.txt');
   }
-  assert.deepEqual(unsaved(wt, r.dir, true), ['已用 git worktree lock 锁定']);
+  assert.deepEqual(await unsaved(wt, r.dir, true), ['已用 git worktree lock 锁定']);
 });
 
-test('the merge helper names only worktrees the update brought into main', () => {
+test('the merge helper names only worktrees the update brought into main', async () => {
   const r = fixtureRepo();
   const old = r.git('rev-parse', 'main');
   r.git('worktree', 'add', '-b', 'stale', join(r.root, 'stale'), 'main');
@@ -84,7 +84,7 @@ test('the merge helper names only worktrees the update brought into main', () =>
   r.at(join(r.root, 'done'), 'add', 'a.txt');
   r.at(join(r.root, 'done'), 'commit', '-m', 'a');
   r.git('merge', '--ff-only', 'done');
-  assert.deepEqual(mergedBy(r.dir, old, r.git('rev-parse', 'main')).map((tree) => tree.branch), ['done']);
+  assert.deepEqual((await mergedBy(r.dir, old, r.git('rev-parse', 'main'))).map((tree) => tree.branch), ['done']);
 });
 
 async function fixtureHost(repoName?: string) {
@@ -142,7 +142,7 @@ test('a worktree created in a topic is merged and then removed through a real ap
   const outcome = await t.approve(id);
   assert.equal(outcome.ok, true, outcome.text);
   assert.equal(existsSync(made.path), false);
-  assert.equal(worktrees(t.r.dir).length, 1);
+  assert.equal((await worktrees(t.r.dir)).length, 1);
   assert.equal(t.r.git('rev-parse', '--verify', 'refs/heads/task-a').length, 40, 'the branch is kept');
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
   // No checkout has main: the hint says where to run it, rather than a command that would compare with `elsewhere`.
@@ -234,14 +234,29 @@ test('a worktree is not created through a tmp/ that leads out of the topic', { t
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/escape'));
 });
 
-test('lsof output is not trusted for a folder name it would escape', () => {
-  const dir = realpathSync(testDirectory('odd-'));
+test('occupancy is scoped to the folder: inside counts, outside does not, and an escaped name cannot tell', async (suite) => {
+  const dir = realpathSync(testDirectory('scope-'));
+  const inside = join(dir, 'inside'), outside = realpathSync(testDirectory('outside-'));
+  mkdirSync(inside);
   const odd = join(dir, 'line\nbreak');
   mkdirSync(odd);
-  const held = holders([odd, dir]);
-  if (!held) return; // No lsof here: everything is kept anyway.
-  assert.equal(held.get(odd), undefined);
-  assert.equal(typeof held.get(dir), 'number');
+  assert.equal(await inUse(odd), undefined);
+  assert.equal(await inUse(inside), false);
+  const away = spawn('/bin/sleep', ['30'], { cwd: outside, stdio: 'ignore' });
+  suite.after(() => { away.kill(); });
+  await once(away, 'spawn');
+  assert.equal(await inUse(inside), false, 'a process elsewhere does not count');
+  const here = spawn('/bin/sleep', ['30'], { cwd: inside, stdio: 'ignore' });
+  suite.after(() => { here.kill(); });
+  await once(here, 'spawn');
+  assert.equal(await inUse(inside), true, 'a working directory inside counts');
+  here.kill();
+  await once(here, 'exit');
+  writeFileSync(join(inside, 'open.txt'), 'x');
+  const holder = spawn('/bin/sh', ['-c', 'exec 3<"$1"; sleep 30', 'sh', join(inside, 'open.txt')], { cwd: outside, stdio: 'ignore' });
+  suite.after(() => { holder.kill(); });
+  await once(holder, 'spawn');
+  await until(async () => await inUse(inside) === true, 'an open file inside to count');
 });
 
 test('removal needs a card that bound the worktree, and only the card turn is exempt', { timeout: 120_000 }, async (suite) => {
@@ -389,7 +404,11 @@ test('the last look reads HEAD, merge state and turns after the slow checks', { 
 
 test('an lsof that exits nonzero counts as cannot tell', async () => {
   const dir = realpathSync(testDirectory('occupancy-'));
-  await withLsof('printf "p42\\nn/elsewhere\\n"\nexit 2', {}, () => assert.equal(holders([dir]), undefined));
+  await withLsof('exit 2', {}, async () => assert.equal(await inUse(dir), undefined));
+  // Partial output with a failing status still names a file: counted as in use, so the worktree is kept either way.
+  await withLsof('printf "p42\\nn/partial\\n"\nexit 2', {}, async () => assert.equal(await inUse(dir), true));
+  // A warning (for example an unreadable subfolder) with exit 1 and no findings still cannot tell.
+  await withLsof('echo "lsof: WARNING: can\'t stat()" >&2\nexit 1', {}, async () => assert.equal(await inUse(dir), undefined));
 });
 
 test('create leaves an older registration, and anything a checkout hook brought in, untouched', { timeout: 60_000 }, async (suite) => {
@@ -473,37 +492,61 @@ test('a process that enters during the last protection query stops the removal',
   assert.equal(existsSync(made.path), true);
 });
 
-test('a nested repository named .GIT counts', () => {
+test('a nested repository named .GIT counts', async () => {
   const dir = realpathSync(testDirectory('upper-'));
   mkdirSync(join(dir, 'sub', '.GIT'), { recursive: true });
-  assert.match(nestedGit(dir).join(), /里面还有别的 Git 仓库或检出：sub/);
+  assert.match((await nestedGit(dir)).join(), /里面还有别的 Git 仓库或检出：sub/);
 });
 
-test('nothing on the host runs between the last look and the removal', { timeout: 60_000 }, async (suite) => {
+test('content written during the asynchronous recheck is seen, and the host keeps answering while it runs', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   a2a(t).live = () => [];
   const made = await t.create('final-await');
+  t.commitAndMerge(made.path, 'f.txt');
   const id = await t.ask([made.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
-  let checks = 0, wrote = false;
+  let checks = 0;
   service.protection = async (topicId, resource) => {
     const result = await original(topicId, resource);
-    // The third query is the last await before the removal.
-    if (resource.endsWith('/tmp/final-await') && ++checks === 3) {
-      // A competing continuation queued as the last protection query returns.
-      queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
-        if (existsSync(made.path)) { writeFileSync(join(made.path, 'arrived.log'), 'draft\n'); wrote = true; }
-      })));
-    }
+    // A draft written while the last recheck is under way, before its content checks.
+    if (resource.endsWith('/tmp/final-await') && ++checks === 3) writeFileSync(join(made.path, 'arrived.log'), 'draft\n');
     return result;
   };
   suite.after(() => { service.protection = original; });
   const outcome = await t.approve(id);
-  assert.equal(checks, 3);
-  assert.equal(outcome.ok, true, outcome.text);
-  assert.equal(wrote, false, 'the removal happened in the same synchronous stretch as the last look');
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /final-await 停止：有被忽略的内容：arrived.log/);
+  assert.equal(readFileSync(join(made.path, 'arrived.log'), 'utf8'), 'draft\n');
+});
+
+test('the host answers other requests while list and merged wait on Git and lsof', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('slow');
+  t.commitAndMerge(made.path, 's.txt');
+  const gate = join(realpathSync(testDirectory('hold-')), 'release');
+  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+  // Both tools wait until the test releases them, as a large repository or a busy machine would make them.
+  const wait = 'while ! test -f "$GATE"; do sleep 0.05; done\n';
+  await withTool('lsof', wait + 'exec /usr/sbin/lsof "$@"', { GATE: gate }, () => withTool('git', wait + 'exec "$REAL" "$@"', { GATE: gate, REAL: realGit }, async () => {
+    for (const call of [
+      () => t.entry.invoke('worktree.list', { paths: [made.path] }, t.caller),
+      () => t.entry.invoke('worktree.merged', { dir: t.r.dir, old: 'a'.repeat(40), new: 'b'.repeat(40) }).catch(() => undefined),
+    ]) {
+      const pending = call();
+      const started = Date.now();
+      const response = await fetch(t.host.url + '/api/plugins');
+      assert.equal(response.status, 200);
+      const answered = Date.now() - started;
+      writeFileSync(gate, '');
+      await pending;
+      rmSync(gate);
+      assert.ok(answered < 1000, `a light request took ${answered} ms while the plugin waited on its tools`);
+    }
+  }));
 });
 
 test('undoing a failed dependency link keeps the branch', { timeout: 60_000 }, async (suite) => {
