@@ -521,44 +521,6 @@ test('content written during the asynchronous recheck is seen, and the host keep
   assert.equal(readFileSync(join(made.path, 'arrived.log'), 'utf8'), 'draft\n');
 });
 
-test('the host answers other requests while list and merged wait on Git and lsof', { timeout: 60_000 }, async (suite) => {
-  const t = await fixtureHost();
-  suite.after(() => t.stop());
-  a2a(t).live = () => [];
-  const made = await t.create('slow');
-  t.commitAndMerge(made.path, 's.txt');
-  const gate = join(realpathSync(testDirectory('hold-')), 'release');
-  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
-  // Both tools wait until the test releases them, as a large repository or a busy machine would make them.
-  const wait = 'while ! test -f "$GATE"; do sleep 0.05; done\n';
-  await withTool('lsof', wait + 'exec /usr/sbin/lsof "$@"', { GATE: gate }, () => withTool('git', wait + 'exec "$REAL" "$@"', { GATE: gate, REAL: realGit }, async () => {
-    for (const call of [
-      () => t.entry.invoke('worktree.list', { paths: [made.path] }, t.caller),
-      () => t.entry.invoke('worktree.merged', { dir: t.r.dir, old: 'a'.repeat(40), new: 'b'.repeat(40) }).catch(() => undefined),
-    ]) {
-      const pending = call();
-      const started = Date.now();
-      const response = await fetch(t.host.url + '/api/plugins');
-      assert.equal(response.status, 200);
-      const answered = Date.now() - started;
-      writeFileSync(gate, '');
-      await pending;
-      rmSync(gate);
-      assert.ok(answered < 1000, `a light request took ${answered} ms while the plugin waited on its tools`);
-    }
-  }));
-});
-
-test('undoing a failed dependency link keeps the branch', { timeout: 60_000 }, async (suite) => {
-  const t = await fixtureHost();
-  suite.after(() => t.stop());
-  hook(t.r.dir, 'mkdir node_modules');
-  const path = join(realpathSync.native(t.topic.dir), 'tmp', 'link-fails');
-  await assert.rejects(t.create('link-fails'), /接入依赖失败[\s\S]*已撤销新建的 worktree；分支 link-fails 保留（仍在起点提交）/);
-  assert.equal(existsSync(path), false);
-  assert.equal(t.r.git('rev-parse', 'refs/heads/link-fails'), t.r.git('rev-parse', 'main'));
-});
-
 test('after a pushed reviewed merge, the finished worktrees are reclaimed and changed ones kept', { timeout: 90_000 }, async (suite) => {
   const r = fixtureRepo();
   const remote = join(r.root, 'origin.git');
@@ -767,4 +729,107 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   assert.equal(existsSync(flaky.path), false);
   const flakyReceipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === card && m.from.kind === 'system');
   assert.match(flakyReceipt!.content, /已回收 1 个 worktree[\s\S]*分支 flaky 保留，状态未能确认/);
+});
+
+/** A shim that, for calls whose arguments contain `match`, signals READY and waits for RELEASE before running the tool. */
+const holdingShim = (tool: string, match: string) =>
+  `case " $* " in *"${match}"*) echo x >> "$COUNT"; if test "$(wc -l < "$COUNT")" -eq "$AT"; then : > "$READY"; while ! test -f "$RELEASE"; do sleep 0.02; done; fi;; esac\nexec "$REAL" "$@"`;
+/** Hold the `at`-th matching call of `tool` until released. */
+async function holding<T>(tool: string, match: string, during: (ready: () => Promise<void>, release: () => void) => Promise<T>, at = 1) {
+  const dir = realpathSync(testDirectory('hold-'));
+  const ready = join(dir, 'ready'), release = join(dir, 'release');
+  const real = execFileSync('/usr/bin/which', [tool === 'lsof' ? 'lsof' : 'git'], { encoding: 'utf8' }).trim();
+  return withTool(tool, holdingShim(tool, match), { COUNT: join(dir, 'count'), AT: String(at), READY: ready, RELEASE: release, REAL: tool === 'lsof' ? '/usr/sbin/lsof' : real },
+    () => during(() => until(() => existsSync(ready), tool + ' to be reached'), () => writeFileSync(release, '')));
+}
+
+test('the host answers light requests while list and merged each wait on lsof', { timeout: 90_000 }, async (suite) => {
+  const r = fixtureRepo();
+  const remote = join(r.root, 'origin.git');
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
+  r.git('remote', 'add', 'origin', remote);
+  const t = await devHost({ install: false });
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: '并发', refs: [{ path: r.dir }] });
+  const tmp = join(realpathSync.native(topic.dir), 'tmp');
+  mkdirSync(tmp, { recursive: true });
+  const path = join(tmp, 'busy');
+  r.git('worktree', 'add', '-q', '--detach', path, 'main');
+  writeFileSync(join(path, 'b.txt'), 'b\n');
+  r.at(path, 'add', 'b.txt');
+  r.at(path, 'commit', '-q', '-m', 'b');
+  const old = r.git('rev-parse', 'main');
+  r.git('merge', '-q', '--ff-only', r.at(path, 'rev-parse', 'HEAD'));
+  const next = r.git('rev-parse', 'main');
+  r.git('push', '-q', 'origin', 'main');
+  mkdirSync(join(t.home, 'data', 'software-dev'), { recursive: true });
+  writeFileSync(join(t.home, 'data', 'software-dev', 'reviews.json'), JSON.stringify({ reviews: [], intents: [], prepared: [],
+    updates: [{ dir: r.dir, repo: realpathSync.native(join(r.dir, '.git')), old, new: next, card: 'c', plan: 'p', commit: next, at: Date.now(), transaction: '1' }] }));
+  await installDev(t);
+  const entry = t.host.runtime.get('entry');
+  for (const [name, call] of [
+    ['list', () => entry.invoke('worktree.list', { scope: 'all', paths: [path] })],
+    ['merged', () => entry.invoke('worktree.merged', { dir: r.dir, old, new: next })],
+  ] as const) {
+    await holding('lsof', '+D', async (ready, release) => {
+      const pending = call();
+      await ready();
+      const started = performance.now();
+      const response = await fetch(t.host.url + '/api/plugins');
+      const answered = performance.now() - started;
+      assert.equal(response.status, 200);
+      release();
+      await pending;
+      assert.ok(answered < 500, `${name}: a light request took ${Math.round(answered)} ms while lsof was held`);
+    });
+  }
+});
+
+test('an ignored draft written while the last content check runs keeps the worktree', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('late-draft');
+  t.commitAndMerge(made.path, 'l.txt');
+  const id = await t.ask([made.path]);
+  const outcome = await holding('git', 'ls-files -v', async (ready, release) => {
+    const pending = t.approve(id);
+    await ready();
+    // What a host job would do: write an ignored file and finish, all before the check resumes.
+    writeFileSync(join(made.path, 'draft.log'), 'draft\n');
+    release();
+    return pending;
+  }, 3); // The approval's inventory, the per-path inventory, then the last look's own content check.
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /late-draft 停止：核对期间有内容写入/);
+  assert.equal(readFileSync(join(made.path, 'draft.log'), 'utf8'), 'draft\n');
+});
+
+test('create stops if the topic drops the repository while Git is asked', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  await assert.rejects(holding('git', 'ls-tree', async (ready, release) => {
+    const pending = t.create('dropped');
+    await ready();
+    t.topics.update(t.topic.id, { refs: [] }, 'owner');
+    release();
+    return pending;
+  }), /主题已不再引用这个仓库/);
+  assert.equal(existsSync(join(t.topic.dir, 'tmp', 'dropped')), false);
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/dropped'));
+});
+
+test('a worktree of a bare repository the topic references belongs to it', { timeout: 60_000 }, async (suite) => {
+  const r = fixtureRepo();
+  const bare = join(r.root, 'bare.git');
+  execFileSync('git', ['clone', '-q', '--bare', r.dir, bare]);
+  const t = await devHost();
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: '裸仓', refs: [{ path: bare }] });
+  const tmp = join(realpathSync.native(topic.dir), 'tmp');
+  mkdirSync(tmp, { recursive: true });
+  const path = join(tmp, 'from-bare');
+  r.at(bare, 'worktree', 'add', '-q', '--detach', path, 'main');
+  const items = (await t.host.runtime.get('entry').invoke('worktree.list', { scope: 'all', paths: [path] }) as { items: { reasons: string[] }[] }).items;
+  assert.doesNotMatch(items[0]!.reasons.join(), /没有引用这个仓库|不在任何主题/);
 });

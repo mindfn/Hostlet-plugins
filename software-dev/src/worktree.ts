@@ -1,6 +1,6 @@
 // Worktree inspection shared by the plugin and the merge helper. Plain Node and Git: no host imports.
 import { lstatSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { ancestorAsync, gitAsync, gitDirs, headAt, refAt, run, within } from './git.ts';
 
@@ -131,21 +131,43 @@ export async function unsaved(worktree: string, mainDir: string, locked: boolean
 
 /** Any other repository or checkout inside the worktree (a `.git` below its root), found without following links. */
 export async function nestedGit(worktree: string): Promise<string[]> {
+  return (await contentStamp(worktree)).nested;
+}
+
+/**
+ * Every folder in the worktree with its modification time, gathered without following links, and any repository
+ * nested inside. Creating, renaming or removing an entry changes its folder's time, so `unchanged()` can later tell,
+ * synchronously and without starting a process, whether anything was added since this walk began.
+ */
+export async function contentStamp(worktree: string): Promise<{ nested: string[]; folders: Map<string, bigint> }> {
+  const folders = new Map<string, bigint>();
   const stack = [worktree];
   while (stack.length) {
     const dir = stack.pop()!;
     let entries;
-    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return ['无法读取目录：' + relative(worktree, dir)]; }
+    try {
+      folders.set(dir, (await lstat(dir, { bigint: true })).mtimeNs);
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch { return { nested: ['无法读取目录：' + relative(worktree, dir)], folders }; }
     for (const entry of entries) {
       // Case-folded: on case-insensitive file systems Git also takes `.GIT` for a repository.
       if (entry.name.toLowerCase() === '.git') {
-        if (dir !== worktree) return ['里面还有别的 Git 仓库或检出：' + relative(worktree, dir)];
+        if (dir !== worktree) return { nested: ['里面还有别的 Git 仓库或检出：' + relative(worktree, dir)], folders };
         continue;
       }
       if (entry.isDirectory()) stack.push(join(dir, entry.name));
     }
   }
-  return [];
+  return { nested: [], folders };
+}
+
+/** Whether every folder from `contentStamp` is still there with the same time: nothing added, renamed or removed. */
+export function unchanged(folders: Map<string, bigint>): boolean {
+  for (const [dir, time] of folders) {
+    const stat = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (!stat || stat.mtimeNs !== time) return false;
+  }
+  return true;
 }
 
 /** The tips that decide "merged": local and remote main, read from the repository's files. */

@@ -5,7 +5,7 @@ import { address, ArgsError, HttpError, object, topicPathResource } from 'hostle
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { ancestorAsync, branchRefAsync, commitOfAsync, fromOriginAsync, git, gitAsync, repoKeyOf, repositoryAsync, within } from './git.ts';
 import type { Repository } from './git.ts';
-import { idleHours, instanceOf, inUse, linkDependencies, mainTips, merged, mergedBy, nestedGit, unsaved, worktrees } from './worktree.ts';
+import { contentStamp, idleHours, instanceOf, inUse, linkDependencies, mainTips, merged, mergedBy, unchanged, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
 
 const STALE_HOURS = 24;
@@ -190,15 +190,17 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     one.tips = judged.tips;
     const busy = occupied(await inUse(one.path));
     if (busy.length) return busy.join('；');
-    // The content checks come last: Git's own removal check covers untracked and modified files but not ignored ones
-    // or a repository nested inside, so these leave the shortest window before the removal.
-    const left = [...await unsaved(one.path, one.mainDir, tree.locked), ...await nestedGit(one.path)];
+    // Content last. The folder walk comes first so the gate can confirm, synchronously, that nothing was added
+    // anywhere in the worktree from the walk's start up to the removal: an ignored file written meanwhile (which
+    // Git's own removal check does not cover) stops it.
+    const stamp = await contentStamp(one.path);
+    const left = [...stamp.nested, ...await unsaved(one.path, one.mainDir, tree.locked)];
     if (left.length) return left.join('；');
-    const why = gate(one, bound, exempt, minIdle);
+    const why = gate(one, bound, exempt, minIdle) ?? (unchanged(stamp.folders) ? undefined : '核对期间有内容写入');
     if (why) return why;
     // Phase 1 of RFC §7.11: the one bounded synchronous Git call left on the host, so the gate and the removal stay
     // one stretch until the host offers a path hold (phase 2).
-    const out = git(one.mainDir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', one.path], { timeout: 0 });
+    const out = git(one.mainDir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', one.path], { timeout: 120_000 });
     return out.status === 0 ? undefined : (out.stderr?.trim() || 'git worktree remove 失败');
   };
 
@@ -247,11 +249,16 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
       return '无法确认现在的 worktree 就是本次建立的那个，目录和分支都保留，请检查后处理';
     }
     // Only what this call made, still on the commit it started from, with nothing anyone put in it.
-    const left = [...await unsaved(path, repo.dir, tree.locked), ...await nestedGit(path)];
+    const stamp = await contentStamp(path);
+    const left = [...stamp.nested, ...await unsaved(path, repo.dir, tree.locked)];
     if (tree.head !== commit) left.push('HEAD 已不是起点提交');
+    // Same as a reclaim: the last look (instance, nothing added since the walk) and the removal in one stretch.
+    const again = instanceOf(path);
+    if (!again || again.gitdir !== made.gitdir || again.ino !== made.ino || again.birth !== made.birth || again.head !== commit) left.push('核对期间 worktree 已变');
+    else if (!unchanged(stamp.folders)) left.push('核对期间有内容写入');
     if (left.length) return `新建的 worktree 未撤销（${left.join('；')}），目录和分支都保留，请检查后处理`;
-    const removed = await gitAsync(repo.dir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', path]);
-    if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
+    const removed = git(repo.dir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', path], { timeout: 120_000 });
+    if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
     // Branches are never deleted here (another process may already have moved it); say where it stands.
     const branch = ref.slice('refs/heads/'.length);
     const tip = await commitOfAsync(repo.dir, ref);
@@ -305,6 +312,16 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
       if (!commit) throw new ArgsError(`无法把 ${base} 解析成提交`);
       // A base that tracks node_modules brings its own; only an untracked one is linked from the main checkout.
       const tracked = (await gitAsync(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules'])).stdout.trim();
+      // Things may have changed while Git was asked: confirm, in the same stretch as starting `worktree add`, that the
+      // topic is live, still references this repository, and its tmp/ is still inside it.
+      const now = topics.get(topic.id);
+      const refs = now ? topics.refsOf(now.id).flatMap(({ path: ref }) => { const at = real(ref); return at ? [at] : []; }) : [];
+      if (!now || now.archivedAt !== null || now.deletedAt !== null) throw new HttpError(409, '主题已归档或删除，没有建 worktree');
+      if (real(now.dir) !== topicDir || real(expected) !== expected) throw new HttpError(409, '主题的 tmp/ 已变化，没有建 worktree');
+      if (caller.member && !refs.some((root) => repoKeyOf(root) === repo.key || within(root, repo.dir))) {
+        throw new HttpError(409, '主题已不再引用这个仓库，没有建 worktree');
+      }
+      if (lstatSync(path, { throwIfNoEntry: false })) throw new HttpError(409, `tmp/${name} 已存在`);
       const added = await gitAsync(repo.dir, ['worktree', 'add', '-b', branch, path, commit]);
       if (added.status !== 0) {
         // Git said no: what is there now may be another process's work, so nothing is undone, only reported.

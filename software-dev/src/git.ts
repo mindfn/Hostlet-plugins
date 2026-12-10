@@ -180,6 +180,11 @@ export function repoKeyOf(path: string): string | undefined {
     const stat = statSync(marker, { throwIfNoEntry: false });
     if (stat?.isDirectory()) { try { return realpathSync.native(marker); } catch { return undefined; } }
     if (stat?.isFile()) return gitDirs(dir)?.common;
+    // A bare repository is its own Git folder.
+    if (statSync(join(dir, 'HEAD'), { throwIfNoEntry: false })?.isFile() && statSync(join(dir, 'objects'), { throwIfNoEntry: false })?.isDirectory()
+        && statSync(join(dir, 'refs'), { throwIfNoEntry: false })?.isDirectory()) {
+      try { return realpathSync.native(dir); } catch { return undefined; }
+    }
     if (dirname(dir) === dir) return undefined;
   }
 }
