@@ -18,7 +18,7 @@
 
 三种方式均可使用，按成员所选凭据自动生效：
 
-1. **Hostlet 托管 DeepSeek 账号**：在「密钥 → 添加客户端账号」选择「DeepSeek」。Hostlet 会为每个账号分配独立 `DSH_HOME` 并清除继承的 `DEEPSEEK_API_KEY`。点击「登录」会在终端拉起隔离环境的 `dsh --profile web --port 0` 打开浏览器完成 DeepSeek 账号登录，凭据写入后终端自动退出；注销只清除账号登录凭据，不删会话。绑定托管账号的成员会自动通过 `--patch` 切换到 `deepseek-account` 路由。
+1. **Hostlet 托管 DeepSeek 账号**：在「密钥 → 添加客户端账号」选择「DeepSeek」。Hostlet 会为每个账号分配独立 `DSH_HOME` 并清除继承的 `DEEPSEEK_API_KEY`。点击「登录」会在终端拉起隔离环境的 `dsh --profile web --port 0` 打开浏览器完成 DeepSeek 账号登录，凭据写入后终端自动退出；注销由 Hostlet 直接删除该账号目录下的 `.credentials.yaml`，不删会话。绑定托管账号的成员会自动通过 `--patch` 切换到 `deepseek-account` 路由。
 2. **Hostlet 托管 API 密钥**：在「密钥」页添加 API 密钥（支持 `anthropic`、`openai`、`openai-responses`、`gemini`）。成员选择该密钥和模型后，插件通过一次性 `--patch` 文件声明独立环境变量 `HOSTLET_DSH_API_KEY`（密钥仅走子进程环境、不落盘），不会被本机 `~/.dsh/.credentials.yaml` 里已存的 `DEEPSEEK_API_KEY` 覆盖。`anthropic` 协议且地址为 `https://api.deepseek.com` / `https://api.deepseek.com/anthropic` 时走 `deepseek-official` 原生路由；其余协议与自定义网关走 `llm-pi-ai` 路由。
 3. **本机 dsh 默认凭据**：成员不选 Hostlet 凭据时，沿用宿主默认 `DSH_HOME`（通常 `~/.dsh`）中 `dsh web` 保存的凭据或环境变量 `DEEPSEEK_API_KEY`（dsh 规则下 `.credentials.yaml` 优先于环境变量）。 [官方模型配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/user/guide/providers.md)
 

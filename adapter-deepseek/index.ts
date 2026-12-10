@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { acpClientPlugin, type AcpRpcError } from 'hostlet/adapter-kit';
 import type { ApiKey, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
-import { hasAccountGrant } from './credentials.ts';
+import { CREDENTIALS_FILE, readAccountToken } from './credentials.ts';
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const ACCOUNT_CLI = join(PLUGIN_DIR, 'account-cli.ts');
@@ -126,9 +126,9 @@ export function deepseekAdapterPlugin(home: Home): Plugin {
       textBeforeTools: 'progress',
       account: {
         env: (dir) => ({ ...CLEAN_ACCOUNT_ENV, DSH_HOME: dir }),
-        checkLogin: (dir) => hasAccountGrant(dir),
-        login: [process.execPath, ACCOUNT_CLI, 'login'],
-        logout: [process.execPath, ACCOUNT_CLI, 'logout'],
+        credentialFile: (dir) => join(dir, CREDENTIALS_FILE),
+        checkLogin: (dir) => readAccountToken(dir) !== undefined,
+        login: [process.execPath, ACCOUNT_CLI],
         storage: () => [
           { path: 'cache', kind: 'cache' },
           { path: 'llm-deepseek', kind: 'cache' },

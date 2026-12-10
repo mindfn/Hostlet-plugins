@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { testHost, until } from '../../../hostlet/tests/helpers.ts';
-import { hasAccountGrant, readAccountGrant, removeAccountGrant } from '../credentials.ts';
+import { readAccountToken } from '../credentials.ts';
 
 const runExec = promisify(execFile);
 const pkg = realpathSync(new URL('..', import.meta.url));
@@ -38,6 +38,8 @@ test('installs the external DeepSeek adapter with account and API key capabiliti
   assert.equal(adapter.sessions, undefined);
   assert.deepEqual(adapter.protocols, ['openai', 'openai-responses', 'anthropic', 'gemini']);
   assert.ok(adapter.account);
+  assert.equal(adapter.account.credentialFile?.('/tmp/acct'), '/tmp/acct/.credentials.yaml');
+  assert.equal(adapter.account.logout, undefined);
   assert.deepEqual(
     adapter.account.storage?.('/tmp/acct'),
     [
@@ -102,7 +104,7 @@ test('resumes the topic, recovers a missing session, and classifies known dsh er
   assert.equal(missingPiAi.failure, 'account');
 });
 
-test('manages isolated DeepSeek accounts: login detection, account route patch, and logout cleanup', async (t) => {
+test('manages isolated DeepSeek accounts: login detection, account route patch, and credentialFile logout', async (t) => {
   const { h, entry } = await installedHost(t);
   const previousDeepSeekKey = process.env.DEEPSEEK_API_KEY;
   process.env.DEEPSEEK_API_KEY = 'sk-host-ambient-should-not-leak';
@@ -116,17 +118,35 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
   };
   assert.equal(created.loggedIn, false);
 
-  // Write a simulated dsh web login grant (with a device record alongside it).
+  // A non-account grant (such as dsh web's browser-session record) must not count as signed in.
   const credFile = join(created.dir, '.credentials.yaml');
   writeFileSync(
     credFile,
     [
       'version: 1',
       'records:',
-      '  deepseek-account-platform/device:',
+      '  client-connection/browser-session:',
       '    kind: grant',
       '    payload:',
-      '      id: 11111111-2222-4333-8444-555555555555',
+      '      token: browser_only_token',
+      '',
+    ].join('\n'),
+    { mode: 0o600 },
+  );
+  chmodSync(credFile, 0o600);
+  const browserOnly = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
+  assert.equal(browserOnly.find((k) => k.id === created.id)?.loggedIn, false);
+
+  // Write a simulated dsh web account login grant alongside the browser-session record.
+  writeFileSync(
+    credFile,
+    [
+      'version: 1',
+      'records:',
+      '  client-connection/browser-session:',
+      '    kind: grant',
+      '    payload:',
+      '      token: browser_only_token',
       '  deepseek-account-platform/default:',
       '    kind: grant',
       '    payload:',
@@ -159,51 +179,51 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
   assert.equal(info.dshHome, created.dir);
   assert.equal(info.hasDeepSeekApiKey, false);
 
-  // Logout via Hostlet keys plugin removes only the account grant and keeps the device record.
+  // Logout via Hostlet keys plugin removes credentialFile directly without rewriting dsh's store.
   await entry.invoke('keys.account_logout', { id: created.id });
   const afterLogout = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
   assert.equal(afterLogout.find((k) => k.id === created.id)?.loggedIn, false);
-  assert.equal(existsSync(credFile), true);
-  assert.match(readFileSync(credFile, 'utf8'), /deepseek-account-platform\/device/);
-  assert.doesNotMatch(readFileSync(credFile, 'utf8'), /deepseek-account-platform\/default/);
+  assert.equal(existsSync(credFile), false);
 });
 
-test('account-cli login watches DSH_HOME for new grant and exits cleanly', async (t) => {
+test('account-cli launches dsh --profile web --port 0, watches DSH_HOME for grant, and exits cleanly', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-login-cli-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const fakeWeb = join(dir, 'fake-web.mjs');
+  const binDir = join(dir, 'bin');
+  mkdirSync(binDir);
+  const fakeDsh = join(binDir, 'dsh');
   writeFileSync(
-    fakeWeb,
+    fakeDsh,
     [
+      `#!${process.execPath}`,
       "import { writeFileSync } from 'node:fs';",
       "import { join } from 'node:path';",
-      "setTimeout(() => {",
+      "if (process.argv.slice(2).join(' ') !== '--profile web --port 0') {",
+      "  process.stderr.write(`unexpected args: ${process.argv.slice(2).join(' ')}\\n`);",
+      '  process.exit(2);',
+      '}',
+      'setTimeout(() => {',
       "  writeFileSync(join(process.env.DSH_HOME, '.credentials.yaml'),",
       "    'version: 1\\nrecords:\\n  deepseek-account-platform/default:\\n    kind: grant\\n    payload:\\n      version: 1\\n      token: fresh_oauth_tok\\n      issuer: https://platform.deepseek.com\\n',",
-      "    { mode: 0o600 });",
-      "}, 150);",
-      "setInterval(() => {}, 1000);",
+      '    { mode: 0o600 });',
+      '}, 150);',
+      'setInterval(() => {}, 1000);',
       '',
     ].join('\n'),
+    { mode: 0o755 },
   );
+  chmodSync(fakeDsh, 0o755);
 
-  const { stdout } = await runExec(process.execPath, [accountCli, 'login'], {
+  const { stdout } = await runExec(process.execPath, [accountCli], {
     env: {
       ...process.env,
       DSH_HOME: dir,
-      HOSTLET_DSH_COMMAND: process.execPath,
-      HOSTLET_DSH_LOGIN_ARGS: JSON.stringify([fakeWeb]),
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
     },
     timeout: 10_000,
   });
   assert.match(stdout, /检测到 DeepSeek 账号登录已完成/);
-  assert.deepEqual(readAccountGrant(dir), { token: 'fresh_oauth_tok', issuer: 'https://platform.deepseek.com' });
-  assert.equal(hasAccountGrant(dir), true);
-
-  await runExec(process.execPath, [accountCli, 'logout'], { env: { ...process.env, DSH_HOME: dir }, timeout: 5000 });
-  assert.equal(hasAccountGrant(dir), false);
-  assert.equal(existsSync(join(dir, '.credentials.yaml')), false);
-  assert.equal(removeAccountGrant(dir), false);
+  assert.equal(readAccountToken(dir), 'fresh_oauth_tok');
 });
 
 test('routes Hostlet API keys via ephemeral patch without writing secrets to disk', async (t) => {
