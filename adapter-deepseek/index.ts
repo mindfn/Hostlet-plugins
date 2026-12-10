@@ -1,29 +1,183 @@
+import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { acpClientPlugin, type AcpRpcError } from 'hostlet/adapter-kit';
+import type { ApiKey, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
+import { hasAccountGrant } from './credentials.ts';
 
-export default acpClientPlugin(
-  sdk,
-  {
-    id: 'deepseek',
-    title: 'DeepSeek',
-    command: 'dsh',
-    args: ['--profile', 'acp'],
-    memberTemplate: { name: 'DeepSeek' },
-    skillsDir: '.dsh/skills',
-    textBeforeTools: 'progress',
-    loadError(_data: Record<string, unknown>, error?: AcpRpcError) {
-      if (error?.code === -32602 && error.message?.startsWith('Invalid params: session is not resumable: ')) {
-        return new sdk.SessionGoneError(error.message);
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
+const ACCOUNT_CLI = join(PLUGIN_DIR, 'account-cli.ts');
+const ACCOUNT_ROUTE_PATCH = join(PLUGIN_DIR, 'account-route.yml');
+const HOSTLET_API_KEY_ENV = 'HOSTLET_DSH_API_KEY';
+
+/** Clears inherited DeepSeek auth variables when running inside an isolated managed account directory. */
+const CLEAN_ACCOUNT_ENV: NodeJS.ProcessEnv = {
+  DEEPSEEK_API_KEY: undefined,
+  DEEPSEEK_BASE_URL: undefined,
+  DSH_WEB_URL: undefined,
+};
+
+const PIAI_PROTOCOL: Record<ApiKey['protocol'], { api: string; defaultBaseURL: string }> = {
+  openai: { api: 'openai-completions', defaultBaseURL: 'https://api.openai.com/v1' },
+  'openai-responses': { api: 'openai-responses', defaultBaseURL: 'https://api.openai.com/v1' },
+  anthropic: { api: 'anthropic-messages', defaultBaseURL: 'https://api.anthropic.com' },
+  gemini: { api: 'google-generative-ai', defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta' },
+};
+
+/** Extract bare model id whether a member stored `"model"` or an opaque ACP tuple `'["provider","model"]'`. */
+function bareModelId(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[1] === 'string' && parsed[1].trim()) {
+        return parsed[1].trim();
       }
+    } catch { /* treat as plain model id */ }
+  }
+  return trimmed;
+}
+
+function isOfficialDeepSeekEndpoint(endpoint?: string): boolean {
+  const trimmed = endpoint?.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.deepseek.com') return false;
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return path === '' || path === '/anthropic' || path === '/anthropic/v1';
+  } catch {
+    return false;
+  }
+}
+
+function normalizePiAiBaseURL(protocol: ApiKey['protocol'], endpoint?: string): string {
+  const trimmed = endpoint?.trim();
+  if (!trimmed) return PIAI_PROTOCOL[protocol].defaultBaseURL;
+  const clean = trimmed.replace(/\/+$/, '');
+  if (protocol === 'anthropic') return clean.replace(/\/v1$/i, '');
+  return clean;
+}
+
+function buildKeyPatch(key: ApiKey, modelId: string, contextWindow?: number): { provider: string; patch: unknown[] } {
+  if (key.protocol === 'anthropic' && isOfficialDeepSeekEndpoint(key.endpoint)) {
+    return {
+      provider: 'deepseek-official',
+      patch: [
+        {
+          id: 'llm-deepseek',
+          config: {
+            apiKeyEnv: HOSTLET_API_KEY_ENV,
+            baseURL: 'https://api.deepseek.com/anthropic',
+            ...(contextWindow === undefined ? {} : { defaultContextWindow: contextWindow }),
+          },
+        },
+        {
+          id: 'acp',
+          config: { provider: 'deepseek-official', model: modelId },
+        },
+      ],
+    };
+  }
+
+  const target = PIAI_PROTOCOL[key.protocol];
+  return {
+    provider: 'hostlet',
+    patch: [
+      {
+        id: 'llm-pi-ai',
+        config: {
+          providers: {
+            hostlet: {
+              displayName: 'Hostlet',
+              apiKeyEnv: HOSTLET_API_KEY_ENV,
+              api: target.api,
+              baseURL: normalizePiAiBaseURL(key.protocol, key.endpoint),
+              models: [
+                {
+                  id: modelId,
+                  name: modelId,
+                  ...(contextWindow === undefined ? {} : { contextWindow }),
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        id: 'acp',
+        config: { provider: 'hostlet', model: modelId },
+      },
+    ],
+  };
+}
+
+export function deepseekAdapterPlugin(home: Home): Plugin {
+  return acpClientPlugin(
+    sdk,
+    {
+      id: 'deepseek',
+      title: 'DeepSeek',
+      command: 'dsh',
+      args: ['--profile', 'acp'],
+      memberTemplate: { name: 'DeepSeek' },
+      skillsDir: '.dsh/skills',
+      textBeforeTools: 'progress',
+      account: {
+        env: (dir) => ({ ...CLEAN_ACCOUNT_ENV, DSH_HOME: dir }),
+        checkLogin: (dir) => hasAccountGrant(dir),
+        login: [process.execPath, ACCOUNT_CLI, 'login'],
+        logout: [process.execPath, ACCOUNT_CLI, 'logout'],
+        storage: () => [
+          { path: 'cache', kind: 'cache' },
+          { path: 'llm-deepseek', kind: 'cache' },
+          { path: 'sessions', kind: 'sessions' },
+        ],
+      },
+      accountArgs(env, args) {
+        if (!env.DSH_HOME) return [];
+        const insertAt = args.findIndex((arg) => arg === '--patch' || arg.startsWith('--patch='));
+        if (insertAt === -1) return ['--patch', ACCOUNT_ROUTE_PATCH];
+        return { args: [...args.slice(0, insertAt), '--patch', ACCOUNT_ROUTE_PATCH, ...args.slice(insertAt)] };
+      },
+      keys: { protocols: ['openai', 'openai-responses', 'anthropic', 'gemini'], contextWindow: true },
+      prepare({ command, key, model, contextWindow }) {
+        if (!key || !model) return {};
+        const modelId = bareModelId(model);
+        const { provider, patch } = buildKeyPatch(key, modelId, contextWindow);
+        const temp = home.storage.temporary('deepseek-key');
+        const patchPath = join(temp.path, 'patch.yml');
+        try {
+          writeFileSync(patchPath, `${JSON.stringify(patch, null, 2)}\n`, { mode: 0o600 });
+        } catch (error) {
+          temp.release();
+          throw error;
+        }
+        return {
+          command: [...command, '--patch', patchPath],
+          env: { [HOSTLET_API_KEY_ENV]: key.apiKey },
+          model: JSON.stringify([provider, modelId]),
+          temp,
+        };
+      },
+      loadError(_data: Record<string, unknown>, error?: AcpRpcError) {
+        if (error?.code === -32602 && error.message?.startsWith('Invalid params: session is not resumable: ')) {
+          return new sdk.SessionGoneError(error.message);
+        }
+      },
+      failure(_data, error) {
+        if (error?.code !== -32603 || !error.message) return;
+        // The ACP reply drops the provider status and code. Match only messages owned by dsh.
+        if (
+          error.message.startsWith('Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official";') ||
+          error.message.startsWith('Internal error: turn failed: Sign in to DeepSeek to use the account provider.') ||
+          error.message.startsWith('Internal error: turn failed: llm-pi-ai: no credential for provider route ')
+        ) return 'account';
+      },
     },
-    failure(_data, error) {
-      if (error?.code !== -32603 || !error.message) return;
-      // The ACP reply drops the provider status and code. Match only messages owned by dsh.
-      if (
-        error.message.startsWith('Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official";') ||
-        error.message.startsWith('Internal error: turn failed: Sign in to DeepSeek to use the account provider.')
-      ) return 'account';
-    },
-  },
-  '通过 dsh --profile acp 接入官方 DeepSeek Harness。沿用 dsh 的本地凭据与会话，显示工具步骤和上下文占用。',
-);
+    '通过 dsh --profile acp 接入官方 DeepSeek Harness。支持本机 dsh 凭据、Hostlet 托管 DeepSeek 账号登录与 Hostlet API 密钥。',
+  );
+}
+
+export default deepseekAdapterPlugin;

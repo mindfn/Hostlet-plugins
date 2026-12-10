@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { realpathSync, unlinkSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { testHost, until } from '../../../hostlet/tests/helpers.ts';
+import { hasAccountGrant, readAccountGrant, removeAccountGrant } from '../credentials.ts';
 
+const runExec = promisify(execFile);
 const pkg = realpathSync(new URL('..', import.meta.url));
+const fixture = realpathSync(new URL('fake-dsh.mjs', import.meta.url));
+const accountCli = realpathSync(new URL('../account-cli.ts', import.meta.url));
 
 async function installedHost(t: TestContext) {
   const h = await testHost();
@@ -14,7 +21,7 @@ async function installedHost(t: TestContext) {
   return { h, entry };
 }
 
-test('installs the external DeepSeek adapter and unregisters it on uninstall', async (t) => {
+test('installs the external DeepSeek adapter with account and API key capabilities', async (t) => {
   const { h, entry } = await installedHost(t);
   const plugins = await entry.invoke('host.plugins', {}) as { name: string; state: string; external?: boolean }[];
   const plugin = plugins.find(({ name }) => name === 'adapter-deepseek');
@@ -29,6 +36,16 @@ test('installs the external DeepSeek adapter and unregisters it on uninstall', a
   assert.equal(adapter.append, false);
   assert.equal(adapter.quota, undefined);
   assert.equal(adapter.sessions, undefined);
+  assert.deepEqual(adapter.protocols, ['openai', 'openai-responses', 'anthropic', 'gemini']);
+  assert.ok(adapter.account);
+  assert.deepEqual(
+    adapter.account.storage?.('/tmp/acct'),
+    [
+      { path: 'cache', kind: 'cache' },
+      { path: 'llm-deepseek', kind: 'cache' },
+      { path: 'sessions', kind: 'sessions' },
+    ],
+  );
 
   await entry.invoke('host.plugin_uninstall', { name: 'adapter-deepseek' });
   assert.equal(h.instances.adapters().some(({ name }) => name === 'deepseek'), false);
@@ -36,7 +53,6 @@ test('installs the external DeepSeek adapter and unregisters it on uninstall', a
 
 test('resumes the topic, recovers a missing session, and classifies known dsh errors', async (t) => {
   const { h } = await installedHost(t);
-  const fixture = realpathSync(new URL('fake-dsh.mjs', import.meta.url));
   const member = h.members.save({
     name: 'DeepSeek', handle: 'deepseek', adapter: 'deepseek',
     options: { command: `"${process.execPath}" "${fixture}" --profile acp` },
@@ -78,4 +94,177 @@ test('resumes the topic, recovers a missing session, and classifies known dsh er
   const missingKey = await run('fixture-missing-key', 'failed');
   assert.match(missingKey.error ?? '', /no API key for provider route/);
   assert.equal(missingKey.failure, 'account');
+  const missingAccount = await run('fixture-missing-account', 'failed');
+  assert.match(missingAccount.error ?? '', /Sign in to DeepSeek/);
+  assert.equal(missingAccount.failure, 'account');
+  const missingPiAi = await run('fixture-missing-piai-key', 'failed');
+  assert.match(missingPiAi.error ?? '', /llm-pi-ai: no credential/);
+  assert.equal(missingPiAi.failure, 'account');
+});
+
+test('manages isolated DeepSeek accounts: login detection, account route patch, and logout cleanup', async (t) => {
+  const { h, entry } = await installedHost(t);
+  const previousDeepSeekKey = process.env.DEEPSEEK_API_KEY;
+  process.env.DEEPSEEK_API_KEY = 'sk-host-ambient-should-not-leak';
+  t.after(() => {
+    if (previousDeepSeekKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = previousDeepSeekKey;
+  });
+
+  const created = await entry.invoke('keys.account_add', { name: 'DS 账号', adapter: 'deepseek' }) as {
+    id: string; dir: string; loggedIn: boolean;
+  };
+  assert.equal(created.loggedIn, false);
+
+  // Write a simulated dsh web login grant (with a device record alongside it).
+  const credFile = join(created.dir, '.credentials.yaml');
+  writeFileSync(
+    credFile,
+    [
+      'version: 1',
+      'records:',
+      '  deepseek-account-platform/device:',
+      '    kind: grant',
+      '    payload:',
+      '      id: 11111111-2222-4333-8444-555555555555',
+      '  deepseek-account-platform/default:',
+      '    kind: grant',
+      '    payload:',
+      '      version: 1',
+      '      token: dsh_live_account_token',
+      '      issuer: https://platform.deepseek.com',
+      '',
+    ].join('\n'),
+    { mode: 0o600 },
+  );
+  chmodSync(credFile, 0o600);
+
+  const listed = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
+  assert.equal(listed.find((k) => k.id === created.id)?.loggedIn, true);
+
+  const member = h.members.save({
+    name: 'DS Account Member', handle: 'dsacct', adapter: 'deepseek', key: created.id,
+    options: { command: `"${process.execPath}" "${fixture}" --profile acp` },
+  });
+  const topic = h.topics.create({ title: 'DeepSeek managed account' });
+  h.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'fixture-inspect', targets: [member.id] });
+  await until(() => h.a2a.turns(topic.id, { memberId: member.id })[0]?.status === 'completed', 'account turn');
+  const turn = h.a2a.turns(topic.id, { memberId: member.id })[0]!;
+  const info = JSON.parse(h.messages.get(turn.replyId)!.content) as {
+    provider: string; model: string; patchCount: number; dshHome: string; hasDeepSeekApiKey: boolean;
+  };
+  assert.equal(info.provider, 'deepseek-account');
+  assert.equal(info.model, 'deepseek-flash');
+  assert.equal(info.patchCount, 1);
+  assert.equal(info.dshHome, created.dir);
+  assert.equal(info.hasDeepSeekApiKey, false);
+
+  // Logout via Hostlet keys plugin removes only the account grant and keeps the device record.
+  await entry.invoke('keys.account_logout', { id: created.id });
+  const afterLogout = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
+  assert.equal(afterLogout.find((k) => k.id === created.id)?.loggedIn, false);
+  assert.equal(existsSync(credFile), true);
+  assert.match(readFileSync(credFile, 'utf8'), /deepseek-account-platform\/device/);
+  assert.doesNotMatch(readFileSync(credFile, 'utf8'), /deepseek-account-platform\/default/);
+});
+
+test('account-cli login watches DSH_HOME for new grant and exits cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-login-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fakeWeb = join(dir, 'fake-web.mjs');
+  writeFileSync(
+    fakeWeb,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "setTimeout(() => {",
+      "  writeFileSync(join(process.env.DSH_HOME, '.credentials.yaml'),",
+      "    'version: 1\\nrecords:\\n  deepseek-account-platform/default:\\n    kind: grant\\n    payload:\\n      version: 1\\n      token: fresh_oauth_tok\\n      issuer: https://platform.deepseek.com\\n',",
+      "    { mode: 0o600 });",
+      "}, 150);",
+      "setInterval(() => {}, 1000);",
+      '',
+    ].join('\n'),
+  );
+
+  const { stdout } = await runExec(process.execPath, [accountCli, 'login'], {
+    env: {
+      ...process.env,
+      DSH_HOME: dir,
+      HOSTLET_DSH_COMMAND: process.execPath,
+      HOSTLET_DSH_LOGIN_ARGS: JSON.stringify([fakeWeb]),
+    },
+    timeout: 10_000,
+  });
+  assert.match(stdout, /检测到 DeepSeek 账号登录已完成/);
+  assert.deepEqual(readAccountGrant(dir), { token: 'fresh_oauth_tok', issuer: 'https://platform.deepseek.com' });
+  assert.equal(hasAccountGrant(dir), true);
+
+  await runExec(process.execPath, [accountCli, 'logout'], { env: { ...process.env, DSH_HOME: dir }, timeout: 5000 });
+  assert.equal(hasAccountGrant(dir), false);
+  assert.equal(existsSync(join(dir, '.credentials.yaml')), false);
+  assert.equal(removeAccountGrant(dir), false);
+});
+
+test('routes Hostlet API keys via ephemeral patch without writing secrets to disk', async (t) => {
+  const { h, entry } = await installedHost(t);
+  const officialKey = await entry.invoke('keys.save', {
+    name: 'DS Official Key', protocol: 'anthropic', endpoint: 'https://api.deepseek.com/anthropic', apiKey: 'sk-ds-official-secret',
+  }) as { id: string };
+  const openaiKey = await entry.invoke('keys.save', {
+    name: 'OpenAI Key', protocol: 'openai', endpoint: 'https://gateway.example/v1', apiKey: 'sk-oai-secret',
+  }) as { id: string };
+  const thirdPartyAnthropic = await entry.invoke('keys.save', {
+    name: 'Anthropic Proxy', protocol: 'anthropic', endpoint: 'https://proxy.example/v1', apiKey: 'sk-ant-proxy-secret',
+  }) as { id: string };
+
+  const topic = h.topics.create({ title: 'DeepSeek managed API keys' });
+
+  const inspectKeyMember = async (handle: string, keyId: string, model: string, contextWindow?: string) => {
+    const member = h.members.save({
+      name: handle, handle, adapter: 'deepseek', key: keyId,
+      options: {
+        command: `"${process.execPath}" "${fixture}" --profile acp`,
+        model,
+        ...(contextWindow ? { contextWindow } : {}),
+      },
+    });
+    h.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'fixture-inspect', targets: [member.id] });
+    await until(() => h.a2a.turns(topic.id, { memberId: member.id })[0]?.status === 'completed', handle);
+    const turn = h.a2a.turns(topic.id, { memberId: member.id })[0]!;
+    const info = JSON.parse(h.messages.get(turn.replyId)!.content) as {
+      provider: string; model: string; patchPaths: string[]; patchRaw: string[]; hostletKey: string | null;
+    };
+    await h.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
+    await until(() => info.patchPaths.every((p) => !existsSync(p)), `${handle} temp patch cleanup`);
+    return info;
+  };
+
+  // 1. Official DeepSeek Anthropic endpoint -> deepseek-official native route
+  const dsInfo = await inspectKeyMember('dskey', officialKey.id, 'deepseek-v4-flash');
+  assert.equal(dsInfo.provider, 'deepseek-official');
+  assert.equal(dsInfo.model, 'deepseek-v4-flash');
+  assert.equal(dsInfo.hostletKey, 'sk-ds-official-secret');
+  assert.doesNotMatch(dsInfo.patchRaw.join('\n'), /sk-ds-official-secret/);
+  assert.match(dsInfo.patchRaw.join('\n'), /HOSTLET_DSH_API_KEY/);
+
+  // 2. OpenAI key -> hostlet pi-ai route with contextWindow
+  const oaiInfo = await inspectKeyMember('oaikey', openaiKey.id, 'gpt-4.1', '128000');
+  assert.equal(oaiInfo.provider, 'hostlet');
+  assert.equal(oaiInfo.model, 'gpt-4.1');
+  assert.equal(oaiInfo.hostletKey, 'sk-oai-secret');
+  assert.doesNotMatch(oaiInfo.patchRaw.join('\n'), /sk-oai-secret/);
+  const oaiPatch = JSON.parse(oaiInfo.patchRaw[0]!) as { id: string; config: { providers?: { hostlet?: { api?: string; baseURL?: string; models?: { id: string; contextWindow?: number }[] } } } }[];
+  assert.equal(oaiPatch[0]?.config.providers?.hostlet?.api, 'openai-completions');
+  assert.equal(oaiPatch[0]?.config.providers?.hostlet?.baseURL, 'https://gateway.example/v1');
+  assert.equal(oaiPatch[0]?.config.providers?.hostlet?.models?.[0]?.contextWindow, 128000);
+
+  // 3. Third-party Anthropic endpoint with trailing /v1 -> hostlet pi-ai route with normalized baseURL
+  const antInfo = await inspectKeyMember('antkey', thirdPartyAnthropic.id, 'claude-sonnet-4-5');
+  assert.equal(antInfo.provider, 'hostlet');
+  assert.equal(antInfo.hostletKey, 'sk-ant-proxy-secret');
+  assert.doesNotMatch(antInfo.patchRaw.join('\n'), /sk-ant-proxy-secret/);
+  const antPatch = JSON.parse(antInfo.patchRaw[0]!) as { id: string; config: { providers?: { hostlet?: { api?: string; baseURL?: string } } } }[];
+  assert.equal(antPatch[0]?.config.providers?.hostlet?.api, 'anthropic-messages');
+  assert.equal(antPatch[0]?.config.providers?.hostlet?.baseURL, 'https://proxy.example');
 });

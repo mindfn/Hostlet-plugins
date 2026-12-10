@@ -2,10 +2,61 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
-if (process.argv.slice(2).join(' ') !== '--profile acp') throw new Error('Expected the ACP profile');
+const argv = process.argv.slice(2);
+if (argv[0] !== '--profile' || argv[1] !== 'acp') {
+  throw new Error(`Expected --profile acp, got: ${argv.join(' ')}`);
+}
 
+const patches = [];
+for (let i = 2; i < argv.length; i += 1) {
+  if (argv[i] === '--patch' && argv[i + 1]) {
+    patches.push({ path: argv[i + 1], raw: readFileSync(argv[i + 1], 'utf8') });
+    i += 1;
+  } else {
+    throw new Error(`Unexpected arg: ${argv[i]}`);
+  }
+}
+
+function resolveRoute() {
+  let provider = 'deepseek-official';
+  let model = 'deepseek-v4-flash';
+  let parsed = null;
+  for (const p of patches) {
+    const t = p.raw.trim();
+    if (t.startsWith('[')) {
+      const list = JSON.parse(t);
+      parsed = list;
+      for (const entry of list) {
+        if (entry.id === 'acp' && entry.config) {
+          if (entry.config.provider) provider = entry.config.provider;
+          if (entry.config.model) model = entry.config.model;
+        }
+      }
+    } else {
+      const pm = /provider:\s*(\S+)/.exec(t);
+      const mm = /model:\s*(\S+)/.exec(t);
+      if (pm) provider = pm[1];
+      if (mm) model = mm[1];
+    }
+  }
+  return { provider, model, parsed };
+}
+
+const route = resolveRoute();
+const modelValue = JSON.stringify([route.provider, route.model]);
 const state = '.fixture-dsh-session';
-const options = { configOptions: [] };
+const options = {
+  configOptions: [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: modelValue,
+      options: [{ group: route.provider, name: route.provider, options: [{ value: modelValue, name: route.model }] }],
+    },
+  ],
+};
 const output = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
 let resumed = false;
 
@@ -28,14 +79,41 @@ for await (const line of createInterface({ input: process.stdin })) {
       resumed = true;
       reply(options);
     }
+  } else if (method === 'session/set_config_option') {
+    reply(options);
   } else if (method === 'session/prompt') {
     const text = params.prompt[0].text;
     if (text.includes('fixture-missing-key')) {
       fail(-32603, 'Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official"; export DEEPSEEK_API_KEY');
       continue;
     }
+    if (text.includes('fixture-missing-account')) {
+      fail(-32603, 'Internal error: turn failed: Sign in to DeepSeek to use the account provider. The request destination must allow account authentication.');
+      continue;
+    }
+    if (text.includes('fixture-missing-piai-key')) {
+      fail(-32603, 'Internal error: turn failed: llm-pi-ai: no credential for provider route "hostlet"; its profile resolves HOSTLET_DSH_API_KEY');
+      continue;
+    }
     if (text.includes('fixture-provider-error')) {
       fail(-32603, 'Internal error: turn failed: fixture HTTP 402');
+      continue;
+    }
+    if (text.includes('fixture-inspect')) {
+      const info = {
+        provider: route.provider,
+        model: route.model,
+        patchCount: patches.length,
+        patchPaths: patches.map((p) => p.path),
+        patchRaw: patches.map((p) => p.raw),
+        dshHome: process.env.DSH_HOME ?? null,
+        hasHostletKey: Boolean(process.env.HOSTLET_DSH_API_KEY),
+        hostletKey: process.env.HOSTLET_DSH_API_KEY ?? null,
+        hasDeepSeekApiKey: 'DEEPSEEK_API_KEY' in process.env,
+      };
+      const update = (update) => output({ method: 'session/update', params: { sessionId: params.sessionId, update } });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(info) } });
+      reply({ stopReason: 'end_turn' });
       continue;
     }
     const update = (update) => output({ method: 'session/update', params: { sessionId: params.sessionId, update } });
