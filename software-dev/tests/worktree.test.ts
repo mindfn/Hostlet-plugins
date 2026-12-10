@@ -655,3 +655,27 @@ test('a manual sweep that fails on its second worktree still records and reports
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
   assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*其余未回收/);
 });
+
+test('a topic that stops referencing the repository during the last protection query keeps its worktree', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('unref');
+  t.commitAndMerge(made.path, 'u.txt');
+  const age = (Date.now() - 48 * 3_600_000) / 1000;
+  const gitdir = t.r.at(made.path, 'rev-parse', '--absolute-git-dir');
+  for (const file of ['index', 'logs/HEAD']) utimesSync(join(gitdir, file), age, age);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let calls = 0;
+  service.protection = async (topicId, resource) => {
+    const pending = original(topicId, resource);
+    if (resource.endsWith('/tmp/unref') && ++calls === 3) t.topics.update(t.topic.id, { refs: [] }, 'owner');
+    return pending;
+  };
+  suite.after(() => { service.protection = original; });
+  const result = await t.entry.invoke('worktree.reclaim', {}) as { removed: string[]; failures: string[] };
+  assert.deepEqual(result.removed, []);
+  assert.match(result.failures.join(), /unref 停止：归属主题已不再引用这个仓库/);
+  assert.equal(existsSync(made.path), true);
+});

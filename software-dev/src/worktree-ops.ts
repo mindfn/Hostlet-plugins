@@ -156,6 +156,10 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
       const instance = instanceOf(at);
       if (!instance || idleHours(instance.gitdir) < minIdle) return `最近 ${minIdle} 小时内还在用`;
     }
+    // Ownership as the inventory judges it, read again now: still under a live topic's tmp/ that references this repository.
+    const place = places().find((item) => item.topic.id === one.topic);
+    if (!place || !within(place.tmp, at) || at === place.tmp) return '归属主题已不在或位置已变';
+    if (!place.repos.has(one.repoKey)) return '归属主题已不再引用这个仓库';
     if (one.topic) {
       if (a2a.live(one.topic).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
       if (ctx.runtime.has('background') && ctx.get('background').running(one.topic).length) return '归属主题有在跑的后台作业';
