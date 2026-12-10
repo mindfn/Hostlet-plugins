@@ -136,6 +136,8 @@ test('a worktree created in a topic is merged and then removed through a real ap
   t.r.git('merge', '--ff-only', 'task-a');
   assert.deepEqual(await t.list([made.path]), [{ ...(await t.list([made.path]))[0]!, action: 'removable', reasons: [] }]);
   await assert.rejects(t.entry.invoke('worktree.list', { scope: 'all' }, t.caller), /成员只能盘点所在主题/);
+  // The main checkout is on another branch, as hostlet-plugins was in the first 4170 run: the hint must judge against main.
+  t.r.git('switch', '-q', '-c', 'elsewhere', 'HEAD~1');
   const id = await t.ask([made.path]);
   const outcome = await t.approve(id);
   assert.equal(outcome.ok, true, outcome.text);
@@ -143,7 +145,11 @@ test('a worktree created in a topic is merged and then removed through a real ap
   assert.equal(worktrees(t.r.dir).length, 1);
   assert.equal(t.r.git('rev-parse', '--verify', 'refs/heads/task-a').length, 40, 'the branch is kept');
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
-  assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*branch -d task-a/);
+  const hint = /`git -C (.+) update-ref -d refs\/heads\/task-a ([0-9a-f]{40})`/.exec(receipt!.content);
+  assert.ok(hint, receipt!.content);
+  assert.throws(() => t.r.git('branch', '-d', 'task-a'), /not fully merged/, 'what branch -d would have said here');
+  t.r.git('update-ref', '-d', 'refs/heads/task-a', hint[2]!);
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/task-a'));
   const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
   assert.match(log, /task-a/);
 });
@@ -679,3 +685,4 @@ test('a topic that stops referencing the repository during the last protection q
   assert.match(result.failures.join(), /unref 停止：归属主题已不再引用这个仓库/);
   assert.equal(existsSync(made.path), true);
 });
+

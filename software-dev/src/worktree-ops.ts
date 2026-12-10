@@ -3,7 +3,7 @@ import { appendFileSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
-import { branchRef, commitOf, fromOrigin, git, within } from './git.ts';
+import { ancestor, branchRef, commitOf, fromOrigin, git, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { holders, idleHours, instanceOf, linkDependencies, merged, mergedBy, nestedGit, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
@@ -244,7 +244,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
     // Branches are never deleted here (another process may already have moved it); say where it stands.
     const branch = ref.slice('refs/heads/'.length);
     const tip = commitOf(repo.dir, ref);
-    return `已撤销新建的 worktree；分支 ${branch} 保留（${tip === commit ? '仍在起点提交' : tip ? '已指向 ' + tip.slice(0, 12) : '已不在'}），确认不需要后可用 git branch -d ${branch} 删除`;
+    return `已撤销新建的 worktree；分支 ${branch} 保留（${tip === commit ? '仍在起点提交' : tip ? '已指向 ' + tip.slice(0, 12) : '已不在'}），${branchHint(repo.dir, branch)}`;
   };
 
   ctx.effect(entry.op({
@@ -375,7 +375,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
       const title = topics.get(topicId)?.title ?? topicId;
       const lines = [`「${title}」${origin === 'merge' ? '合入后' : '每日'}自动回收 worktree：`];
       if (removed.length) {
-        lines.push(`已回收 ${removed.length} 个（本地分支保留）：`, ...removed.map((one) => `- ${one.path}${one.branch ? `（分支 ${one.branch}）` : ''}`));
+        lines.push(`已回收 ${removed.length} 个：`, ...removed.map((one) => `- ${one.path}${one.branch ? `；${branchHint(one.repo, one.branch)}` : ''}`));
       }
       if (left.length) lines.push(`${left.length} 个保留：`, listed(left));
       if (failed.length) lines.push('最后核对时保留：', ...failed.map((line) => '- ' + line));
@@ -402,7 +402,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
 
   ctx.effect(entry.op({
     name: 'worktree.sweep',
-    about: '回收已合入、干净、无人占用且未被保留的 worktree（不带 --force），之后列出原分支，建议用 git branch -d 删除。',
+    about: '回收已合入、干净、无人占用且未被保留的 worktree（不带 --force）；本地分支保留，回执按是否已合入 main 给出处理建议。',
     input: object({ paths: { ...paths, description: '要回收的 worktree 路径' } }, ['paths']),
     http: ['POST', '/api/plugins/software-dev/worktree/sweep'], agent: 'approve', loosen: 'owner',
     normalize: ({ paths: list }) => ({ paths: [...new Set(list.map((path) => real(path) ?? path))].sort() }),
@@ -422,7 +422,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
     approval: ({ paths: list }) => ({
       title: '回收隔离 worktree',
       target: list.join('\n'),
-      impact: '用 git worktree remove（不带 --force）删除这些目录；本地分支保留，之后列出供 git branch -d 删除',
+      impact: '用 git worktree remove（不带 --force）删除这些目录；本地分支保留，回执里说明能否删除',
     }),
     async run({ paths: list }, caller) {
       // Every removal needs an approval card that froze these exact worktrees: no path-only calls (schedules, console).
@@ -498,6 +498,21 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
     return { ...summary(done), failures: failures.map((one) => one.text) };
   }
 
+  /**
+   * What to do with a kept branch, judged against main rather than whatever the main checkout has out (`git branch -d`
+   * compares with HEAD there). Only a branch already in main and checked out nowhere gets a delete command, pinned to
+   * its current tip so Git refuses it if the branch moves first.
+   */
+  const branchHint = (repo: string, branch: string) => {
+    const ref = 'refs/heads/' + branch;
+    const tip = commitOf(repo, ref);
+    if (!tip) return `分支 ${branch} 已不在`;
+    const user = worktrees(repo).find((one) => one.branch === branch);
+    if (user) return `分支 ${branch} 仍在 ${user.path} 检出，保留`;
+    if (!ancestor(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
+    return `分支 ${branch} 已合入 main，不再需要时可删：\`git -C ${repo} update-ref -d ${ref} ${tip}\``;
+  };
+
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
   const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[], failure?: string) => {
     const topicId = caller.topicId ?? removed[0]?.topic;
@@ -505,8 +520,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
     const lines = [`已回收 ${result.removed.length} 个 worktree：`, ...result.removed.map((path) => `- ${path}`)];
     if (failure) lines.push('', `其余未回收：${failure}`);
     if (result.branches.length) {
-      lines.push('', '本地分支已保留。确认不再需要后，可在主仓删除（Git 会拒绝删除未合入或仍在使用的分支）：',
-        ...result.branches.map(({ repo, branch }) => `- \`git -C ${repo} branch -d ${branch}\``));
+      lines.push('', '本地分支已保留：', ...result.branches.map(({ repo, branch }) => '- ' + branchHint(repo, branch)));
     }
     ctx.get('messages').publish({
       topicId, from: { kind: 'system', id: '协作开发' }, content: lines.join('\n'),
