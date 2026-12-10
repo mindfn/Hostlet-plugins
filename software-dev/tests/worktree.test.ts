@@ -799,9 +799,9 @@ test('an ignored draft written while the last content check runs keeps the workt
     writeFileSync(join(made.path, 'draft.log'), 'draft\n');
     release();
     return pending;
-  }, 3); // The approval's inventory, the per-path inventory, then the last look's own content check.
+  }, 3); // The approval's inventory, the per-path inventory, then the asynchronous precheck; the synchronous last look sees it.
   assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /late-draft 停止：核对期间有内容写入/);
+  assert.match(outcome.text!, /late-draft 停止：有被忽略的内容：draft.log/);
   assert.equal(readFileSync(join(made.path, 'draft.log'), 'utf8'), 'draft\n');
 });
 
@@ -814,7 +814,7 @@ test('create stops if the topic drops the repository while Git is asked', { time
     t.topics.update(t.topic.id, { refs: [] }, 'owner');
     release();
     return pending;
-  }), /主题已不再引用这个仓库/);
+  }), /仓库不在当前主题的引用目录范围内，没有建 worktree/);
   assert.equal(existsSync(join(t.topic.dir, 'tmp', 'dropped')), false);
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/dropped'));
 });
@@ -832,4 +832,53 @@ test('a worktree of a bare repository the topic references belongs to it', { tim
   r.at(bare, 'worktree', 'add', '-q', '--detach', path, 'main');
   const items = (await t.host.runtime.get('entry').invoke('worktree.list', { scope: 'all', paths: [path] }) as { items: { reasons: string[] }[] }).items;
   assert.doesNotMatch(items[0]!.reasons.join(), /没有引用这个仓库|不在任何主题/);
+});
+
+test('a tracked change hidden by assume-unchanged after the asynchronous precheck is still seen', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('hidden');
+  t.commitAndMerge(made.path, 'h.txt');
+  const id = await t.ask([made.path]);
+  const outcome = await holding('git', 'ls-files -v', async (ready, release) => {
+    const pending = t.approve(id);
+    await ready();
+    t.r.at(made.path, 'update-index', '--assume-unchanged', 'h.txt');
+    writeFileSync(join(made.path, 'h.txt'), 'changed\n');
+    release();
+    return pending;
+  }, 3);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /hidden 停止：有 skip-worktree 或 assume-unchanged 标记的文件/);
+  assert.equal(readFileSync(join(made.path, 'h.txt'), 'utf8'), 'changed\n');
+});
+
+test('a failed create does not undo a worktree someone kept while the undo was checking', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  hook(t.r.dir, 'mkdir node_modules');
+  const path = join(realpathSync.native(t.topic.dir), 'tmp', 'kept-undo');
+  await assert.rejects(holding('git', 'ls-files -v', async (ready, release) => {
+    const pending = t.create('kept-undo');
+    await ready();
+    await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/tmp/kept-undo`, on: true });
+    release();
+    return pending;
+  }), /接入依赖失败[\s\S]*未撤销（有人保留或置顶了它/);
+  assert.equal(existsSync(path), true);
+});
+
+test('create stops if the reference shrinks to a folder inside the repository while Git is asked', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  await assert.rejects(holding('git', 'ls-tree', async (ready, release) => {
+    const pending = t.create('shrunk');
+    await ready();
+    t.topics.update(t.topic.id, { refs: [{ path: join(t.r.dir, 'packages') }] }, 'owner');
+    release();
+    return pending;
+  }), /仓库主目录不在当前主题的引用范围内|仓库不在当前主题的引用目录范围内/);
+  assert.equal(existsSync(join(t.topic.dir, 'tmp', 'shrunk')), false);
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/shrunk'));
 });
