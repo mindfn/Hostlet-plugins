@@ -925,3 +925,33 @@ test('an unreadable loose main ref does not authorize reclamation using an earli
     chmodSync(loose, 0o600);
   }
 });
+
+test('a dangling loose main symbolic ref does not authorize reclamation using an earlier packed tip', { timeout: 30_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const old = t.r.git('rev-parse', 'main');
+  const made = await t.create('unmerged-now');
+  t.commitAndMerge(made.path, 'feature.txt');
+  const packed = t.r.git('rev-parse', 'main');
+  assert.notEqual(old, packed);
+  t.r.git('pack-refs', '--all', '--prune');
+  t.r.git('reset', '--hard', old);
+  const loose = join(t.r.dir, '.git/refs/heads/main');
+  assert.equal(readFileSync(loose, 'utf8').trim(), old);
+  const saved = join(t.r.dir, '.git/main-fixture-backup');
+  renameSync(loose, saved);
+  symlinkSync('refs/heads/fixture-missing', loose);
+  try {
+    assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/main'));
+    const items = await t.list([made.path]);
+    const id = await t.ask([made.path]);
+    const outcome = await t.approve(id);
+    assert.equal(items[0]?.action, 'kept');
+    assert.equal(outcome.ok, false);
+    assert.equal(existsSync(made.path), true);
+  } finally {
+    rmSync(loose);
+    renameSync(saved, loose);
+  }
+});

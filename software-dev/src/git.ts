@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -163,8 +163,13 @@ export async function fromOriginAsync(dir: string, next: string) {
 const readText = (path: string) => { try { return readFileSync(path, 'utf8'); } catch { return undefined; } };
 /** A file's text, `null` when it is certainly not there, `undefined` when it cannot be read. */
 const readOrAbsent = (path: string): string | null | undefined => {
-  try { return readFileSync(path, 'utf8'); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined; }
+  // Judged by the entry itself: only a missing entry is absent. A symlink (dangling or not) or anything but a regular
+  // file is something Git would not read the way we do, so it cannot be judged here.
+  let entry;
+  try { entry = lstatSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
+  if (!entry) return null;
+  if (!entry.isFile()) return undefined;
+  try { return readFileSync(path, 'utf8'); } catch { return undefined; }
 };
 
 /** The worktree's admin folder and the repository's common folder, read from the `.git` file at its root. */
