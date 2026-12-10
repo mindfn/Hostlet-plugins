@@ -1,0 +1,10 @@
+pluginId: adapter-deepseek
+version: 0.1.0-alpha.1
+name: DeepSeek
+description:
+  default: 通过 dsh --profile acp 接入官方 DeepSeek Harness，使用其本地凭据与会话。
+  translations:
+    zh: 通过 dsh --profile acp 接入官方 DeepSeek Harness，使用其本地凭据与会话。
+    en: Connects the official DeepSeek Harness over ACP using its local credentials and sessions.
+runtime:
+  entrypoint: index.ts
