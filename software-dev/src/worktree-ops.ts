@@ -1,7 +1,6 @@
 // worktree.create / worktree.list / worktree.sweep: isolated worktrees under a topic's tmp/, and their safe removal.
 import { appendFileSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { join, relative } from 'node:path';
 import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { branchRef, commitOf, fromOrigin, git, within } from './git.ts';
@@ -148,7 +147,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
   const stillFree = (one: Found, at: string, bound: Snapshot, exempt: string | undefined, minIdle?: number): string | undefined => {
     const busy = occupied(holders([at]), at);
     if (busy.length) return busy.join('；');
-    if (at === one.path && !same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
+    if (!same(identify(at), bound)) return '和批准时不是同一个 worktree 或提交已变';
     const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === at);
     if (!tree) return 'worktree 已不在';
     if (tree.head !== bound.head) return '提交已变';
@@ -161,15 +160,15 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
       if (a2a.live(one.topic).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
       if (ctx.runtime.has('background') && ctx.get('background').running(one.topic).length) return '归属主题有在跑的后台作业';
     }
-    const reasons = [...unsaved(at, one.mainDir, tree.locked, at === one.path ? undefined : one.path), ...nestedGit(at)];
+    const reasons = [...unsaved(at, one.mainDir, tree.locked), ...nestedGit(at)];
     return reasons.length ? reasons.join('；') : undefined;
   };
 
   /**
-   * Check, set aside, check the protection again, remove. The host's protection query is asynchronous, so a mark could
-   * land while it runs. Moving the worktree out of its place first makes that impossible (marking needs the path to
-   * exist); then the second query is final, and everything after it up to the removal is synchronous. Anything that
-   * fails after the move puts the worktree back where it was.
+   * The last look and the removal. The host's full protection query (which also walks for Git checkouts) is the last
+   * await; after it, everything runs synchronously at the worktree's own path up to `git worktree remove`: the
+   * recorded keep marks as they are now, processes, the approved instance and commit, merge state, turns and jobs,
+   * unsaved work and nested repositories.
    */
   const lookAndRemove = async (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): Promise<string | undefined> => {
     const owner = one.topic ? topics.get(one.topic) : undefined;
@@ -177,22 +176,25 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
     if (!owner || !topicDir) return '归属主题已不在';
     const first = await guarded(owner.id, topicDir, one.path);
     if (first.length) return first.join('；');
-    const before = stillFree(one, one.path, bound, exempt, minIdle);
-    if (before) return before;
-    const aside = join(dirname(one.path), `.software-dev-reclaim-${randomBytes(6).toString('hex')}`);
-    const moved = git(one.mainDir, ['worktree', 'move', one.path, aside], { timeout: 120_000 });
-    if (moved.status !== 0) return 'git worktree move 失败：' + (moved.stderr?.trim() || '未知原因');
-    const putBack = (why: string) => {
-      const back = git(one.mainDir, ['worktree', 'move', aside, one.path], { timeout: 120_000 });
-      return back.status === 0 ? why : `${why}；而且没能移回原处，现在在 ${aside}，请手动处理`;
-    };
-    let last: string[];
-    try { last = await guarded(owner.id, topicDir, one.path); } catch (error) { return putBack('无法确认保留状态：' + (error as Error).message); }
-    if (last.length) return putBack(last.join('；'));
-    const after = stillFree(one, aside, bound, exempt, minIdle);
-    if (after) return putBack(after);
-    const out = git(one.mainDir, ['worktree', 'remove', aside], { timeout: 120_000 });
-    return out.status === 0 ? undefined : putBack(out.stderr?.trim() || 'git worktree remove 失败');
+    const marks = markedNow(owner.id, topicDir, one.path);
+    if (marks.length) return marks.join('；');
+    const why = stillFree(one, one.path, bound, exempt, minIdle);
+    if (why) return why;
+    const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
+    return out.status === 0 ? undefined : (out.stderr?.trim() || 'git worktree remove 失败');
+  };
+
+  /** The keep marks recorded right now, read synchronously from the host's storage rules. */
+  const markedNow = (topicId: string, topicDir: string, path: string): string[] => {
+    const service = ctx.runtime.has('storage.topicResources') ? ctx.get('storage.topicResources') : undefined;
+    if (!service || typeof service.marks !== 'function') return ['无法确认保留状态（宿主不提供同步保留查询）'];
+    const marks = service.marks(topicId, topicPathResource(topicId, relative(topicDir, path)));
+    if (!marks) return ['无法确认保留状态'];
+    const reasons: string[] = [];
+    if (marks.retained || marks.pinned) reasons.push('有人保留或置顶了它');
+    if (marks.mounted) reasons.push('被其他主题挂载为引用');
+    if (marks.protectedDescendant) reasons.push('里面有被保留、置顶或挂载的内容');
+    return reasons;
   };
 
   const shown = ({ mainDir: _m, repoKey: _k, instance: _i, ...item }: Found): Item => ({ ...item, idleHours: item.idleHours === null ? null : Math.floor(item.idleHours) });

@@ -473,8 +473,8 @@ test('nothing on the host runs between the last look and the removal', { timeout
   let checks = 0, wrote = false;
   service.protection = async (topicId, resource) => {
     const result = await original(topicId, resource);
-    // The fourth query is the last one: after the worktree was set aside.
-    if (resource.endsWith('/tmp/final-await') && ++checks === 4) {
+    // The third query is the last await before the removal.
+    if (resource.endsWith('/tmp/final-await') && ++checks === 3) {
       // A competing continuation queued as the last protection query returns.
       queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
         if (existsSync(made.path)) { writeFileSync(join(made.path, 'arrived.log'), 'draft\n'); wrote = true; }
@@ -484,7 +484,7 @@ test('nothing on the host runs between the last look and the removal', { timeout
   };
   suite.after(() => { service.protection = original; });
   const outcome = await t.approve(id);
-  assert.equal(checks, 4);
+  assert.equal(checks, 3);
   assert.equal(outcome.ok, true, outcome.text);
   assert.equal(wrote, false, 'the removal happened in the same synchronous stretch as the last look');
 });
@@ -600,40 +600,33 @@ test('the daily run checks idle time from the timestamps, again right before rem
   assert.match(notice!.text, /最后核对时保留[\s\S]*touched/);
 });
 
-test('a keep mark set while protection is checked stops the removal; once set aside, marking is refused', { timeout: 60_000 }, async (suite) => {
+test('a keep mark saved while the last protection query runs, on the worktree or its parent, stops the removal', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   a2a(t).live = () => [];
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   suite.after(() => { service.protection = original; });
-  const retain = (name: string) => t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/tmp/${name}`, on: true });
-
-  const early = await t.create('early');
-  t.commitAndMerge(early.path, 'e.txt');
-  let calls = 0;
-  service.protection = async (topicId, resource) => {
-    if (resource.endsWith('/tmp/early') && ++calls === 2) await retain('early');
-    return original(topicId, resource);
-  };
-  const first = await t.approve(await t.ask([early.path]));
-  assert.equal(first.ok, false);
-  assert.match(first.text!, /early 停止：有人保留或置顶了它/);
-  assert.equal(existsSync(early.path), true, 'put back where it was');
-  assert.equal(worktrees(t.r.dir).some((one) => one.path === early.path), true);
-
-  const late = await t.create('late');
-  t.commitAndMerge(late.path, 'l.txt');
-  let refused: unknown;
-  calls = 0;
-  service.protection = async (topicId, resource) => {
-    if (resource.endsWith('/tmp/late') && ++calls === 4) await retain('late').catch((error) => { refused = error; });
-    return original(topicId, resource);
-  };
-  const second = await t.approve(await t.ask([late.path]));
-  assert.equal(second.ok, true, second.text);
-  assert.match(String(refused), /不存在/);
-  assert.equal(existsSync(late.path), false);
+  for (const [name, target] of [['self', 'tmp/self'], ['parent', 'tmp']] as const) {
+    const made = await t.create(name);
+    t.commitAndMerge(made.path, name + '.txt');
+    let calls = 0, saved = false;
+    service.protection = async (topicId, resource) => {
+      const pending = original(topicId, resource);
+      // The mark lands while the real query is still running: the answer it gives is already out of date.
+      if (resource.endsWith('/tmp/' + name) && ++calls === 3) {
+        await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/${target}`, on: true });
+        saved = true;
+      }
+      return pending;
+    };
+    const outcome = await t.approve(await t.ask([made.path]));
+    assert.equal(saved, true);
+    assert.equal(outcome.ok, false, name);
+    assert.match(outcome.text!, new RegExp(name + ' 停止：有人保留或置顶了它'));
+    assert.equal(existsSync(made.path), true, name);
+    await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/${target}`, on: false });
+  }
 });
 
 test('a manual sweep that fails on its second worktree still records and reports the first', { timeout: 60_000 }, async (suite) => {
