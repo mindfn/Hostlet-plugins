@@ -1,0 +1,31 @@
+{
+  "name": "@hostlet-plugins/adapter-pi",
+  "version": "0.1.0-alpha.1",
+  "description": "In-process Agent Loop adapter for Hostlet built on modular pi packages",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist",
+    "plugin.yaml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "test": "node --import ./tests/sdk-loader.mjs --test --test-timeout=30000 tests/adapter-pi.test.ts && node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=60000 tests/host-integration.test.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.9.0",
+    "@earendil-works/pi-ai": "1.9.0",
+    "@earendil-works/pi-mcp": "1.9.0",
+    "@types/node": "24.19.2",
+    "esbuild": "0.28.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -20,6 +20,7 @@
 | [Devin 适配器](adapter-devin/) `adapter-devin` | 通过 `devin acp` 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询 | 本机已安装 `devin` CLI | 目录安装 |
 | [DeepSeek 适配器](adapter-deepseek/) `adapter-deepseek` | 通过 `dsh --profile acp` 接入官方 DeepSeek Harness，复用主题会话并显示工具与上下文占用 | 本机已安装 `dsh` CLI，宿主的 ACP 驱动支持 `session/resume` | 目录安装 |
 | [回声测试适配器](adapter-echo/) `adapter-echo` | 无需外部 CLI、不消耗模型 token 的测试成员，支持 `!say` / `!tool` / `!ask` / `!fail` 等指令 | 无 | 目录安装 |
+| [Pi 内置适配器](adapter-pi/) `adapter-pi` | 基于 `pi-agent-core` / `pi-ai` / `pi-mcp` 的进程内 Agent Loop 适配器，持 API Key 即用，只接宿主 MCP | Hostlet 密钥页 API Key（四协议） | 在插件目录执行 `npm ci && npm pack`，上传离线包 |
 
 另有一个仅限 macOS 的可选插件：[桌面控制](computer-use/) `computer-use`。它可以查看机主当前的窗口，并在机主逐批批准后操作键盘鼠标。需要 macOS 14 或更新版本，以及 Xcode 命令行工具（用于编译原生程序）。
 
@@ -69,6 +70,6 @@ npm run typecheck && npm test
 
 ## English
 
-Official external plugins for [Hostlet](https://github.com/mindfn/hostlet), plus a starter template and a guide for writing your own. Each top-level directory is a standalone plugin package: `browser` (shared headless browser for agents), `github` (PR/issue board and tracking), `software-dev` (cross-model review sign-off and a local Git merge gate), `travel` (maps, itineraries and weather), `voice` (dictation and read-aloud), `memory-atlas` and `memory-embed` (optional memory engines), `feishu` and `weixin` (IM bridges), `adapter-devin` (Devin ACP adapter), `adapter-deepseek` (DeepSeek Harness ACP adapter), `adapter-echo` (zero-model Echo test adapter), and the macOS-only `computer-use`.
+Official external plugins for [Hostlet](https://github.com/mindfn/hostlet), plus a starter template and a guide for writing your own. Each top-level directory is a standalone plugin package: `browser` (shared headless browser for agents), `github` (PR/issue board and tracking), `software-dev` (cross-model review sign-off and a local Git merge gate), `travel` (maps, itineraries and weather), `voice` (dictation and read-aloud), `memory-atlas` and `memory-embed` (optional memory engines), `feishu` and `weixin` (IM bridges), `adapter-devin` (Devin ACP adapter), `adapter-deepseek` (DeepSeek Harness ACP adapter), `adapter-echo` (zero-model Echo test adapter), `adapter-pi` (in-process pi Agent Loop adapter for API keys), and the macOS-only `computer-use`.
 
 Install a plugin from the Hostlet console with **Install from directory** (or upload an `npm pack` archive). Node.js 24+ is required. To write a plugin, run `node scripts/new-plugin.mjs <id>` and read [docs/plugin-development.md](docs/plugin-development.md). You can also hand [skills/hostlet-plugin-author](skills/hostlet-plugin-author/SKILL.md) to your coding agent so it builds a plugin that follows the contract.
