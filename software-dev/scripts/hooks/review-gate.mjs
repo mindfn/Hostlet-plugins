@@ -143,19 +143,22 @@ async function apply(receiptFile) {
   await mergedWorktrees(dir, old, next);
 }
 
-/** List, never remove, the worktrees this merge made obsolete; the host checks place, protection and turns. */
+/** After the push: ask the host to reclaim the worktrees this merge finished. It checks everything again itself. */
 async function mergedWorktrees(dir, old, next) {
   if (process.env.HOSTLET_REVIEW_KEEP_WORKTREES === '1') return;
   try {
-    // Loaded here: hook snapshots carry only what the hook phase needs.
-    const { mergedBy } = await import('../../src/worktree.ts');
-    const trees = mergedBy(dir, old, next);
-    if (!trees.length) return;
-    const paths = trees.map((tree) => tree.path);
-    process.stderr.write(['这次合入涉及的 worktree（待宿主核对后回收）：', ...paths.map((path) => '- ' + path),
-      '核对：worktree.list ' + JSON.stringify({ paths }), '回收：worktree.sweep ' + JSON.stringify({ paths })].join('\n') + '\n');
+    const result = await fetch(new URL('/api/plugins/software-dev/worktree/merged', process.env.HOSTLET_REVIEW_URL ?? 'http://127.0.0.1:4170'), {
+      method: 'POST', body: JSON.stringify({ dir, old, new: next }), signal: AbortSignal.timeout(300_000),
+      headers: { connection: 'close', 'content-type': 'application/json', origin: new URL(process.env.HOSTLET_REVIEW_URL ?? 'http://127.0.0.1:4170').origin },
+    }).then((response) => response.json());
+    const removed = result.removed ?? [];
+    const lines = [];
+    if (removed.length) lines.push('已回收这次合入涉及的 worktree：', ...removed.map((path) => '- ' + path));
+    for (const failure of result.failures ?? []) lines.push('保留：' + failure);
+    if (result.error) lines.push('回收 worktree 未执行：' + result.error);
+    if (lines.length) process.stderr.write(lines.join('\n') + '\n');
   } catch (error) {
-    process.stderr.write('列出相关 worktree 失败：' + (error?.message ?? error) + '\n');
+    process.stderr.write('回收 worktree 未执行：' + (error?.message ?? error) + '\n');
   }
 }
 

@@ -46,10 +46,10 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 - 没有进程占用。
 
 **自动回收**：按 RFC §7.10，下面两种情况不发审批卡：
-- 经复核门禁合入 main 后（`review.merged`），回收这次合入涉及、且通过全部检查的 worktree，合入人自己的回合不算占用；
+- `merge-loop.sh --apply` 推送成功后，helper 调用 `worktree.merged`，宿主核对回执和 `origin/main` 后，回收这次合入涉及、HEAD 未变、且通过全部检查的 worktree，合入人自己的回合不算占用；
 - 每天 04:00 的日程（`worktree.reclaim`，只给日程和机主调用）回收已合入、闲置超过 24 小时、且通过全部检查的 worktree。
 
-两种情况都保留分支，按主题发知会，并写入 `sweeps.jsonl`。`merge-loop.sh --apply` 仍会在标准错误输出里列出这次合入涉及的 worktree；设置 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可关闭这份列表。
+两种情况都保留分支，按主题发知会，并写入 `sweeps.jsonl`。合入脚本把回收结果写到标准错误输出；设置 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可跳过合入后的回收。删除前会先把 worktree 移到同目录下的隐藏位置，再做最后一次保护检查；检查不通过就移回原处。
 
 ## 停机与急救
 

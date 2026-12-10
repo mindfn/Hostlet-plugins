@@ -1,7 +1,7 @@
 // Worktree inspection shared by the plugin and the merge helper. Plain Node and Git: no host imports.
 import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { ancestor, git, within } from './git.ts';
 
 export interface Worktree {
@@ -43,13 +43,17 @@ const real = (path: string) => { try { return realpathSync.native(path); } catch
  * may be real folders, everything inside them and everything else is a link, and every link resolves into the main
  * working tree or this worktree. Returns the first offending entry, or undefined when the layout is acceptable.
  */
-export function dependencyLayout(worktree: string, mainDir: string): string | undefined {
+export function dependencyLayout(worktree: string, mainDir: string, movedFrom?: string): string | undefined {
   const root = join(worktree, 'node_modules');
   const top = lstatSync(root, { throwIfNoEntry: false });
   if (!top) return undefined;
   const linked = (path: string) => {
     const target = real(path);
-    return !!target && (within(mainDir, target) || within(worktree, target));
+    if (target) return within(mainDir, target) || within(worktree, target);
+    // Set aside before removal: links into the worktree still name where it was.
+    if (!movedFrom) return false;
+    const named = resolve(dirname(path), readlinkSync(path));
+    return within(movedFrom, named);
   };
   if (top.isSymbolicLink()) return linked(root) ? undefined : 'node_modules';
   if (!top.isDirectory()) return 'node_modules';
@@ -104,7 +108,7 @@ export function linkDependencies(mainDir: string, worktree: string) {
 }
 
 /** Reasons the worktree holds work that removing it would lose. Every Git call avoids optional locks. */
-export function unsaved(worktree: string, mainDir: string, locked: boolean): string[] {
+export function unsaved(worktree: string, mainDir: string, locked: boolean, movedFrom?: string): string[] {
   const reasons: string[] = [];
   if (locked) reasons.push('已用 git worktree lock 锁定');
   const status = git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored']);
@@ -118,7 +122,7 @@ export function unsaved(worktree: string, mainDir: string, locked: boolean): str
     if (path === 'node_modules' || path.startsWith('node_modules/')) dependencies = true;
     else reasons.push('有被忽略的内容：' + path);
   }
-  const bad = dependencies ? dependencyLayout(worktree, mainDir) : undefined;
+  const bad = dependencies ? dependencyLayout(worktree, mainDir, movedFrom) : undefined;
   if (bad) reasons.push('依赖目录不是生成的链接布局：' + bad);
   if (changed) reasons.push('有未提交或未跟踪的改动');
   const flags = git(worktree, ['ls-files', '-v', '-z']);

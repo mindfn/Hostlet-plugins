@@ -1,9 +1,10 @@
 // worktree.create / worktree.list / worktree.sweep: isolated worktrees under a topic's tmp/, and their safe removal.
 import { appendFileSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
-import { branchRef, commitOf, git, within } from './git.ts';
+import { branchRef, commitOf, fromOrigin, git, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { holders, idleHours, instanceOf, linkDependencies, merged, mergedBy, nestedGit, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
@@ -37,13 +38,15 @@ interface Deps {
   scoped(dir: string, caller: Caller): Repository;
   locate(dir: string): Repository;
   roundOf(caller: Caller): string | undefined;
+  /** The reviewed-merge receipt for this update, if the gate recorded one. */
+  mergedReceipt(repo: string, old: string, next: string): { turnId?: string } | undefined;
 }
 
 const real = (path: string) => { try { return realpathSync.native(path); } catch { return undefined; } };
 const text = { type: 'string', minLength: 1 } as const;
 const paths = { type: 'array', items: text, minItems: 1, maxItems: 50 } as const;
 
-export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: Deps) {
+export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, mergedReceipt }: Deps) {
   const entry = ctx.get('entry'), topics = ctx.get('topics'), a2a = ctx.get('a2a'), cards = ctx.get('cards');
   const log = home.path('data', ext.id, 'sweeps.jsonl');
 
@@ -101,7 +104,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
         found.push({
           path, topic: owner?.topic.id ?? null, repo: repo.dir, mainDir: repo.dir, repoKey: repo.key,
           branch: tree.branch ?? null, head: tree.head ?? null, action: 'kept', reasons,
-          idleHours: instance ? Math.round(idleHours(instance.gitdir)) : null, instance,
+          idleHours: instance ? idleHours(instance.gitdir) : null, instance,
         });
         if (!instance) { reasons.push('读不到 worktree 的 Git 目录'); continue; }
         if (!merged(repo.dir, tree.head)) reasons.push('提交还没有合入 main');
@@ -141,31 +144,58 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * The last check before one removal, synchronous so nothing can change between it and `git worktree remove`:
    * the same worktree instance and commit as approved, nothing unsaved, merged, and no process inside.
    */
-  const lookAndRemove = async (one: Found, bound: Snapshot, exempt: string | undefined): Promise<string | undefined> => {
-    // The host's protection is the last await. Everything after it, process scan included, and the removal itself
-    // run in one synchronous stretch, so nothing on the host can run between the last look and the removal.
-    const owner = one.topic ? topics.get(one.topic) : undefined;
-    const topicDir = owner && real(owner.dir);
-    if (!owner || !topicDir) return '归属主题已不在';
-    const guard = await guarded(owner.id, topicDir, one.path);
-    if (guard.length) return guard.join('；');
-    const busy = occupied(holders([one.path]), one.path);
+  /** What the worktree is now, read synchronously: everything but the host's protection. */
+  const stillFree = (one: Found, at: string, bound: Snapshot, exempt: string | undefined, minIdle?: number): string | undefined => {
+    const busy = occupied(holders([at]), at);
     if (busy.length) return busy.join('；');
-    if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
-    const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === one.path);
+    if (at === one.path && !same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
+    const tree = worktrees(one.mainDir).find((item) => !item.main && real(item.path) === at);
     if (!tree) return 'worktree 已不在';
+    if (tree.head !== bound.head) return '提交已变';
     if (!merged(one.mainDir, tree.head)) return '提交还没有合入 main';
+    if (minIdle !== undefined) {
+      const instance = instanceOf(at);
+      if (!instance || idleHours(instance.gitdir) < minIdle) return `最近 ${minIdle} 小时内还在用`;
+    }
     if (one.topic) {
       if (a2a.live(one.topic).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
       if (ctx.runtime.has('background') && ctx.get('background').running(one.topic).length) return '归属主题有在跑的后台作业';
     }
-    const reasons = [...unsaved(one.path, one.mainDir, tree.locked), ...nestedGit(one.path)];
-    if (reasons.length) return reasons.join('；');
-    const out = git(one.mainDir, ['worktree', 'remove', one.path], { timeout: 120_000 });
-    return out.status === 0 ? undefined : (out.stderr?.trim() || 'git worktree remove 失败');
+    const reasons = [...unsaved(at, one.mainDir, tree.locked, at === one.path ? undefined : one.path), ...nestedGit(at)];
+    return reasons.length ? reasons.join('；') : undefined;
   };
 
-  const shown = ({ mainDir: _m, repoKey: _k, instance: _i, ...item }: Found): Item => item;
+  /**
+   * Check, set aside, check the protection again, remove. The host's protection query is asynchronous, so a mark could
+   * land while it runs. Moving the worktree out of its place first makes that impossible (marking needs the path to
+   * exist); then the second query is final, and everything after it up to the removal is synchronous. Anything that
+   * fails after the move puts the worktree back where it was.
+   */
+  const lookAndRemove = async (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): Promise<string | undefined> => {
+    const owner = one.topic ? topics.get(one.topic) : undefined;
+    const topicDir = owner && real(owner.dir);
+    if (!owner || !topicDir) return '归属主题已不在';
+    const first = await guarded(owner.id, topicDir, one.path);
+    if (first.length) return first.join('；');
+    const before = stillFree(one, one.path, bound, exempt, minIdle);
+    if (before) return before;
+    const aside = join(dirname(one.path), `.software-dev-reclaim-${randomBytes(6).toString('hex')}`);
+    const moved = git(one.mainDir, ['worktree', 'move', one.path, aside], { timeout: 120_000 });
+    if (moved.status !== 0) return 'git worktree move 失败：' + (moved.stderr?.trim() || '未知原因');
+    const putBack = (why: string) => {
+      const back = git(one.mainDir, ['worktree', 'move', aside, one.path], { timeout: 120_000 });
+      return back.status === 0 ? why : `${why}；而且没能移回原处，现在在 ${aside}，请手动处理`;
+    };
+    let last: string[];
+    try { last = await guarded(owner.id, topicDir, one.path); } catch (error) { return putBack('无法确认保留状态：' + (error as Error).message); }
+    if (last.length) return putBack(last.join('；'));
+    const after = stillFree(one, aside, bound, exempt, minIdle);
+    if (after) return putBack(after);
+    const out = git(one.mainDir, ['worktree', 'remove', aside], { timeout: 120_000 });
+    return out.status === 0 ? undefined : putBack(out.stderr?.trim() || 'git worktree remove 失败');
+  };
+
+  const shown = ({ mainDir: _m, repoKey: _k, instance: _i, ...item }: Found): Item => ({ ...item, idleHours: item.idleHours === null ? null : Math.floor(item.idleHours) });
   const snapshot = (one: Found): Snapshot | undefined => one.instance && {
     path: one.path, repo: one.repoKey, head: one.head, gitdir: one.instance.gitdir, ino: one.instance.ino, birth: one.instance.birth,
   };
@@ -293,22 +323,40 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
     },
   }));
 
-  // Right after a reviewed merge: the worktrees whose commits that update brought into main. The merging turn is the
-  // one live turn allowed; idle time is not required because these were just finished.
-  ctx.on('review.merged', (event) => {
-    if (home.checkOnly) return;
-    void (async () => {
-      let paths: string[];
-      try { paths = mergedBy(event.dir, event.old, event.new).map((tree) => real(tree.path)).filter((path): path is string => !!path); }
-      catch { return; }
-      if (!paths.length) return;
-      await autoReclaim('merge', await inventory({ only: paths, exempt: event.turnId }), event.turnId);
-    })().catch((error) => ctx.runtime.onError('software-dev merge reclaim', error));
-  });
+  // Called by the merge helper once `--apply` has pushed: the worktrees whose commits that update brought into main.
+  // The update must be a recorded reviewed merge that origin already has; the merging turn is the one live turn allowed.
+  ctx.effect(entry.op({
+    name: 'worktree.merged',
+    about: '复核合入推送成功后，回收这次更新带进 main、并通过全部检查的 worktree。由合入脚本调用。',
+    input: object({ dir: text, old: text, new: text }, ['dir', 'old', 'new']),
+    http: ['POST', '/api/plugins/software-dev/worktree/merged'],
+    async run({ dir, old, new: next }, caller) {
+      if (caller.member) throw new HttpError(403, 'worktree.merged 只给合入脚本');
+      const repo = locate(dir);
+      const receipt = mergedReceipt(repo.key, old, next);
+      if (!receipt) throw new HttpError(404, '没有这次复核合入的回执');
+      if (!fromOrigin(repo.dir, next)) throw new HttpError(409, 'origin/main 还没有这次合入，推送成功后再回收');
+      const heads = new Map(mergedBy(repo.dir, old, next).flatMap((tree) => {
+        const path = real(tree.path);
+        return path && tree.head ? [[path, tree.head] as const] : [];
+      }));
+      if (!heads.size) return { removed: [], branches: [], failures: [] };
+      const found = await inventory({ only: [...heads.keys()], exempt: receipt.turnId });
+      for (const one of found) {
+        // Still the commit this update merged, in this repository; anything else is not this merge's to reclaim.
+        if (one.repoKey !== repo.key || one.head !== heads.get(one.path)) {
+          one.action = 'kept';
+          one.reasons.push('提交已变，不属于这次合入');
+        }
+      }
+      return autoReclaim('merge', found, receipt.turnId);
+    },
+  }));
 
-  const report = (origin: 'merge' | 'daily', done: Item[], kept: Found[], failures: string[]) => {
-    const byTopic = new Map<string, { done: Item[]; kept: Found[] }>();
-    const slot = (topic: string) => byTopic.get(topic) ?? byTopic.set(topic, { done: [], kept: [] }).get(topic)!;
+  const report = (origin: 'merge' | 'daily', done: Item[], kept: Found[], failures: { topic: string | null; text: string }[]) => {
+    const byTopic = new Map<string, { done: Item[]; kept: Found[]; failed: string[] }>();
+    const slot = (topic: string) => byTopic.get(topic) ?? byTopic.set(topic, { done: [], kept: [], failed: [] }).get(topic)!;
+    for (const one of failures) if (one.topic) slot(one.topic).failed.push(one.text);
     for (const one of done) if (one.topic) slot(one.topic).done.push(one);
     // Only what someone should look at: merged-but-kept after a merge, long-idle on the daily run.
     for (const one of kept) {
@@ -316,16 +364,15 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       if (origin === 'merge' || (one.idleHours ?? 0) >= NAG_HOURS) slot(one.topic).kept.push(one);
     }
     const notices = ctx.get('notices');
-    for (const [topicId, { done: removed, kept: left }] of byTopic) {
-      if (!removed.length && !left.length) continue;
+    for (const [topicId, { done: removed, kept: left, failed }] of byTopic) {
+      if (!removed.length && !left.length && !failed.length) continue;
       const title = topics.get(topicId)?.title ?? topicId;
       const lines = [`「${title}」${origin === 'merge' ? '合入后' : '每日'}自动回收 worktree：`];
       if (removed.length) {
         lines.push(`已回收 ${removed.length} 个（本地分支保留）：`, ...removed.map((one) => `- ${one.path}${one.branch ? `（分支 ${one.branch}）` : ''}`));
       }
       if (left.length) lines.push(`${left.length} 个保留：`, listed(left));
-      const failed = failures.filter((line) => left.some((one) => line.startsWith(one.path)) || removed.some((one) => line.startsWith(one.path)));
-      if (failed.length) lines.push(...failed);
+      if (failed.length) lines.push('最后核对时保留：', ...failed.map((line) => '- ' + line));
       notices.add({ from: { kind: 'system', id: '协作开发' }, key: `software-dev:worktrees:${origin}:${topicId}`, open: address.topic(topicId), text: lines.join('\n') });
     }
   };
@@ -400,15 +447,20 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * Remove these worktrees one by one, each right after its own last look. Stops at the first that does not pass and
    * returns what was removed so far. `bound` is the instance that was checked or approved; a different one is kept.
    */
-  async function reclaim(list: { path: string; bound: Snapshot }[], { scope, exempt }: { scope?: string; exempt?: string }) {
+  async function reclaim(list: { path: string; bound: Snapshot }[], { scope, exempt, minIdle }: { scope?: string; exempt?: string; minIdle?: number }) {
     const removed: Item[] = [];
     for (const { path, bound } of list) {
-      const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
-      const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound, exempt);
-      if (why) return { removed, failure: `${path} 停止：${why}` };
-      removed.push(shown(one));
+      let one: Found | undefined;
+      try {
+        one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
+        const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound, exempt, minIdle);
+        if (why) return { removed, failure: `${path} 停止：${why}`, stopped: one };
+        removed.push(shown(one));
+      } catch (error) {
+        return { removed, failure: `${path} 停止：${(error as Error).message}`, stopped: one };
+      }
     }
-    return { removed, failure: undefined as string | undefined };
+    return { removed, failure: undefined as string | undefined, stopped: undefined as Found | undefined };
   }
   const summary = (removed: Item[]) => ({
     removed: removed.map((one) => one.path),
@@ -425,19 +477,19 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
    * so there is no older approval to outlive; what does not pass is kept and, for the daily run, reported.
    */
   async function autoReclaim(origin: 'merge' | 'daily', candidates: Found[], exempt?: string) {
-    const removable = candidates.filter((one) => one.action === 'removable');
     const done: Item[] = [];
-    const failures: string[] = [];
-    for (const one of removable) {
+    const kept = candidates.filter((one) => one.action === 'kept');
+    const failures: { topic: string | null; text: string }[] = [];
+    for (const one of candidates.filter((item) => item.action === 'removable')) {
       const bound = snapshot(one);
       if (!bound) continue;
-      const { removed, failure } = await reclaim([{ path: one.path, bound }], { exempt });
+      const { removed, failure } = await reclaim([{ path: one.path, bound }], { exempt, minIdle: origin === 'daily' ? STALE_HOURS : undefined });
       done.push(...removed);
-      if (failure) failures.push(failure);
+      if (failure) failures.push({ topic: one.topic, text: failure });
     }
-    if (done.length || failures.length) record({ by: 'plugin:' + ext.id, origin }, summary(done), failures.join('\n') || undefined);
-    report(origin, done, candidates.filter((one) => one.action === 'kept'), failures);
-    return { ...summary(done), failures };
+    if (done.length || failures.length) record({ by: 'plugin:' + ext.id, origin }, summary(done), failures.map((one) => one.text).join('\n') || undefined);
+    report(origin, done, kept, failures);
+    return { ...summary(done), failures: failures.map((one) => one.text) };
   }
 
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */

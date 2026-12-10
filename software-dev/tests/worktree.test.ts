@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
 import { dependencyLayout, holders, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
-import { devHost } from './dev-host.ts';
+import { devHost, installDev } from './dev-host.ts';
 
 const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
 
@@ -473,7 +473,8 @@ test('nothing on the host runs between the last look and the removal', { timeout
   let checks = 0, wrote = false;
   service.protection = async (topicId, resource) => {
     const result = await original(topicId, resource);
-    if (resource.endsWith('/tmp/final-await') && ++checks === 3) {
+    // The fourth query is the last one: after the worktree was set aside.
+    if (resource.endsWith('/tmp/final-await') && ++checks === 4) {
       // A competing continuation queued as the last protection query returns.
       queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
         if (existsSync(made.path)) { writeFileSync(join(made.path, 'arrived.log'), 'draft\n'); wrote = true; }
@@ -483,7 +484,7 @@ test('nothing on the host runs between the last look and the removal', { timeout
   };
   suite.after(() => { service.protection = original; });
   const outcome = await t.approve(id);
-  assert.equal(checks, 3);
+  assert.equal(checks, 4);
   assert.equal(outcome.ok, true, outcome.text);
   assert.equal(wrote, false, 'the removal happened in the same synchronous stretch as the last look');
 });
@@ -498,30 +499,54 @@ test('undoing a failed dependency link keeps the branch', { timeout: 60_000 }, a
   assert.equal(t.r.git('rev-parse', 'refs/heads/link-fails'), t.r.git('rev-parse', 'main'));
 });
 
-test('a reviewed merge reclaims the worktrees it finished, keeping anything not clean', { timeout: 60_000 }, async (suite) => {
-  const t = await fixtureHost();
-  suite.after(() => t.stop());
-  const live = a2a(t).live.bind(t.a2a);
-  const merging = live(t.topic.id)[0]!.turnId;
-  const done = await t.create('done'), dirty = await t.create('dirty'), other = await t.create('other');
-  const old = t.r.git('rev-parse', 'main');
-  for (const [path, file] of [[done.path, 'd.txt'], [dirty.path, 'x.txt']] as const) {
-    writeFileSync(join(path, file), file + '\n');
-    t.r.at(path, 'add', file);
-    t.r.at(path, 'commit', '-m', file);
-  }
-  t.r.git('merge', '--no-edit', 'done', 'dirty');
-  writeFileSync(join(dirty.path, 'draft.md'), 'still working\n');
-  const next = t.r.git('rev-parse', 'main');
-  t.host.runtime.emit('review.merged', { dir: t.r.dir, repo: '', old, new: next, card: 'card', plan: 'plan', commit: next, at: Date.now(), turnId: merging } as never);
-  await until(() => !existsSync(done.path), 'the merged worktree to be reclaimed');
-  assert.equal(existsSync(dirty.path), true, 'unsaved work keeps it');
-  assert.equal(existsSync(other.path), true, 'not part of this merge');
-  assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/done'), 'branch kept');
-  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:merge:${t.topic.id}`);
-  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*1 个保留[\s\S]*dirty：有未提交或未跟踪的改动/);
-  const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
-  assert.match(log, /"origin":"merge"/);
+test('after a pushed reviewed merge, the finished worktrees are reclaimed and changed ones kept', { timeout: 90_000 }, async (suite) => {
+  const r = fixtureRepo();
+  const remote = join(r.root, 'origin.git');
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
+  r.git('remote', 'add', 'origin', remote);
+  r.git('push', '-q', 'origin', 'main');
+  const t = await devHost({ install: false });
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: '合入回收', refs: [{ path: r.dir }] });
+  const tmp = join(realpathSync.native(topic.dir), 'tmp');
+  mkdirSync(tmp, { recursive: true });
+  const commitIn = (name: string) => {
+    const path = join(tmp, name);
+    r.git('worktree', 'add', '-q', '--detach', path, 'main');
+    writeFileSync(join(path, name + '.txt'), name + '\n');
+    r.at(path, 'add', name + '.txt');
+    r.at(path, 'commit', '-q', '-m', name);
+    return { path, head: r.at(path, 'rev-parse', 'HEAD') };
+  };
+  const done = commitIn('done'), moved = commitIn('moved'), dirty = commitIn('dirty');
+  const old = r.git('rev-parse', 'main');
+  r.git('merge', '-q', '--no-edit', done.head, moved.head, dirty.head);
+  const next = r.git('rev-parse', 'main');
+  // dirty keeps a draft; moved goes back to the old main (merged, but not by this update) once the checks have begun.
+  writeFileSync(join(dirty.path, 'draft.md'), 'draft\n');
+  const key = realpathSync.native(join(r.dir, '.git'));
+  mkdirSync(join(t.home, 'data', 'software-dev'), { recursive: true });
+  writeFileSync(join(t.home, 'data', 'software-dev', 'reviews.json'), JSON.stringify({ reviews: [], intents: [], prepared: [],
+    updates: [{ dir: r.dir, repo: key, old, new: next, card: 'card', plan: 'plan', commit: next, at: Date.now(), transaction: '1', turnId: 'turn_merging' }] }));
+  await installDev(t);
+  const entry = t.host.runtime.get('entry');
+  await assert.rejects(entry.invoke('worktree.merged', { dir: r.dir, old, new: next }), /origin\/main 还没有这次合入/);
+  assert.equal(existsSync(done.path), true, 'nothing before the push');
+  r.git('push', '-q', 'origin', 'main');
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  service.protection = async (topicId, resource) => {
+    if (resource.endsWith('/tmp/moved') && r.at(moved.path, 'rev-parse', 'HEAD') === moved.head) r.at(moved.path, 'checkout', '-q', '--detach', old);
+    return original(topicId, resource);
+  };
+  suite.after(() => { service.protection = original; });
+  const result = await entry.invoke('worktree.merged', { dir: r.dir, old, new: next }) as { removed: string[] };
+  assert.deepEqual(result.removed, [done.path]);
+  assert.equal(existsSync(moved.path), true);
+  assert.equal(existsSync(dirty.path), true);
+  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:merge:${topic.id}`);
+  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*dirty：有未提交或未跟踪的改动[\s\S]*最后核对时保留[\s\S]*moved 停止：(和批准时不是同一个 worktree 或)?提交已变/);
+  assert.match(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8'), /"origin":"merge"/);
 });
 
 test('the daily run reclaims only idle, merged, clean worktrees and is not for members', { timeout: 60_000 }, async (suite) => {
@@ -541,4 +566,99 @@ test('the daily run reclaims only idle, merged, clean worktrees and is not for m
   assert.equal(existsSync(fresh.path), true);
   const tasks = await t.entry.invoke('schedule.tasks', {}) as { key?: string; op: string }[];
   assert.equal(tasks.find((one) => one.key === 'software-dev:worktree-inventory')?.op, 'worktree.reclaim');
+});
+
+test('the daily run checks idle time from the timestamps, again right before removing', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const age = (path: string, hours: number) => {
+    const gitdir = t.r.at(path, 'rev-parse', '--absolute-git-dir');
+    const at = (Date.now() - hours * 3_600_000) / 1000;
+    for (const file of ['index', 'logs/HEAD']) utimesSync(join(gitdir, file), at, at);
+  };
+  const almost = await t.create('almost');
+  t.commitAndMerge(almost.path, 'a.txt');
+  age(almost.path, 23.75);
+  const touched = await t.create('touched');
+  t.commitAndMerge(touched.path, 't.txt');
+  age(touched.path, 30);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  service.protection = async (topicId, resource) => {
+    const result = await original(topicId, resource);
+    if (resource.endsWith('/tmp/touched')) age(touched.path, 0);
+    return result;
+  };
+  suite.after(() => { service.protection = original; });
+  const result = await t.entry.invoke('worktree.reclaim', {}) as { removed: string[]; failures: string[] };
+  assert.deepEqual(result.removed, []);
+  assert.equal(existsSync(almost.path), true);
+  assert.equal(existsSync(touched.path), true);
+  assert.match(result.failures.join(), /touched 停止：最近 24 小时内还在用/);
+  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:daily:${t.topic.id}`);
+  assert.match(notice!.text, /最后核对时保留[\s\S]*touched/);
+});
+
+test('a keep mark set while protection is checked stops the removal; once set aside, marking is refused', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  suite.after(() => { service.protection = original; });
+  const retain = (name: string) => t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/tmp/${name}`, on: true });
+
+  const early = await t.create('early');
+  t.commitAndMerge(early.path, 'e.txt');
+  let calls = 0;
+  service.protection = async (topicId, resource) => {
+    if (resource.endsWith('/tmp/early') && ++calls === 2) await retain('early');
+    return original(topicId, resource);
+  };
+  const first = await t.approve(await t.ask([early.path]));
+  assert.equal(first.ok, false);
+  assert.match(first.text!, /early 停止：有人保留或置顶了它/);
+  assert.equal(existsSync(early.path), true, 'put back where it was');
+  assert.equal(worktrees(t.r.dir).some((one) => one.path === early.path), true);
+
+  const late = await t.create('late');
+  t.commitAndMerge(late.path, 'l.txt');
+  let refused: unknown;
+  calls = 0;
+  service.protection = async (topicId, resource) => {
+    if (resource.endsWith('/tmp/late') && ++calls === 4) await retain('late').catch((error) => { refused = error; });
+    return original(topicId, resource);
+  };
+  const second = await t.approve(await t.ask([late.path]));
+  assert.equal(second.ok, true, second.text);
+  assert.match(String(refused), /不存在/);
+  assert.equal(existsSync(late.path), false);
+});
+
+test('a manual sweep that fails on its second worktree still records and reports the first', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const one = await t.create('one');
+  t.commitAndMerge(one.path, '1.txt');
+  const two = await t.create('two');
+  t.commitAndMerge(two.path, '2.txt');
+  const id = await t.ask([one.path, two.path]);
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let calls = 0;
+  service.protection = async (topicId, resource) => {
+    if (resource.endsWith('/tmp/two') && ++calls === 3) throw new Error('storage unavailable');
+    return original(topicId, resource);
+  };
+  suite.after(() => { service.protection = original; });
+  const outcome = await t.approve(id);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.text!, /已回收 1 个[\s\S]*two 停止：[\s\S]*storage unavailable/);
+  const entries = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(entries.at(-1).removed, [one.path]);
+  assert.equal(existsSync(two.path), true);
+  const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
+  assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*其余未回收/);
 });
