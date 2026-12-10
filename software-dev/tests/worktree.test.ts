@@ -12,9 +12,9 @@ import { devHost, installDev } from './dev-host.ts';
 const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
 
 /** A repository with installed dependencies, including a `file:` package with a command, as Hostlet has. */
-function fixtureRepo() {
+function fixtureRepo(name = 'repo') {
   const root = realpathSync(testDirectory('worktree-'));
-  const dir = join(root, 'repo');
+  const dir = join(root, name);
   const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   mkdirSync(join(dir, 'packages/local'), { recursive: true });
   git(root, 'init', '--initial-branch=main', dir);
@@ -87,8 +87,8 @@ test('the merge helper names only worktrees the update brought into main', () =>
   assert.deepEqual(mergedBy(r.dir, old, r.git('rev-parse', 'main')).map((tree) => tree.branch), ['done']);
 });
 
-async function fixtureHost() {
-  const r = fixtureRepo();
+async function fixtureHost(repoName?: string) {
+  const r = fixtureRepo(repoName);
   const t = await devHost();
   const topic = t.topics.create({ title: '协作开发', refs: [{ path: r.dir }] });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }) as Member;
@@ -145,11 +145,11 @@ test('a worktree created in a topic is merged and then removed through a real ap
   assert.equal(worktrees(t.r.dir).length, 1);
   assert.equal(t.r.git('rev-parse', '--verify', 'refs/heads/task-a').length, 40, 'the branch is kept');
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
-  const hint = /`git -C (.+) update-ref -d refs\/heads\/task-a ([0-9a-f]{40})`/.exec(receipt!.content);
-  assert.ok(hint, receipt!.content);
-  assert.throws(() => t.r.git('branch', '-d', 'task-a'), /not fully merged/, 'what branch -d would have said here');
-  t.r.git('update-ref', '-d', 'refs/heads/task-a', hint[2]!);
-  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/task-a'));
+  // No checkout has main: the hint says where to run it, rather than a command that would compare with `elsewhere`.
+  assert.match(receipt!.content, /task-a 已合入 main，不再需要时在检出 main 的工作区里执行 `git branch -d task-a`/);
+  assert.throws(() => t.r.git('branch', '-d', 'task-a'), /not fully merged/, 'what branch -d says from elsewhere');
+  t.r.git('switch', '-q', 'main');
+  t.r.git('branch', '-d', 'task-a');
   const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
   assert.match(log, /task-a/);
 });
@@ -686,3 +686,31 @@ test('a topic that stops referencing the repository during the last protection q
   assert.equal(existsSync(made.path), true);
 });
 
+
+test('the branch hint runs from the main checkout, quotes paths with spaces, and never hides the removal', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost('my repo');
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const made = await t.create('spaced');
+  t.commitAndMerge(made.path, 's.txt');
+  const id = await t.ask([made.path]);
+  assert.equal((await t.approve(id)).ok, true);
+  const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
+  const command = /`(git -C .+ branch -d spaced)`/.exec(receipt!.content)?.[1];
+  assert.match(command!, /'.*my repo'/);
+  execFileSync('/bin/sh', ['-c', command!]);
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/spaced'));
+
+  // Git cannot list worktrees right after the removal: the removal is still reported, the branch state as unknown.
+  const flaky = await t.create('flaky');
+  t.commitAndMerge(flaky.path, 'f.txt');
+  const card = await t.ask([flaky.path]);
+  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+  const mark = join(realpathSync(testDirectory('flaky-')), 'removed');
+  const outcome = await withTool('git', 'case " $* " in *" worktree remove "*) "$REAL" "$@"; s=$?; : > "$MARK"; exit $s;; esac\n'
+    + 'if test -f "$MARK"; then case " $* " in *" worktree list "*) exit 1;; esac; fi\nexec "$REAL" "$@"', { REAL: realGit, MARK: mark }, () => t.approve(card));
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.equal(existsSync(flaky.path), false);
+  const flakyReceipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === card && m.from.kind === 'system');
+  assert.match(flakyReceipt!.content, /已回收 1 个 worktree[\s\S]*分支 flaky 保留，状态未能确认/);
+});

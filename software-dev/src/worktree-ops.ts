@@ -499,19 +499,28 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
   }
 
   /**
-   * What to do with a kept branch, judged against main rather than whatever the main checkout has out (`git branch -d`
-   * compares with HEAD there). Only a branch already in main and checked out nowhere gets a delete command, pinned to
-   * its current tip so Git refuses it if the branch moves first.
+   * What to do with a kept branch, judged against main. Deleting stays with `git branch -d`, which also refuses a branch
+   * in use (checked out elsewhere, mid-rebase); since it compares with HEAD, it is run from a checkout of main. Never
+   * throws: the removal it follows is already done.
    */
   const branchHint = (repo: string, branch: string) => {
-    const ref = 'refs/heads/' + branch;
-    const tip = commitOf(repo, ref);
-    if (!tip) return `分支 ${branch} 已不在`;
-    const user = worktrees(repo).find((one) => one.branch === branch);
-    if (user) return `分支 ${branch} 仍在 ${user.path} 检出，保留`;
-    if (!ancestor(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
-    return `分支 ${branch} 已合入 main，不再需要时可删：\`git -C ${repo} update-ref -d ${ref} ${tip}\``;
+    try {
+      const ref = 'refs/heads/' + branch;
+      const tip = commitOf(repo, ref);
+      if (!tip) return `分支 ${branch} 已不在`;
+      const trees = worktrees(repo);
+      const user = trees.find((one) => one.branch === branch);
+      if (user) return `分支 ${branch} 仍在 ${user.path} 检出，保留`;
+      if (!ancestor(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
+      const onMain = trees.find((one) => one.branch === 'main');
+      return onMain
+        ? `分支 ${branch} 已合入 main，不再需要时可删（Git 会再核对合入与使用状态）：\`git -C ${quote(onMain.path)} branch -d ${quote(branch)}\``
+        : `分支 ${branch} 已合入 main，不再需要时在检出 main 的工作区里执行 \`git branch -d ${quote(branch)}\``;
+    } catch {
+      return `分支 ${branch} 保留，状态未能确认`;
+    }
   };
+  const quote = (value: string) => /^[\w./@:+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
   const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[], failure?: string) => {

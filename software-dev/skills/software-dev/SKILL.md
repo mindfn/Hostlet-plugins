@@ -39,7 +39,7 @@ description: 在 Hostlet 里做多成员软件开发时使用：在主题 tmp/ �
 
 要提前回收某个 worktree（比如刚合入，但合入时被回合占用挡住了），先用 `worktree.list { paths }` 查看原因，再用 `worktree.sweep { paths }` 提请，这一步需要机主批准。
 
-回收后分支保留。回执和知会会对照 main 判断：已合入且没有被检出的分支，给出带尖端校验的 `git update-ref -d` 删除命令；其余情况说明保留原因。不要直接用 `git branch -d`，它对照的是主仓当前所在的分支，主仓没停在 main 时会误判。
+回收后分支保留。回执和知会会对照 main 判断：已合入且没有被检出的分支，给出在检出 main 的工作区里执行的 `git branch -d` 命令（Git 会再核对合入和使用状态）；其余情况说明保留原因。`git branch -d` 对照的是执行处当前所在的分支，所以要在检出 main 的工作区里跑。
 
 ## 想留住一个 worktree
 
