@@ -45,7 +45,11 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 - 归属主题里没有其他进行中的回合或后台作业；
 - 没有进程占用。
 
-插件每天 04:00 在日程里盘点一次，只发知会，不删除任何东西；时间和开关在「日程」里调整。`merge-loop.sh --apply` 合入成功后，会在标准错误输出里列出这次合入涉及的 worktree。设 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可以关掉这份列表。
+**自动回收**：按 RFC §7.10，下面两种情况不发审批卡：
+- 经复核门禁合入 main 后（`review.merged`），回收这次合入涉及、且通过全部检查的 worktree，合入人自己的回合不算占用；
+- 每天 04:00 的日程（`worktree.reclaim`，只给日程和机主调用）回收已合入、闲置超过 24 小时、且通过全部检查的 worktree。
+
+两种情况都保留分支，按主题发知会，并写入 `sweeps.jsonl`。`merge-loop.sh --apply` 仍会在标准错误输出里列出这次合入涉及的 worktree；设置 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可关闭这份列表。
 
 ## 停机与急救
 

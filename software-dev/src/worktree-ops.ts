@@ -5,7 +5,7 @@ import { address, ArgsError, HttpError, object, topicPathResource } from 'hostle
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { branchRef, commitOf, git, within } from './git.ts';
 import type { Repository } from './git.ts';
-import { holders, idleHours, instanceOf, linkDependencies, merged, nestedGit, unsaved, worktrees } from './worktree.ts';
+import { holders, idleHours, instanceOf, linkDependencies, merged, mergedBy, nestedGit, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
 
 const STALE_HOURS = 24;
@@ -277,12 +277,60 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
       const all = (scope ?? (caller.member ? 'topic' : 'all')) === 'all';
       if (!all && !caller.topicId) throw new ArgsError('请从主题里盘点，或传 scope: all');
       const found = await inventory({ topicId: all ? undefined : caller.topicId, only, exempt: roundOf(caller) });
-      if (notify) report(found);
+      if (notify) inventoryNotice(found);
       return { items: found.map(shown) };
     },
   }));
 
-  const report = (found: Found[]) => {
+  ctx.effect(entry.op({
+    name: 'worktree.reclaim',
+    about: '自动回收所有主题 tmp/ 下已合入、闲置超过 24 小时并通过全部检查的 worktree，按主题发知会。供日程和机主调用。',
+    input: object({}),
+    http: ['POST', '/api/plugins/software-dev/worktree/reclaim'],
+    async run(_args, caller) {
+      if (caller.member) throw new HttpError(403, 'worktree.reclaim 只给日程和机主');
+      return autoReclaim('daily', await inventory({}));
+    },
+  }));
+
+  // Right after a reviewed merge: the worktrees whose commits that update brought into main. The merging turn is the
+  // one live turn allowed; idle time is not required because these were just finished.
+  ctx.on('review.merged', (event) => {
+    if (home.checkOnly) return;
+    void (async () => {
+      let paths: string[];
+      try { paths = mergedBy(event.dir, event.old, event.new).map((tree) => real(tree.path)).filter((path): path is string => !!path); }
+      catch { return; }
+      if (!paths.length) return;
+      await autoReclaim('merge', await inventory({ only: paths, exempt: event.turnId }), event.turnId);
+    })().catch((error) => ctx.runtime.onError('software-dev merge reclaim', error));
+  });
+
+  const report = (origin: 'merge' | 'daily', done: Item[], kept: Found[], failures: string[]) => {
+    const byTopic = new Map<string, { done: Item[]; kept: Found[] }>();
+    const slot = (topic: string) => byTopic.get(topic) ?? byTopic.set(topic, { done: [], kept: [] }).get(topic)!;
+    for (const one of done) if (one.topic) slot(one.topic).done.push(one);
+    // Only what someone should look at: merged-but-kept after a merge, long-idle on the daily run.
+    for (const one of kept) {
+      if (!one.topic) continue;
+      if (origin === 'merge' || (one.idleHours ?? 0) >= NAG_HOURS) slot(one.topic).kept.push(one);
+    }
+    const notices = ctx.get('notices');
+    for (const [topicId, { done: removed, kept: left }] of byTopic) {
+      if (!removed.length && !left.length) continue;
+      const title = topics.get(topicId)?.title ?? topicId;
+      const lines = [`「${title}」${origin === 'merge' ? '合入后' : '每日'}自动回收 worktree：`];
+      if (removed.length) {
+        lines.push(`已回收 ${removed.length} 个（本地分支保留）：`, ...removed.map((one) => `- ${one.path}${one.branch ? `（分支 ${one.branch}）` : ''}`));
+      }
+      if (left.length) lines.push(`${left.length} 个保留：`, listed(left));
+      const failed = failures.filter((line) => left.some((one) => line.startsWith(one.path)) || removed.some((one) => line.startsWith(one.path)));
+      if (failed.length) lines.push(...failed);
+      notices.add({ from: { kind: 'system', id: '协作开发' }, key: `software-dev:worktrees:${origin}:${topicId}`, open: address.topic(topicId), text: lines.join('\n') });
+    }
+  };
+
+  const inventoryNotice = (found: Found[]) => {
     const notices = ctx.get('notices');
     const byTopic = new Map<string, Found[]>();
     for (const one of found) {
@@ -339,31 +387,58 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
         throw new HttpError(409, '没有回收任何 worktree，这些不满足条件或已变化：\n'
           + blocked.map((one) => `- ${one.path}：${one.reasons.join('；') || '和批准时不是同一个 worktree 或提交已变'}`).join('\n'));
       }
-      const removed: Item[] = [];
-      let failure: string | undefined;
-      try {
-        for (const [i, path] of list.entries()) {
-          const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
-          const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound[i]!, exempt);
-          if (why) throw new HttpError(409, `${path} 停止：${why}`);
-          removed.push(shown(one));
-        }
-      } catch (error) {
-        failure = (error as Error).message;
-        throw new HttpError(409, `已回收 ${removed.length} 个：${removed.map((r) => r.path).join('、') || '无'}；${failure}`);
-      } finally {
-        const branches = removed.flatMap((one) => one.branch ? [{ repo: one.repo, branch: one.branch, head: one.head }] : []);
-        if (!home.checkOnly) {
-          mkdirSync(join(log, '..'), { recursive: true });
-          appendFileSync(log, JSON.stringify({ at: Date.now(), by: caller.member?.id ?? 'owner', card: caller.approvalCard ?? null,
-            removed: removed.map((one) => one.path), branches, ...(failure ? { failure } : {}) }) + '\n');
-        }
-        if (removed.length) deliver({ removed: removed.map((one) => one.path), branches }, caller, removed, failure);
-      }
-      const branches = removed.flatMap((one) => one.branch ? [{ repo: one.repo, branch: one.branch, head: one.head }] : []);
-      return { removed: removed.map((one) => one.path), branches };
+      const { removed, failure } = await reclaim(list.map((path, i) => ({ path, bound: bound[i]! })), { scope, exempt });
+      const result = summary(removed);
+      record({ by: caller.member?.id ?? 'owner', card: caller.approvalCard ?? null, origin: 'approval' }, result, failure);
+      if (removed.length) deliver(result, caller, removed, failure);
+      if (failure) throw new HttpError(409, `已回收 ${removed.length} 个：${result.removed.join('、') || '无'}；${failure}`);
+      return result;
     },
   }));
+
+  /**
+   * Remove these worktrees one by one, each right after its own last look. Stops at the first that does not pass and
+   * returns what was removed so far. `bound` is the instance that was checked or approved; a different one is kept.
+   */
+  async function reclaim(list: { path: string; bound: Snapshot }[], { scope, exempt }: { scope?: string; exempt?: string }) {
+    const removed: Item[] = [];
+    for (const { path, bound } of list) {
+      const one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
+      const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound, exempt);
+      if (why) return { removed, failure: `${path} 停止：${why}` };
+      removed.push(shown(one));
+    }
+    return { removed, failure: undefined as string | undefined };
+  }
+  const summary = (removed: Item[]) => ({
+    removed: removed.map((one) => one.path),
+    branches: removed.flatMap((one) => one.branch ? [{ repo: one.repo, branch: one.branch, head: one.head }] : []),
+  });
+  const record = (who: Record<string, unknown>, result: ReturnType<typeof summary>, failure?: string) => {
+    if (home.checkOnly) return;
+    mkdirSync(join(log, '..'), { recursive: true });
+    appendFileSync(log, JSON.stringify({ at: Date.now(), ...who, ...result, ...(failure ? { failure } : {}) }) + '\n');
+  };
+
+  /**
+   * Reclaim without a card: every candidate that passes every check right now, as it is now. Nothing is named ahead,
+   * so there is no older approval to outlive; what does not pass is kept and, for the daily run, reported.
+   */
+  async function autoReclaim(origin: 'merge' | 'daily', candidates: Found[], exempt?: string) {
+    const removable = candidates.filter((one) => one.action === 'removable');
+    const done: Item[] = [];
+    const failures: string[] = [];
+    for (const one of removable) {
+      const bound = snapshot(one);
+      if (!bound) continue;
+      const { removed, failure } = await reclaim([{ path: one.path, bound }], { exempt });
+      done.push(...removed);
+      if (failure) failures.push(failure);
+    }
+    if (done.length || failures.length) record({ by: 'plugin:' + ext.id, origin }, summary(done), failures.join('\n') || undefined);
+    report(origin, done, candidates.filter((one) => one.action === 'kept'), failures);
+    return { ...summary(done), failures };
+  }
 
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
   const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[], failure?: string) => {
@@ -386,8 +461,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf }: De
   const arm = () => {
     if (unschedule || home.checkOnly || !ctx.runtime.has('schedule')) return;
     unschedule = ctx.get('schedule').register({
-      key: SCHEDULE_KEY, when: { kind: 'daily', time: '04:00' }, op: 'worktree.list', args: { scope: 'all', notify: true },
-      about: '盘点主题 tmp/ 下可回收的 worktree（只发知会，不删除）',
+      key: SCHEDULE_KEY, when: { kind: 'daily', time: '04:00' }, op: 'worktree.reclaim', args: {},
+      about: '自动回收主题 tmp/ 下已合入、闲置超过 24 小时且通过全部检查的 worktree（分支保留，按主题发知会）',
     }, 'plugin:' + ext.id);
   };
   ctx.on('plugin.changed', ({ name }) => {

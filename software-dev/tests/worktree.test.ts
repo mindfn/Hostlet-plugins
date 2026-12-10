@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
@@ -496,4 +496,49 @@ test('undoing a failed dependency link keeps the branch', { timeout: 60_000 }, a
   await assert.rejects(t.create('link-fails'), /接入依赖失败[\s\S]*已撤销新建的 worktree；分支 link-fails 保留（仍在起点提交）/);
   assert.equal(existsSync(path), false);
   assert.equal(t.r.git('rev-parse', 'refs/heads/link-fails'), t.r.git('rev-parse', 'main'));
+});
+
+test('a reviewed merge reclaims the worktrees it finished, keeping anything not clean', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const live = a2a(t).live.bind(t.a2a);
+  const merging = live(t.topic.id)[0]!.turnId;
+  const done = await t.create('done'), dirty = await t.create('dirty'), other = await t.create('other');
+  const old = t.r.git('rev-parse', 'main');
+  for (const [path, file] of [[done.path, 'd.txt'], [dirty.path, 'x.txt']] as const) {
+    writeFileSync(join(path, file), file + '\n');
+    t.r.at(path, 'add', file);
+    t.r.at(path, 'commit', '-m', file);
+  }
+  t.r.git('merge', '--no-edit', 'done', 'dirty');
+  writeFileSync(join(dirty.path, 'draft.md'), 'still working\n');
+  const next = t.r.git('rev-parse', 'main');
+  t.host.runtime.emit('review.merged', { dir: t.r.dir, repo: '', old, new: next, card: 'card', plan: 'plan', commit: next, at: Date.now(), turnId: merging } as never);
+  await until(() => !existsSync(done.path), 'the merged worktree to be reclaimed');
+  assert.equal(existsSync(dirty.path), true, 'unsaved work keeps it');
+  assert.equal(existsSync(other.path), true, 'not part of this merge');
+  assert.ok(t.r.git('rev-parse', '--verify', 'refs/heads/done'), 'branch kept');
+  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:merge:${t.topic.id}`);
+  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*1 个保留[\s\S]*dirty：有未提交或未跟踪的改动/);
+  const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
+  assert.match(log, /"origin":"merge"/);
+});
+
+test('the daily run reclaims only idle, merged, clean worktrees and is not for members', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const idle = await t.create('idle');
+  t.commitAndMerge(idle.path, 'i.txt');
+  const fresh = await t.create('fresh');
+  t.commitAndMerge(fresh.path, 'f.txt');
+  const day = (Date.now() - 48 * 3_600_000) / 1000;
+  const gitdir = t.r.at(idle.path, 'rev-parse', '--absolute-git-dir');
+  for (const file of ['index', 'logs/HEAD']) utimesSync(join(gitdir, file), day, day);
+  await assert.rejects(t.entry.invoke('worktree.reclaim', {}, t.caller), /不给成员|只给日程和机主/);
+  const result = await t.entry.invoke('worktree.reclaim', {}) as { removed: string[] };
+  assert.deepEqual(result.removed, [idle.path]);
+  assert.equal(existsSync(fresh.path), true);
+  const tasks = await t.entry.invoke('schedule.tasks', {}) as { key?: string; op: string }[];
+  assert.equal(tasks.find((one) => one.key === 'software-dev:worktree-inventory')?.op, 'worktree.reclaim');
 });
