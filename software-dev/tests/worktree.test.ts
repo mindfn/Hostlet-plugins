@@ -146,10 +146,21 @@ test('a worktree created in a topic is merged and then removed through a real ap
   assert.equal(t.r.git('rev-parse', '--verify', 'refs/heads/task-a').length, 40, 'the branch is kept');
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
   // No checkout has main: the hint says where to run it, rather than a command that would compare with `elsewhere`.
-  assert.match(receipt!.content, /task-a 已合入 main，不再需要时在检出 main 的工作区里执行 `git branch -d task-a`/);
-  assert.throws(() => t.r.git('branch', '-d', 'task-a'), /not fully merged/, 'what branch -d says from elsewhere');
+  const hinted = /task-a 已合入 main，不再需要时在检出 main 的工作区里执行 `(git merge-base --is-ancestor refs\/heads\/task-a refs\/heads\/main && git branch -d -- task-a)`/.exec(receipt!.content);
+  assert.ok(hinted, receipt!.content);
   t.r.git('switch', '-q', 'main');
-  t.r.git('branch', '-d', 'task-a');
+  // With an upstream that has a commit main lacks, branch -d alone would compare with the upstream and delete it.
+  const upstream = t.r.git('commit-tree', t.r.git('rev-parse', 'main^{tree}'), '-p', 'task-a', '-m', 'upstream only');
+  t.r.git('branch', 'task-a-upstream', upstream);
+  t.r.git('update-ref', 'refs/heads/task-a', upstream);
+  t.r.git('branch', '--set-upstream-to=task-a-upstream', 'task-a');
+  // What Dex saw: branch -d alone deletes it here even though main does not have it.
+  assert.equal(t.r.at(t.r.dir, 'merge-base', '--is-ancestor', 'task-a', 'task-a-upstream'), '');
+  assert.throws(() => execFileSync('/bin/sh', ['-c', hinted[1]!], { cwd: t.r.dir, stdio: 'pipe' }));
+  assert.equal(t.r.git('rev-parse', 'refs/heads/task-a'), upstream, 'the combined command keeps a branch main lacks');
+  t.r.git('update-ref', 'refs/heads/task-a', t.r.git('rev-parse', 'main'));
+  execFileSync('/bin/sh', ['-c', hinted[1]!], { cwd: t.r.dir, stdio: 'pipe' });
+  assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/task-a'));
   const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
   assert.match(log, /task-a/);
 });
@@ -696,7 +707,7 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   const id = await t.ask([made.path]);
   assert.equal((await t.approve(id)).ok, true);
   const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
-  const command = /`(git -C .+ branch -d spaced)`/.exec(receipt!.content)?.[1];
+  const command = /`(git -C .+ branch -d -- spaced)`/.exec(receipt!.content)?.[1];
   assert.match(command!, /'.*my repo'/);
   execFileSync('/bin/sh', ['-c', command!]);
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/spaced'));

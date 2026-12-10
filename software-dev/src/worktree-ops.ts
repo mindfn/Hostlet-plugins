@@ -499,9 +499,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
   }
 
   /**
-   * What to do with a kept branch, judged against main. Deleting stays with `git branch -d`, which also refuses a branch
-   * in use (checked out elsewhere, mid-rebase); since it compares with HEAD, it is run from a checkout of main. Never
-   * throws: the removal it follows is already done.
+   * What to do with a kept branch, judged against main. The suggested command checks main again when run (`git branch
+   * -d` compares with the branch's upstream when it has one, else HEAD) and leaves the deletion to `git branch -d`,
+   * which also refuses a branch in use (checked out elsewhere, mid-rebase). Never throws: the removal it follows is done.
    */
   const branchHint = (repo: string, branch: string) => {
     try {
@@ -512,10 +512,13 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, locate, roundOf, merg
       const user = trees.find((one) => one.branch === branch);
       if (user) return `分支 ${branch} 仍在 ${user.path} 检出，保留`;
       if (!ancestor(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
+      // Checked again against main when run (branch -d prefers an upstream when one is set), then branch -d for "in use".
       const onMain = trees.find((one) => one.branch === 'main');
+      const at = onMain ? `git -C ${quote(onMain.path)}` : 'git';
+      const command = `${at} merge-base --is-ancestor ${quote(ref)} refs/heads/main && ${at} branch -d -- ${quote(branch)}`;
       return onMain
-        ? `分支 ${branch} 已合入 main，不再需要时可删（Git 会再核对合入与使用状态）：\`git -C ${quote(onMain.path)} branch -d ${quote(branch)}\``
-        : `分支 ${branch} 已合入 main，不再需要时在检出 main 的工作区里执行 \`git branch -d ${quote(branch)}\``;
+        ? `分支 ${branch} 已合入 main，不再需要时可删：\`${command}\``
+        : `分支 ${branch} 已合入 main，不再需要时在检出 main 的工作区里执行 \`${command}\``;
     } catch {
       return `分支 ${branch} 保留，状态未能确认`;
     }

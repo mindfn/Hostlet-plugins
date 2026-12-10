@@ -34,7 +34,7 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 
 - `worktree.create { dir, name, branch?, base? }`：在当前主题的 `tmp/<name>` 下建 worktree 和新分支。如果 `tmp/` 实际指向主题以外，直接拒绝。主仓已安装的依赖以链接方式接入，不复制；仓内本地包及其 `.bin` 命令指向新检出。
 - `worktree.list { scope?, paths?, notify? }`：只读盘点，逐个说明能不能回收、为什么。成员只能看所在主题，也不能发知会。
-- `worktree.sweep { paths }`：每次都要机主批准（不可放宽到免批）。审批卡绑定仓库、worktree 实例和 HEAD。执行前会对所有 worktree 统一检查一次，每删一个之前再单独检查；删除用 `git worktree remove`，不带 `--force`。本地分支一律保留，结果会回到审批卡所在的楼里，并对照 main 说明每个分支能否删除：已合入、且没有被检出的分支会附上在检出 main 的工作区里执行的 `git branch -d` 命令。
+- `worktree.sweep { paths }`：每次都要机主批准（不可放宽到免批）。审批卡绑定仓库、worktree 实例和 HEAD。执行前会对所有 worktree 统一检查一次，每删一个之前再单独检查；删除用 `git worktree remove`，不带 `--force`。本地分支一律保留，结果会回到审批卡所在的楼里，并对照 main 说明每个分支能否删除：已合入、且没有被检出的分支会附上组合命令：先用 `merge-base --is-ancestor` 现场核对已合入 main，再用 `git branch -d --` 删除（Git 检查使用状态；`branch -d` 自身在有 upstream 时对照 upstream，否则对照 HEAD，所以合入判断不交给它）。
 
 能回收的条件：
 - 已合入 main；
