@@ -4,7 +4,7 @@
 
 ## 安装
 
-1. 准备 Node.js 24.9 或更新版本，以及支持 ACP `session/resume` 的 Hostlet。
+1. 准备 Node.js 24.9 或更新版本。插件 `0.1.0-alpha.3` 需要宿主同时支持 ACP `session/resume` 和 `ClientAccount.methods`。从旧宿主迁移托管账号时，使用宿主的离线账号转换流程。已有 DeepSeek 账号沿用原编号、目录和凭据，浏览器登录方式登记为 `login`。
 2. 安装已验证的 CLI 版本，确认宿主进程的 PATH 能找到 `dsh`。 [官方 CLI](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5/apps/cli)
 
    ```sh

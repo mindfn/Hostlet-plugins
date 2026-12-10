@@ -18,7 +18,7 @@
 | [飞书 / Lark](feishu/) `feishu` | 把飞书或 Lark 会话接到 Hostlet 主题，双向收发文本、图片和文件 | 飞书或 Lark 账号（扫码创建应用） | 在插件目录执行 `npm ci && npm pack`，上传离线包 |
 | [微信个人号](weixin/) `weixin` | 扫码连接微信私聊，在当前主题双向收发文本、图片和文件 | 微信账号 | 在插件目录执行 `npm ci && npm pack`，上传离线包 |
 | [Devin 适配器](adapter-devin/) `adapter-devin` | 通过 `devin acp` 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询 | 本机已安装 `devin` CLI | 目录安装 |
-| [DeepSeek 适配器](adapter-deepseek/) `adapter-deepseek` | 通过 `dsh --profile acp` 接入官方 DeepSeek Harness，支持托管账号、API 密钥、主题会话续接与上下文占用 | 本机已安装 `dsh` CLI，宿主的 ACP 驱动支持 `session/resume` | 目录安装 |
+| [DeepSeek 适配器](adapter-deepseek/) `adapter-deepseek` | 通过 `dsh --profile acp` 接入官方 DeepSeek Harness，支持托管账号、API 密钥、主题会话续接与上下文占用 | 本机已安装 `dsh` CLI，宿主支持 ACP `session/resume` 和 `ClientAccount.methods` | 目录安装 |
 | [回声测试适配器](adapter-echo/) `adapter-echo` | 无需外部 CLI、不消耗模型 token 的测试成员，支持 `!say` / `!tool` / `!ask` / `!fail` 等指令 | 无 | 目录安装 |
 | [Pi 内置适配器](adapter-pi/) `adapter-pi` | 基于 `pi-agent-core` / `pi-ai` / `pi-mcp` 的进程内 Agent Loop 适配器，持 API Key 即用，只接宿主 MCP | Hostlet 密钥页 API Key（四协议） | 在插件目录执行 `npm ci && npm pack`，上传离线包 |
 

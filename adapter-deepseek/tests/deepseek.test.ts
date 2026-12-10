@@ -28,6 +28,13 @@ test('installs the external DeepSeek adapter with account and API key capabiliti
   assert.equal(plugin?.state, 'started');
   assert.equal(plugin.external, true);
 
+  const response = await fetch(`${h.host.url}/api/adapters`);
+  assert.equal(response.status, 200);
+  const clients = await response.json() as { name: string; capabilities: { accountMethods?: unknown[] } }[];
+  assert.deepEqual(clients.find(({ name }) => name === 'deepseek')?.capabilities.accountMethods, [
+    { id: 'login', name: '浏览器登录' },
+  ]);
+
   const adapter = h.instances.adapters().find(({ name }) => name === 'deepseek')?.adapter;
   assert.ok(adapter);
   assert.equal(adapter.command, 'dsh --profile acp');
@@ -38,8 +45,10 @@ test('installs the external DeepSeek adapter with account and API key capabiliti
   assert.equal(adapter.sessions, undefined);
   assert.deepEqual(adapter.protocols, ['openai', 'openai-responses', 'anthropic', 'gemini']);
   assert.ok(adapter.account);
-  assert.equal(adapter.account.credentialFile?.('/tmp/acct'), '/tmp/acct/.credentials.yaml');
-  assert.equal(adapter.account.logout, undefined);
+  const [method] = adapter.account.methods;
+  assert.ok(method);
+  assert.equal(method.credentialFile?.('/tmp/acct'), '/tmp/acct/.credentials.yaml');
+  assert.equal(method.logout, undefined);
   assert.deepEqual(
     adapter.account.storage?.('/tmp/acct'),
     [
@@ -114,8 +123,9 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
   });
 
   const created = await entry.invoke('keys.account_add', { name: 'DS 账号', adapter: 'deepseek' }) as {
-    id: string; dir: string; loggedIn: boolean;
+    id: string; dir: string; method: string; loggedIn: boolean;
   };
+  assert.equal(created.method, 'login');
   assert.equal(created.loggedIn, false);
 
   // A non-account grant (such as dsh web's browser-session record) must not count as signed in.

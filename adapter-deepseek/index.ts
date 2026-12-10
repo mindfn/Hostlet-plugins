@@ -126,9 +126,12 @@ export function deepseekAdapterPlugin(home: Home): Plugin {
       textBeforeTools: 'progress',
       account: {
         env: (dir) => ({ ...CLEAN_ACCOUNT_ENV, DSH_HOME: dir }),
-        credentialFile: (dir) => join(dir, CREDENTIALS_FILE),
-        checkLogin: (dir) => readAccountToken(dir) !== undefined,
-        login: [process.execPath, ACCOUNT_CLI],
+        methods: [{
+          id: 'login', name: '浏览器登录',
+          credentialFile: (dir) => join(dir, CREDENTIALS_FILE),
+          checkLogin: (dir) => readAccountToken(dir) !== undefined,
+          login: [process.execPath, ACCOUNT_CLI],
+        }],
         storage: () => [
           { path: 'cache', kind: 'cache' },
           { path: 'llm-deepseek', kind: 'cache' },
