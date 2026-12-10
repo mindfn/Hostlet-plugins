@@ -5,7 +5,7 @@ import { address, ArgsError, HttpError, object, topicPathResource } from 'hostle
 import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { ancestorAsync, branchRefAsync, commitOfAsync, fromOriginAsync, git, gitAsync, gitDirs, repoKeyOf, repositoryAsync, within } from './git.ts';
 import type { Repository } from './git.ts';
-import { idleHours, instanceOf, inUse, inUseNow, linkDependencies, mainTips, merged, mergedBy, nestedGit, nestedNow, unsaved, unsavedNow, worktrees } from './worktree.ts';
+import { idleHours, instanceOf, inUse, inUseNow, linkDependencies, mainTips, merged, mergedBy, nestedGit, nestedNow, tipsReadable, unsaved, unsavedNow, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
 
 const STALE_HOURS = 24;
@@ -28,7 +28,7 @@ interface Found extends Item {
   repoKey: string;
   instance?: Instance;
   /** The main tips "merged" was judged against: the last look confirms they have not moved. */
-  tips?: { main: string | null; origin: string | null };
+  tips?: { main: string | null | undefined; origin: string | null | undefined };
 }
 
 interface Snapshot { path: string; repo: string; head: string | null; gitdir: string; ino: number; birth: number }
@@ -59,9 +59,12 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     if (!dir) return [];
     const repos = new Set<string>();
     for (const { path } of topics.refsOf(topic.id)) {
-      const at = real(path);
-      const key = at && repoKeyOf(at);
-      if (key) repos.add(key);
+      // One unreadable reference (here or in any topic) must not break the rest: it just names no repository.
+      try {
+        const at = real(path);
+        const key = at && repoKeyOf(at);
+        if (key) repos.add(key);
+      } catch { /* not identifiable: nothing owned through it */ }
     }
     return [{ topic, dir, tmp: join(dir, 'tmp'), repos, refs: topics.refsOf(topic.id).map(({ path }) => path) }];
   });
@@ -122,7 +125,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
         if (!instance) { reasons.push('读不到 worktree 的 Git 目录'); continue; }
         const judged = await merged(repo.dir, repo.key, tree.head);
         found.at(-1)!.tips = judged.tips;
-        if (!judged.merged) reasons.push('提交还没有合入 main');
+        if (judged.unreadable) reasons.push('无法读取 main 的当前提交');
+        else if (!judged.merged) reasons.push('提交还没有合入 main');
         reasons.push(...await unsaved(path, repo.dir, tree.locked));
         if (!only && (found.at(-1)!.idleHours ?? 0) < STALE_HOURS) reasons.push(`最近 ${STALE_HOURS} 小时内还在用`);
         if (owner) {
@@ -166,6 +170,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     if (ctx.runtime.has('background') && ctx.get('background').running(place.topic.id).length) return '归属主题有在跑的后台作业';
     if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
     const tips = mainTips(one.repoKey);
+    if (!tipsReadable(tips)) return '无法读取 main 的当前提交';
     if (!one.tips || tips.main !== one.tips.main || tips.origin !== one.tips.origin) return 'main 在核对期间前进了，请稍后再回收';
     if (minIdle !== undefined && idleHours(bound.gitdir) < minIdle) return `最近 ${minIdle} 小时内还在用`;
     return undefined;
@@ -186,6 +191,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     if (!tree) return 'worktree 已不在';
     if (tree.head !== bound.head) return '提交已变';
     const judged = await merged(one.mainDir, one.repoKey, tree.head);
+    if (judged.unreadable) return '无法读取 main 的当前提交';
     if (!judged.merged) return '提交还没有合入 main';
     one.tips = judged.tips;
     // Asynchronous prechecks: whatever fails here fails without holding the host.

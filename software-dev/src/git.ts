@@ -161,6 +161,11 @@ export async function fromOriginAsync(dir: string, next: string) {
 // ── Reading a repository's own files, for checks that must not yield: no child process at all.
 
 const readText = (path: string) => { try { return readFileSync(path, 'utf8'); } catch { return undefined; } };
+/** A file's text, `null` when it is certainly not there, `undefined` when it cannot be read. */
+const readOrAbsent = (path: string): string | null | undefined => {
+  try { return readFileSync(path, 'utf8'); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined; }
+};
 
 /** The worktree's admin folder and the repository's common folder, read from the `.git` file at its root. */
 export function gitDirs(worktree: string): { gitdir: string; common: string } | undefined {
@@ -168,7 +173,9 @@ export function gitDirs(worktree: string): { gitdir: string; common: string } | 
   if (!pointer) return undefined;
   try {
     const gitdir = realpathSync.native(resolve(worktree, pointer));
-    const common = realpathSync.native(resolve(gitdir, (readText(join(gitdir, 'commondir')) ?? '.').trim()));
+    const commondir = readOrAbsent(join(gitdir, 'commondir'));
+    if (commondir === undefined) return undefined;
+    const common = realpathSync.native(resolve(gitdir, (commondir ?? '.').trim()));
     return { gitdir, common };
   } catch { return undefined; }
 }
@@ -190,20 +197,24 @@ export function repoKeyOf(path: string): string | undefined {
 }
 
 /**
- * A ref's commit from loose and packed refs. Undefined when it is not there or not in a form read here (reftable,
- * a symbolic chain): callers keep what they cannot read.
+ * A ref's commit from loose and packed refs. `null`: the ref is certainly not there. `undefined`: it cannot be read
+ * here (an unreadable file, reftable, a symbolic chain), so callers keep what they cannot judge. Packed refs are
+ * consulted only once the loose file is known to be absent: a packed tip may be older than an unreadable loose one.
  */
-export function refAt(common: string, ref: string): string | undefined {
-  if (statSync(join(common, 'reftable'), { throwIfNoEntry: false })) return undefined;
-  const loose = readText(join(common, ref))?.trim();
-  if (loose !== undefined) return oid.test(loose) ? loose : undefined;
-  for (const line of (readText(join(common, 'packed-refs')) ?? '').split('\n')) {
+export function refAt(common: string, ref: string): string | null | undefined {
+  try { if (statSync(join(common, 'reftable'), { throwIfNoEntry: false })) return undefined; } catch { return undefined; }
+  const loose = readOrAbsent(join(common, ref));
+  if (loose === undefined) return undefined;
+  if (loose !== null) return oid.test(loose.trim()) ? loose.trim() : undefined;
+  const packed = readOrAbsent(join(common, 'packed-refs'));
+  if (packed === undefined) return undefined;
+  for (const line of (packed ?? '').split('\n')) {
     if (line.endsWith(' ' + ref)) {
       const commit = line.slice(0, 40);
       return oid.test(commit) ? commit : undefined;
     }
   }
-  return undefined;
+  return null;
 }
 
 /** HEAD of one worktree read from its admin folder: a detached commit, or its branch resolved in the common folder. */

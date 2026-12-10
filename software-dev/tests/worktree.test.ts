@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
@@ -881,4 +881,47 @@ test('create stops if the reference shrinks to a folder inside the repository wh
   }), /仓库主目录不在当前主题的引用范围内|仓库不在当前主题的引用目录范围内/);
   assert.equal(existsSync(join(t.topic.dir, 'tmp', 'shrunk')), false);
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/shrunk'));
+});
+test('an unreadable directory reference in another topic does not fail inventory', { timeout: 30_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const made = await t.create('normal');
+  const unrelated = realpathSync(testDirectory('unrelated-ref-'));
+  t.topics.create({ title: 'Unrelated with a temporarily inaccessible reference', refs: [{ path: unrelated }] });
+  chmodSync(unrelated, 0);
+  try {
+    const items = await t.list([made.path]);
+
+    assert.equal(items[0]?.action, 'removable', items[0]?.reasons.join('；'));
+  } finally {
+    chmodSync(unrelated, 0o700);
+  }
+});
+
+test('an unreadable loose main ref does not authorize reclamation using an earlier packed tip', { timeout: 30_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  a2a(t).live = () => [];
+  const old = t.r.git('rev-parse', 'main');
+  const made = await t.create('unmerged-now');
+  t.commitAndMerge(made.path, 'feature.txt');
+  const packed = t.r.git('rev-parse', 'main');
+  assert.notEqual(old, packed);
+  t.r.git('pack-refs', '--all', '--prune');
+  t.r.git('reset', '--hard', old);
+  const loose = join(t.r.dir, '.git/refs/heads/main');
+  assert.equal(readFileSync(loose, 'utf8').trim(), old);
+  chmodSync(loose, 0);
+  try {
+    assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/main'));
+    const items = await t.list([made.path]);
+    const id = await t.ask([made.path]);
+    const outcome = await t.approve(id);
+
+    assert.equal(items[0]?.action, 'kept');
+    assert.equal(outcome.ok, false);
+    assert.equal(existsSync(made.path), true);
+  } finally {
+    chmodSync(loose, 0o600);
+  }
 });

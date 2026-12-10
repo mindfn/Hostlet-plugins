@@ -170,7 +170,8 @@ function usedFrom(output: Output): boolean | undefined {
   if (output.status === 1 && !output.stdout && !output.stderr) return false;
   return undefined;
 }
-const lsofArgs = (folder: string) => ['-n', '+w', '-Fn', '+D', folder];
+// `-x f`: also descend into file systems mounted below the folder (+D skips them by default); links still are not followed.
+const lsofArgs = (folder: string) => ['-n', '+w', '-Fn', '-x', 'f', '+D', folder];
 const lsofable = (folder: string) => process.platform !== 'win32' && /^[\x20-\x5b\x5d-\x7e]+$/.test(folder);
 
 /** `inUse`, synchronously, for the last look. Scoped to this one worktree. */
@@ -199,7 +200,9 @@ export async function nestedGit(worktree: string): Promise<string[]> {
 }
 
 /** The tips that decide "merged": local and remote main, read from the repository's files. */
-export const mainTips = (common: string) => ({ main: refAt(common, 'refs/heads/main') ?? null, origin: refAt(common, 'refs/remotes/origin/main') ?? null });
+export const mainTips = (common: string) => ({ main: refAt(common, 'refs/heads/main'), origin: refAt(common, 'refs/remotes/origin/main') });
+/** Both tips readable (each a commit or certainly absent): only then can "merged" be judged or confirmed. */
+export const tipsReadable = (tips: ReturnType<typeof mainTips>) => tips.main !== undefined && tips.origin !== undefined;
 
 /**
  * Merged: the worktree's commit is already in the local or remote main. Judged against tips read first from files,
@@ -207,9 +210,11 @@ export const mainTips = (common: string) => ({ main: refAt(common, 'refs/heads/m
  */
 export async function merged(mainDir: string, common: string, head: string | undefined) {
   const tips = mainTips(common);
+  // An unreadable side cannot vouch for "merged", and might hide a newer tip than the other one shows.
+  if (!tipsReadable(tips)) return { merged: false, tips, unreadable: true };
   let yes = false;
   if (head) for (const tip of [tips.main, tips.origin]) if (tip && !yes) yes = await ancestorAsync(mainDir, head, tip);
-  return { merged: yes, tips };
+  return { merged: yes, tips, unreadable: false };
 }
 
 export interface Instance {
