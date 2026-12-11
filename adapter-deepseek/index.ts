@@ -127,7 +127,7 @@ export function deepseekAdapterPlugin(home: Home): Plugin {
       account: {
         env: (dir) => ({ ...CLEAN_ACCOUNT_ENV, DSH_HOME: dir }),
         methods: [{
-          id: 'login', name: '浏览器登录',
+          id: 'login', name: 'DeepSeek 账号登录',
           credentialFile: (dir) => join(dir, CREDENTIALS_FILE),
           checkLogin: (dir) => readAccountToken(dir) !== undefined,
           login: [process.execPath, ACCOUNT_CLI],

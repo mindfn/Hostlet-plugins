@@ -1,5 +1,5 @@
 pluginId: adapter-deepseek
-version: 0.1.0-alpha.3
+version: 0.1.0-alpha.4
 name: DeepSeek
 description:
   default: 通过 dsh --profile acp 接入官方 DeepSeek Harness，支持本机凭据、Hostlet 托管 DeepSeek 账号与 API 密钥。

@@ -32,7 +32,7 @@ test('installs the external DeepSeek adapter with account and API key capabiliti
   assert.equal(response.status, 200);
   const clients = await response.json() as { name: string; capabilities: { accountMethods?: unknown[] } }[];
   assert.deepEqual(clients.find(({ name }) => name === 'deepseek')?.capabilities.accountMethods, [
-    { id: 'login', name: '浏览器登录' },
+    { id: 'login', name: 'DeepSeek 账号登录' },
   ]);
 
   const adapter = h.instances.adapters().find(({ name }) => name === 'deepseek')?.adapter;
