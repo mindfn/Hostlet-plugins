@@ -7,8 +7,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { MountedServer, ProbedTool } from 'hostlet/sdk';
 import type { BrowserContext } from 'playwright';
+import browser from '../index.ts';
 import { BrowserProcess } from '../src/browser-process.ts';
+import { consoleResolverArgs } from '../src/host-boundary.ts';
 import { LoopbackTransport } from '../src/loopback-transport.ts';
 import { openPlaywright } from '../src/playwright-mcp.ts';
 import { BrowserSessionHost } from '../src/session-host.ts';
@@ -219,13 +222,74 @@ test('a timed-out call fails once and retires its session host before further wo
   await host.closeAll();
 });
 
+test('the mounted catalog hides and rejects unsafe worker code before Chrome starts', async (test) => {
+  const root = mkdtempSync(join(tmpdir(), 'hostlet-browser-mount-'));
+  const effects: unknown[] = [];
+  const ops = new Map<string, () => unknown>();
+  let mounted: MountedServer | undefined;
+  const plugin = browser(
+    { path: (...parts: string[]) => join(root, ...parts) } as never,
+    { id: 'browser', config: { all: () => settings } } as never,
+  );
+  const topicDir = join(root, 'topic');
+  const services: Record<string, unknown> = {
+    entry: {
+      url: 'http://127.0.0.1:4471',
+      group: () => () => {},
+      op: (op: { name: string; run: () => unknown }) => {
+        ops.set(op.name, op.run);
+        return () => {};
+      },
+    },
+    topics: {
+      get: () => ({ deletedAt: null, archivedAt: null, dir: topicDir }),
+      refsOf: () => [],
+    },
+    tools: { mount: (_name: string, server: MountedServer) => { mounted = server; return () => {}; } },
+  };
+  plugin.start({
+    get: (name: string) => services[name],
+    on: () => {},
+    effect: (undo: unknown) => effects.push(undo),
+    name: 'browser',
+  } as never);
+  test.after(async () => {
+    for (const effect of effects) if (typeof effect === 'function') await (effect as () => unknown)();
+    rmSync(root, { recursive: true, force: true });
+  });
+  assert.ok(mounted);
+  const caller = { topicId: 'topic', member: { id: 'member' } } as never;
+  const call = (id: number, method: string, params?: unknown) => mounted!.handle(
+    { jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }, caller, {},
+  ) as Promise<{ error?: { code: number; message: string }; result?: { tools: ProbedTool[] } }>;
+  assert.ok(!('error' in await call(1, 'initialize', { protocolVersion: '2025-03-26' })));
+  const listed = await call(2, 'tools/list');
+  const names = listed.result!.tools.map(({ name }) => name);
+  assert.ok(names.includes('browser_navigate'));
+  assert.ok(names.includes('browser_evaluate'));
+  assert.ok(!names.includes('browser_run_code_unsafe'));
+  const rejected = await call(3, 'tools/call', { name: 'browser_run_code_unsafe', arguments: {} });
+  assert.equal(rejected.error?.code, -32602);
+  assert.match(rejected.error!.message, /not available/);
+  assert.equal((ops.get('browser.status')!() as { pid: number | null }).pid, null);
+});
+
+test('console resolver rules are scoped to the current TCP port', () => {
+  assert.deepEqual(consoleResolverArgs('http://127.0.0.1:4471'), [
+    '--host-resolver-rules=MAP 127.0.0.1:4471 ^NOTFOUND,MAP localhost:4471 ^NOTFOUND,MAP [::1]:4471 ^NOTFOUND',
+  ]);
+  assert.match(consoleResolverArgs('http://example.test:80')[0]!, /MAP example\.test:80/);
+  assert.deepEqual(consoleResolverArgs('hostlet://app'), []);
+  assert.match(consoleResolverArgs('http://:::4471')[0]!, /MAP \[::\]:4471/);
+});
+
 const worker = fileURLToPath(new URL('./fixtures/worker.ts', import.meta.url));
 const settings = { headless: true, channel: 'chrome', idleTimeoutMinutes: 15 } as const;
 
 test('the process starts once, holds off a new generation until its profile is free, and stops on unload', async (test) => {
   const profile = mkdtempSync(join(tmpdir(), 'hostlet-browser-lock-'));
   let forks = 0;
-  const manager = new BrowserProcess(settings, profile, () => {
+  const manager = new BrowserProcess(settings, profile, 'hostlet://app', () => {
     forks++;
     return fork(worker, [profile], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   });
@@ -251,7 +315,7 @@ test('the process starts once, holds off a new generation until its profile is f
 test('the watchdog retires a silent worker and the next request starts a fresh generation', async (test) => {
   const profile = mkdtempSync(join(tmpdir(), 'hostlet-browser-watchdog-'));
   let forks = 0;
-  const manager = new BrowserProcess(settings, profile, () => {
+  const manager = new BrowserProcess(settings, profile, 'hostlet://app', () => {
     const mode = forks++ ? 'pulse' : 'silent';
     return fork(worker, [profile, mode], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
   }, { watchdogMs: 30, hangMs: 700 });

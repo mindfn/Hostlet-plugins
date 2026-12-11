@@ -6,6 +6,8 @@ import type { Reply } from './src/loopback-transport.ts';
 import { initialize, openPlaywright } from './src/playwright-mcp.ts';
 import type { Connection } from './src/playwright-mcp.ts';
 
+const unsafeTool = 'browser_run_code_unsafe';
+
 export default function browser(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: 'browser',
@@ -23,7 +25,7 @@ export default function browser(home: Home, ext: ExternalPluginContext): Plugin 
         channel: config.channel as BrowserSettings['channel'],
         idleTimeoutMinutes: config.idleTimeoutMinutes as number,
       };
-      const manager = new BrowserProcess(settings, home.path('data', 'browser', 'profile'));
+      const manager = new BrowserProcess(settings, home.path('data', 'browser', 'profile'), entry.url);
       let metadata: Promise<Connection> | undefined;
       let catalog: ProbedTool[] = [];
       const discovery = () => metadata ??= openPlaywright(() => [], async () => {
@@ -49,14 +51,17 @@ export default function browser(home: Home, ext: ExternalPluginContext): Plugin 
             }
             case 'tools/list': {
               const reply = await (await discovery()).request(method, params);
-              if ('result' in reply) catalog = (reply.result as { tools: ProbedTool[] }).tools;
-              return { ...reply, id };
+              if ('error' in reply) return { ...reply, id };
+              const result = reply.result as { tools: ProbedTool[] };
+              catalog = result.tools.filter(({ name }) => name !== unsafeTool);
+              return { ...reply, id, result: { ...result, tools: catalog } };
             }
             case 'ping':
               return { ...await (await discovery()).request(method), id };
             case 'tools/call': {
               const name = (params as { name?: unknown } | undefined)?.name;
               if (typeof name !== 'string' || !name) return rpcError(id, -32602, 'Missing tool name');
+              if (name === unsafeTool) return rpcError(id, -32602, 'This tool is not available in the shared browser');
               const { topicId, member } = caller!; // tools refuses calls from probe tokens before dispatch.
               const topic = topics.get(topicId);
               if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return rpcError(id, -32000, 'This topic is unavailable');

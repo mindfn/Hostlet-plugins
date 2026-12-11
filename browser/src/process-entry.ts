@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
 import { HEARTBEAT_MS, KEY_HEADER } from './browser-process.ts';
+import { consoleResolverArgs } from './host-boundary.ts';
 import type { Init, WorkerEvent } from './browser-process.ts';
 import { SharedBrowserPool } from './shared-browser-pool.ts';
 import { BrowserSessionHost, CLOSE_GRACE_MS } from './session-host.ts';
@@ -22,7 +23,7 @@ async function readCall(req: IncomingMessage): Promise<BrowserCall> {
   return JSON.parse(Buffer.concat(chunks).toString()) as BrowserCall;
 }
 
-function start({ key, settings, profileDir }: Init): void {
+function start({ key, settings, profileDir, entryUrl }: Init): void {
   const expected = Buffer.from(key);
   const { chromium } = createRequire(import.meta.resolve('@playwright/mcp/package.json'))('playwright') as typeof import('playwright');
   const pool = new SharedBrowserPool(() => {
@@ -31,6 +32,7 @@ function start({ key, settings, profileDir }: Init): void {
       channel: settings.channel,
       headless: settings.headless,
       chromiumSandbox: true,
+      args: consoleResolverArgs(entryUrl),
       ignoreDefaultArgs: ['--disable-extensions'],
       handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
     });
