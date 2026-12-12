@@ -276,7 +276,7 @@ try {
   assert.ok(!timeline(one).some((m) => m.id === privateAnswer.id));
   assert.ok(!outbound('机主限定') && !outbound('隐藏通知'));
   const groupHead = timeline(two).find((m) => m.from.id === group && m.content.includes('群内提问'));
-  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, thread: groupHead.id, turnId: 'turn_fixture', read: [] });
+  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, replyTo: groupHead.id, turnId: 'turn_fixture' });
   host.runtime.get('messages').closeReply(pending.id, { status: 'failed', content: '失败草稿', parts: [] });
   host.runtime.get('messages').reopenReply(pending.id, 'retry_fixture');
   host.runtime.get('messages').closeReply(pending.id, { status: 'completed', content: '重试完成', parts: [] });
