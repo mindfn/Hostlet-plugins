@@ -8,7 +8,6 @@ const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', thread: '
 const nodeKinds = { entity: '实体', document: '文档', profile: '画像', event: '事件' };
 const values = (map) => Object.entries(map).map(([id, label]) => ({ id, label }));
 const field = (key, label, value = '', opts) => ({ id: 'atlas-edit-' + key, label, value, ...opts });
-const entered = (key) => val('atlas-edit-' + key);
 const required = { req: true };
 const names = (text) => text.split(/[,，、\n]/).map((name) => name.trim()).filter(Boolean);
 const dateTime = (at) => new Date(at - new Date(at).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
@@ -43,11 +42,11 @@ function layout({ nodes, edges, focus }) {
   return new Map([...points].map(([id, [x, y]]) => [id, [Math.round(x / spread), Math.round(y / spread)]]));
 }
 
-function recordRow(tab, item) {
+function recordRow(tab, item, formatTime) {
   const profile = tab === 'profiles', entity = tab === 'entities';
   const descriptor = profile ? dimensions[item.dimension] : entity ? entityTypes[item.type] : eventKinds[item.kind];
   const body = profile ? item.text : item.summary;
-  const details = entity ? item.aliases : profile ? [] : [hlMsgTime(item.at), item.whoName, ...item.entityNames];
+  const details = entity ? item.aliases : profile ? [] : [formatTime(item.at), item.whoName, ...item.entityNames];
   return {
     id: item.id, body, entity, editable: item.state === 'active', mergeable: entity && item.state === 'active',
     title: profile ? item.text.slice(0, 100) : entity ? item.name : item.title,
@@ -69,8 +68,9 @@ function evidenceRow({ id, title, text, source, origin, heading, line, endLine, 
 
 export default function (ui) {
   const actions = {}, changes = {};
+  const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
-  let tab = '', visible = false, serial = 0, pending = false, error, overview, rebuilding = false;
+  let panel, previous, tab = '', serial = 0, pending = false, error, overview, rebuilding = false;
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
   const ready = () => indexReady(overview);
   const get = (name, params) => ui.request('GET', api + '/' + name + (params ? '?' + new URLSearchParams(params) : ''));
@@ -78,7 +78,7 @@ export default function (ui) {
   const searchProps = (key, placeholder, types, action = 'filter') => ({
     key: 'atlas-' + key, placeholder, types, scope: false, defaultScope: false, enter: ui.key(action), change: ui.key(action),
   });
-  const conditions = (key) => labelSearchValue('atlas-' + key, { defaultScope: false });
+  const conditions = (key) => ui.search.value('atlas-' + key, { defaultScope: false });
   const stateFilter = { id: 'state', label: '状态', icon: 'filter', values: values({ retired: '已退役' }) };
   const listTypes = {
     profiles: [{ id: 'dimension', label: '画像维度', icon: 'tag', values: values(dimensions) }, stateFilter],
@@ -104,7 +104,7 @@ export default function (ui) {
     ...listTypes.events,
     { id: 'entity', label: '关联实体', icon: 'link', values: entities },
     { id: 'topicId', label: '出处主题', icon: 'layers', values: topicIds.map((id) => ({
-      id, label: hlTopicPath(id).map(({ title }) => title).join(' › ') || id,
+      id, label: ui.topicPath(id).map(({ title }) => title).join(' › ') || id,
     })) },
   ];
   const graphSearch = searchProps('graph', '聚焦实体、别名或主题编号', [
@@ -134,7 +134,7 @@ export default function (ui) {
       edges: graph.edges.filter(({ source, target, kind }) =>
         ids.has(source) && ids.has(target) && (!relations.size || relations.has(kind)))
         .map(({ source, target, kind }) => ({ from: source, to: target, dash: kind === 'about' })),
-      pan: { act: ui.key('pan') }, drag: ui.key('moveNode'),
+      pan: { act: ui.key('pan') },
       empty: focus ? '没有符合条件的节点。' : '索引中暂时没有关系。',
     };
   }
@@ -162,7 +162,7 @@ export default function (ui) {
       source === selected ? [target] : target === selected ? [source] : []));
     return {
       title: node.label, meta: nodeKinds[node.kind], text: node.text, listId: 'atlas-node-' + node.id,
-      controls: address ? [{ type: 'button', label: '打开出处', icon: 'jump', act: 'hlGo', args: { a: address } }] : [],
+      controls: address ? [control('打开出处', 'openSource', { address }, 'jump')] : [],
       pending: node.kind === 'entity' && !detail,
       groups: [{ title: '关联节点', items: graph.nodes.filter(({ id }) => linked.has(id)).slice(0, 12).map((item) => ({
         ...evidenceRow({ id: item.id, title: item.label, source: item.source }), node: item.id,
@@ -183,8 +183,8 @@ export default function (ui) {
         { label: '画像', value: overview.profiles }, { label: '事件', value: overview.events },
       ],
       relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({ label: edgeKinds[kind], value })) : [],
-      syncTimes: overview.sync && '最近同步 ' + (hlMsgTime(overview.sync.syncedAt) || '—') +
-        ' · 最近重建 ' + (hlMsgTime(overview.sync.rebuiltAt) || '—'),
+      syncTimes: overview.sync && '最近同步 ' + (ui.formatTime(overview.sync.syncedAt) || '—') +
+        ' · 最近重建 ' + (ui.formatTime(overview.sync.rebuiltAt) || '—'),
       healthGroups: [
         { title: '出处待核查 · ' + overview.missingSources.length, keep: true, items: overview.missingSources.slice(0, 12).map(evidenceRow) },
         ...(overview.available ? [{ title: '孤立实体 · ' + overview.orphans.length, keep: true,
@@ -192,10 +192,11 @@ export default function (ui) {
       ],
     };
   }
-  function view() {
+  function view(input) {
+    panel = input;
     const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph', showHealth = tab === 'health';
     const data = lists.get(tab), offset = offsets.get(tab) ?? 0;
-    const rows = data ? data.items.map((item) => recordRow(tab, item)) : [];
+    const rows = data ? data.items.map((item) => recordRow(tab, item, ui.formatTime)) : [];
     const grouped = data && (tab === 'profiles' || tab === 'events');
     const groups = grouped ? [...Map.groupBy(rows, (_row, i) =>
       tab === 'profiles' ? data.items[i].subjectName : shortDate(data.items[i].at))].map(([title, items]) => ({ title, items }))
@@ -220,12 +221,12 @@ export default function (ui) {
     const request = ++detailSerial;
     if (selected !== id) detail = undefined;
     selected = id;
-    render(true);
+    ui.render();
     if (graph.nodes.find((node) => node.id === id)?.kind !== 'entity') return;
     const found = await get('entities', { id, limit: 8 });
     if (request === detailSerial && selected === id && tab === 'graph') {
       detail = found;
-      render(true);
+      ui.render();
     }
   }
   function setGraph(next) {
@@ -242,7 +243,7 @@ export default function (ui) {
     const kind = tab, request = ++serial;
     pending = true;
     error = undefined;
-    render(true);
+    ui.render();
     try {
       if (Object.hasOwn(records, kind)) {
         const data = await get(kind, listQuery(kind));
@@ -265,17 +266,60 @@ export default function (ui) {
     } catch (reason) {
       if (request === serial) error = reason.message;
     } finally {
-      if (request === serial) { pending = false; render(true); }
+      if (request === serial) { pending = false; ui.render(); }
     }
   }
+  // Drag only our own node actions. The shared graph redraws the edges from the same coordinates.
+  function bindNodeDrag(signal) {
+    let drag;
+    const selector = 'svg [data-act="' + ui.key('pickNode') + '"]';
+    document.addEventListener('pointerdown', (e) => {
+      if (!e.isPrimary || e.button !== 0) return;
+      const node = e.target.closest(selector);
+      if (!node) return;
+      e.preventDefault(); // Dragging a node must not select its label and open the text selection menu.
+      const { id } = ui.actionArgs(node), svg = node.ownerSVGElement;
+      drag = { id, svg, points, start: points.get(id), matrix: svg.getScreenCTM().inverse(),
+        pointer: e.pointerId, x: e.clientX, y: e.clientY };
+    }, { signal });
+    document.addEventListener('pointermove', (e) => {
+      if (drag?.pointer !== e.pointerId) return;
+      if (!drag.svg.isConnected || !(e.buttons & 1)) { drag = undefined; return; }
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!drag.moved) {
+        if (Math.hypot(dx, dy) < 5) return;
+        drag.svg.setPointerCapture(e.pointerId);
+        drag.moved = true;
+      }
+      const delta = new DOMPoint(dx, dy, 0, 0).matrixTransform(drag.matrix);
+      drag.points.set(drag.id, [Math.round(drag.start[0] + delta.x), Math.round(drag.start[1] + delta.y)]);
+      ui.drawSoon();
+    }, { signal });
+    const end = (e) => {
+      if (drag?.pointer !== e.pointerId) return;
+      if (e.type === 'pointercancel' && drag.moved) {
+        drag.points.set(drag.id, drag.start);
+        ui.drawSoon();
+      }
+      drag = undefined;
+    };
+    document.addEventListener('pointerup', end, { signal });
+    document.addEventListener('pointercancel', end, { signal });
+  }
+  let graphTab;
   function tabTo(next) {
+    graphTab?.abort();
+    if (next === 'graph') {
+      graphTab = new AbortController();
+      bindNodeDrag(AbortSignal.any([ui.signal, graphTab.signal]));
+    }
     tab = next;
     detailSerial++;
     error = undefined;
     if (next) return refresh();
     serial++;
     pending = false;
-    render(true);
+    ui.render();
   }
   const record = (id) => lists.get(tab)?.items.find((item) => item.id === id);
   const sourceFields = (source) => [
@@ -317,10 +361,17 @@ export default function (ui) {
   };
   async function save(method, path, body) {
     const result = await ui.request(method, api + '/' + path, body);
-    await refresh();
-    if (result.conflict) throw new Error('记录已更新到 v' + result.record.version + '，请重新打开该记录。');
+    if (result.conflict) {
+      await refresh();
+      throw new Error('记录已更新到 v' + result.record.version + '，请重新打开该记录。');
+    }
   }
   actions.tab = ({ v }) => tabTo(v);
+  actions.openSource = ({ address }) => {
+    ui.closeDialog();
+    if (ui.route().panelWide) ui.setPanelWide(false);
+    return ui.go(address);
+  };
   actions.filter = () => { offsets.set(tab, 0); return refresh(); };
   actions.page = ({ v }) => { offsets.set(tab, (offsets.get(tab) ?? 0) + Number(v) * pageSize); return refresh(); };
   actions.edit = ({ id } = {}) => {
@@ -359,7 +410,7 @@ export default function (ui) {
     } catch (reason) { ui.fail(reason); }
   };
   actions.focusEntity = ({ id }) => {
-    A.close({ popup: 'dialog' });
+    ui.closeDialog();
     conditions('graph').q = focus = id;
     return tabTo('graph');
   };
@@ -371,48 +422,53 @@ export default function (ui) {
   };
   changes.depth = (event) => { depth = event.target.value; return refresh(); };
   actions.pickNode = ({ id }) => pickNode(id).catch(ui.fail);
-  actions.moveNode = ({ id, x, y }) => { points.set(id, [x, y]); render(true); };
   actions.pan = ({ x, y }) => {
     camera.x = x + graphWidth / camera.zoom / 2;
     camera.y = y + graphHeight / camera.zoom / 2;
-    render(true);
+    ui.render();
   };
   actions.zoom = ({ v }) => {
     if (v === 'center') camera = initialCamera();
     else camera.zoom = Math.max(0.5, Math.min(4, camera.zoom * (v === 'in' ? 1.25 : 0.8)));
-    render(true);
+    ui.render();
   };
   actions.rebuild = () => {
     ui.dialog({ title: '重建 Atlas 索引？', ok: '重建', on: async () => {
       rebuilding = true;
-      render(true);
+      ui.render();
       try { await ui.request('POST', '/api/memory/rebuild', { engineId: 'atlas' }); }
-      finally { rebuilding = false; await refresh(); }
+      finally { rebuilding = false; ui.render(); }
     } });
   };
 
   return {
     models: { view }, actions, changes,
-    events: { 'memory.changed': () => { if (tab === 'graph' || tab === 'health') return refresh(); }, 'memory-atlas.changed': refresh },
     update() {
-      const shown = ui.shown('memory');
-      if (shown === visible) return;
-      visible = shown;
-      if (!shown) { serial++; return; }
+      if (!ui.shown('memory')) {
+        if (previous) serial++;
+        previous = undefined;
+        return;
+      }
+      // A change can withdraw the routes. Only refresh from a confirmed, active panel.
+      if (!panel?.engine || panel.busy) return;
+      const prior = previous;
+      previous = panel;
+      if (prior) {
+        const indexChanged = (tab === 'graph' || tab === 'health') && prior.sync.syncedAt !== panel.sync.syncedAt;
+        if (indexChanged || prior.engine.factsRevision !== panel.engine.factsRevision) return refresh();
+        return;
+      }
       const url = new URL(location.href);
       const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
       if (legacy === null) return refresh();
-      return ui.request('GET', '/api/memory').then(({ panel }) => {
-        if (ui.signal.aborted || panel !== 'atlas.memory' || !visible || location.href !== url.href) return;
-        url.searchParams.delete('memory-atlas');
-        history.replaceState(history.state, '', url);
-        return tabTo(Object.hasOwn(tabs, legacy) ? legacy : 'profiles');
-      }).catch(ui.fail);
+      url.searchParams.delete('memory-atlas');
+      history.replaceState(history.state, '', url);
+      return tabTo(Object.hasOwn(tabs, legacy) ? legacy : 'profiles');
     },
     dispose() {
       serial++;
       detailSerial++;
-      for (const key of [...Object.keys(records), 'graph']) labelSearchClear('atlas-' + key);
+      for (const key of [...Object.keys(records), 'graph']) ui.search.clear('atlas-' + key);
     },
   };
 }

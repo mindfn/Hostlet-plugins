@@ -52,11 +52,6 @@ export class Knowledge {
     }), ctx.get('memory'));
   }
 
-  changed(): void {
-    this.index.invalidate();
-    this.ctx.get('push').send('memory-atlas.changed', {});
-  }
-
   private async sourceExists(source: Source): Promise<boolean> {
     const memory = this.ctx.get('memory');
     const original = memory.resolveSource(source);
@@ -115,7 +110,7 @@ export class Knowledge {
     const record: Entity = { ...revise(base, base?.id ?? 'ae_' + randomUUID(), args.state ?? base?.state ?? 'active'),
       name, type, aliases, summary: args.summary?.trim() ?? base?.summary ?? '' };
     this.entities.append(record);
-    this.changed();
+    this.index.factsChanged();
     return { conflict: false, record };
   }
 
@@ -128,7 +123,7 @@ export class Knowledge {
     const aliases = uniqueNames([...target.aliases, source.name, ...source.aliases]).filter((alias) => normalized(alias) !== normalized(target.name));
     const record: Entity = { ...restOf(target), ...revise(target, target.id, 'active'), aliases, summary: target.summary || source.summary };
     this.entities.append(record, { ...restOf(source), ...revise(source, source.id, 'retired'), mergedInto: target.id });
-    this.changed();
+    this.index.factsChanged();
     return { conflict: false, record };
   }
 
@@ -168,7 +163,7 @@ export class Knowledge {
       dimension, text: text(args.text ?? base?.text, '画像内容'),
       source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.profiles.append(record);
-    this.changed();
+    this.index.factsChanged();
     return { conflict: false, record };
   }
 
@@ -221,7 +216,7 @@ export class Knowledge {
       who: this.personKey(who), entities: [...new Set(entities)], at,
       source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.events.append(record);
-    this.changed();
+    this.index.factsChanged();
     return { conflict: false, record };
   }
 

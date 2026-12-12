@@ -121,7 +121,10 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.equal(status.engines.find(({ id }) => id === 'atlas')?.manageUrl, undefined);
     const pdl = await read(host, '/api/console/pdl/memory-atlas');
     assert.equal(pdl.views['atlas.memory'].vm, 'plugin:memory-atlas/view');
-    assert.match(pdl.components.js[0], /plugin:memory-atlas\/nodeDragGraph/);
+    assert.equal(pdl.views['atlas.memory'].inputVm, true);
+    assert.equal(pdl.components.js, undefined);
+    assert.ok(pdl.views['atlas.graph'].blocks.some((block: { left?: { use?: string }[] }) =>
+      block.left?.some(({ use }) => use === 'graph')));
     assert.equal((await read(host, '/api/console/pdl'))['memory-atlas'].inserts, undefined);
     const scoped = await search(host, 'rollback', { mode: 'lexical', kinds: 'file' });
     assert.equal(scoped.hits[0]?.where.label, 'artifacts/handbook.md §Rollback L4–L5');
@@ -129,17 +132,21 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
 
     const people = await read(host, api + '/entities?type=person&query=Mira');
     assert.equal(people.items[0].name, 'Mira');
+    const factsRevision = async () => (await read(host, '/api/memory')).engine.factsRevision;
+    const beforeRegistration = await factsRevision();
     const original = (await read(host, api + '/entities', 'POST', { name: 'Vega', type: 'tool', aliases: ['VegaRelay'] })).record;
     const target = (await read(host, api + '/entities', 'POST', { name: 'Relay engine', type: 'tool', aliases: ['HubEngine'] })).record;
     const src = { topicId: topic.id, messageId: evidence.id };
     const profile = (await read(host, api + '/profiles', 'POST', { dimension: 'principle', subject: 'Mira', text: 'Prefer the stable relay', source: src })).record;
     assert.equal(profile.version, 1);
+    assert.equal(await factsRevision(), beforeRegistration + 3);
     const invalid = await request(host, api + '/profiles', 'POST', { dimension: 'fact', subject: 'Mira', text: 'Unbound', source: { topicId: referred.id, messageId: evidence.id } });
     assert.equal(invalid.status, 400);
     const fresh = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'Prefer the stable relay with reversible releases' });
     assert.equal(fresh.record.version, 2);
     const conflict = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'stale value' });
     assert.deepEqual(conflict, { conflict: true, record: fresh.record });
+    assert.equal(await factsRevision(), beforeRegistration + 4);
 
     const at = Date.parse('2026-11-18T12:00:00Z');
     const record = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Use the stable relay',
@@ -207,7 +214,7 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.match(answer.content[0].text, /认知事件/);
 
     const facts = () => ['entities', 'profiles', 'events'].map((name) =>
-      readFileSync(join(home, 'plugins', 'memory', 'atlas-store', name + '.jsonl'), 'utf8'));
+      readFileSync(join(home, 'data', 'memory-atlas', name + '.jsonl'), 'utf8'));
     const stored = facts();
     await select(host, 'fts-tree');
     await assertCapabilities(host, false);
@@ -238,10 +245,11 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     await memory.rebuild();
     assert.deepEqual(await search(host, 'updatedcorpusmarker', { mode: 'lexical' }), after);
     assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    assert.equal(existsSync(join(home, 'plugins', 'memory', 'atlas-store')), false);
     const db = new DatabaseSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), { readOnly: true });
     assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE family <> 'corpus'").get()?.n, 2);
     db.close();
-    assert.ok(readFileSync(join(home, 'plugins', 'memory', 'atlas-store', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
+    assert.ok(readFileSync(join(home, 'data', 'memory-atlas', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
     await read(host, '/api/plugins/memory-atlas/update', 'POST');
     await search(host, 'Mira');
     assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
@@ -297,6 +305,29 @@ test('the built host loads the same external TypeScript plugin and preserves dur
   }
 });
 
+test('Atlas opens the supplied origin through the panel API and leaves unresolved records unlinked', async () => {
+  const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  const url = '#chat-top_book?source=section%20A';
+  const source = { topicId: 'top_book', doc: 'artifacts/book.md' };
+  const items = [
+    { id: 'resolved', text: 'With a section', source, origin: { url } },
+    { id: 'missing', text: 'No original', source },
+  ];
+  const opened: string[] = [];
+  const view = panel({
+    key: (action: string) => 'plugin:memory-atlas/' + action,
+    signal: new AbortController().signal, shown: () => true, render() {},
+    search: { value: () => ({ q: '', conds: [] }) }, request: async () => ({ items, total: items.length }),
+    route: () => ({ panelWide: true }), setPanelWide: (wide: boolean) => assert.equal(wide, false),
+    closeDialog() {}, go: (address: string) => opened.push(address),
+  });
+  await view.actions.tab({ v: 'profiles' });
+  const [resolved, missing] = view.models.view({}).groups[0].items;
+  assert.equal(missing.address, undefined);
+  view.actions.openSource(resolved);
+  assert.deepEqual(opened, [url]);
+});
+
 test('only declared originals anchor facts, including sections, after removal and rebuild', async () => {
   const home = mkdtempSync(join(tmpdir(), 'atlas-originals-'));
   const host = await hostAt(home);
@@ -304,7 +335,7 @@ test('only declared originals anchor facts, including sections, after removal an
     const topic = host.runtime.get('topics').create({ title: 'Manual', summary: 'Separate summary' });
     const book = join(topic.dir, 'artifacts', 'chapter.md');
     writeFileSync(book, '# Intro\n\n## Part A\nEvidence\n');
-    const store = join(home, 'plugins', 'memory', 'atlas-store');
+    const store = join(home, 'data', 'memory-atlas');
     mkdirSync(store, { recursive: true });
     const missing = ['unknown.md', 'files/chapter.md', 'artifacts/absent.md'].map((doc, i) => ({
       id: 'atlas_profile_missing' + i, version: 1, createdAt: 1, updatedAt: 1, state: 'active', subject: 'Reader',

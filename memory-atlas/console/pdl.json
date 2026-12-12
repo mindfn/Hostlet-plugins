@@ -2,6 +2,7 @@
   "views": {
     "atlas.memory": {
       "vm": "plugin:memory-atlas/view",
+      "inputVm": true,
       "bare": true,
       "blocks": [{
         "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
@@ -56,7 +57,7 @@
               { "type": "button", "label": "放大", "act": "plugin:memory-atlas/zoom", "args": { "v": "in" } },
               { "type": "button", "label": "居中", "act": "plugin:memory-atlas/zoom", "args": { "v": "center" } }
             ] },
-            { "type": "component", "use": "plugin:memory-atlas/nodeDragGraph", "props": "$.graph" }
+            { "type": "component", "use": "graph", "props": "$.graph" }
           ],
           "right": [
             { "type": "view", "id": "atlas.evidence", "data": "$.nodeDetail", "when": "$.nodeDetail" },
@@ -100,7 +101,7 @@
     "atlas.record": {
       "layout": "two", "key": "@id", "title": "@title", "sub": "@sub",
       "acts": [
-        { "label": "打开出处", "icon": "jump", "act": "hlGo", "args": { "a": "@address" }, "when": "@address" },
+        { "label": "打开出处", "icon": "jump", "act": "plugin:memory-atlas/openSource", "args": { "address": "@address" }, "when": "@address" },
         { "label": "提及与关联记录", "icon": "search", "act": "plugin:memory-atlas/entityDetail", "args": { "id": "@id" }, "when": "@entity" },
         { "label": "编辑", "icon": "pen", "act": "plugin:memory-atlas/edit", "args": { "id": "@id" }, "when": "@editable" },
         { "label": "合并", "icon": "link", "act": "plugin:memory-atlas/merge", "args": { "id": "@id" }, "when": "@mergeable" },
@@ -111,7 +112,7 @@
     "atlas.evidenceRow": {
       "layout": "two", "key": "@id", "title": "@title", "sub": "@sub",
       "acts": [
-        { "label": "打开出处", "icon": "jump", "act": "hlGo", "args": { "a": "@address" }, "when": "@address" },
+        { "label": "打开出处", "icon": "jump", "act": "plugin:memory-atlas/openSource", "args": { "address": "@address" }, "when": "@address" },
         { "label": "查看节点", "icon": "right", "act": "plugin:memory-atlas/pickNode", "args": { "id": "@node" }, "when": "@node" }
       ],
       "expand": [{ "type": "markdown", "text": "@body", "when": "@body" }]

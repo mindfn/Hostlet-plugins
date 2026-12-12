@@ -80,6 +80,8 @@ export class AtlasIndex implements MemoryEngine {
   private db?: DatabaseSync;
   private filename = '';
   private dirty = true;
+  private factsRevision = 0;
+  private notify?: MemoryEngineContext['changed'];
   private projected?: Catalog;
 
   private readonly locations: Locations;
@@ -97,7 +99,8 @@ export class AtlasIndex implements MemoryEngine {
 
   modes() { return MODES; }
 
-  open({ dir }: MemoryEngineContext): void {
+  open({ dir, changed }: MemoryEngineContext): void {
+    this.notify = changed;
     this.filename = join(dir, 'index.db');
     this.db = new DatabaseSync(this.filename);
     this.db.exec(SCHEMA);
@@ -105,13 +108,20 @@ export class AtlasIndex implements MemoryEngine {
   }
 
   close(): void {
+    this.notify = undefined;
     this.db?.close();
     this.db = undefined;
     this.projected = undefined;
     this.origins.clear();
   }
 
-  invalidate(): void { this.dirty = true; }
+  factsChanged(): void {
+    this.invalidate();
+    this.factsRevision++;
+    this.notify?.();
+  }
+
+  private invalidate(): void { this.dirty = true; }
 
   needsRebuild(): boolean {
     return this.db!.prepare('PRAGMA user_version').get()?.user_version !== 1;
@@ -312,7 +322,7 @@ export class AtlasIndex implements MemoryEngine {
     const stats = this.overview();
     const curated = stats.entities - stats.automatic;
     return {
-      state: 'ready', label: '认知图谱', tone: 'ok' as const,
+      state: 'ready', label: '认知图谱', tone: 'ok' as const, factsRevision: this.factsRevision,
       rows: [
         { label: '文档数', value: String(stats.documents) }, { label: '段落块数', value: String(stats.passages) },
         { label: '实体数', value: stats.entities + ' · 自动 ' + stats.automatic + ' · 登记 ' + curated },
