@@ -100,7 +100,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           // The bot only hears the bound owner's private chat: typed text there is the owner's own words.
           const owner = inbound.typed && !attachments.length && !fallbacks.length
-            ? { binding: account.botId + ':' + account.peerId, event: inbound.id } : undefined;
+            ? { binding: account.botId + ':' + account.peerId, event: inbound.id, ...(inbound.at !== undefined && { at: inbound.at }) } : undefined;
           const message = credential
             ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }), ...(owner && { owner }) })
             : member.send({

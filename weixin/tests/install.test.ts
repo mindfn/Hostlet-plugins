@@ -329,11 +329,11 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
 
     // A voice note's transcript is text, but not typed by the owner: it is not marked as their words.
     provider.batches.set('typed-probe', { cursor: 'typed-probe', messages: [
-      inbound('70', '可以', 'probe'),
+      inbound('70', '可以', 'probe', { create_time_ms: 1700000000000 }),
       inbound('71', '', 'probe', { item_list: [{ type: 3, voice_item: { text: '可以' } }] }),
     ] });
     const probe = await getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, 'typed-probe', AbortSignal.timeout(3_000));
-    assert.deepEqual(probe.messages.map(({ text, typed }) => [text, typed]), [['可以', true], ['可以', false]]);
+    assert.deepEqual(probe.messages.map(({ text, typed, at }) => [text, typed, at]), [['可以', true, 1700000000000], ['可以', false, undefined]]);
     provider.expire();
     await assert.rejects(
       getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),
