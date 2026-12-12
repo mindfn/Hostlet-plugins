@@ -5,12 +5,12 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { address, errorText, HttpError, ltext, object, onPath, startChild } from 'hostlet/sdk';
 import type {
-  Action, Child, Ctx, ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryEngineContext,
+  Child, ConsoleFragment, Ctx, ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryEngineContext,
   MemoryEngineStatus, MemorySearchFilters, MemorySearchMode, MemorySearchResult, Plugin, RankedDoc,
 } from 'hostlet/sdk';
 import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
-import { BACKENDS, E5_MODEL, backendOf, checkModel, defaultModel, detectDevice, diskFreeGB, embedPreview, supportsMlx } from './models.ts';
+import { BACKENDS, E5_MODEL, backendOf, modelError, defaultModel, detectDevice, diskFreeGB, embedPreview, supportsMlx } from './models.ts';
 import type { EmbedBackend } from './models.ts';
 
 const BATCH = 24;
@@ -23,12 +23,34 @@ const DOWNLOAD_ATTEMPTS = 3;
 const API = '/api/memory/engines/embed';
 const MODEL_ROUTE = API + '/model';
 const script = fileURLToPath(new URL('./embed.py', import.meta.url));
-const noticeText = {
+const messages = {
   zh: {
+    stopFirst: '请在模型停用后设置',
+    installing: '正在安装，等它结束再卸载',
+    modelFormat: '模型 ID 请使用组织名/模型名',
+    mlxDevice: 'MLX 模型需要 Apple Silicon Mac，请选择 fastembed 支持的模型',
+    commandExit: '{command} 退出，退出码 {code}',
+    diskFull: '需要 1 GB 磁盘空间，模型目录所在的盘只剩 {available} GB。',
+    noPython: '没有找到 python3 或 uv，请先安装其中一个。',
+    invalidVector: '模型返回了无效的向量',
+    exited: '模型进程退出了',
+    exitCode: '模型进程退出，退出码 {code}',
+    stopped: '模型已停止',
     installed: '记忆模型 {model} 已安装。',
     installFailed: '记忆的嵌入模型没装成：{error}',
   },
   en: {
+    stopFirst: 'Stop the model before changing this setting',
+    installing: 'Wait for installation to finish before uninstalling the model',
+    modelFormat: 'Model ID must use org/model format',
+    mlxDevice: 'MLX models require Apple Silicon. Choose a model supported by fastembed.',
+    commandExit: '{command} exited with code {code}',
+    diskFull: 'The model requires 1 GB of disk space. Only {available} GB is available.',
+    noPython: 'Install python3 or uv to continue.',
+    invalidVector: 'The model returned an invalid vector',
+    exited: 'The model process exited',
+    exitCode: 'The model process exited with code {code}',
+    stopped: 'The model stopped',
     installed: 'Memory model {model} is installed.',
     installFailed: 'Failed to install memory embedding model: {error}',
   },
@@ -88,7 +110,7 @@ export default function memoryEmbedPlugin(home: Home, ext: ExternalPluginContext
     title: '本地语义检索',
     about: '在设备上运行嵌入模型，为记忆提供语义和混合检索。',
     group: '给成员的工具',
-    needs: ['members', 'notices', 'memory', 'i18n', 'push'],
+    needs: ['members', 'notices', 'memory', 'i18n'],
     start: (ctx) => registerEmbed(ctx, home, ext),
   };
 }
@@ -99,8 +121,11 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   });
   const notices = ctx.get('notices');
   const memory = ctx.get('memory');
-  const push = ctx.get('push');
-  ctx.effect(ctx.get('i18n').register('memoryEmbed', noticeText));
+  const i18n = ctx.get('i18n');
+  ctx.effect(i18n.register('memoryEmbed', messages));
+  type Key = keyof typeof messages.zh;
+  const text = (key: Key, args?: Record<string, unknown>) => i18n.t('memoryEmbed.' + key, args);
+  const modelFailure = (status: number, key: Key) => new HttpError(status, text(key), undefined, ltext('memoryEmbed.' + key));
   let writingModel = false;
   ctx.on('config.changed', ({ scope, key }: { scope?: string; key?: string }) => {
     if (scope === `plugin:${ext.id}` && key === 'model' && !writingModel) ext.reload?.();
@@ -112,6 +137,10 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   const venvOf = (backend: EmbedBackend) => join(dir, BACKENDS[backend].venv);
   const pythonOf = (backend: EmbedBackend) => join(venvOf(backend), ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
   const device = await detectDevice();
+  function checkModel(id: string) {
+    const key = modelError(id, device);
+    if (key) throw modelFailure(400, key);
+  }
   const saved = () => existsSync(marker) ? JSON.parse(readFileSync(marker, 'utf8')) as { model: string; backend?: EmbedBackend } : undefined;
   const preferred = saved()?.model ?? defaultModel(device);
   const model = () => String(ext.config.get('model') || preferred);
@@ -163,7 +192,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     const done = await run.exited;
     if (installer === run) installer = undefined;
     signal.throwIfAborted();
-    if (done.code !== 0) throw new Error(done.stderr.trim().split('\n').slice(-3).join('\n') || `${command} 退出，code ${done.code}`);
+    if (done.code !== 0) throw new Error(done.stderr.trim().split('\n').slice(-3).join('\n') || text('commandExit', { command, code: done.code }));
   }
 
   async function install(abort: AbortController) {
@@ -178,12 +207,12 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     set('installing');
     try {
       const available = diskFreeGB(diskPath());
-      if (available < 1) throw new Error(`磁盘空间不够：需要 1 GB，模型目录所在的盘只剩 ${available.toFixed(1)} GB`);
+      if (available < 1) throw new Error(text('diskFull', { available: available.toFixed(1) }));
       mkdirSync(dir, { recursive: true });
       note(`${label} · 模型目录所在的盘剩余 ${available.toFixed(1)} GB。`);
       const uv = await onPath('uv');
       signal.throwIfAborted();
-      if (!uv && !(await onPath('python3'))) throw new Error('没有找到 python3，也没有 uv。先装其中一个再来。');
+      if (!uv && !(await onPath('python3'))) throw new Error(text('noPython'));
       signal.throwIfAborted();
       if (!existsSync(python)) {
         if (uv) await step(signal, 'uv', ['venv', '--python', backend === 'mlx' ? 'cpython-3.12-macos-aarch64-none' : '3.12', venv]);
@@ -217,7 +246,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
       note('装好了。');
       notices.add({
         from: sender,
-        text: `记忆模型 ${selected} 已安装。`,
+        text: text('installed', { model: selected }),
         i18n: ltext('memoryEmbed.installed', { model: selected }),
         open: address.page('memory'),
         key: 'memory.install',
@@ -229,7 +258,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
       const errLine = errorText(problem).split('\n').pop() ?? '';
       notices.add({
         from: sender,
-        text: `记忆的嵌入模型没装成：${errLine}`,
+        text: text('installFailed', { error: errLine }),
         i18n: ltext('memoryEmbed.installFailed', { error: errLine }),
         open: address.page('memory'),
         key: 'memory.install',
@@ -292,7 +321,7 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
               vectors.every((vector) => Array.isArray(vector) && vector.length === dim && vector.every(Number.isFinite))) {
             request.resolve(vectors);
           } else {
-            request.reject(new Error(data.error ?? '模型返回了无效的向量'));
+            request.reject(new Error(data.error ?? text('invalidVector')));
           }
         }
       },
@@ -301,8 +330,8 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     void run.exited.then(({ code, stderr }) => {
       if (child !== run || !opened) return;
       child = undefined;
-      rejectPending('模型进程退出了');
-      const problem = stderr.trim().split('\n').slice(-3).join('\n') || `模型进程退出，code ${code}`;
+      rejectPending(text('exited'));
+      const problem = stderr.trim().split('\n').slice(-3).join('\n') || text('exitCode', { code });
       note(problem);
       set('failed', problem);
     });
@@ -312,9 +341,9 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     const run = child;
     child = undefined;
     run?.kill(true);
-    rejectPending('模型已停止');
+    rejectPending(text('stopped'));
     if (state === 'starting' || state === 'running' || state === 'failed') set('stopped');
-    if (run) note('模型已停止');
+    if (run) note(text('stopped'));
     return run;
   }
 
@@ -431,8 +460,6 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     return { by: mode, total: ranked.length, hits };
   }
 
-  const modelAction = (action: string, label: string): Action => ({ label, call: { method: 'POST', path: MODEL_ROUTE + '/' + action } });
-
   const engine: MemoryEngine = {
     id: 'embed',
     title: '本地语义检索',
@@ -500,41 +527,33 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
     },
     modes,
     search,
-    status(): MemoryEngineStatus {
+    status(): MemoryEngineStatus & { canUninstall: boolean } {
       const [label, tone] = MODEL_STATES[state];
       const count = (db!.prepare('SELECT count(*) AS n FROM items WHERE vector IS NOT NULL AND model = ?').get(vectorModel(model())) as { n: number }).n;
       const backend = backendOf(model());
       const { label: backendLabel, runtime } = BACKENDS[backend];
-      const uninstall = [venvOf('fastembed'), venvOf('mlx'), models, marker].some(existsSync);
+      const canUninstall = [venvOf('fastembed'), venvOf('mlx'), models, marker].some(existsSync);
       return {
         state, label, tone, log: lines, error,
         rows: [
           { label: '模型', value: model() }, { label: '后端', value: backendLabel }, { label: '目录', value: dir },
           { label: '运行库', value: runtime.join(' ') }, { label: '已向量化', value: String(count) },
         ],
-        toggle: {
-          label: '语义模型', on: state === 'running' || state === 'starting', busy: busy(),
-          enable: state === 'missing' ? 'configure' : modelAction('start', '启动模型'),
-          disable: modelAction('stop', '停止模型'),
-        },
-        configure: {
-          label: '设置模型', title: '选择语义模型', submitLabel: '保存并安装',
-          previewPath: API + '/preview', applyPath: API + '/configure',
-        },
-        whenDisabled: uninstall ? [{ ...modelAction('uninstall', '卸载模型'), icon: 'delete', danger: true }] : [],
+        canUninstall,
       };
     },
   };
 
-  // Notify the console after the runtime has removed the engine hook on unload.
-  ctx.effect(() => push.send('memory.changed', {}));
   ctx.effect(async () => {
     disposed = true;
     opened = undefined;
     const run = stop();
     await Promise.all([cancelInstall(), run?.exited, indexing]);
   });
+  const fragment: ConsoleFragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8'));
+  fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
   memory.registerEngine(ctx, engine, {
+    panel: { view: 'embed.memory', fragment },
     register(scope) {
       scope.group('memory_embed', '本地语义检索引擎');
       scope.op({
@@ -547,9 +566,9 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
         input: object({ model: { type: 'string' }, install: { type: 'boolean' } }, ['model']),
         http: ['POST', API + '/configure'],
         run({ model: requested, install }: { model: string; install?: boolean }) {
-          if (busy() || state === 'running') throw new HttpError(409, '请在模型停用后设置');
+          if (busy() || state === 'running') throw modelFailure(409, 'stopFirst');
           const selected = requested.trim();
-          checkModel(selected, device);
+          checkModel(selected);
           if (model() !== selected) {
             writingModel = true;
             try {
@@ -571,15 +590,15 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
         http: ['POST', MODEL_ROUTE + '/:action'],
         async run({ action }: { action: 'install' | 'start' | 'stop' | 'uninstall' }) {
           if (action === 'install') {
-            checkModel(model(), device);
+            checkModel(model());
             beginInstall();
           } else if (action === 'start') {
-            checkModel(model(), device);
+            checkModel(model());
             start();
           } else if (action === 'stop') {
             await Promise.all([stop()?.exited, indexing]);
           } else {
-            if (state === 'installing') throw new HttpError(409, '正在安装，等它结束再卸载');
+            if (state === 'installing') throw modelFailure(409, 'installing');
             await Promise.all([stop()?.exited, indexing]);
             for (const path of [venvOf('fastembed'), venvOf('mlx'), models, marker]) rmSync(path, { recursive: true, force: true });
             dim = 0;
@@ -590,5 +609,4 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
       });
     },
   });
-  push.send('memory.changed', {});
 }

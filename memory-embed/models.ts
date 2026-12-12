@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { statfsSync } from 'node:fs';
 import { totalmem } from 'node:os';
-import { HttpError, onPath } from 'hostlet/sdk';
+import { onPath } from 'hostlet/sdk';
 
 export const BGE_MODEL = 'BAAI/bge-small-zh-v1.5';
 export const MLX_DEFAULT_MODEL = 'mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ';
@@ -38,9 +38,9 @@ export const supportsMlx = ({ os, arch }: Device): boolean => os === 'darwin' &&
 export const defaultModel = (device: Device): string => supportsMlx(device) ? MLX_DEFAULT_MODEL : BGE_MODEL;
 export const backendOf = (model: string): EmbedBackend => model.startsWith('mlx-community/') ? 'mlx' : 'fastembed';
 
-export function checkModel(model: string, device: Device): void {
-  if (!/^[\w][\w.-]*\/[\w][\w.-]*$/.test(model)) throw new HttpError(400, '模型 ID 请使用组织名/模型名');
-  if (backendOf(model) === 'mlx' && !supportsMlx(device)) throw new HttpError(400, 'MLX 模型需要 Apple Silicon Mac，请选择 fastembed 支持的模型');
+export function modelError(model: string, device: Device): 'modelFormat' | 'mlxDevice' | undefined {
+  if (!/^[\w][\w.-]*\/[\w][\w.-]*$/.test(model)) return 'modelFormat';
+  if (backendOf(model) === 'mlx' && !supportsMlx(device)) return 'mlxDevice';
 }
 
 export async function detectDevice(): Promise<Device> {

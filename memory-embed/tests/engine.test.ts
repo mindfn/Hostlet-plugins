@@ -25,7 +25,7 @@ mkdirSync(join(scratch, 'node_modules'));
 symlinkSync(fileURLToPath(new URL('../../../hostlet/', import.meta.url)), join(scratch, 'node_modules/hostlet'), 'junction');
 const modelFile = join(scratch, 'models.mts');
 copyFileSync(join(packageDir, 'models.ts'), modelFile);
-const { BGE_MODEL, CPU_QWEN_MODEL, MLX_DEFAULT_MODEL, checkModel, defaultModel, modelOptions } =
+const { BGE_MODEL, CPU_QWEN_MODEL, MLX_DEFAULT_MODEL, modelError, defaultModel, modelOptions } =
   await import(pathToFileURL(modelFile).href) as typeof import('../models.ts');
 
 const testDirectory = (prefix: string) => mkdtempSync(join(scratch, prefix));
@@ -100,6 +100,24 @@ function alive(pid: number): boolean {
   }
 }
 
+test('the selected engine owns its panel and disabling the provider removes its message pack', async () => {
+  const t = await testEmbedHost();
+  const fragment = () => request(t, '/api/console/pdl/memory-embed');
+  const packs = () => t.host.runtime.get('i18n').packs();
+  assert.equal((await fragment()).status, 404);
+  await selectMemory(t, 'embed');
+  assert.equal((await fragment()).status, 200);
+  await json(t, '/api/plugins/console/reload', 'POST');
+  assert.equal((await fragment()).status, 200);
+  await selectMemory(t, 'fts-tree');
+  assert.equal((await fragment()).status, 404);
+  assert.ok(packs().zh.memoryEmbed && packs().en.memoryEmbed);
+  await json(t, '/api/plugins/memory-embed/switch', 'POST', { action: 'disable' });
+  assert.equal(packs().zh.memoryEmbed, undefined);
+  assert.equal(packs().en.memoryEmbed, undefined);
+  await t.close();
+});
+
 test('memory falls back to the built-in tree while the configured engine plugin is stopped', async () => {
   const home = testDirectory('memory-fallback-');
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['memory-embed'] }));
@@ -155,7 +173,7 @@ test('embed offers device-specific Qwen models and validates MLX support before 
   assert.equal(apple.find(({ recommended }) => recommended)?.id, MLX_DEFAULT_MODEL);
   assert.equal(apple.find(({ current }) => current)?.backend, 'fastembed');
   assert.deepEqual(apple.filter(({ backend }) => backend === 'mlx').map(({ dimensions }) => dimensions), [1024, 2560, 4096]);
-  assert.doesNotThrow(() => checkModel(MLX_DEFAULT_MODEL, mac));
+  assert.equal(modelError(MLX_DEFAULT_MODEL, mac), undefined);
   for (const device of [
     { ...mac, arch: 'x64' },
     { ...mac, os: 'linux' as const },
@@ -165,8 +183,8 @@ test('embed offers device-specific Qwen models and validates MLX support before 
     const cpu = modelOptions(device, BGE_MODEL);
     assert.equal(cpu.find(({ recommended }) => recommended)?.id, CPU_QWEN_MODEL);
     assert.ok(cpu.every(({ backend }) => backend === 'fastembed'));
-    assert.doesNotThrow(() => checkModel(CPU_QWEN_MODEL, device));
-    assert.throws(() => checkModel(MLX_DEFAULT_MODEL, device), /MLX 模型需要 Apple Silicon/);
+    assert.equal(modelError(CPU_QWEN_MODEL, device), undefined);
+    assert.equal(modelError(MLX_DEFAULT_MODEL, device), 'mlxDevice');
   }
 });
 
@@ -287,7 +305,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
 
   const modelRoute = '/api/memory/engines/embed/model';
-  assert.deepEqual((await status()).engine?.toggle?.disable.call, { path: modelRoute + '/stop', method: 'POST' });
+  assert.equal((await status()).engine?.state, 'running');
   assert.equal((await request(t, modelRoute + '/stop', 'POST')).status, 200);
   assert.deepEqual((await status()).modes.map(({ id }) => id), ['lexical']);
   const badMode = await request(t, '/api/memory/search?q=signalword&mode=semantic');
@@ -346,8 +364,9 @@ if (process.argv.includes('--download')) {
   const status = () => json<MemoryStatus>(t, '/api/memory');
   const before = await status();
   assert.deepEqual(before.modes.map(({ id }) => id), ['lexical']);
-  assert.equal(before.engine?.toggle?.enable, 'configure');
-  assert.equal(before.engine?.configure?.previewPath, api + '/preview');
+  assert.equal(before.panel, 'embed.memory');
+  assert.equal(before.engine?.state, 'missing');
+  assert.ok(!Object.hasOwn(before.engine!, 'configure'));
   type Candidate = { id: string; sizeGB: number; dimensions: number; contextTokens: number; current: boolean; recommended: boolean };
   type Preview = { model: string; installed: boolean; models: Candidate[]; environment: { os: string; arch: string; memoryGB: number; diskGB: number; uv: boolean; python3: boolean }; customHint: string };
   const preview = await json<Preview>(t, api + '/preview');
@@ -366,15 +385,34 @@ if (process.argv.includes('--download')) {
 
   const next = 'intfloat/multilingual-e5-large';
   const configure = (body: object) => request(t, api + '/configure', 'POST', body);
-  assert.equal((await configure({ model: '   ' })).status, 400);
+  const i18n = t.host.runtime.get('i18n');
+  const errorOf = async (res: Response, status: number, key: string, expected: string) => {
+    assert.equal(res.status, status);
+    const error = await res.json() as { error: string; i18n: { key: string } };
+    assert.equal(error.i18n.key, 'memoryEmbed.' + key);
+    assert.equal(error.error, expected);
+  };
+  for (const lang of ['zh', 'en'] as const) {
+    i18n.setLang(lang);
+    await errorOf(await configure({ model: '   ' }), 400, 'modelFormat',
+      lang === 'zh' ? '模型 ID 请使用组织名/模型名' : 'Model ID must use org/model format');
+  }
+  i18n.setLang('zh');
   assert.deepEqual(await json(t, api + '/configure', 'POST', { model: next }), { model: next });
   assert.equal(readPluginSettings(home, 'memory-embed').model, next);
   assert.equal(existsSync(join(dir, 'downloading')), false);
   assert.equal((await configure({ model: next, install: true })).status, 200);
   await until(() => existsSync(join(dir, 'downloading')), 'the installer to start the selected model download');
   assert.equal(readFileSync(join(dir, 'downloading'), 'utf8'), next);
-  assert.equal((await status()).engine?.toggle?.busy, true);
-  assert.equal((await configure({ model: preview.model })).status, 409);
+  assert.equal((await status()).engine?.state, 'installing');
+  for (const lang of ['zh', 'en'] as const) {
+    i18n.setLang(lang);
+    await errorOf(await configure({ model: preview.model }), 409, 'stopFirst',
+      lang === 'zh' ? '请在模型停用后设置' : 'Stop the model before changing this setting');
+    await errorOf(await request(t, api + '/model/uninstall', 'POST'), 409, 'installing',
+      lang === 'zh' ? '正在安装，等它结束再卸载' : 'Wait for installation to finish before uninstalling the model');
+  }
+  i18n.setLang('zh');
   writeFileSync(join(dir, 'finish-download'), '');
   const engine = (await t.host.runtime.serial('memory.engines', {})).find(({ id }) => id === 'embed');
   await until(() => engine!.modes()[0]?.id === 'hybrid', 'memory.autoStart to start the installed model');
@@ -602,7 +640,7 @@ if (downloading) {
   await until(() => existsSync(join(dir, 'downloading')), 'in-flight installation to reach download');
   const installerPid = Number(readFileSync(join(dir, 'installer.pid'), 'utf8'));
   assert.equal(alive(installerPid), true);
-  assert.equal((await status()).engine?.toggle?.busy, true);
+  assert.equal((await status()).engine?.state, 'installing');
 
   // Switching away must abort the installer without overwriting prior installed files or emitting install notices.
   await selectMemory(t, 'fts-tree');
@@ -617,7 +655,6 @@ if (downloading) {
   await selectMemory(t, 'embed');
   const resumed = await status();
   assert.equal(resumed.engine?.state, 'missing');
-  assert.equal(resumed.engine?.toggle?.busy, false);
   assert.equal(resumed.engine?.error, '');
   assert.equal((await request(t, api + '/configure', 'POST', { model: BGE_MODEL })).status, 200);
   assert.equal((await status()).engine?.state, 'stopped');
@@ -630,4 +667,38 @@ if (downloading) {
   assert.equal(t.host.runtime.get('notices').list().some((n) => n.key === 'memory.install'), true);
   await until(() => engine!.modes()[0]?.id === 'hybrid', 'installed model to auto-start cleanly');
   await t.close();
+});
+
+test('the active panel previews the environment, submits the selected model and drops a late preview', async () => {
+  const { default: mount } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  const controller = new AbortController();
+  const api = '/api/memory/engines/embed';
+  const requests: unknown[] = [];
+  type Picker = { environment: string; selected: string; items: { sub: string }[]; install(model: string): Promise<void> };
+  const pickers: Picker[] = [];
+  const panel = mount({
+    signal: controller.signal, shown: () => true, lang: () => 'en', fail: assert.fail,
+    t: (key: string, ...args: unknown[]) => [key, ...args].join(' '),
+    config: { modelInstallDialog: (_dialog: unknown, picker: Picker) => pickers.push(picker) },
+    async request(method: string, path: string, body?: unknown) {
+      requests.push([method, path, body]);
+      if (method === 'GET') return {
+        environment: { os: 'linux', arch: 'x64', memoryGB: 16, diskGB: 20, uv: true, python3: true },
+        models: [{ id: 'test/model', current: true, sizeGB: 0.2, dimensions: 384, contextTokens: 512, memoryGB: 2, diskGB: 1 }],
+        customHint: 'Custom help',
+      };
+    },
+  });
+  panel.models.controls({ engine: { state: 'missing' }, busy: false });
+  await panel.actions.toggle();
+  assert.equal(pickers[0]?.environment, 'Linux · x64 · envRam 16 · envDisk 20 · uv, python3');
+  assert.equal(pickers[0]?.selected, 'test/model');
+  assert.match(pickers[0]!.items[0]!.sub, /modelSpec 0.2 384 512 · modelReq 2 1/);
+  assert.equal(pickers[0]?.items[1]?.sub, 'Custom help');
+  await pickers[0]!.install('custom/model');
+  assert.deepEqual(requests, [['GET', api + '/preview', undefined], ['POST', api + '/configure', { model: 'custom/model', install: true }]]);
+  const late = panel.actions.configure();
+  controller.abort();
+  await late;
+  assert.equal(pickers.length, 1);
 });
