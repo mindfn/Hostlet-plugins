@@ -9,6 +9,9 @@ import { TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
+/** An approval card asked on a member's behalf (no turn permission `ask`), still waiting: its text form can be answered. */
+const isApproval = (part: Message['parts'][number]) => part.type === 'card' && part.ask === undefined
+  && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval' && part.state === 'pending' && typeof part.by === 'string';
 type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const inboundHash = (content: string, attachments: number) => attachments ? hash(content + '\0att:' + attachments) : hash(content);
@@ -134,6 +137,8 @@ export class Bridge {
         this.byMember.has(message.from.id)) return false;
     if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
     if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
+    // An approval card waiting for the owner goes to the scanned owner's own chat as text, to be answered there.
+    if (this.allowProactivePush && route.binding.owner && message.parts.some(isApproval)) return true;
     const head = message.thread && this.reader(route).get(message.thread);
     return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
   }
@@ -339,7 +344,10 @@ export class Bridge {
     }
     this.store.finish(row, 'sent');
     // Shown in the scanned owner's own chat: a short reply there can answer this message.
-    if (source && route.binding.owner) route.member.delivered({ message: source.id, binding: this.appId + ':' + route.binding.recipient.id });
+    if (source && route.binding.owner) {
+      const card = source.parts.find((part) => part.type === 'card');
+      route.member.delivered({ message: source.id, binding: this.appId + ':' + route.binding.recipient.id, ...(card?.type === 'card' && { rev: card.rev }) });
+    }
   }
 
   conversations() {

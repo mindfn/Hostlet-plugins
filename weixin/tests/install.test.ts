@@ -151,10 +151,13 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const echoReply = initial.find((message) => message.from.id === echo.id)!;
     assert.deepEqual(floor.to, [echo.id]);
     assert.deepEqual([echoReply.thread, echoReply.replyTo], [floor.id, floor.id]);
-    const owned = said.find((one) => one.message.id === floor.id);
-    assert.equal(owned?.via, weixin.id);
-    assert.equal(owned?.event, 'message:18446744073709551614');
-    assert.match(owned?.binding ?? '', /:test-owner@im\.wechat$/);
+    // Only the package under test marks the owner's words; an older package installed for the upgrade check does not.
+    if (!previous) {
+      const owned = said.find((one) => one.message.id === floor.id);
+      assert.equal(owned?.via, weixin.id);
+      assert.equal(owned?.event, 'message:18446744073709551614');
+      assert.match(owned?.binding ?? '', /:test-owner@im\.wechat$/);
+    }
     assert.equal(echoReply.to.includes(weixin.id), false);
     assert.equal(sentText(work()[0]!), '【Echo】\nEcho via message event');
     assert.equal(work()[0]!.context_token, 'context-one');

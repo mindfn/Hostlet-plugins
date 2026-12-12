@@ -23,7 +23,18 @@ function canForward(message: Message, memberId: string): boolean {
   return message.from.kind === 'member' && message.from.id !== memberId &&
     (message.visibility === undefined || message.visibility === 'all') &&
     message.seq !== null && (message.status === null || message.status === 'completed') &&
-    (!!message.content.trim() || message.attachments.length > 0) && !message.parts.some((part) => part.type === 'card');
+    (!!message.content.trim() || message.attachments.length > 0) && message.parts.every((part) => part.type !== 'card' || isApproval(part));
+}
+
+/** An approval card asked on a member's behalf (no turn permission `ask`): its text form can be shown and answered. */
+function isApproval(part: Message['parts'][number]): boolean {
+  return part.type === 'card' && part.ask === undefined && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval'
+    && part.state === 'pending' && typeof part.by === 'string';
+}
+/** The version of the approval card a message carries, when it carries one. */
+function cardRev(message: Message): number | undefined {
+  const part = message.parts.find((one) => one.type === 'card');
+  return part?.type === 'card' ? part.rev : undefined;
 }
 
 function downloadFailureText(media: InboundMedia): string {
@@ -221,7 +232,11 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       if (failed || work?.signal.aborted) continue;
       store.settle(item.id, { state: 'sent', providerId });
       // The platform took it: the owner's chat shows this message, so a short reply there can answer it.
-      if (item.control === null) member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId });
+      if (item.control === null) {
+        const shown = host.messages.get(item.id);
+        const rev = shown ? cardRev(shown) : undefined;
+        member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId, ...(rev !== undefined && { rev }) });
+      }
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
     }
@@ -250,7 +265,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
       const floor = message.thread ?? message.replyTo;
       if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
-      else if (allowProactivePush && credential) store.queue(message.id, null, credential);
+      // An approval card waiting for the owner is pushed to the owner's chat as text, to be answered there.
+      else if (allowProactivePush && (credential || message.parts.some(isApproval))) store.queue(message.id, null, credential);
     },
     status() {
       return {

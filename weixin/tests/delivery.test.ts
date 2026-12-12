@@ -193,6 +193,27 @@ test('owner list with push '+push+'', async () => {
     await delay(350);
     assert.equal(delivered(),push);
     assert.deepEqual(state.runs,push?['flip a']:[]);
+
+    // A real approval card waiting for the owner: pushed as text, confirmed as shown, and answered in the chat.
+    const shown:{message:string;rev?:number}[]=[];
+    const offShown=(host.runtime as unknown as {_listen(k:string,f:(p:unknown)=>unknown):()=>void})._listen('owner.delivered',(p)=>{shown.push(p as {message:string;rev?:number});});
+    const asked=String(await rt().get('entry').say('demo.flip',{what:'b'},caller));
+    const card=asked.match(/msg_[a-z0-9]+/)![0];
+    const cardSent=()=>provider.sent.filter((m)=>m.client_id==='hostlet-'+card).length;
+    if(push)await until(()=>cardSent()===1 && shown.some((one)=>one.message===card),'approval card reached the chat');
+    else await delay(800);
+    assert.equal(cardSent(),push?1:0);
+    assert.equal(shown.some((one)=>one.message===card && one.rev===0),push);
+    batch('checklist','card-reply',inbound('1000','可以','old-context',{create_time_ms:Date.now()}));
+    const yes=()=>messages(before.id).find(m=>m.from.id===member.id && m.content==='可以');
+    await until(yes,'owner reply to the card through iLink');
+    let settled='';
+    try {settled=String(await rt().get('entry').say('host.approval_consent',{consent:yes()!.id},caller));}
+    catch(e){settled='ERR '+(e as Error).message;}
+    if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
+    else await delay(500);
+    assert.deepEqual(state.runs.filter((r)=>r==='flip b'),push?['flip b']:[], settled);
+    offShown();
   } finally {
     await host.stop();
     await provider.close();
