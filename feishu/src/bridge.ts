@@ -338,6 +338,8 @@ export class Bridge {
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');
+    // Shown in the scanned owner's own chat: a short reply there can answer this message.
+    if (source && route.binding.owner) route.member.delivered({ message: source.id, binding: this.appId + ':' + route.binding.recipient.id });
   }
 
   conversations() {

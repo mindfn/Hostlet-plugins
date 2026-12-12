@@ -458,8 +458,14 @@ async function verifyRegistration(manualRoutes) {
     const chat = 'oc_scanned';
     assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     const firstWord = region + ' 主动首发';
+    const shown = [];
+    const stopShown = host.runtime._listen('owner.delivered', (payload) => { shown.push(payload); });
     const head = (await say(topicId, firstWord, [memberId])).message;
     const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
+    // Once Feishu took it, the scanned owner's chat counts as having been shown it.
+    await until(() => shown.some((one) => one.message === head.id), 'delivery confirmed to the host');
+    assert.deepEqual(shown.map(({ via, binding }) => [via, binding]), [[memberId, qrAppId + ':' + scanner]]);
+    stopShown();
     assert.equal(posted.idType, 'open_id'); assert.equal(posted.chat, scanner);
     assert.equal(posted.domain, region === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn');
     const sendFrame = async (input, from = scanner) => {

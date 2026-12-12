@@ -220,6 +220,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       }
       if (failed || work?.signal.aborted) continue;
       store.settle(item.id, { state: 'sent', providerId });
+      // The platform took it: the owner's chat shows this message, so a short reply there can answer it.
+      if (item.control === null) member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId });
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
     }
