@@ -137,8 +137,9 @@ export class Bridge {
         this.byMember.has(message.from.id)) return false;
     if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
     if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
-    // An approval card waiting for the owner goes to the scanned owner's own chat as text, to be answered there.
-    if (this.allowProactivePush && route.binding.owner && message.parts.some(isApproval)) return true;
+    // An approval card waiting for the owner is a push to the scanned owner's own chat, whatever floor it is in:
+    // it goes only when push is on, and never on another route.
+    if (message.parts.some(isApproval)) return this.allowProactivePush && !!route.binding.owner;
     const head = message.thread && this.reader(route).get(message.thread);
     return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
   }

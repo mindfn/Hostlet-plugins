@@ -213,6 +213,17 @@ test('owner list with push '+push+'', async () => {
     if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
     else await delay(500);
     assert.deepEqual(state.runs.filter((r)=>r==='flip b'),push?['flip b']:[], settled);
+    // In the owner's own WeChat floor: an ordinary reply goes out either way, an approval card only when push is on.
+    const floorHead=messages(before.id).find(m=>m.from.id===member.id && m.content===ordinary)!;
+    const plain=rt().get('a2a').send({topicId:before.id,from:{kind:'member',id:assistant.id},content:'楼内普通回信',replyTo:floorHead.id,targets:[]}).message;
+    await until(()=>provider.sent.some((m)=>m.client_id==='hostlet-'+plain.id),'ordinary floor reply sent');
+    const inFloor=String(await rt().get('entry').say('demo.flip',{what:'c'},{...caller,replyTo:floorHead.id}));
+    const floorCard=inFloor.match(/msg_[a-z0-9]+/)![0];
+    assert.equal(rt().get('messages').get(floorCard)!.thread,floorHead.id);
+    if(push)await until(()=>shown.some((one)=>one.message===floorCard),'floor card shown');
+    else await delay(800);
+    assert.equal(provider.sent.filter((m)=>m.client_id==='hostlet-'+floorCard).length,push?1:0);
+    assert.equal(shown.some((one)=>one.message===floorCard),push);
     offShown();
   } finally {
     await host.stop();

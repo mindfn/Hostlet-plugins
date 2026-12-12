@@ -142,11 +142,14 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       }
       const parts: OutboundPart[] = [];
       let topicId: string | undefined;
+      /** The card version in the text being sent: what the owner will have been shown. */
+      let shownRev: number | undefined;
       if (item.control !== null) {
         parts.push({ kind: 'text', text: item.control });
       } else {
         const message = host.messages.get(item.id);
-        const allowed = item.floor ? !!host.messages.get(item.floor) : allowProactivePush;
+        // An approval card is a push to the owner whatever floor it is in: it goes only when push is on.
+        const allowed = message?.parts.some(isApproval) ? allowProactivePush : item.floor ? !!host.messages.get(item.floor) : allowProactivePush;
         if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id)) {
           store.settle(item.id);
           sendingError = undefined;
@@ -154,6 +157,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           continue;
         }
         topicId = message.topicId;
+        shownRev = cardRev(message);
         if (message.content.trim()) {
           const name = host.members.get(message.from.id)?.name ?? message.from.id;
           parts.push({ kind: 'text', text: `【${name}】\n${message.content.trim()}` });
@@ -233,9 +237,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       store.settle(item.id, { state: 'sent', providerId });
       // The platform took it: the owner's chat shows this message, so a short reply there can answer it.
       if (item.control === null) {
-        const shown = host.messages.get(item.id);
-        const rev = shown ? cardRev(shown) : undefined;
-        member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId, ...(rev !== undefined && { rev }) });
+        member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId, ...(shownRev !== undefined && { rev: shownRev }) });
       }
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
