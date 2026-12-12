@@ -1,12 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { Caller, Ctx } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
-import { AtlasIndex } from './indexer.ts';
+import { AtlasIndex, matchesOrigin } from './indexer.ts';
 import { Ledger, revise } from './ledger.ts';
 import type { Revision } from './ledger.ts';
-import { artifactPath, normalized, seed, uniqueNames, unregisteredPerson } from './model.ts';
+import { normalized, seed, uniqueNames, unregisteredPerson } from './model.ts';
 import type { Dimension, Entity, EntityType, EntityView, EventKind, Profile, Source, TimelineEvent } from './model.ts';
 
 export type Paging = { limit?: number; offset?: number; state?: Revision['state']; id?: string; history?: boolean };
@@ -51,7 +49,7 @@ export class Knowledge {
     this.index = new AtlasIndex(() => ({
       people: ctx.get('members').list().map((member) => seed('person', member.id, member.name, [member.handle, '@' + member.handle])),
       entities: [...this.entities.latest.values()], profiles: [...this.profiles.latest.values()], events: [...this.events.latest.values()],
-    }));
+    }), ctx.get('memory'));
   }
 
   changed(): void {
@@ -59,25 +57,22 @@ export class Knowledge {
     this.ctx.get('push').send('memory-atlas.changed', {});
   }
 
-  private sourceExists(source: Source): boolean {
-    const topic = this.ctx.get('topics').get(source.topicId);
-    if (!topic || topic.deletedAt !== null) return false;
-    if (source.messageId && this.ctx.get('messages').get(source.messageId)?.topicId !== source.topicId) return false;
-    if (source.doc) {
-      const file = artifactPath(source.doc) ?? source.doc.match(/^summary\.md(?=$|\s)/)?.[0];
-      if (!file || !existsSync(join(topic.dir, file))) return false;
-    }
-    return !!(source.messageId || source.doc);
+  private async sourceExists(source: Source): Promise<boolean> {
+    const memory = this.ctx.get('memory');
+    const original = memory.resolveSource(source);
+    if (!original) return false;
+    const current = await memory.get(original.id);
+    return matchesOrigin(current, original.origin);
   }
 
-  private source(input: Source | undefined, caller: Caller): Source {
+  private async source(input: Source | undefined, caller: Caller): Promise<Source> {
     let source = input;
     if (!source && caller.member && caller.topicId) {
       const turn = this.ctx.get('a2a').live(caller.topicId).find((other) => other.memberId === caller.member?.id);
       const messageId = turn?.replyTo ?? turn?.read.at(-1);
       if (messageId) source = { topicId: caller.topicId, messageId };
     }
-    if (!source || !this.sourceExists(source)) throw new Error('请选择有效出处：主题编号及其中的消息编号或文件路径');
+    if (!source || !(await this.sourceExists(source))) throw new Error('请选择有效出处：主题编号及其中的消息编号或文件路径');
     return source;
   }
 
@@ -155,13 +150,13 @@ export class Knowledge {
     const catalog = this.index.catalog();
     const rows = [...this.profiles.latest.values()].filter((profile) => fits(profile, args) &&
       (!args.subject || this.sameEntity(profile.subject, args.subject, true)) && (!args.dimension || args.dimension === profile.dimension)).sort(latest);
-    return { total: rows.length, items: slice(rows, args).map((profile) => ({ ...profile,
+    return { total: rows.length, items: slice(rows, args).map((profile) => ({ ...profile, origin: this.index.origin(profile.id),
       subjectName: catalog.resolve(profile.subject, 'person')?.name ?? profile.subject,
       ...(args.id && args.history ? { history: this.profiles.history(profile.id) } : {}),
     })) };
   }
 
-  saveProfile(args: ProfileArgs, caller: Caller) {
+  async saveProfile(args: ProfileArgs, caller: Caller) {
     const base = args.id ? this.profiles.latest.get(args.id) : undefined;
     if (args.id && !base) throw new Error('没有这条画像');
     if (base && stale(base, args)) return { conflict: true, record: base };
@@ -171,7 +166,7 @@ export class Knowledge {
     const record: Profile = { ...revise(base, base?.id ?? 'atlas_profile_' + randomUUID(), args.state ?? base?.state ?? 'active'),
       subject: this.personKey(subject),
       dimension, text: text(args.text ?? base?.text, '画像内容'),
-      source: args.source || !base ? this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
+      source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.profiles.append(record);
     this.changed();
     return { conflict: false, record };
@@ -199,14 +194,14 @@ export class Knowledge {
       (!args.who || this.sameEntity(event.who, args.who, true)) &&
       (!args.entity || [event.who, ...event.entities].some((entity) => this.sameEntity(entity, args.entity!))) &&
       (!args.topicId || args.topicId === event.source.topicId) && (since === undefined || event.at >= since) && (until === undefined || event.at <= until)).sort(newest);
-    return { total: rows.length, items: slice(rows, args).map((event) => ({ ...event,
+    return { total: rows.length, items: slice(rows, args).map((event) => ({ ...event, origin: this.index.origin(event.id),
       whoName: catalog.resolve(event.who, 'person')?.name ?? event.who,
       entityNames: event.entities.map((id) => (catalog.resolve(id) ?? catalog.get(id))?.name ?? id),
       ...(args.id && args.history ? { history: this.events.history(event.id) } : {}),
     })), ...(args.includeFilters ? { filters: this.eventFilters(events, catalog) } : {}) };
   }
 
-  saveEvent(args: EventArgs, caller: Caller) {
+  async saveEvent(args: EventArgs, caller: Caller) {
     const base = args.id ? this.events.latest.get(args.id) : undefined;
     if (args.id && !base) throw new Error('没有这个事件');
     if (base && stale(base, args)) return { conflict: true, record: base };
@@ -224,7 +219,7 @@ export class Knowledge {
     const record: TimelineEvent = { ...revise(base, base?.id ?? 'atlas_event_' + randomUUID(), args.state ?? base?.state ?? 'active'),
       kind, title: text(args.title ?? base?.title, '事件标题'), summary: text(args.summary ?? base?.summary, '事件摘要'),
       who: this.personKey(who), entities: [...new Set(entities)], at,
-      source: args.source || !base ? this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
+      source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.events.append(record);
     this.changed();
     return { conflict: false, record };
@@ -233,9 +228,12 @@ export class Knowledge {
   async overview() {
     const stats = this.index.overview();
     const status = await this.ctx.get('memory').status();
-    const missingSources = [...this.profiles.latest.values(), ...this.events.latest.values()]
-      .filter((item) => item.state === 'active' && !this.sourceExists(item.source))
-      .map((item) => ({ id: item.id, title: 'subject' in item ? item.text.slice(0, 80) : item.title, source: item.source }));
+    const missingSources = [];
+    for (const item of [...this.profiles.latest.values(), ...this.events.latest.values()]) {
+      if (item.state === 'active' && !(await this.sourceExists(item.source))) {
+        missingSources.push({ id: item.id, title: 'subject' in item ? item.text.slice(0, 80) : item.title, source: item.source });
+      }
+    }
     return { ...stats, engineId: status.engineId, counts: status.counts, sync: status.engineId === 'atlas' ? status.sync : undefined,
       missingSources, recentProfiles: this.listProfiles({ limit: 3 }).items, recentEvents: this.listEvents({ limit: 3 }).items };
   }

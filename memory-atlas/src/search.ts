@@ -23,15 +23,6 @@ function filters(opts: MemorySearchFilters) {
   return { sql: where.map((test) => ' AND ' + test).join(''), args };
 }
 
-function exact(query: string): { sql: string; value: string } | undefined {
-  if (/^top_[\w-]+$/.test(query)) return { sql: 'm.id = ?', value: 'topic:' + query };
-  if (/^(?:msg|note|atlas_profile|atlas_event)_[\w-]+$/.test(query) || /^(topic|page|file):/.test(query)) return { sql: 'm.id = ?', value: query };
-  if (/^plan_[\w-]+$/.test(query)) return { sql: "? IN (SELECT value FROM json_each(json_extract(m.doc,'$.meta.rowIds')))", value: query };
-  const value = query.replace(/^\.\//, '');
-  if (/^artifacts\/[^/]+\.(md|txt)$/i.test(value)) return { sql: "m.family='corpus' AND json_extract(m.doc,'$.meta.relPath') = ?", value };
-  return undefined;
-}
-
 function excerpt(text: string, tokens: string[]) {
   if (text.length <= 300) return text;
   const at = tokens.map((word) => text.toLowerCase().indexOf(word.toLowerCase())).find((position) => position >= 0) ?? 0;
@@ -42,13 +33,10 @@ function excerpt(text: string, tokens: string[]) {
 function hit(row: Candidate, tokens: string[]): RankedDoc {
   const doc = JSON.parse(row.doc) as MemoryDoc;
   const text = row.body ?? doc.text;
-  const coordinate = row.family === 'corpus' ? undefined : doc.meta?.source?.doc?.match(/(?: §(.+?))? L(\d+)(?:[–-]L?(\d+))?$/);
   return { ...doc, score: row.score, match: {
     text: excerpt(text, row.focus ?? tokens),
-    ...(doc.kind === 'file' && coordinate
-      ? { heading: coordinate[1], line: Number(coordinate[2]), endLine: Number(coordinate[3] ?? coordinate[2]) }
-      : row.family === 'corpus' && doc.kind === 'file' && row.line !== undefined
-        ? { heading: row.heading || undefined, line: row.line, endLine: row.endLine } : {}),
+    ...(row.family === 'corpus' && doc.kind === 'file' && row.line !== undefined
+      ? { heading: row.heading || undefined, line: row.line, endLine: row.endLine } : {}),
   } };
 }
 
@@ -100,10 +88,9 @@ function diverse(db: DatabaseSync, ranked: RankedDoc[], limit: number): RankedDo
 export function search(db: DatabaseSync, catalog: Catalog, query: string, opts: MemorySearchFilters): MemorySearchResult<RankedDoc> {
   const scope = filters(opts), mode = opts.mode ?? 'atlas', queryTokens = words(query).slice(0, 16);
   const cols = 'm.id, m.family, m.doc, m.created_at AS createdAt';
-  const direct = exact(query);
-  if (direct) {
-    const rows = db.prepare('SELECT ' + cols + ' FROM items m WHERE (' + direct.sql + ')' + scope.sql + ' ORDER BY ' + ORDER)
-      .all(direct.value, ...scope.args) as IndexRow[];
+  if (/^atlas_(?:event|profile)_[\w-]+$/.test(query)) {
+    const rows = db.prepare('SELECT ' + cols + ' FROM items m WHERE m.id = ?' + scope.sql + ' ORDER BY ' + ORDER)
+      .all(query, ...scope.args) as IndexRow[];
     return { by: 'exact', total: rows.length, hits: rows.slice(0, opts.limit).map((row) => hit({ ...row, score: 1 }, queryTokens)) };
   }
 

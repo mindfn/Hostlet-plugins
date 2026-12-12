@@ -26,14 +26,4 @@ export function filters(opts: MemorySearchFilters): Filter {
   return { sql: clauses.map((clause) => ' AND ' + clause).join(''), args };
 }
 
-export function exact(query: string): Filter | undefined {
-  if (/^top_[\w-]+$/.test(query)) return { sql: 'm.id = ?', args: ['topic:' + query] };
-  if (/^(msg|note)_[\w-]+$/.test(query) || /^(topic|page|file):/.test(query)) return { sql: 'm.id = ?', args: [query] };
-  const path = query.replace(/^\.\//, '');
-  if (/^artifacts\/[^/]+\.(md|txt)$/i.test(path)) {
-    return { sql: "m.kind = 'file' AND json_extract(m.doc, '$.meta.relPath') = ?", args: [path] };
-  }
-  return undefined;
-}
-
 export const ftsPhrase = (text: string): string => '"' + text.replace(/"/g, '""') + '"';

@@ -207,7 +207,7 @@ test('embed and fts-tree reconcile edits made while each saved index was inactiv
   const lexicalEmbed = await search(t, 'firstrevision');
   assert.deepEqual(lexicalEmbed.hits.map(({ kind }) => kind).sort(), ['file', 'message', 'note']);
   // A topic artifact path finds that file exactly, with or without a leading ./
-  for (const path of ['artifacts/decision.md', './artifacts/decision.md']) {
+  for (const path of ['artifacts/decision.md', './artifacts/decision.md', 'res:topic/' + topic.id + '/artifacts/decision.md']) {
     const byPath = await search(t, path);
     assert.equal(byPath.by, 'exact');
     assert.deepEqual(byPath.hits.map(({ kind, where }) => [kind, where.label?.split(' ')[0]]), [['file', 'artifacts/decision.md']]);

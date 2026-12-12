@@ -111,7 +111,7 @@ export default function memoryAtlas(home: Home): Plugin {
     title: '认知图谱记忆',
     about: '从出处组织人物画像、实体别名、事件时间线和文档关系。',
     group: '给成员的工具',
-    needs: ['memory', 'entry', 'members', 'topics', 'messages', 'a2a', 'tools', 'push'],
+    needs: ['memory', 'entry', 'members', 'a2a', 'tools', 'push'],
     start(ctx) {
       const atlas = new Knowledge(ctx, home.path('plugins', 'memory', 'atlas-store'));
       ctx.on('members.changed', () => atlas.changed());

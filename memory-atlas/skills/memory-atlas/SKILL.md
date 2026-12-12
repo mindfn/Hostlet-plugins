@@ -15,7 +15,7 @@ description: 在 Hostlet 的认知图谱记忆中按别名找实体、按人物�
 ## 登记和修订
 
 1. 先查同一主体、事件或别名的现有记录，核对原话。画像用 `atlas_profile` 的 `add`，填 `subject`、`dimension`、`text`。事件用 `atlas_event` 的 `add`，填 `kind`、`title`、`summary`，有明确时间时填毫秒时间戳 `at`，关联已登记的实体可填 `entities`。
-2. 给画像和事件填写 `source: { topicId, messageId }` 或 `source: { topicId, doc }`。例如其他楼拍板的事，填那条消息的主题与编号。文件出处可填 `artifacts/验收.md` 或 `summary.md`。只有当前回合所回复的消息本身就是证据时，才使用工具从当前对话推导的出处。
+2. 给画像和事件填写 `source: { topicId, messageId }` 或 `source: { topicId, doc }`。例如其他楼拍板的事，填那条消息的主题与编号。文件出处可填同题原件的规范资源地址或搜索结果中的文件定位（可含章节和行号）。引用主题摘要请明确填 `summary.md`。未能和原件对应的旧出处留在健康页待核对。只有当前回合所回复的消息本身就是证据时，才使用工具从当前对话推导的出处。
 3. 修订或退役前按 `id` 读记录，将最新 `version` 传给 `baseVersion`。返回 `conflict: true` 时核对返回的版本和出处，再决定该改哪些字段。补别名用 `atlas_entity` 的 `upsert` 并保留已有别名。合并同类型实体用 `merge`，用 `id` 指重复项，`targetId` 指规范项。
 4. 写入后按记录编号读回版本、出处或合并结果。回报时带记录编号和可打开的原文地址。
 

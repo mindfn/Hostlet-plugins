@@ -19,16 +19,6 @@ const pageSize = 24;
 const graphWidth = 580, graphHeight = 380;
 const initialCamera = () => ({ zoom: 1, x: 0, y: 0 });
 
-function addressOf(source, heading) {
-  if (!source?.topicId) return '';
-  const base = '#chat-' + source.topicId;
-  if (source.messageId) return base + '/' + source.messageId;
-  const file = source.doc?.match(/^(artifacts\/[^/]+?\.(?:md|txt)|summary\.md)(?=$|\s)/i)?.[0];
-  if (!file) return base;
-  const resource = 'res:topic/' + source.topicId + '/' + file.split('/').map(encodeURIComponent).join('/');
-  return hlSelectionAddress(source.topicId, { resource, ...(heading ? { locator: { text: heading } } : {}) });
-}
-
 function layout({ nodes, edges, focus }) {
   const points = new Map(nodes.map((node, i) => {
     const angle = i * Math.PI * (3 - Math.sqrt(5)), r = node.id === focus ? 0 : 75 + Math.sqrt(i) * 33;
@@ -63,17 +53,17 @@ function recordRow(tab, item) {
     title: profile ? item.text.slice(0, 100) : entity ? item.name : item.title,
     sub: [descriptor, ...details, item.state === 'retired' ? '已退役' : '',
       item.version ? 'v' + item.version : '自动引导'].filter(Boolean).join(' · '),
-    address: addressOf(item.source),
+    address: item.origin?.url,
   };
 }
 
-function evidenceRow({ id, title, text, source, heading, line, endLine, excerpt }, i) {
+function evidenceRow({ id, title, text, source, origin, heading, line, endLine, excerpt }, i) {
   const location = source?.doc && line ? source.doc + (heading ? ' §' + heading : '') +
     ' L' + line + (endLine > line ? '–L' + endLine : '') : source?.doc;
   return {
     id: id || source?.messageId || (source?.doc ?? '') + ':' + i, title: title || text || location || '查看原消息',
     sub: title || text ? location : '', body: excerpt || (title && text),
-    address: addressOf(source, heading),
+    address: origin?.url || source?.url,
   };
 }
 
@@ -167,7 +157,7 @@ export default function (ui) {
     const node = graph?.nodes.find(({ id }) => id === selected);
     if (!node) return;
     if (detail?.id === node.id) return entityEvidence(detail);
-    const address = addressOf(node.source);
+    const address = node.source?.url;
     const linked = new Set(graph.edges.flatMap(({ source, target }) =>
       source === selected ? [target] : target === selected ? [source] : []));
     return {
@@ -291,7 +281,7 @@ export default function (ui) {
   const sourceFields = (source) => [
     field('source-topic', '出处主题编号', source?.topicId, required),
     field('source-message', '出处消息编号', source?.messageId, { placeholder: 'msg_…' }),
-    field('source-doc', '出处文件路径', source?.doc, { placeholder: 'artifacts/手册.md 或 summary.md' }),
+    field('source-doc', '出处文件路径', source?.doc, { placeholder: '原件在主题中的相对路径' }),
   ];
   const sourceValue = () => {
     const messageId = entered('source-message'), doc = entered('source-doc');

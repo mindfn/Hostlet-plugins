@@ -296,3 +296,50 @@ test('the built host loads the same external TypeScript plugin and preserves dur
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('only declared originals anchor facts, including sections, after removal and rebuild', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-originals-'));
+  const host = await hostAt(home);
+  try {
+    const topic = host.runtime.get('topics').create({ title: 'Manual', summary: 'Separate summary' });
+    const book = join(topic.dir, 'artifacts', 'chapter.md');
+    writeFileSync(book, '# Intro\n\n## Part A\nEvidence\n');
+    const store = join(home, 'plugins', 'memory', 'atlas-store');
+    mkdirSync(store, { recursive: true });
+    const missing = ['unknown.md', 'files/chapter.md', 'artifacts/absent.md'].map((doc, i) => ({
+      id: 'atlas_profile_missing' + i, version: 1, createdAt: 1, updatedAt: 1, state: 'active', subject: 'Reader',
+      dimension: 'fact', text: 'Unresolved evidence', source: { topicId: topic.id, doc },
+    }));
+    writeFileSync(join(store, 'profiles.jsonl'), missing.map((item) => JSON.stringify(item) + '\n').join(''));
+    await installPlugin(host);
+    await select(host, 'atlas');
+    const overview = () => read(host, api + '/overview');
+    const add = (doc: string) => ({ kind: 'decision', who: 'Reader', title: 'Read this', summary: 'Tracking evidence', source: { topicId: topic.id, doc } });
+    for (const item of missing) {
+      assert.equal((await search(host, item.id)).total, 0);
+      assert.equal((await request(host, api + '/events', 'POST', add(item.source.doc))).status, 400);
+    }
+    assert.equal((await overview()).missingSources.length, 3);
+    const { record } = await read(host, api + '/events', 'POST', add('artifacts/chapter.md §Part A L3–L4'));
+    const summary = (await read(host, api + '/events', 'POST', add('summary.md'))).record;
+    const original = (await search(host, record.id)).hits[0]!;
+    assert.equal(original.where.heading, 'Part A');
+    assert.equal(original.where.resource, 'res:topic/' + topic.id + '/artifacts/chapter.md');
+    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].origin.url, original.where.url);
+    assert.equal((await search(host, summary.id)).hits[0]?.where.resource, 'res:topic/' + topic.id + '/summary.md');
+    rmSync(book);
+    assert.equal((await overview()).missingSources.length, 4);
+    await host.runtime.get('memory').rebuild();
+    assert.equal((await search(host, record.id)).total, 0);
+    assert.equal((await search(host, summary.id)).total, 1);
+    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].origin, undefined);
+    host.runtime.get('topics').setSummary(topic.id, '');
+    await host.runtime.get('memory').rebuild();
+    assert.equal((await search(host, summary.id)).total, 0);
+    assert.equal((await overview()).missingSources.length, 5);
+    assert.equal((await read(host, api + '/events')).total, 2);
+  } finally {
+    await host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

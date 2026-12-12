@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { MemoryDoc, NoteSource } from 'hostlet/sdk';
+import type { MemoryDoc, MemoryOrigin, NoteSource } from 'hostlet/sdk';
 import type { Revision } from './ledger.ts';
 
 export const entityTypes = ['person', 'project', 'concept', 'tool', 'artifact'] as const;
@@ -18,10 +18,10 @@ export type TimelineEvent = Revision & { kind: EventKind; title: string; summary
 export type Family = 'corpus' | 'profile' | 'event';
 export type Passage = { heading: string; line: number; endLine: number; body: string; tokens: string[] };
 export type Edge = { source: string; target: string; kind: EdgeKind };
-export type Mention = { docId: string; entityId: string; line: number; endLine: number; heading?: string; excerpt: string; source: Source };
+export type Mention = { docId: string; entityId: string; line: number; endLine: number; heading?: string; excerpt: string; source: MemoryOrigin };
 
 const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
-const identifiers = /artifacts\/[^\s/\x60<>"#?\[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
+const identifiers = /[\w.-]+\/[^\s/\x60<>"#?\[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
 const stopwords = new Set('a an and are as at be by for from how i in is it of on or the to was were with you 的 了 与 和 把 是 在 我 你 请 什么 怎么 如何'.split(' '));
 export const normalized = (text: string) => text.normalize('NFC').toLowerCase().trim().replace(/\s+/g, ' ');
 export const uniqueNames = (names: string[]) => [...new Map(names.filter((name) => name.trim()).map((name) => [normalized(name), name.trim()])).values()];
@@ -55,7 +55,7 @@ export function passages(doc: MemoryDoc): Passage[] {
     const body = lines.slice(start, end).join('\n');
     result.push({ heading, line: start + 1, endLine: end, body, tokens: words(body, false) });
   };
-  if (doc.kind === 'file' && /\.md$/i.test(doc.meta?.relPath ?? '')) {
+  if (doc.kind === 'file' && /\.md$/i.test(doc.origin.doc ?? '')) {
     for (const [i, text] of lines.entries()) {
       const marker = text.match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);
       if (fence) {
@@ -94,11 +94,3 @@ export function seed(type: EntityType, key: string, name: string, aliases: strin
 }
 
 export const unregisteredPerson = (name: string) => seed('person', 'name:' + name, name);
-
-export const artifactPath = (doc?: string) => doc?.match(/^artifacts\/[^/]+?\.(?:md|txt)(?=$|\s)/i)?.[0];
-export function sourceOf(doc: MemoryDoc): Source | undefined {
-  if (doc.meta?.source?.topicId) return { ...doc.meta.source, topicId: doc.meta.source.topicId };
-  if (!doc.topicId) return undefined;
-  return { topicId: doc.topicId, ...(doc.kind === 'message' ? { messageId: doc.id } : {}),
-    ...(doc.meta?.relPath ? { doc: doc.meta.relPath } : {}) };
-}

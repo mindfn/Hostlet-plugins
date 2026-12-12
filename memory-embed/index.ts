@@ -8,7 +8,7 @@ import type {
   Action, Child, Ctx, ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryEngineContext,
   MemoryEngineStatus, MemorySearchFilters, MemorySearchMode, MemorySearchResult, Plugin, RankedDoc,
 } from 'hostlet/sdk';
-import { exact, filters, ftsPhrase } from './search.ts';
+import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 import { BACKENDS, E5_MODEL, backendOf, checkModel, defaultModel, detectDevice, diskFreeGB, embedPreview, supportsMlx } from './models.ts';
 import type { EmbedBackend } from './models.ts';
@@ -414,8 +414,6 @@ async function registerEmbed(ctx: Ctx, home: Home, ext: ExternalPluginContext): 
   async function search(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<RankedDoc>> {
     const activeDb = db!;
     const scope = filters(opts);
-    const direct = exact(query);
-    if (direct) return { by: 'exact', ...lookup('items m', direct, scope, '', opts.limit) };
     const mode = opts.mode ?? modes()[0]!.id;
     if (mode === 'lexical') {
       const words = lexical(query);

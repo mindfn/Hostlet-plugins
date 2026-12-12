@@ -1,17 +1,17 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode } from 'hostlet/sdk';
+import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode, MemoryOrigin, MemoryService } from 'hostlet/sdk';
 import { Catalog } from './catalog.ts';
-import { artifactPath, edgeKinds, normalized, passages, seed, sourceOf, structural, unregisteredPerson, words } from './model.ts';
-import type { EdgeKind, Entity, EntityView, Family, Mention, Profile, Source, TimelineEvent } from './model.ts';
+import { edgeKinds, normalized, passages, seed, structural, unregisteredPerson, words } from './model.ts';
+import type { EdgeKind, Entity, EntityView, Family, Mention, Profile, TimelineEvent } from './model.ts';
 import { search } from './search.ts';
 import type { IndexRow } from './search.ts';
 
 type Facts = { people: EntityView[]; entities: Entity[]; profiles: Profile[]; events: TimelineEvent[] };
 type Item = { id: string; family: Family; doc: MemoryDoc };
 type Positioned = { id: number; item: string; body: string; tokens: string; heading: string; line: number; endLine: number };
-export type GraphNode = { id: string; kind: 'entity' | 'document' | 'profile' | 'event'; type: string; label: string; text: string; source?: Source };
+export type GraphNode = { id: string; kind: 'entity' | 'document' | 'profile' | 'event'; type: string; label: string; text: string; source?: MemoryOrigin };
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS items (
     id TEXT PRIMARY KEY, family TEXT NOT NULL, kind TEXT NOT NULL, topic_id TEXT,
@@ -47,15 +47,18 @@ const MODES: MemorySearchMode[] = [
   { id: 'timeline', label: '时间线', about: '按事件和文档时间回放，输入 * 可浏览最新记录' },
   { id: 'lexical', label: '关键词', about: '加权全文检索' },
 ];
-function factKey(source: Source): string {
-  if (source.messageId) return source.messageId;
-  const file = artifactPath(source.doc);
-  return file ? 'file:' + source.topicId + ':' + file : 'page:' + source.topicId + ':summary';
+type Locations = Pick<MemoryService, 'resolveSource' | 'where'>;
+
+export function matchesOrigin(doc: MemoryDoc | undefined, target: MemoryOrigin): doc is MemoryDoc {
+  return !!doc && doc.origin.topicId === target.topicId && doc.origin.resource === target.resource
+    && doc.origin.messageId === target.messageId;
 }
 
-function factItem(record: Profile | TimelineEvent, docs: Map<string, MemoryDoc>, catalog: Catalog): Item | undefined {
-  const original = docs.get(factKey(record.source));
-  if (!original) return undefined;
+function factItem(record: Profile | TimelineEvent, docs: Map<string, MemoryDoc>, catalog: Catalog, locations: Locations): Item | undefined {
+  const target = locations.resolveSource(record.source);
+  if (!target) return;
+  const original = docs.get(target.id);
+  if (!matchesOrigin(original, target.origin)) return;
   const profile = 'subject' in record;
   const family = profile ? 'profile' : 'event';
   const person = profile ? record.subject : record.who;
@@ -63,9 +66,9 @@ function factItem(record: Profile | TimelineEvent, docs: Map<string, MemoryDoc>,
   const title = profile ? '人物画像 · ' + subject + ' · ' + record.dimension : '认知事件 · ' + record.title;
   const body = profile ? record.text : record.summary;
   return { id: record.id, family, doc: {
-    ...original, fingerprint: record.id + ':' + record.version, state: record.state, title, who: subject,
+    ...original, origin: target.origin, fingerprint: record.id + ':' + record.version, state: record.state, title, who: subject,
     text: title + '\n' + body, createdAt: profile ? record.createdAt : record.at, updatedAt: record.updatedAt,
-    meta: { source: record.source, ...(original.kind === 'file' ? { relPath: original.meta?.relPath } : {}) },
+    meta: { source: record.source },
   } };
 }
 
@@ -79,7 +82,19 @@ export class AtlasIndex implements MemoryEngine {
   private dirty = true;
   private projected?: Catalog;
 
-  constructor(facts: () => Facts) { this.facts = facts; }
+  private readonly locations: Locations;
+  private readonly origins = new Map<string, MemoryOrigin>();
+
+  constructor(facts: () => Facts, locations: Locations) {
+    this.facts = facts;
+    this.locations = locations;
+  }
+
+  origin(id: string): MemoryOrigin | undefined {
+    this.catalog();
+    return this.origins.get(id);
+  }
+
   modes() { return MODES; }
 
   open({ dir }: MemoryEngineContext): void {
@@ -93,6 +108,7 @@ export class AtlasIndex implements MemoryEngine {
     this.db?.close();
     this.db = undefined;
     this.projected = undefined;
+    this.origins.clear();
   }
 
   invalidate(): void { this.dirty = true; }
@@ -126,7 +142,7 @@ export class AtlasIndex implements MemoryEngine {
     for (const { id, family, doc } of items) {
       put.run(id, family, doc.kind, doc.topicId, doc.state, doc.createdAt, doc.fingerprint, JSON.stringify(doc));
       remove.run(id);
-      const metadata = tokenText([...doc.topicPath, ...doc.tags, doc.who, doc.meta?.relPath ?? ''].join(' '));
+      const metadata = tokenText([...doc.topicPath, ...doc.tags, doc.who, doc.origin.doc ?? ''].join(' '));
       const parts = passages(family === 'corpus' ? doc : { ...doc, kind: 'note' });
       for (const part of parts) {
         const row = passage.run(id, part.heading, part.line, part.endLine, part.body, part.tokens.join(' '));
@@ -190,7 +206,7 @@ export class AtlasIndex implements MemoryEngine {
     };
     for (const doc of docs.values()) {
       if (doc.kind === 'topic') addSeed(seed('project', doc.topicId!, doc.title), doc);
-      if (doc.kind === 'file') addSeed(seed('artifact', doc.id, doc.title, [doc.meta!.relPath!]), doc);
+      if (doc.kind === 'file') addSeed(seed('artifact', doc.id, doc.title, [doc.origin.doc!]), doc);
       if (doc.kind === 'message' || doc.kind === 'note') person(doc.who);
       for (const tag of doc.tags) addSeed(seed('concept', tag, tag), doc);
       const found = new Set([...doc.text.matchAll(/(?<!\x60)\x60([\p{L}][\p{L}\p{N}._/-]{2,79})\x60(?!\x60)/gu)].map((match) => match[1]!));
@@ -205,7 +221,7 @@ export class AtlasIndex implements MemoryEngine {
     for (const { subject, state } of profiles) if (state === 'active' && !subject.startsWith('ae_')) person(subject);
     for (const { who, state } of events) if (state === 'active' && !who.startsWith('ae_')) person(who);
     const catalog = new Catalog([...seeds.values()], entities);
-    const projected = [...profiles, ...events].flatMap((record) => factItem(record, docs, catalog) ?? []);
+    const projected = [...profiles, ...events].flatMap((record) => factItem(record, docs, catalog, this.locations) ?? []);
     this.transact(() => {
       db.exec("DELETE FROM items WHERE family <> 'corpus'; DELETE FROM entity_mentions; DELETE FROM edges");
       this.write(db, projected);
@@ -246,6 +262,8 @@ export class AtlasIndex implements MemoryEngine {
       }
     });
     this.dirty = false;
+    this.origins.clear();
+    for (const item of projected) this.origins.set(item.id, item.doc.origin);
     this.projected = catalog;
     return catalog;
   }
@@ -260,9 +278,10 @@ export class AtlasIndex implements MemoryEngine {
       FROM entity_mentions e JOIN passages p ON e.passage=p.id JOIN items m ON e.item=m.id
       WHERE e.entity=? ORDER BY m.created_at DESC,m.id,p.start_line LIMIT ?
     `).all(id, limit) as (Pick<Positioned, 'body' | 'heading' | 'line' | 'endLine'> & { docId: string; doc: string })[];
-    return rows.flatMap(({ docId, doc, body, heading, line, endLine }) => {
-      const source = sourceOf(JSON.parse(doc) as MemoryDoc);
-      return source ? [{ docId, entityId: id, line, endLine, heading: heading || undefined, excerpt: body.slice(0, 180), source }] : [];
+    return rows.map(({ docId, doc, body, heading, line, endLine }) => {
+      const { origin } = JSON.parse(doc) as MemoryDoc;
+      const source = { ...origin, url: this.locations.where(origin, { heading, line, endLine }).url };
+      return { docId, entityId: id, line, endLine, heading: heading || undefined, excerpt: body.slice(0, 180), source };
     });
   }
 
@@ -315,7 +334,7 @@ export class AtlasIndex implements MemoryEngine {
       if (!row) return undefined;
       const doc = JSON.parse(row.doc) as MemoryDoc;
       return { id, kind: row.family === 'corpus' ? 'document' : row.family, type: doc.kind,
-        label: doc.title || doc.text.slice(0, 55).replace(/\s+/g, ' '), text: doc.text.slice(0, 240), source: sourceOf(doc) };
+        label: doc.title || doc.text.slice(0, 55).replace(/\s+/g, ' '), text: doc.text.slice(0, 240), source: doc.origin };
     };
     const alias = focus && catalog.resolve(focus);
     const root = focus && node(alias ? alias.id : /^top_/.test(focus) ? 'topic:' + focus : focus);
