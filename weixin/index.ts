@@ -78,7 +78,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       const member = namespace && members.register(ctx, {
         namespace, name: collision ? '微信 ' + namespace.slice(0, 6) : '微信',
         handle: collision ? 'weixin-' + namespace.slice(0, 6) : 'weixin',
-        color: { primary: '#07c160' }, suggest: false, needsHandling: true,
+        color: { primary: '#07c160' }, suggest: false, needsHandling: true, ownerChannel: true,
         receive: ({ message, credential }) => {
           if (member && live && message.topicId !== store.route.activeTopicId) {
             if (allowProactivePush) member.reply({ credential, content: '请在微信的当前主题发送。' });

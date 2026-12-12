@@ -276,7 +276,7 @@ try {
   assert.ok(!timeline(one).some((m) => m.id === privateAnswer.id));
   assert.ok(!outbound('机主限定') && !outbound('隐藏通知'));
   const groupHead = timeline(two).find((m) => m.from.id === group && m.content.includes('群内提问'));
-  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, thread: groupHead.id, turnId: 'turn_fixture', read: [] });
+  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, replyTo: groupHead.id, turnId: 'turn_fixture' });
   host.runtime.get('messages').closeReply(pending.id, { status: 'failed', content: '失败草稿', parts: [] });
   host.runtime.get('messages').reopenReply(pending.id, 'retry_fixture');
   host.runtime.get('messages').closeReply(pending.id, { status: 'completed', content: '重试完成', parts: [] });
@@ -458,8 +458,14 @@ async function verifyRegistration(manualRoutes) {
     const chat = 'oc_scanned';
     assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     const firstWord = region + ' 主动首发';
+    const shown = [];
+    const stopShown = host.runtime._listen('owner.delivered', (payload) => { shown.push(payload); });
     const head = (await say(topicId, firstWord, [memberId])).message;
     const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
+    // Once Feishu took it, the scanned owner's chat counts as having been shown it.
+    await until(() => shown.some((one) => one.message === head.id), 'delivery confirmed to the host');
+    assert.deepEqual(shown.map(({ via, binding }) => [via, binding]), [[memberId, qrAppId + ':' + scanner]]);
+    stopShown();
     assert.equal(posted.idType, 'open_id'); assert.equal(posted.chat, scanner);
     assert.equal(posted.domain, region === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn');
     const sendFrame = async (input, from = scanner) => {
@@ -475,10 +481,18 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
+    const said = [];
+    const stopListening = host.runtime._listen('owner.said', (payload) => { said.push(payload); });
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
     const message = timeline(topicId).find((m) => m.content === text);
     assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
+    // The scanner's own typed text in the scanned single chat is the owner's own words; nobody else's is.
+    const own = said.find((one) => one.message.id === message.id);
+    assert.equal(own?.via, memberId); assert.equal(own?.event, 'om_' + region + '_in');
+    assert.equal(own?.binding, qrAppId + ':' + scanner);
+    assert.equal(said.length, 1);
+    stopListening();
     const followup = region + ' 引用回信';
     await say(topicId, followup, [memberId], message.id);
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');

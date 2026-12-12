@@ -9,6 +9,9 @@ import { TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
+/** An approval card asked on a member's behalf (no turn permission `ask`), still waiting: its text form can be answered. */
+const isApproval = (part: Message['parts'][number]) => part.type === 'card' && part.ask === undefined
+  && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval' && part.state === 'pending' && typeof part.by === 'string';
 type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const inboundHash = (content: string, attachments: number) => attachments ? hash(content + '\0att:' + attachments) : hash(content);
@@ -38,6 +41,7 @@ export class Bridge {
   private readonly store: BridgeStore;
   private readonly api: FeishuApi;
   private readonly allowProactivePush: boolean;
+  private readonly appId: string;
   private readonly byChat = new Map<string, Route>();
   private readonly byMember = new Map<string, Route>();
   private readonly direct?: Route;
@@ -46,7 +50,7 @@ export class Bridge {
   private running?: Promise<void>;
 
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[], allowProactivePush: boolean) {
-    this.ctx = ctx; this.store = store; this.api = api;
+    this.ctx = ctx; this.store = store; this.api = api; this.appId = account.appId;
     this.allowProactivePush = allowProactivePush;
     const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members'), config: ctx.get('config') };
     const profiles = [...host.members.list(), ...host.members.people()];
@@ -62,7 +66,7 @@ export class Bridge {
       const handle = availableLabel(handles, id, base, (n) => '-' + n);
       const member = host.members.register(ctx, {
         namespace: ns, name, handle, color: { primary: '#176b85' },
-        needsHandling: true, suggest: false,
+        needsHandling: true, suggest: false, ...(binding.owner && { ownerChannel: true as const }),
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const profile = host.members.get(member.id)!;
@@ -133,6 +137,9 @@ export class Bridge {
         this.byMember.has(message.from.id)) return false;
     if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
     if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
+    // An approval card waiting for the owner is a push to the scanned owner's own chat, whatever floor it is in:
+    // it goes only when push is on, and never on another route.
+    if (message.parts.some(isApproval)) return this.allowProactivePush && !!route.binding.owner;
     const head = message.thread && this.reader(route).get(message.thread);
     return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
   }
@@ -215,14 +222,18 @@ export class Bridge {
     const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
     const { targets } = mentions.parse(text, candidates);
     this.store.reserve(member.id, input.id, currentTopic.id, this.ctx.get('messages').lastSeq(currentTopic.id) + 1, inboundHash(content, attachments.length));
+    // Only the scanned owner's own single chat, typed text: the owner's own words for the host.
+    const owner = route.binding.owner && !input.group && input.sender === route.binding.recipient.id && input.typed
+      && !attachments.length && !fallbacks.length
+      ? { binding: this.appId + ':' + route.binding.recipient.id, event: input.id, ...(input.at !== undefined ? { at: input.at } : {}) } : undefined;
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
-        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }) });
+        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }), ...(owner && { owner }) });
       } else {
         message = member.send({ topicId: currentTopic.id, content, targets, threadable: true,
-          ...(attachments.length && { attachments }),
+          ...(attachments.length && { attachments }), ...(owner && { owner }),
           ...(currentSource && { replyTo: currentSource.id, visibility: currentSource.visibility }) }).message;
       }
     } catch (error) {
@@ -333,6 +344,11 @@ export class Bridge {
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');
+    // Shown in the scanned owner's own chat: a short reply there can answer this message.
+    if (source && route.binding.owner) {
+      const card = source.parts.find((part) => part.type === 'card');
+      route.member.delivered({ message: source.id, binding: this.appId + ':' + route.binding.recipient.id, ...(card?.type === 'card' && { rev: card.rev }) });
+    }
   }
 
   conversations() {

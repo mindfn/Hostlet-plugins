@@ -4,7 +4,8 @@ import { fetchBoundedBytes, MediaSizeError, sniffImageExt } from '../../shared/i
 export type Region = 'feishu' | 'lark';
 export type Account = { region: Region; appId: string; appSecret: string };
 export type Recipient = { type: 'chat_id' | 'open_id'; id: string };
-export type Binding = { recipient: Recipient; topicId?: string; name: string };
+/** `owner`: the single chat of the person who scanned the app into this host (verified), not a hand-filled id. */
+export type Binding = { recipient: Recipient; topicId?: string; name: string; owner?: true };
 export const domain = (region: Region) => region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 export const FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const FEISHU_FILE_MAX_BYTES = 30 * 1024 * 1024;
@@ -49,6 +50,8 @@ export type InboundMedia = { kind: 'image' | 'file' | 'audio'; key: string; name
 export type Inbound = {
   id: string; chat: string; group: boolean; sender: string; parent?: string;
   text: string; media: InboundMedia[]; mentions: Mention[];
+  /** A plain text message: what the sender typed (not rich text that may quote others, not a voice note). */
+  typed: boolean; at?: number;
 };
 
 function postContent(raw: Record<string, unknown>): { text: string; media: InboundMedia[] } {
@@ -120,8 +123,10 @@ export function parseMessage(event: unknown): Inbound | undefined {
       mentions.push({ key: mention.key, openId: id, name: typeof mention.name === 'string' ? mention.name : undefined });
     }
   }
+  const created = Number(m.create_time);
   return { id: m.message_id, chat: m.chat_id, sender: openId, group: m.chat_type === 'group',
-    parent: typeof m.parent_id === 'string' && m.parent_id || undefined, text, media, mentions };
+    parent: typeof m.parent_id === 'string' && m.parent_id || undefined, text, media, mentions,
+    typed: m.message_type === 'text', ...(Number.isFinite(created) && created > 0 ? { at: created } : {}) };
 }
 
 export function inboundText(message: Inbound, botId?: string): string | undefined {
