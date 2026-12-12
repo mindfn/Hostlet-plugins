@@ -98,11 +98,14 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           const source = quoted && host.messages.get(quoted.id);
           const anchor = source?.topicId === currentTopic.id ? source : undefined;
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
+          // The bot only hears the bound owner's private chat: typed text there is the owner's own words.
+          const owner = inbound.typed && !attachments.length && !fallbacks.length
+            ? { binding: account.botId + ':' + account.peerId, event: inbound.id } : undefined;
           const message = credential
-            ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }) })
+            ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }), ...(owner && { owner }) })
             : member.send({
               topicId: currentTopic.id, threadable: true, content, replyTo: anchor?.id,
-              targets, ...(attachments.length && { attachments }),
+              targets, ...(attachments.length && { attachments }), ...(owner && { owner }),
             }).message;
           store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
         }

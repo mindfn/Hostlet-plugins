@@ -38,6 +38,7 @@ export class Bridge {
   private readonly store: BridgeStore;
   private readonly api: FeishuApi;
   private readonly allowProactivePush: boolean;
+  private readonly appId: string;
   private readonly byChat = new Map<string, Route>();
   private readonly byMember = new Map<string, Route>();
   private readonly direct?: Route;
@@ -46,7 +47,7 @@ export class Bridge {
   private running?: Promise<void>;
 
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[], allowProactivePush: boolean) {
-    this.ctx = ctx; this.store = store; this.api = api;
+    this.ctx = ctx; this.store = store; this.api = api; this.appId = account.appId;
     this.allowProactivePush = allowProactivePush;
     const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members'), config: ctx.get('config') };
     const profiles = [...host.members.list(), ...host.members.people()];
@@ -62,7 +63,7 @@ export class Bridge {
       const handle = availableLabel(handles, id, base, (n) => '-' + n);
       const member = host.members.register(ctx, {
         namespace: ns, name, handle, color: { primary: '#176b85' },
-        needsHandling: true, suggest: false,
+        needsHandling: true, suggest: false, ...(binding.owner && { ownerChannel: true as const }),
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const profile = host.members.get(member.id)!;
@@ -215,14 +216,18 @@ export class Bridge {
     const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
     const { targets } = mentions.parse(text, candidates);
     this.store.reserve(member.id, input.id, currentTopic.id, this.ctx.get('messages').lastSeq(currentTopic.id) + 1, inboundHash(content, attachments.length));
+    // Only the scanned owner's own single chat, typed text: the owner's own words for the host.
+    const owner = route.binding.owner && !input.group && input.sender === route.binding.recipient.id && input.typed
+      && !attachments.length && !fallbacks.length
+      ? { binding: this.appId + ':' + route.binding.recipient.id, event: input.id, ...(input.at !== undefined ? { at: input.at } : {}) } : undefined;
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
-        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }) });
+        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }), ...(owner && { owner }) });
       } else {
         message = member.send({ topicId: currentTopic.id, content, targets, threadable: true,
-          ...(attachments.length && { attachments }),
+          ...(attachments.length && { attachments }), ...(owner && { owner }),
           ...(currentSource && { replyTo: currentSource.id, visibility: currentSource.visibility }) }).message;
       }
     } catch (error) {

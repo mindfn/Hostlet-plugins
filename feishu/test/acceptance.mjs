@@ -475,10 +475,18 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
+    const said = [];
+    const stopListening = host.runtime._listen('owner.said', (payload) => { said.push(payload); });
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
     const message = timeline(topicId).find((m) => m.content === text);
     assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
+    // The scanner's own typed text in the scanned single chat is the owner's own words; nobody else's is.
+    const own = said.find((one) => one.message.id === message.id);
+    assert.equal(own?.via, memberId); assert.equal(own?.event, 'om_' + region + '_in');
+    assert.equal(own?.binding, qrAppId + ':' + scanner);
+    assert.equal(said.length, 1);
+    stopListening();
     const followup = region + ' 引用回信';
     await say(topicId, followup, [memberId], message.id);
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');

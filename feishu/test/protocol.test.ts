@@ -98,3 +98,13 @@ test('binding identity survives renaming and secret rotation, and separates regi
   assert.equal(domain('lark'), 'https://open.larksuite.com');
 });
 
+
+test('only a plain text message counts as what the sender typed', () => {
+  const event = (message_type: string, content: object) => ({ sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+    message: { chat_id: 'oc_dm', message_id: 'om_' + message_type, message_type, chat_type: 'p2p', content: JSON.stringify(content), create_time: '1700000000000' } });
+  const text = parseMessage(event('text', { text: '可以' }))!;
+  assert.equal(text.typed, true);
+  assert.equal(text.at, 1700000000000);
+  assert.equal(parseMessage(event('post', { zh_cn: { content: [[{ tag: 'text', text: '可以' }]] } }))!.typed, false);
+  assert.equal(parseMessage(event('audio', {}))!.typed, false);
+});

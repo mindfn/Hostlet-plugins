@@ -70,6 +70,8 @@ export interface Inbound {
   text: string;
   media: InboundMedia[];
   quote?: string;
+  /** Only typed text: no voice (its transcript is not the sender's own words), media or file. */
+  typed: boolean;
 }
 
 export type Scan =
@@ -276,7 +278,8 @@ export async function getUpdates(account: Account, cursor: string, signal: Abort
     const id = present(message.message_id) ? 'message:' + message.message_id :
       present(message.client_id) ? 'client:' + message.client_id : `batch:${next}:${index}`;
     const quote = message.item_list?.find((item) => present(item.ref_msg?.svr_id))?.ref_msg?.svr_id;
-    messages.push({ id, text, media, context: message.context_token, quote });
+    const typed = (message.item_list ?? []).every((item) => (item.type ?? 1) === 1);
+    messages.push({ id, text, media, context: message.context_token, quote, typed });
   }
   return { cursor: next, messages };
 }
