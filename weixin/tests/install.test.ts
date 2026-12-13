@@ -148,7 +148,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.deepEqual(floor.to, [echo.id]);
     assert.deepEqual([echoReply.thread, echoReply.replyTo], [floor.id, floor.id]);
     // Only the package under test declares the scanned chat as the owner's own; an older package does not.
-    if (!previous) assert.ok(host!.runtime.get('members').ownerSources().includes(weixin.id));
+    if (!previous) assert.ok(host!.runtime.get('members').ownerAliases().includes(weixin.id));
     assert.equal(echoReply.to.includes(weixin.id), false);
     assert.equal(sentText(work()[0]!), '【Echo】\nEcho via message event');
     assert.equal(work()[0]!.context_token, 'context-one');

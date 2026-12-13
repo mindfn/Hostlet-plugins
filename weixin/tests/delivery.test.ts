@@ -172,7 +172,7 @@ test('owner list with push '+push+'', async () => {
     assert.deepEqual(messages(before.id).find((message) => message.content === ordinary)?.to, [assistant.id]);
     assert.deepEqual(messages(before.id).find((message) => message.content === named)?.to, [explicit.id]);
     // The scanned chat is declared as the owner's own: no registration step.
-    assert.deepEqual(rt().get('members').ownerSources(),[member.id]);
+    assert.deepEqual(rt().get('members').ownerAliases(),[member.id]);
     if(!push) {
       const disabling=nextReload(host,'weixin');
       await call('/api/config',{scope:'plugin:weixin',updates:{allowProactivePush:'false'}},'PUT');

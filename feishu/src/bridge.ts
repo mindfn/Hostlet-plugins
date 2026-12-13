@@ -68,7 +68,7 @@ export class Bridge {
         namespace: ns, name, handle, color: { primary: '#176b85' },
         needsHandling: true, suggest: false,
         // Only the scanned owner's own single chat is the owner's own words; hand-filled chats and groups are not.
-        ...(binding.owner && { ownerSource: true as const }),
+        ...(binding.owner && { ownerAlias: true as const }),
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const profile = host.members.get(member.id)!;

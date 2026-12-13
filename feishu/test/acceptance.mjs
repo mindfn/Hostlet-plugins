@@ -476,7 +476,7 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
     // Only the scanned single chat is declared as the owner's own; hand-filled chats and groups are not.
-    assert.ok(host.runtime.get('members').ownerSources().includes(memberId));
+    assert.ok(host.runtime.get('members').ownerAliases().includes(memberId));
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
     const message = await until(() => timeline(topicId).find((m) => m.content === text), 'scanner message');
