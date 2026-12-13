@@ -33,9 +33,19 @@ export class BridgeStore {
       'CREATE INDEX IF NOT EXISTS outbound_due ON outbound(state,due);' +
       'CREATE TABLE IF NOT EXISTS sent(member TEXT, host TEXT, part INTEGER, external TEXT NOT NULL, PRIMARY KEY(member,host,part), UNIQUE(member,external));' +
       'CREATE INDEX IF NOT EXISTS sent_external ON sent(external);' +
-      'CREATE TABLE IF NOT EXISTS binding_settings(member TEXT PRIMARY KEY, topic TEXT NOT NULL);'
+      'CREATE TABLE IF NOT EXISTS binding_settings(member TEXT PRIMARY KEY, topic TEXT NOT NULL);' +
+      'CREATE TABLE IF NOT EXISTS last_pushed(member TEXT PRIMARY KEY, topic TEXT NOT NULL, message TEXT NOT NULL);'
     );
   }
+  /** The latest Hostlet message sent to this chat in its current topic: what an unquoted reply there answers. */
+  lastPushed(member: string, topic: string) {
+    const row = this.db.prepare('SELECT topic, message FROM last_pushed WHERE member=?').get(member) as { topic: string; message: string } | undefined;
+    return row?.topic === topic ? row.message : undefined;
+  }
+  pushed(member: string, topic: string, message: string) {
+    this.db.prepare('INSERT INTO last_pushed(member,topic,message) VALUES(?,?,?) ON CONFLICT(member) DO UPDATE SET topic=excluded.topic, message=excluded.message').run(member, topic, message);
+  }
+  forgetPushed(member: string) { this.db.prepare('DELETE FROM last_pushed WHERE member=?').run(member); }
   close() { this.db.close(); }
 
   // Only the binding table authorizes a manual conversation to receive from a topic.

@@ -28,6 +28,9 @@ export class Store {
         CREATE TABLE IF NOT EXISTS inbound (
           provider_id TEXT PRIMARY KEY, floor TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS last_pushed (
+          slot INTEGER PRIMARY KEY CHECK (slot = 1), topic TEXT NOT NULL, message TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS inbound_floor ON inbound (floor);
         CREATE TABLE IF NOT EXISTS outbox (
           id TEXT PRIMARY KEY, floor TEXT, credential TEXT,
@@ -77,6 +80,20 @@ export class Store {
   session() {
     return this.db.prepare('SELECT cursor, context_token AS context FROM state WHERE slot = 1').get() as
       { cursor: string; context: string | null };
+  }
+
+  /** The latest Hostlet message sent to this chat in its current topic: what an unquoted reply there answers. */
+  lastPushed(topicId: string): string | undefined {
+    const row = this.db.prepare('SELECT topic, message FROM last_pushed WHERE slot = 1').get() as { topic: string; message: string } | undefined;
+    return row?.topic === topicId ? row.message : undefined;
+  }
+
+  pushed(topicId: string, messageId: string) {
+    this.db.prepare('INSERT INTO last_pushed (slot, topic, message) VALUES (1, ?, ?) ON CONFLICT(slot) DO UPDATE SET topic = excluded.topic, message = excluded.message').run(topicId, messageId);
+  }
+
+  forgetPushed() {
+    this.db.prepare('DELETE FROM last_pushed').run();
   }
 
   advance(cursor: string) {

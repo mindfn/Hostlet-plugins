@@ -194,37 +194,50 @@ test('owner list with push '+push+'', async () => {
     assert.equal(delivered(),push);
     assert.deepEqual(state.runs,push?['flip a']:[]);
 
-    // A real approval card waiting for the owner: pushed as text, confirmed as shown, and answered in the chat.
-    const shown:{message:string;rev?:number}[]=[];
-    const offShown=(host.runtime as unknown as {_listen(k:string,f:(p:unknown)=>unknown):()=>void})._listen('owner.delivered',(p)=>{shown.push(p as {message:string;rev?:number});});
-    const asked=String(await rt().get('entry').say('demo.flip',{what:'b'},caller));
-    const card=asked.match(/msg_[a-z0-9]+/)![0];
-    const cardSent=()=>provider.sent.filter((m)=>m.client_id==='hostlet-'+card).length;
-    if(push)await until(()=>cardSent()===1 && shown.some((one)=>one.message===card),'approval card reached the chat');
-    else await delay(800);
-    assert.equal(cardSent(),push?1:0);
-    assert.equal(shown.some((one)=>one.message===card && one.rev===0),push);
-    batch('checklist','card-reply',inbound('1000','可以','old-context',{create_time_ms:Date.now()}));
-    const yes=()=>messages(before.id).find(m=>m.from.id===member.id && m.content==='可以');
-    await until(yes,'owner reply to the card through iLink');
-    let settled='';
-    try {settled=String(await rt().get('entry').say('host.approval_consent',{consent:yes()!.id},caller));}
-    catch(e){settled='ERR '+(e as Error).message;}
+    const ask2=(what:string,extra:object={})=>rt().get('entry').say('demo.flip',{what},{...caller,...extra}).then(String);
+    const sentOnce=(id:string)=>provider.sent.filter((m)=>m.client_id==='hostlet-'+id).length;
+    const ownerSays=async(id:string,text:string,cursor:[string,string])=>{
+      batch(cursor[0],cursor[1],inbound(id,text,'old-context',{create_time_ms:Date.now()}));
+      await until(()=>messages(before.id).concat(messages(after.id)).some(m=>m.from.id===member.id && m.content===text),'owner reply '+text);
+      return messages(before.id).concat(messages(after.id)).find(m=>m.from.id===member.id && m.content===text)!;
+    };
+    const settle=async(words:{id:string})=>{
+      try {return String(await rt().get('entry').say('host.approval_consent',{consent:words.id},caller));}
+      catch(e){return 'ERR '+(e as Error).message;}
+    };
+
+    // The latest message pushed to the chat is a pending approval card: an unquoted yes answers it and it runs once.
+    const card=(await ask2('b')).match(/msg_[a-z0-9]+/)![0];
+    if(push)await until(()=>sentOnce(card)===1,'approval card reached the chat');
+    await delay(push?300:800);
+    assert.equal(sentOnce(card),push?1:0);
+    const yes=await ownerSays('1000','可以',['checklist','card-reply']);
+    assert.equal(yes.replyTo===card,push);
+    const settled=await settle(yes);
     if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
     else await delay(500);
     assert.deepEqual(state.runs.filter((r)=>r==='flip b'),push?['flip b']:[], settled);
-    // In the owner's own WeChat floor: an ordinary reply goes out either way, an approval card only when push is on.
+
+    // The latest pushed is an ordinary message: the yes answers that message and settles no card.
+    const pending=(await ask2('c')).match(/msg_[a-z0-9]+/)![0];
+    if(push)await until(()=>sentOnce(pending)===1,'second card sent');
+    // Let the member's own replies to earlier messages go out first, so the plain message is the latest pushed.
+    await until(()=>rt().get('a2a').live(before.id).length===0,'members idle');
+    await delay(800);
     const floorHead=messages(before.id).find(m=>m.from.id===member.id && m.content===ordinary)!;
     const plain=rt().get('a2a').send({topicId:before.id,from:{kind:'member',id:assistant.id},content:'楼内普通回信',replyTo:floorHead.id,targets:[]}).message;
-    await until(()=>provider.sent.some((m)=>m.client_id==='hostlet-'+plain.id),'ordinary floor reply sent');
-    const inFloor=String(await rt().get('entry').say('demo.flip',{what:'c'},{...caller,replyTo:floorHead.id}));
-    const floorCard=inFloor.match(/msg_[a-z0-9]+/)![0];
-    assert.equal(rt().get('messages').get(floorCard)!.thread,floorHead.id);
-    if(push)await until(()=>shown.some((one)=>one.message===floorCard),'floor card shown');
-    else await delay(800);
-    assert.equal(provider.sent.filter((m)=>m.client_id==='hostlet-'+floorCard).length,push?1:0);
-    assert.equal(shown.some((one)=>one.message===floorCard),push);
-    offShown();
+    await until(()=>sentOnce(plain.id)===1,'ordinary floor reply sent');
+    await delay(300); // the bridge records what it pushed right after the platform accepts it
+    const toPlain=await ownerSays('1001','好的',['card-reply','plain-reply']);
+    assert.equal(toPlain.replyTo,plain.id);
+    assert.match(await settle(toPlain),/^ERR/);
+    assert.equal(state.runs.includes('flip c'),false);
+
+    // After switching topics, nothing has been pushed there yet: the reply answers nothing.
+    assert.equal((await call<ConfigurationOperationResult>('/api/plugins/weixin/topic/select',{topicId:after.id})).state,'done');
+    const fresh=await ownerSays('1002','收到',['plain-reply','switched']);
+    assert.equal(fresh.topicId,after.id);
+    assert.equal(fresh.replyTo,null);
   } finally {
     await host.stop();
     await provider.close();

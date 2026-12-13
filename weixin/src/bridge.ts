@@ -31,11 +31,6 @@ function isApproval(part: Message['parts'][number]): boolean {
   return part.type === 'card' && part.ask === undefined && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval'
     && part.state === 'pending' && typeof part.by === 'string';
 }
-/** The version of the approval card a message carries, when it carries one. */
-function cardRev(message: Message): number | undefined {
-  const part = message.parts.find((one) => one.type === 'card');
-  return part?.type === 'card' ? part.rev : undefined;
-}
 
 function downloadFailureText(media: InboundMedia): string {
   if (media.kind === 'image') return '［图片下载失败］';
@@ -53,6 +48,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
   let transmitting: AbortController | undefined;
   let transportBackoff = SEND_RETRY_DELAY_MS;
   const router = new TopicRouter(host, member.id, store.route, () => {
+    // A new topic starts with nothing pushed: an unquoted reply there answers nothing until something is sent.
+    store.forgetPushed();
     const discarded = store.discardPending();
     transmitting?.abort();
     sendingError = undefined;
@@ -106,7 +103,9 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
           const { targets } = mentions.parse(inbound.text, candidates);
           const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
-          const source = quoted && host.messages.get(quoted.id);
+          // WeChat has no quote here: the reply answers the latest message pushed to this chat in this topic.
+          const latest = !inbound.quote ? store.lastPushed(currentTopic.id) : undefined;
+          const source = quoted ? host.messages.get(quoted.id) : latest ? host.messages.get(latest) : undefined;
           const anchor = source?.topicId === currentTopic.id ? source : undefined;
           const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
           // The bot only hears the bound owner's private chat: typed text there is the owner's own words.
@@ -142,8 +141,6 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       }
       const parts: OutboundPart[] = [];
       let topicId: string | undefined;
-      /** The card version in the text being sent: what the owner will have been shown. */
-      let shownRev: number | undefined;
       if (item.control !== null) {
         parts.push({ kind: 'text', text: item.control });
       } else {
@@ -157,7 +154,6 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
           continue;
         }
         topicId = message.topicId;
-        shownRev = cardRev(message);
         if (message.content.trim()) {
           const name = host.members.get(message.from.id)?.name ?? message.from.id;
           parts.push({ kind: 'text', text: `【${name}】\n${message.content.trim()}` });
@@ -235,10 +231,8 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       }
       if (failed || work?.signal.aborted) continue;
       store.settle(item.id, { state: 'sent', providerId });
-      // The platform took it: the owner's chat shows this message, so a short reply there can answer it.
-      if (item.control === null) {
-        member.delivered({ message: item.id, binding: account.botId + ':' + account.peerId, ...(shownRev !== undefined && { rev: shownRev }) });
-      }
+      // The latest message this chat was shown in its topic: an unquoted reply answers it.
+      if (item.control === null && topicId) store.pushed(topicId, item.id);
       sendingError = undefined;
       transportBackoff = SEND_RETRY_DELAY_MS;
     }

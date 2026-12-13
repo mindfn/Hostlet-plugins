@@ -458,14 +458,8 @@ async function verifyRegistration(manualRoutes) {
     const chat = 'oc_scanned';
     assert.equal(host.runtime.get('members').get(memberId).suggest, false);
     const firstWord = region + ' 主动首发';
-    const shown = [];
-    const stopShown = host.runtime._listen('owner.delivered', (payload) => { shown.push(payload); });
     const head = (await say(topicId, firstWord, [memberId])).message;
     const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
-    // Once Feishu took it, the scanned owner's chat counts as having been shown it.
-    await until(() => shown.some((one) => one.message === head.id), 'delivery confirmed to the host');
-    assert.deepEqual(shown.map(({ via, binding }) => [via, binding]), [[memberId, qrAppId + ':' + scanner]]);
-    stopShown();
     assert.equal(posted.idType, 'open_id'); assert.equal(posted.chat, scanner);
     assert.equal(posted.domain, region === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn');
     const sendFrame = async (input, from = scanner) => {
@@ -494,8 +488,41 @@ async function verifyRegistration(manualRoutes) {
     assert.equal(said.length, 1);
     stopListening();
     const followup = region + ' 引用回信';
-    await say(topicId, followup, [memberId], message.id);
+    const followMessage = (await say(topicId, followup, [memberId], message.id)).message;
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
+    await delay(200);
+    // Without a Feishu quote, a reply answers the latest message pushed to this chat in this topic.
+    const unquoted = region + ' 不带引用的回复';
+    const plainEvent = event('om_' + region + '_plain', chat, unquoted);
+    plainEvent.message.create_time = String(Date.now());
+    await sendFrame(plainEvent);
+    const plainReply = await until(() => timeline(topicId).find((m) => m.content === unquoted), 'unquoted reply');
+    assert.equal(plainReply.replyTo, followMessage.id);
+    const echoMember = host.runtime.get('members').list().find((m) => m.adapter === 'echo');
+    if (echoMember) await assert.rejects(host.runtime.get('entry').say('host.approval_consent', { consent: plainReply.id }, { member: echoMember, topicId }), /不是直接回复/);
+    // The latest pushed is a pending approval card: an unquoted yes answers it, and the owner's words settle it once.
+    const entry = host.runtime.get('entry'), membersService = host.runtime.get('members');
+    const requester = membersService.list().find((m) => m.adapter === 'echo') ?? membersService.save({ name: 'Echo ' + region, handle: 'echo-' + region, adapter: 'echo' });
+    const target = membersService.save({ name: 'Target ' + region, handle: 'target-' + region, adapter: 'echo' });
+    const asked = String(await entry.say('members.save', { id: target.id, options: { effort: 'high' } }, { member: requester, topicId, why: '验收' }));
+    const cardId = asked.match(/msg_[a-z0-9]+/)[0];
+    await until(() => sent.some((m) => m.text.includes('修改成员设置')), 'approval card pushed to the chat');
+    await delay(200);
+    const yes = region + ' 可以';
+    const yesEvent = event('om_' + region + '_yes', chat, yes);
+    yesEvent.message.create_time = String(Date.now());
+    await sendFrame(yesEvent);
+    const yesReply = await until(() => timeline(topicId).find((m) => m.content === yes), 'owner yes');
+    assert.equal(yesReply.replyTo, cardId);
+    assert.match(String(await entry.say('host.approval_consent', { consent: yesReply.id }, { member: requester, topicId })), /已按机主原话批准/);
+    await until(() => membersService.get(target.id).options?.effort === 'high', 'approved change applied');
+    // After switching topics, nothing has been pushed there yet: a reply answers nothing.
+    const elsewhere = host.runtime.get('topics').create({ title: region + ' 切换后的主题' });
+    assert.equal((await http('/api/plugins/feishu/route/select', { conversation: memberId, topicId: elsewhere.id })).state, 'done');
+    const fresh = region + ' 切换后第一句';
+    await sendFrame(event('om_' + region + '_fresh', chat, fresh));
+    const freshReply = await until(() => timeline(elsewhere.id).find((m) => m.content === fresh), 'reply after switching');
+    assert.equal(freshReply.replyTo, null);
 
     await afterConfigReload(() => qr('disconnect'));
     assert.equal((await status()).state, 'unconfigured');

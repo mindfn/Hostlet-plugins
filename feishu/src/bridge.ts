@@ -73,7 +73,8 @@ export class Bridge {
       handles.set(profile.handle, member.id);
       names.set(profile.name, member.id);
       const state = store.routes.open(member.id, binding.topicId);
-      const discard = (oldTopic: string) => store.discard(member.id, oldTopic);
+      // A new topic starts with nothing pushed: an unquoted reply there answers nothing until something is sent.
+      const discard = (oldTopic: string) => { store.forgetPushed(member.id); return store.discard(member.id, oldTopic); };
       const router = new TopicRouter(host, member.id, state, discard);
       const route: Route = { binding, member, router, tail: Promise.resolve() };
       if (binding.recipient.type === 'chat_id' && binding.topicId) {
@@ -213,8 +214,12 @@ export class Bridge {
       return;
     }
     if (anchor && anchor.topic !== currentTopic.id) return;
-    const currentSource = anchor && this.reader(route).get(anchor.host);
-    if (anchor && (!currentSource || currentSource.topicId !== currentTopic.id)) return;
+    const quotedSource = anchor && this.reader(route).get(anchor.host);
+    if (anchor && (!quotedSource || quotedSource.topicId !== currentTopic.id)) return;
+    // No quote: the reply answers the latest message pushed to this chat in this topic.
+    const latest = !input.parent ? this.store.lastPushed(member.id, currentTopic.id) : undefined;
+    const pushedSource = latest ? this.reader(route).get(latest) : undefined;
+    const currentSource = quotedSource || (pushedSource?.topicId === currentTopic.id ? pushedSource : undefined);
     const body = [text, ...fallbacks].filter(Boolean).join('\n');
     const content = input.group ? [body, '（飞书群成员 ' + input.sender + '）'].filter(Boolean).join('\n\n') : body;
     if (!content && !attachments.length) return;
@@ -344,11 +349,8 @@ export class Bridge {
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');
-    // Shown in the scanned owner's own chat: a short reply there can answer this message.
-    if (source && route.binding.owner) {
-      const card = source.parts.find((part) => part.type === 'card');
-      route.member.delivered({ message: source.id, binding: this.appId + ':' + route.binding.recipient.id, ...(card?.type === 'card' && { rev: card.rev }) });
-    }
+    // The latest message this chat was shown in its topic: an unquoted reply answers it.
+    if (source) this.store.pushed(row.member, source.topicId, source.id);
   }
 
   conversations() {
