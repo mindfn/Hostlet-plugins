@@ -55,7 +55,7 @@ export class Store {
       `);
       if (this.db.prepare('SELECT session FROM state WHERE slot = 1').get()?.session !== sessionId) {
         this.transaction(() => {
-          this.db.exec('DELETE FROM inbound; DELETE FROM outbox_parts; DELETE FROM outbox; DELETE FROM state');
+          this.db.exec('DELETE FROM inbound; DELETE FROM outbox_parts; DELETE FROM outbox; DELETE FROM last_pushed; DELETE FROM state');
           this.db.prepare('INSERT INTO state (slot, session) VALUES (1, ?)').run(sessionId);
         });
       }

@@ -171,6 +171,8 @@ test('owner list with push '+push+'', async () => {
       sent(/^【指定成员】\n显式点名回信$/), '/use takes effect in the same batch, with default and explicit replies');
     assert.deepEqual(messages(before.id).find((message) => message.content === ordinary)?.to, [assistant.id]);
     assert.deepEqual(messages(before.id).find((message) => message.content === named)?.to, [explicit.id]);
+    // The scanned chat is declared as the owner's own: no registration step.
+    assert.deepEqual(rt().get('members').ownerSources(),[member.id]);
     if(!push) {
       const disabling=nextReload(host,'weixin');
       await call('/api/config',{scope:'plugin:weixin',updates:{allowProactivePush:'false'}},'PUT');
@@ -188,7 +190,7 @@ test('owner list with push '+push+'', async () => {
     const reply=()=>messages(before.id).find(m=>m.from.id===member.id && m.content==='好');
     await until(reply,'ordinary reply through iLink');
     let result='';
-    try {result=String(await rt().get('entry').say('host.approval_consent',{consent:reply()!.id},caller));}
+    try {result=String(await rt().get('entry').say('host.approval_propose',{consent:reply()!.id,why:'机主原话'},caller));}
     catch(e){result='ERR '+(e as Error).message;}
     await delay(350);
     assert.equal(delivered(),push);
@@ -201,8 +203,10 @@ test('owner list with push '+push+'', async () => {
       await until(()=>messages(before.id).concat(messages(after.id)).some(m=>m.from.id===member.id && m.content===text),'owner reply '+text);
       return messages(before.id).concat(messages(after.id)).find(m=>m.from.id===member.id && m.content===text)!;
     };
-    const settle=async(words:{id:string})=>{
-      try {return String(await rt().get('entry').say('host.approval_consent',{consent:words.id},caller));}
+    // The member relays the owner's words as the owner's answer to the card they reply to.
+    const settle=async(words:{id:string},card:string)=>{
+      const rev=(rt().get('cards').get(card)!.parts[0] as unknown as {rev:number}).rev;
+      try {return String(await rt().get('entry').say('cards.answer',{id:card,rev,approved:true,on:words.id},caller));}
       catch(e){return 'ERR '+(e as Error).message;}
     };
 
@@ -213,7 +217,7 @@ test('owner list with push '+push+'', async () => {
     assert.equal(sentOnce(card),push?1:0);
     const yes=await ownerSays('1000','可以',['checklist','card-reply']);
     assert.equal(yes.replyTo===card,push);
-    const settled=await settle(yes);
+    const settled=await settle(yes,card);
     if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
     else await delay(500);
     assert.deepEqual(state.runs.filter((r)=>r==='flip b'),push?['flip b']:[], settled);
@@ -230,7 +234,7 @@ test('owner list with push '+push+'', async () => {
     await delay(300); // the bridge records what it pushed right after the platform accepts it
     const toPlain=await ownerSays('1001','好的',['card-reply','plain-reply']);
     assert.equal(toPlain.replyTo,plain.id);
-    assert.match(await settle(toPlain),/^ERR/);
+    assert.match(await settle(toPlain,pending),/^ERR/);
     assert.equal(state.runs.includes('flip c'),false);
 
     // After switching topics, nothing has been pushed there yet: the reply answers nothing.

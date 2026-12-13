@@ -135,10 +135,6 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.ok(!JSON.stringify(await call('/api/config?scope=plugin:weixin')).includes(token));
     assert.ok(!JSON.stringify(linked).includes(token));
 
-    // Typed text from the bound peer is marked as the owner's own words for the host.
-    const said: { message: { id: string }; via?: string; binding?: string; event?: string }[] = [];
-    (host!.runtime as unknown as { _listen(key: string, fn: (payload: unknown) => unknown): () => void })
-      ._listen('owner.said', (event) => { said.push(event as (typeof said)[number]); });
     provider.batches.set('', { cursor: 'cursor-one', messages: [
       inbound('18446744073709551614', 'Test message\n!say Echo via message event', 'context-one'),
       inbound('3', 'outside peer', 'foreign', { from_user_id: 'another@im.wechat' }),
@@ -151,13 +147,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const echoReply = initial.find((message) => message.from.id === echo.id)!;
     assert.deepEqual(floor.to, [echo.id]);
     assert.deepEqual([echoReply.thread, echoReply.replyTo], [floor.id, floor.id]);
-    // Only the package under test marks the owner's words; an older package installed for the upgrade check does not.
-    if (!previous) {
-      const owned = said.find((one) => one.message.id === floor.id);
-      assert.equal(owned?.via, weixin.id);
-      assert.equal(owned?.event, 'message:18446744073709551614');
-      assert.match(owned?.binding ?? '', /:test-owner@im\.wechat$/);
-    }
+    // Only the package under test declares the scanned chat as the owner's own; an older package does not.
+    if (!previous) assert.ok(host!.runtime.get('members').ownerSources().includes(weixin.id));
     assert.equal(echoReply.to.includes(weixin.id), false);
     assert.equal(sentText(work()[0]!), '【Echo】\nEcho via message event');
     assert.equal(work()[0]!.context_token, 'context-one');
@@ -330,13 +321,6 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       assert.equal(attempts(following).length, 0);
     });
 
-    // A voice note's transcript is text, but not typed by the owner: it is not marked as their words.
-    provider.batches.set('typed-probe', { cursor: 'typed-probe', messages: [
-      inbound('70', '可以', 'probe', { create_time_ms: 1700000000000 }),
-      inbound('71', '', 'probe', { item_list: [{ type: 3, voice_item: { text: '可以' } }] }),
-    ] });
-    const probe = await getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, 'typed-probe', AbortSignal.timeout(3_000));
-    assert.deepEqual(probe.messages.map(({ text, typed, at }) => [text, typed, at]), [['可以', true, 1700000000000], ['可以', false, undefined]]);
     provider.expire();
     await assert.rejects(
       getUpdates({ origin: 'https://api.weixin.qq.com', botId: 'fixture@im.bot', peerId: peer, token }, '', AbortSignal.timeout(3_000)),

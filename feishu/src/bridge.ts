@@ -66,7 +66,9 @@ export class Bridge {
       const handle = availableLabel(handles, id, base, (n) => '-' + n);
       const member = host.members.register(ctx, {
         namespace: ns, name, handle, color: { primary: '#176b85' },
-        needsHandling: true, suggest: false, ...(binding.owner && { ownerChannel: true as const }),
+        needsHandling: true, suggest: false,
+        // Only the scanned owner's own single chat is the owner's own words; hand-filled chats and groups are not.
+        ...(binding.owner && { ownerSource: true as const }),
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const profile = host.members.get(member.id)!;
@@ -227,18 +229,14 @@ export class Bridge {
     const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
     const { targets } = mentions.parse(text, candidates);
     this.store.reserve(member.id, input.id, currentTopic.id, this.ctx.get('messages').lastSeq(currentTopic.id) + 1, inboundHash(content, attachments.length));
-    // Only the scanned owner's own single chat, typed text: the owner's own words for the host.
-    const owner = route.binding.owner && !input.group && input.sender === route.binding.recipient.id && input.typed
-      && !attachments.length && !fallbacks.length
-      ? { binding: this.appId + ':' + route.binding.recipient.id, event: input.id, ...(input.at !== undefined ? { at: input.at } : {}) } : undefined;
     let message: Message;
     try {
       if (credential && anchor) {
         this.store.useGrant(member.id, anchor.host, input.id);
-        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }), ...(owner && { owner }) });
+        message = member.reply({ credential, content, targets, ...(attachments.length && { attachments }) });
       } else {
         message = member.send({ topicId: currentTopic.id, content, targets, threadable: true,
-          ...(attachments.length && { attachments }), ...(owner && { owner }),
+          ...(attachments.length && { attachments }),
           ...(currentSource && { replyTo: currentSource.id, visibility: currentSource.visibility }) }).message;
       }
     } catch (error) {

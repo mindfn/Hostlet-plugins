@@ -475,31 +475,22 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
-    const said = [];
-    const stopListening = host.runtime._listen('owner.said', (payload) => { said.push(payload); });
+    // Only the scanned single chat is declared as the owner's own; hand-filled chats and groups are not.
+    assert.ok(host.runtime.get('members').ownerSources().includes(memberId));
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
-    const message = timeline(topicId).find((m) => m.content === text);
+    const message = await until(() => timeline(topicId).find((m) => m.content === text), 'scanner message');
     assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
-    // The scanner's own typed text in the scanned single chat is the owner's own words; nobody else's is.
-    const own = said.find((one) => one.message.id === message.id);
-    assert.equal(own?.via, memberId); assert.equal(own?.event, 'om_' + region + '_in');
-    assert.equal(own?.binding, qrAppId + ':' + scanner);
-    assert.equal(said.length, 1);
-    stopListening();
     const followup = region + ' 引用回信';
     const followMessage = (await say(topicId, followup, [memberId], message.id)).message;
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
     await delay(200);
     // Without a Feishu quote, a reply answers the latest message pushed to this chat in this topic.
     const unquoted = region + ' 不带引用的回复';
-    const plainEvent = event('om_' + region + '_plain', chat, unquoted);
-    plainEvent.message.create_time = String(Date.now());
-    await sendFrame(plainEvent);
+    await sendFrame(event('om_' + region + '_plain', chat, unquoted));
     const plainReply = await until(() => timeline(topicId).find((m) => m.content === unquoted), 'unquoted reply');
     assert.equal(plainReply.replyTo, followMessage.id);
     const echoMember = host.runtime.get('members').list().find((m) => m.adapter === 'echo');
-    if (echoMember) await assert.rejects(host.runtime.get('entry').say('host.approval_consent', { consent: plainReply.id }, { member: echoMember, topicId }), /不是直接回复/);
     // The latest pushed is a pending approval card: an unquoted yes answers it, and the owner's words settle it once.
     const entry = host.runtime.get('entry'), membersService = host.runtime.get('members');
     const requester = membersService.list().find((m) => m.adapter === 'echo') ?? membersService.save({ name: 'Echo ' + region, handle: 'echo-' + region, adapter: 'echo' });
@@ -509,12 +500,13 @@ async function verifyRegistration(manualRoutes) {
     await until(() => sent.some((m) => m.text.includes('修改成员设置')), 'approval card pushed to the chat');
     await delay(200);
     const yes = region + ' 可以';
-    const yesEvent = event('om_' + region + '_yes', chat, yes);
-    yesEvent.message.create_time = String(Date.now());
-    await sendFrame(yesEvent);
+    await sendFrame(event('om_' + region + '_yes', chat, yes));
     const yesReply = await until(() => timeline(topicId).find((m) => m.content === yes), 'owner yes');
     assert.equal(yesReply.replyTo, cardId);
-    assert.match(String(await entry.say('host.approval_consent', { consent: yesReply.id }, { member: requester, topicId })), /已按机主原话批准/);
+    // An ordinary message replied to answers no card; the reply to the card answers it as the owner.
+    const rev = host.runtime.get('cards').get(cardId).parts[0].rev;
+    await assert.rejects(entry.say('cards.answer', { id: cardId, rev, approved: true, on: plainReply.id }, { member: requester, topicId }), /不是直接回复这张卡/);
+    assert.match(String(await entry.say('cards.answer', { id: cardId, rev, approved: true, on: yesReply.id }, { member: requester, topicId })), /已按机主原话批准/);
     await until(() => membersService.get(target.id).options?.effort === 'high', 'approved change applied');
     // After switching topics, nothing has been pushed there yet: a reply answers nothing.
     const elsewhere = host.runtime.get('topics').create({ title: region + ' 切换后的主题' });

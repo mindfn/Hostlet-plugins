@@ -50,8 +50,6 @@ export type InboundMedia = { kind: 'image' | 'file' | 'audio'; key: string; name
 export type Inbound = {
   id: string; chat: string; group: boolean; sender: string; parent?: string;
   text: string; media: InboundMedia[]; mentions: Mention[];
-  /** A plain text message: what the sender typed (not rich text that may quote others, not a voice note). */
-  typed: boolean; at?: number;
 };
 
 function postContent(raw: Record<string, unknown>): { text: string; media: InboundMedia[] } {
@@ -123,10 +121,8 @@ export function parseMessage(event: unknown): Inbound | undefined {
       mentions.push({ key: mention.key, openId: id, name: typeof mention.name === 'string' ? mention.name : undefined });
     }
   }
-  const created = Number(m.create_time);
   return { id: m.message_id, chat: m.chat_id, sender: openId, group: m.chat_type === 'group',
-    parent: typeof m.parent_id === 'string' && m.parent_id || undefined, text, media, mentions,
-    typed: m.message_type === 'text', ...(Number.isFinite(created) && created > 0 ? { at: created } : {}) };
+    parent: typeof m.parent_id === 'string' && m.parent_id || undefined, text, media, mentions };
 }
 
 export function inboundText(message: Inbound, botId?: string): string | undefined {

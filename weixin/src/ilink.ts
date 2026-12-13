@@ -43,7 +43,6 @@ interface ProviderMessage {
   message_type?: number;
   message_state?: number;
   delete_time_ms?: number;
-  create_time_ms?: number;
   item_list?: ProviderItem[];
 }
 interface UpdateResponse extends ProviderError { get_updates_buf?: string; msgs?: ProviderMessage[] }
@@ -71,10 +70,6 @@ export interface Inbound {
   text: string;
   media: InboundMedia[];
   quote?: string;
-  /** Only typed text: no voice (its transcript is not the sender's own words), media or file. */
-  typed: boolean;
-  /** When the platform says it was sent; absent when it does not say. */
-  at?: number;
 }
 
 export type Scan =
@@ -281,9 +276,7 @@ export async function getUpdates(account: Account, cursor: string, signal: Abort
     const id = present(message.message_id) ? 'message:' + message.message_id :
       present(message.client_id) ? 'client:' + message.client_id : `batch:${next}:${index}`;
     const quote = message.item_list?.find((item) => present(item.ref_msg?.svr_id))?.ref_msg?.svr_id;
-    const typed = (message.item_list ?? []).every((item) => (item.type ?? 1) === 1);
-    const at = typeof message.create_time_ms === 'number' && Number.isFinite(message.create_time_ms) && message.create_time_ms > 0 ? message.create_time_ms : undefined;
-    messages.push({ id, text, media, context: message.context_token, quote, typed, ...(at !== undefined && { at }) });
+    messages.push({ id, text, media, context: message.context_token, quote });
   }
   return { cursor: next, messages };
 }
