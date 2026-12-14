@@ -1178,3 +1178,172 @@ test('--status prints effective slot source and load threshold header', async ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('mid-wait mutations to env or options cannot switch pool directory or override startup policy', async () => {
+  const dirA = makeTempDir('dev-slot-fixed-a-');
+  const dirB = makeTempDir('dev-slot-fixed-b-');
+  try {
+    const cfgPath = join(dirA, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+    const poolA = join(dirA, 'test');
+    const slot3 = join(poolA, 'slot-3');
+    mkdirSync(slot3, { recursive: true });
+    writeFileSync(join(slot3, 'owner.666666666666666666666666.json'), JSON.stringify({
+      version: 1, token: '666666666666666666666666', pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'live-slot-3',
+    }));
+
+    const mutableEnv = cleanRawEnv(dirA, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+    const marker = join(dirA, 'must-not-run');
+    const opts = {
+      pool: 'test',
+      env: mutableEnv,
+      timeout: 0.25,
+      pollMs: 30,
+      stderr: { write() {} },
+    };
+
+    const runPromise = runWithSlot(opts, {
+      command: process.execPath,
+      args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`],
+    });
+
+    // Mutate both env and options object while queued.
+    await sleep(60);
+    mutableEnv.HOSTLET_DEV_SLOT_DIR = dirB;
+    mutableEnv.HOSTLET_DEV_SLOTS = '4';
+    opts.slotDir = dirB;
+    opts.slots = 4;
+
+    const res = await runPromise;
+    assert.equal(res.code, 124);
+    assert.equal(res.slot, null);
+    assert.equal(existsSync(marker), false, 'mutating env/options mid-wait must not admit command');
+    assert.equal(existsSync(join(poolA, 'slot-1')), false, 'must not claim slot-1 while slot-3 is live under slots=1');
+    assert.equal(existsSync(slot3), true, 'existing slot-3 must remain intact');
+    assert.equal(existsSync(join(dirB, 'test')), false, 'new pool dir must not be used');
+  } finally {
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('timeout and SIGTERM during post-claim recheck or before first claim withdraw own reservation without launching', async () => {
+  const dir = makeTempDir('dev-slot-boundary-');
+  try {
+    const env = cleanSlotEnv(dir);
+    const poolDir = join(dir, 'test');
+
+    // 1) Admitted post-claim recheck whose waitDeadline already expired -> withdraw & return 124.
+    const expiredMarker = join(dir, 'expired-ran');
+    const expiredRes = await runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        timeout: 0.05,
+        pollMs: 25,
+        stderr: { write() {} },
+        afterClaimHook: async ({ slot }) => {
+          assert.equal(slot, 1);
+          await sleep(110);
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(expiredMarker)}, '1')`] },
+    );
+    assert.equal(expiredRes.code, 124);
+    assert.equal(expiredRes.slot, null);
+    assert.equal(existsSync(expiredMarker), false, 'must not launch command when deadline expires during recheck');
+    assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
+
+    // 2) Admitted post-claim recheck interrupted by SIGTERM -> withdraw & return signal exit without launching.
+    const sigMarker = join(dir, 'sigterm-ran');
+    const sigRes = await runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        timeout: 2,
+        pollMs: 25,
+        stderr: { write() {} },
+        afterClaimHook: async ({ slot }) => {
+          assert.equal(slot, 1);
+          process.emit('SIGTERM');
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(sigMarker)}, '1')`] },
+    );
+    assert.equal(sigRes.signal, 'SIGTERM');
+    assert.equal(sigRes.code, isPosix ? 143 : 1);
+    assert.equal(sigRes.slot, null);
+    assert.equal(existsSync(sigMarker), false, 'must not launch command when SIGTERM arrives during recheck');
+    assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
+
+    // 3) First-pass scan exceeding short timeout must not claim or launch.
+    const firstPassMarker = join(dir, 'first-pass-ran');
+    const firstPassRes = await runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        timeout: 0.01,
+        pollMs: 25,
+        stderr: { write() {} },
+        getLoad1m: () => {
+          // Simulate slow first-pass policy read past 10ms deadline.
+          const until = Date.now() + 25;
+          while (Date.now() < until) { /* spin */ }
+          return 0.5;
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(firstPassMarker)}, '1')`] },
+    );
+    assert.equal(firstPassRes.code, 124);
+    assert.equal(firstPassRes.slot, null);
+    assert.equal(existsSync(firstPassMarker), false, 'first pass must not bypass waitDeadline');
+    assert.equal(existsSync(join(poolDir, 'slot-1')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config fields set to null or non-primitive objects warn per-field, keep sibling valid field, and never crash CLI', async () => {
+  const dir = makeTempDir('dev-slot-badcfg-');
+  try {
+    const cfgPath = join(dir, 'settings.json');
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+
+    // devSlots: null -> warn & auto, preserve devSlotMaxLoadPercent: 0
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: null, devSlotMaxLoadPercent: 0 }));
+    const nullSlots = await runCli(['--status'], env);
+    assert.equal(nullSlots.code, 0, nullSlots.stderr);
+    assert.match(nullSlots.stdout, /slots=\d+\(auto:/);
+    if (isPosix) assert.match(nullSlots.stdout, /load=\d+\.\d+\/off/);
+    assert.match(nullSlots.stderr, /devSlots=null 无效/);
+
+    // devSlots: { toString: null } -> warn & auto, preserve devSlotMaxLoadPercent: 0
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: { toString: null }, devSlotMaxLoadPercent: 0 }));
+    const objSlots = await runCli(['--status'], env);
+    assert.equal(objSlots.code, 0, objSlots.stderr);
+    assert.match(objSlots.stdout, /slots=\d+\(auto:/);
+    if (isPosix) assert.match(objSlots.stdout, /load=\d+\.\d+\/off/);
+    assert.match(objSlots.stderr, /devSlots=\{"toString":null\} 无效/);
+
+    // devSlotMaxLoadPercent: { toString: null } -> warn & 120%, preserve devSlots: 2
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 2, devSlotMaxLoadPercent: { toString: null } }));
+    const objLoad = await runCli(['--status'], env);
+    assert.equal(objLoad.code, 0, objLoad.stderr);
+    assert.match(objLoad.stdout, /slots=2\(config\)/);
+    if (isPosix) assert.match(objLoad.stdout, /\(120%\)/);
+    assert.match(objLoad.stderr, /devSlotMaxLoadPercent=\{"toString":null\} 无效/);
+
+    // devSlotMaxLoadPercent: null -> warn & 120%, preserve devSlots: 2
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 2, devSlotMaxLoadPercent: null }));
+    const nullLoad = await runCli(['--status'], env);
+    assert.equal(nullLoad.code, 0, nullLoad.stderr);
+    assert.match(nullLoad.stdout, /slots=2\(config\)/);
+    if (isPosix) assert.match(nullLoad.stdout, /\(120%\)/);
+    assert.match(nullLoad.stderr, /devSlotMaxLoadPercent=null 无效/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

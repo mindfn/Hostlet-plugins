@@ -221,6 +221,14 @@ function formatDuration(ms) {
   return `${min}m${rem}s`;
 }
 
+function formatConfigValue(val) {
+  try {
+    const serialized = JSON.stringify(val);
+    if (serialized !== undefined) return serialized;
+  } catch { /* ignore */ }
+  return Object.prototype.toString.call(val);
+}
+
 function readPluginSettingsFile({ configFile, env = process.env, primaryConfigPath } = {}) {
   const hasExplicitOpt = configFile !== undefined;
   const hasExplicitEnv = Object.hasOwn(env, 'HOSTLET_DEV_SLOT_CONFIG');
@@ -291,7 +299,7 @@ export function resolveSlotPolicy(options = {}) {
   } else if (hasEnvSlots) {
     slots = parseStrictSlotCount(env.HOSTLET_DEV_SLOTS);
     slotsSource = 'env';
-  } else if (settings && Object.hasOwn(settings, 'devSlots') && settings.devSlots !== undefined && settings.devSlots !== null) {
+  } else if (settings && Object.hasOwn(settings, 'devSlots') && settings.devSlots !== undefined) {
     const val = settings.devSlots;
     if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_SLOTS) {
       if (val === 0) {
@@ -302,9 +310,10 @@ export function resolveSlotPolicy(options = {}) {
         slotsSource = 'config';
       }
     } else {
+      const serialized = formatConfigValue(val);
       warnings.push({
-        key: `cfg-field:devSlots:${String(val)}`,
-        text: `[dev-slot] 插件配置 devSlots=${JSON.stringify(val)} 无效（需为 0..${MAX_SLOTS} 整数），回退自动推导（${autoSlots}）`,
+        key: `cfg-field:devSlots:${serialized}`,
+        text: `[dev-slot] 插件配置 devSlots=${serialized} 无效（需为 0..${MAX_SLOTS} 整数），回退自动推导（${autoSlots}）`,
       });
       slots = autoSlots;
       slotsSource = 'auto';
@@ -326,16 +335,16 @@ export function resolveSlotPolicy(options = {}) {
     settings
     && Object.hasOwn(settings, 'devSlotMaxLoadPercent')
     && settings.devSlotMaxLoadPercent !== undefined
-    && settings.devSlotMaxLoadPercent !== null
   ) {
     const val = settings.devSlotMaxLoadPercent;
     if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_LOAD_PERCENT_LIMIT) {
       maxLoadPercent = val;
       loadSource = 'config';
     } else {
+      const serialized = formatConfigValue(val);
       warnings.push({
-        key: `cfg-field:devSlotMaxLoadPercent:${String(val)}`,
-        text: `[dev-slot] 插件配置 devSlotMaxLoadPercent=${JSON.stringify(val)} 无效（需为 0..${MAX_LOAD_PERCENT_LIMIT} 整数），回退默认（${DEFAULT_MAX_LOAD_PERCENT}%）`,
+        key: `cfg-field:devSlotMaxLoadPercent:${serialized}`,
+        text: `[dev-slot] 插件配置 devSlotMaxLoadPercent=${serialized} 无效（需为 0..${MAX_LOAD_PERCENT_LIMIT} 整数），回退默认（${DEFAULT_MAX_LOAD_PERCENT}%）`,
       });
       maxLoadPercent = DEFAULT_MAX_LOAD_PERCENT;
       loadSource = 'default';
@@ -421,21 +430,25 @@ function inspectSlotDir(slotDir, name) {
   };
 }
 
-export function readPoolStatus(options = {}) {
-  const { slotDir, pool = 'test', env = process.env } = options;
-  const { slotRoot, pool: poolName, poolDir } = resolvePoolDir({ slotDir, pool, env });
+function readPoolStatusByDir({ slotRoot, pool, poolDir }) {
   const listed = readDirChecked(poolDir);
   if (!listed.ok) {
     if (listed.missing) {
-      return { slotRoot, pool: poolName, poolDir, readable: true, errorCode: null, slots: [] };
+      return { slotRoot, pool, poolDir, readable: true, errorCode: null, slots: [] };
     }
-    return { slotRoot, pool: poolName, poolDir, readable: false, errorCode: listed.code, slots: [] };
+    return { slotRoot, pool, poolDir, readable: false, errorCode: listed.code, slots: [] };
   }
   const entries = listed.entries
     .filter((entry) => SLOT_DIR_RE.test(entry))
     .sort((a, b) => Number(SLOT_DIR_RE.exec(a)[1]) - Number(SLOT_DIR_RE.exec(b)[1]));
   const slots = entries.map((name) => inspectSlotDir(join(poolDir, name), name)).filter(Boolean);
-  return { slotRoot, pool: poolName, poolDir, readable: true, errorCode: null, slots };
+  return { slotRoot, pool, poolDir, readable: true, errorCode: null, slots };
+}
+
+export function readPoolStatus(options = {}) {
+  const { slotDir, pool = 'test', env = process.env } = options;
+  const resolved = resolvePoolDir({ slotDir, pool, env });
+  return readPoolStatusByDir(resolved);
 }
 
 /**
@@ -747,32 +760,44 @@ function formatPolicyHeader(policy) {
 
 export async function runWithSlot(options = {}, commandsInput) {
   const commands = normalizeCommands(commandsInput);
-  const env = options.env ?? process.env;
+  // Snapshot startup environment and options so mid-wait mutations cannot switch pool paths or override CLI/env policy.
+  const env = { ...(options.env ?? process.env) };
   const cwd = options.cwd ?? process.cwd();
   const stderr = options.stderr ?? process.stderr;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const drainMs = options.drainMs ?? DEFAULT_DRAIN_MS;
   const corruptGraceMs = options.corruptGraceMs ?? DEFAULT_CORRUPT_GRACE_MS;
+  const fixedSlots = options.slots;
+  const fixedMaxLoadPercent = options.maxLoadPercent;
+  const fixedConfigFile = options.configFile;
+  const fixedPrimaryConfigPath = options.primaryConfigPath;
+  const fixedCores = options.cores;
+  const fixedTotalMemBytes = options.totalMemBytes;
+  const fixedGetLoad1m = options.getLoad1m;
+  const afterClaimHook = options.afterClaimHook;
+  const onWithdraw = options.onWithdraw;
 
-  const { pool, poolDir } = resolvePoolDir({
+  const resolvedPool = resolvePoolDir({
     slotDir: options.slotDir,
     pool: options.pool ?? 'test',
     env,
   });
+  const { pool, poolDir } = resolvedPool;
+  const readCurrentPoolStatus = () => readPoolStatusByDir(resolvedPool);
   const timeoutSec = parseTimeoutSec(options.timeout ?? env.HOSTLET_DEV_SLOT_TIMEOUT);
   const skip = options.skip ?? (isCiEnv(env) || isSkipEnv(env));
 
   const warnedKeys = new Set();
   const readPolicy = () => {
     const policy = resolveSlotPolicy({
-      slots: options.slots,
-      maxLoadPercent: options.maxLoadPercent,
-      configFile: options.configFile,
-      primaryConfigPath: options.primaryConfigPath,
+      slots: fixedSlots,
+      maxLoadPercent: fixedMaxLoadPercent,
+      configFile: fixedConfigFile,
+      primaryConfigPath: fixedPrimaryConfigPath,
       env,
-      cores: options.cores,
-      totalMemBytes: options.totalMemBytes,
-      getLoad1m: options.getLoad1m,
+      cores: fixedCores,
+      totalMemBytes: fixedTotalMemBytes,
+      getLoad1m: fixedGetLoad1m,
     });
     for (const warning of policy.warnings) {
       if (!warnedKeys.has(warning.key)) {
@@ -883,9 +908,9 @@ export async function runWithSlot(options = {}, commandsInput) {
         const code = IS_POSIX ? 128 + (SIGNAL_NUMBERS[waitAbortedSignal] ?? 15) : 1;
         return { code, signal: waitAbortedSignal, waitedMs: Date.now() - waitStart, slot: null, skipped: false, reentrant: false };
       }
-      if (attempts > 0 && Date.now() >= waitDeadline) {
+      if (Date.now() >= waitDeadline) {
         const waitedMs = Date.now() - waitStart;
-        const status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        const status = readCurrentPoolStatus();
         const summary = formatHolderSummary(status);
         stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
         return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
@@ -895,7 +920,7 @@ export async function runWithSlot(options = {}, commandsInput) {
 
       // Reap stale slots across all existing slot numbers (including old high-numbered slots after shrink).
       reapAllSlots(pending.token);
-      let status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+      let status = readCurrentPoolStatus();
 
       let candidates = [];
       if (status.readable) {
@@ -907,32 +932,36 @@ export async function runWithSlot(options = {}, commandsInput) {
         }
       }
 
-      const claimed = candidates.length > 0 && (attempts === 1 || Date.now() < waitDeadline)
+      if (waitAbortedSignal) {
+        const code = IS_POSIX ? 128 + (SIGNAL_NUMBERS[waitAbortedSignal] ?? 15) : 1;
+        return { code, signal: waitAbortedSignal, waitedMs: Date.now() - waitStart, slot: null, skipped: false, reentrant: false };
+      }
+      const claimed = candidates.length > 0 && Date.now() < waitDeadline
         ? tryClaimCandidates(candidates)
         : null;
 
       if (claimed) {
         unconfirmedClaim = { dir: claimed.dir, ownerFileName: pending.ownerFileName };
-        if (typeof options.afterClaimHook === 'function') {
-          await options.afterClaimHook({ slot: claimed.slot, slotDir: claimed.dir, token: pending.token });
+        if (typeof afterClaimHook === 'function') {
+          await afterClaimHook({ slot: claimed.slot, slotDir: claimed.dir, token: pending.token });
         }
         // Post-claim admission recheck before launching gated child.
         const postPolicy = readPolicy();
-        const postStatus = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        const postStatus = readCurrentPoolStatus();
         const totalOccupied = postStatus.slots.length;
         const admitted = postStatus.readable && (
           postPolicy.highLoad
             ? (totalOccupied === 1 && claimed.slot === 1)
             : (totalOccupied <= postPolicy.slots)
         );
-        if (admitted) {
+        if (admitted && !waitAbortedSignal && Date.now() < waitDeadline) {
           unconfirmedClaim = null;
           policy = postPolicy;
           acquiredSlot = claimed.slot;
           acquiredDir = claimed.dir;
           break;
         }
-        // Withdraw only our own reservation and allocate a fresh token for re-queueing (never reuse old .pending.<token>).
+        // Withdraw only our own reservation (on policy reject, timeout, or signal) and never reuse old .pending.<token>.
         const oldToken = pending.token;
         const released = releaseOwnReservation(claimed.dir, pending.ownerFileName);
         if (!released) {
@@ -946,17 +975,17 @@ export async function runWithSlot(options = {}, commandsInput) {
         const nowAfterWithdraw = Date.now();
         if (nowAfterWithdraw >= waitDeadline) {
           const waitedMs = nowAfterWithdraw - waitStart;
-          const latestStatus = readPoolStatus({ slotDir: options.slotDir, pool, env });
+          const latestStatus = readCurrentPoolStatus();
           const summary = formatHolderSummary(latestStatus);
           stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
           return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
         }
         pending = createPendingReservation(poolDir, { label, cwd, commandSummary, pool });
-        if (typeof options.onWithdraw === 'function') {
-          await options.onWithdraw({ oldToken, newToken: pending.token, newPendingDir: pending.pendingDir, slot: claimed.slot });
+        if (typeof onWithdraw === 'function') {
+          await onWithdraw({ oldToken, newToken: pending.token, newPendingDir: pending.pendingDir, slot: claimed.slot });
         }
         policy = postPolicy;
-        status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        status = readCurrentPoolStatus();
         emitWaitingNotice(status, policy, nowAfterWithdraw);
         const remainingAfterWithdraw = waitDeadline - Date.now();
         if (remainingAfterWithdraw > 0) {
