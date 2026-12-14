@@ -8,7 +8,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { probePgid, probePid, readPoolStatus, runWithSlot } from '../scripts/dev-slot.mjs';
+import {
+  computeAutoSlots, probePgid, probePid, readPoolStatus, reapOrphanScratch, resolveSlotPolicy, runWithSlot,
+} from '../scripts/dev-slot.mjs';
 
 const slotScript = fileURLToPath(new URL('../scripts/dev-slot.mjs', import.meta.url));
 const isPosix = process.platform !== 'win32';
@@ -17,15 +19,30 @@ function makeTempDir(prefix = 'dev-slot-test-') {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-function cleanSlotEnv(slotDir, extra = {}) {
+function cleanRawEnv(slotDir, extra = {}) {
   const env = { ...process.env };
   delete env.CI;
   delete env.HOSTLET_DEV_SLOT_SKIP;
   delete env.HOSTLET_DEV_SLOT_HELD;
   delete env.HOSTLET_DEV_SLOTS;
+  delete env.HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT;
+  delete env.HOSTLET_DEV_SLOT_CONFIG;
   delete env.HOSTLET_DEV_SLOT_TIMEOUT;
   env.HOSTLET_DEV_SLOT_DIR = slotDir;
-  return { ...env, ...extra };
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
+function cleanSlotEnv(slotDir, extra = {}) {
+  return cleanRawEnv(slotDir, {
+    HOSTLET_DEV_SLOTS: '1',
+    HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT: '0',
+    HOSTLET_DEV_SLOT_CONFIG: '',
+    ...extra,
+  });
 }
 
 async function waitUntil(fn, timeoutMs = 10_000, stepMs = 25) {
@@ -648,6 +665,515 @@ test('SIGTERM escalates to SIGKILL from signal receipt when target ignores SIGTE
     assert.ok(elapsed >= 2800 && elapsed < 5000, `expected SIGKILL escalation near 3s, got ${elapsed}ms`);
     assert.equal(probePgid(pgid), 'dead', 'process group must be dead when slot releases');
     assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('computeAutoSlots derives slots from CPU cores and memory boundaries', () => {
+  const GiB = 1024 ** 3;
+  assert.equal(computeAutoSlots(1, 1 * GiB), 1);
+  assert.equal(computeAutoSlots(4, 8 * GiB), 1);
+  assert.equal(computeAutoSlots(8, 16 * GiB), 2);
+  assert.equal(computeAutoSlots(14, 48 * GiB), 3);
+  assert.equal(computeAutoSlots(16, 32 * GiB), 4);
+  assert.equal(computeAutoSlots(64, 16 * GiB), 4);
+  assert.equal(computeAutoSlots(192, 256 * GiB), 16);
+});
+
+test('resolveSlotPolicy enforces precedence, primary-only fallback, and per-field recovery', async () => {
+  const dir = makeTempDir('dev-slot-policy-');
+  const GiB = 1024 ** 3;
+  try {
+    const fakeHome = join(dir, 'home');
+    const fallbackCfg = join(fakeHome, 'plugins', 'software-dev', 'settings.json');
+    mkdirSync(join(fakeHome, 'plugins', 'software-dev'), { recursive: true });
+    writeFileSync(fallbackCfg, JSON.stringify({ devSlots: 2, devSlotMaxLoadPercent: 140 }));
+
+    const primaryCfg = join(dir, 'primary-settings.json');
+    const baseEnv = cleanRawEnv(dir, { HOSTLET_HOME: fakeHome });
+
+    // Primary ENOENT falls back to HOSTLET_HOME/plugins/software-dev/settings.json.
+    const fromFallback = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(fromFallback.slots, 2);
+    assert.equal(fromFallback.slotsSource, 'config');
+    assert.equal(fromFallback.maxLoadPercent, 140);
+    assert.equal(fromFallback.loadSource, 'config');
+    assert.equal(fromFallback.warnings.length, 0);
+
+    // Primary corrupt warns and falls back to defaults without silently reading HOSTLET_HOME fallback.
+    writeFileSync(primaryCfg, '{not-json');
+    const fromCorrupt = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(fromCorrupt.slots, 3);
+    assert.equal(fromCorrupt.slotsSource, 'auto');
+    assert.equal(fromCorrupt.maxLoadPercent, 120);
+    assert.equal(fromCorrupt.loadSource, 'default');
+    assert.equal(fromCorrupt.warnings.length, 1);
+
+    // Invalid devSlots recovers per-field while preserving valid devSlotMaxLoadPercent=0.
+    writeFileSync(primaryCfg, JSON.stringify({ devSlots: 99, devSlotMaxLoadPercent: 0 }));
+    const partialA = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 50,
+    });
+    assert.equal(partialA.slots, 3);
+    assert.equal(partialA.slotsSource, 'auto');
+    assert.equal(partialA.maxLoadPercent, 0);
+    assert.equal(partialA.loadSource, 'config');
+    assert.equal(partialA.highLoad, false);
+    assert.equal(partialA.warnings.length, 1);
+
+    // Invalid devSlotMaxLoadPercent recovers per-field while preserving valid devSlots=0 (auto) or explicit integer.
+    writeFileSync(primaryCfg, JSON.stringify({ devSlots: 0, devSlotMaxLoadPercent: 999 }));
+    const partialZero = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(partialZero.slots, 3);
+    assert.equal(partialZero.slotsSource, 'auto');
+    assert.equal(partialZero.maxLoadPercent, 120);
+    assert.equal(partialZero.loadSource, 'default');
+    assert.equal(partialZero.warnings.length, 1);
+
+    writeFileSync(primaryCfg, JSON.stringify({ devSlots: 4, devSlotMaxLoadPercent: -5 }));
+    const partialB = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(partialB.slots, 4);
+    assert.equal(partialB.slotsSource, 'config');
+    assert.equal(partialB.maxLoadPercent, 120);
+    assert.equal(partialB.loadSource, 'default');
+    assert.equal(partialB.warnings.length, 1);
+
+    // Precedence: CLI > env > config > auto/default.
+    writeFileSync(primaryCfg, JSON.stringify({ devSlots: 4, devSlotMaxLoadPercent: 135 }));
+    const fromEnv = resolveSlotPolicy({
+      env: cleanRawEnv(dir, { HOSTLET_DEV_SLOTS: '5', HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT: '90', HOSTLET_DEV_SLOT_CONFIG: primaryCfg }),
+      cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(fromEnv.slots, 5);
+    assert.equal(fromEnv.slotsSource, 'env');
+    assert.equal(fromEnv.maxLoadPercent, 90);
+    assert.equal(fromEnv.loadSource, 'env');
+
+    const fromCli = resolveSlotPolicy({
+      slots: '6', maxLoadPercent: '80',
+      env: cleanRawEnv(dir, { HOSTLET_DEV_SLOTS: '5', HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT: '90', HOSTLET_DEV_SLOT_CONFIG: primaryCfg }),
+      cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(fromCli.slots, 6);
+    assert.equal(fromCli.slotsSource, 'cli');
+    assert.equal(fromCli.maxLoadPercent, 80);
+    assert.equal(fromCli.loadSource, 'cli');
+
+    // Explicit HOSTLET_DEV_SLOT_CONFIG='' disables reading fallback config.
+    const disabledCfg = resolveSlotPolicy({
+      env: cleanRawEnv(dir, { HOSTLET_HOME: fakeHome, HOSTLET_DEV_SLOT_CONFIG: '' }),
+      cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.equal(disabledCfg.slots, 3);
+    assert.equal(disabledCfg.slotsSource, 'auto');
+    assert.equal(disabledCfg.maxLoadPercent, 120);
+    assert.equal(disabledCfg.loadSource, 'default');
+
+    // Invalid CLI / env values exit 2.
+    const badLoadCli = await runCli(['--max-load-percent', '500', '--status'], cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: '' }));
+    assert.equal(badLoadCli.code, 2);
+    const badLoadEnv = await runCli(['--status'], cleanRawEnv(dir, { HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT: 'abc', HOSTLET_DEV_SLOT_CONFIG: '' }));
+    assert.equal(badLoadEnv.code, 2);
+    const badSlotsEnv = await runCli(['--status'], cleanRawEnv(dir, { HOSTLET_DEV_SLOTS: '17', HOSTLET_DEV_SLOT_CONFIG: '' }));
+    assert.equal(badSlotsEnv.code, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config update during queuing takes effect on next poll cycle', async () => {
+  const dir = makeTempDir('dev-slot-reload-');
+  try {
+    const cfgPath = join(dir, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+    const poolDir = join(dir, 'test');
+    const slot1 = join(poolDir, 'slot-1');
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(join(slot1, 'owner.aaaaaaaaaaaaaaaaaaaaaaaa.json'), JSON.stringify({
+      version: 1, token: 'aaaaaaaaaaaaaaaaaaaaaaaa', pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'holder-1',
+    }));
+
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+    const started = join(dir, 'started');
+    const waitingRun = runWithSlot(
+      { slotDir: dir, pool: 'test', env, pollMs: 40, label: 'queued-job', stderr: { write() {} } },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(started)}, 'ok')`] },
+    );
+
+    await sleep(160);
+    assert.equal(existsSync(started), false, 'waiter must stay queued while devSlots=1');
+
+    // Owner increases devSlots to 2 via settings.json while waiter is queued.
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 2, devSlotMaxLoadPercent: 0 }));
+    const res = await waitingRun;
+    assert.equal(res.code, 0);
+    assert.equal(res.slot, 2);
+    assert.equal(existsSync(started), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shrink counts live high-numbered slot-3 against slots=1, reports it in --status, and reaps it once dead', async () => {
+  const dir = makeTempDir('dev-slot-shrink-');
+  try {
+    const cfgPath = join(dir, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+    const poolDir = join(dir, 'test');
+    const slot3 = join(poolDir, 'slot-3');
+    mkdirSync(slot3, { recursive: true });
+    const liveToken = '333333333333333333333333';
+    writeFileSync(join(slot3, `owner.${liveToken}.json`), JSON.stringify({
+      version: 1, token: liveToken, pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'old-slot-3',
+    }));
+
+    // --status lists #3 and reports config source + load=off (or n/a on Windows).
+    const status = await runCli(['--status'], env);
+    assert.equal(status.code, 0, status.stderr);
+    assert.match(status.stdout, /slots=1\(config\)/);
+    assert.match(status.stdout, /#3 pid=\d+\(alive\).*label=old-slot-3/);
+
+    // New waiter under devSlots=1 must NOT claim slot-1 while slot-3 is alive.
+    const blocked = await runCli(['--timeout', '0.3', '--', process.execPath, '-e', 'process.exit(0)'], env);
+    assert.equal(blocked.code, 124);
+    assert.match(blocked.stderr, /#3/);
+    assert.match(blocked.stderr, /old-slot-3/);
+    assert.equal(existsSync(join(poolDir, 'slot-1')), false);
+
+    // Replace slot-3 owner with a dead PID; next waiter must reap slot-3 and acquire slot-1.
+    const deadPid = await findDeadPid();
+    writeFileSync(join(slot3, `owner.${liveToken}.json`), JSON.stringify({
+      version: 1, token: liveToken, pid: deadPid, childPid: null, pgid: null, startedAt: Date.now() - 5000, label: 'dead-slot-3',
+    }));
+    const ok = await runCli(['--label', 'after-reap', '--', process.execPath, '-e', 'process.stdout.write("reaped")'], env);
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.equal(ok.stdout, 'reaped');
+    assert.equal(existsSync(slot3), false, 'dead high-numbered slot-3 must be reaped');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unreadable poolDir (chmod 0o300) blocks claiming and makes --status exit non-zero (POSIX)', { skip: !isPosix }, async () => {
+  const dir = makeTempDir('dev-slot-unreadable-');
+  const poolDir = join(dir, 'test');
+  try {
+    mkdirSync(poolDir, { recursive: true });
+    chmodSync(poolDir, 0o300);
+    const env = cleanSlotEnv(dir);
+
+    const status = await runCli(['--status'], env);
+    assert.notEqual(status.code, 0);
+    assert.match(status.stderr, /无法列举槽位目录/);
+
+    const marker = join(dir, 'must-not-run');
+    const res = await runCli(
+      ['--timeout', '0.3', '--', process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`],
+      env,
+    );
+    assert.equal(res.code, 124);
+    assert.equal(existsSync(marker), false);
+    assert.match(res.stderr, /目录不可读|不可列举/);
+  } finally {
+    try { chmodSync(poolDir, 0o700); } catch { /* ignore */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('post-claim admission recheck withdraws mixed-load slot-2 reservation and preserves original timeout', async () => {
+  const dir = makeTempDir('dev-slot-postcheck-');
+  const GiB = 1024 ** 3;
+  try {
+    const poolDir = join(dir, 'test');
+    mkdirSync(poolDir, { recursive: true });
+    const cfgPath = join(dir, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 3, devSlotMaxLoadPercent: 120 }));
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+
+    // Pre-occupy slot-1 after waiter claims slot-2? Wait: to force waiter to claim slot-2 first, occupy slot-1 briefly or directly simulate load spike + slot-1 occupied inside afterClaimHook.
+    const slot1 = join(poolDir, 'slot-1');
+    const otherToken = '444444444444444444444444';
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(join(slot1, `owner.${otherToken}.json`), JSON.stringify({
+      version: 1, token: otherToken, pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'high-load-slot1',
+    }));
+
+    let currentLoad = 4.0; // Low load during initial pre-check -> waiter claims slot-2.
+    let hookCalls = 0;
+    const marker = join(dir, 'should-not-launch');
+    const messages = [];
+    const res = await runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        cores: 14,
+        totalMemBytes: 48 * GiB,
+        getLoad1m: () => currentLoad,
+        timeout: 0.35,
+        pollMs: 40,
+        stderr: { write: (s) => { messages.push(s); } },
+        afterClaimHook: async ({ slot }) => {
+          hookCalls += 1;
+          assert.equal(slot, 2);
+          // Load spikes before admission recheck while slot-1 is held -> must withdraw slot-2!
+          currentLoad = 20.0;
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`] },
+    );
+
+    assert.equal(hookCalls, 1);
+    assert.equal(res.code, 124);
+    assert.equal(existsSync(marker), false, 'withdrawn waiter must never launch command');
+    assert.equal(existsSync(join(poolDir, 'slot-2')), false, 'withdrawn slot-2 must be cleanly released');
+    assert.equal(existsSync(join(slot1, `owner.${otherToken}.json`)), true, 'slot-1 holder must remain intact');
+    assert.ok(messages.join('').includes('高负载暂缓启动'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('withdrawal allocates fresh token so concurrent orphan-reaper on old .pending path cannot delete live waiter', async () => {
+  const dir = makeTempDir('dev-slot-withdraw-race-');
+  try {
+    const poolDir = join(dir, 'test');
+    const slot1 = join(poolDir, 'slot-1');
+    mkdirSync(slot1, { recursive: true });
+    const busyToken = '555555555555555555555555';
+    const busyOwnerPath = join(slot1, `owner.${busyToken}.json`);
+    writeFileSync(busyOwnerPath, JSON.stringify({
+      version: 1, token: busyToken, pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'busy-1',
+    }));
+
+    const cfgPath = join(dir, 'settings.json');
+    // Start at devSlots=1 so waiter A creates .pending.<oldToken> and queues first.
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+
+    let oldToken = null;
+    let oldPendingPath = null;
+    let cleanerSawEnoent = false;
+    let observedNewToken = null;
+    let observedNewPendingDir = null;
+    let claimCount = 0;
+    const outputFile = join(dir, 'run-a.out');
+
+    const runA = runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        pollMs: 40,
+        label: 'waiter-a',
+        stderr: { write() {} },
+        afterClaimHook: async ({ slot, token }) => {
+          claimCount += 1;
+          if (claimCount === 1) {
+            assert.equal(slot, 2);
+            assert.equal(token, oldToken);
+            // Cleaner B had listed oldPendingPath before A moved it to slot-2; now B reads owner and gets ENOENT.
+            try {
+              readFileSync(join(oldPendingPath, `owner.${oldToken}.json`), 'utf8');
+            } catch (err) {
+              if (err && err.code === 'ENOENT') cleanerSawEnoent = true;
+            }
+            // Shrink devSlots back to 1 so A fails post-claim recheck and withdraws.
+            writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+            return;
+          }
+          assert.equal(claimCount, 2);
+          assert.equal(slot, 1);
+          assert.equal(token, observedNewToken);
+        },
+        onWithdraw: async ({ oldToken: prev, newToken, newPendingDir }) => {
+          assert.equal(prev, oldToken);
+          assert.notEqual(newToken, prev, 'withdrawal must allocate a fresh token');
+          observedNewToken = newToken;
+          observedNewPendingDir = newPendingDir;
+
+          // Cleaner B now finishes its stale reap against oldPendingPath: must get ENOENT and leave newPendingDir untouched.
+          const reapDir = join(poolDir, '.reap.simulated');
+          assert.throws(() => renameSync(oldPendingPath, reapDir), (err) => err && err.code === 'ENOENT');
+
+          // Even if real reapOrphanScratch runs after aging newPendingDir > 60s, live waiter A is preserved.
+          const oldTime = new Date(Date.now() - 120_000);
+          utimesSync(join(newPendingDir, `owner.${newToken}.json`), oldTime, oldTime);
+          utimesSync(newPendingDir, oldTime, oldTime);
+          reapOrphanScratch(poolDir, 'f'.repeat(24));
+
+          assert.equal(existsSync(join(newPendingDir, `owner.${newToken}.json`)), true, 'fresh .pending must remain intact');
+          assert.equal(existsSync(busyOwnerPath), true, 'slot-1 holder must be untouched');
+
+          // Release slot-1 so A can re-acquire slot-1 cleanly using its fresh pending dir.
+          rmSync(slot1, { recursive: true, force: true });
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(outputFile)}, 'done')`] },
+    );
+
+    // Wait for A to create its initial .pending.<oldToken> while devSlots=1.
+    await waitUntil(() => readdirSync(poolDir).some((name) => name.startsWith('.pending.')));
+    const initialEntry = readdirSync(poolDir).find((name) => name.startsWith('.pending.'));
+    oldToken = initialEntry.slice('.pending.'.length);
+    oldPendingPath = join(poolDir, initialEntry);
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(join(oldPendingPath, `owner.${oldToken}.json`), oldTime, oldTime);
+    utimesSync(oldPendingPath, oldTime, oldTime);
+
+    // Raise devSlots to 3 so A claims slot-2 and enters afterClaimHook.
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 3, devSlotMaxLoadPercent: 0 }));
+
+    const resA = await runA;
+    assert.equal(cleanerSawEnoent, true);
+    assert.ok(observedNewToken && observedNewToken !== oldToken);
+    assert.ok(observedNewPendingDir);
+    assert.equal(resA.code, 0);
+    assert.equal(resA.slot, 1);
+    assert.equal(readFileSync(outputFile, 'utf8'), 'done');
+
+    // Sub-case: if deadline already expired during withdrawal, exit 124 without launching command.
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(busyOwnerPath, JSON.stringify({
+      version: 1, token: busyToken, pid: process.pid, childPid: null, pgid: null, startedAt: Date.now(), label: 'busy-1',
+    }));
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 3, devSlotMaxLoadPercent: 0 }));
+    const lateMarker = join(dir, 'late-marker');
+    const timedOutWithdraw = await runWithSlot(
+      {
+        slotDir: dir,
+        pool: 'test',
+        env,
+        timeout: 0.1,
+        pollMs: 30,
+        stderr: { write() {} },
+        afterClaimHook: async () => {
+          writeFileSync(cfgPath, JSON.stringify({ devSlots: 1, devSlotMaxLoadPercent: 0 }));
+          await sleep(140); // Ensure waitDeadline has expired before recheck withdraws.
+        },
+      },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(lateMarker)}, '1')`] },
+    );
+    assert.equal(timedOutWithdraw.code, 124);
+    assert.equal(existsSync(lateMarker), false);
+    assert.equal(existsSync(join(poolDir, 'slot-2')), false);
+    assert.equal(existsSync(busyOwnerPath), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('high-load admission gates concurrent runs, allows single empty-pool progress on slot-1, and respects maxLoadPercent=0', async () => {
+  const dir = makeTempDir('dev-slot-load-');
+  const GiB = 1024 ** 3;
+  try {
+    const cfgPath = join(dir, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 3, devSlotMaxLoadPercent: 120 }));
+    const env = cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath });
+    const baseOpts = { slotDir: dir, pool: 'test', env, cores: 14, totalMemBytes: 48 * GiB, pollMs: 40 };
+
+    // 1) Low load (4.0 < 16.8): 2 runs overlap simultaneously.
+    const r1 = join(dir, 'low-r1');
+    const r2 = join(dir, 'low-r2');
+    const goLow = join(dir, 'low-go');
+    const worker = `
+      const fs = require('node:fs');
+      const [ready, go] = process.argv.slice(1);
+      fs.writeFileSync(ready, '1');
+      if (go) { const t = setInterval(() => { if (fs.existsSync(go)) { clearInterval(t); process.exit(0); } }, 20); }
+    `;
+    const low1 = runWithSlot({ ...baseOpts, getLoad1m: () => 4.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', worker, r1, goLow] });
+    const low2 = runWithSlot({ ...baseOpts, getLoad1m: () => 4.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', worker, r2, goLow] });
+    await waitUntil(() => existsSync(r1) && existsSync(r2));
+    writeFileSync(goLow, '1');
+    assert.deepEqual((await Promise.all([low1, low2])).map((r) => r.code), [0, 0]);
+
+    // 2) High load (20.0 >= 16.8) with 1 active holder: 2nd pauses until load drops.
+    const hReady = join(dir, 'hi-ready');
+    const hGo = join(dir, 'hi-go');
+    const h2Ready = join(dir, 'hi2-ready');
+    let dynLoad = 20.0;
+    const h2Err = [];
+    const hi1 = runWithSlot({ ...baseOpts, getLoad1m: () => dynLoad, stderr: { write() {} } }, { command: process.execPath, args: ['-e', worker, hReady, hGo] });
+    await waitUntil(() => existsSync(hReady));
+    const hi2 = runWithSlot(
+      { ...baseOpts, getLoad1m: () => dynLoad, stderr: { write: (s) => { h2Err.push(s); } } },
+      { command: process.execPath, args: ['-e', worker, h2Ready, ''] },
+    );
+    await sleep(180);
+    assert.equal(existsSync(h2Ready), false, '2nd run must wait under high load while 1st holds slot-1');
+    assert.match(h2Err.join(''), /高负载暂缓启动/);
+
+    dynLoad = 10.0;
+    await waitUntil(() => existsSync(h2Ready));
+    writeFileSync(hGo, '1');
+    assert.deepEqual((await Promise.all([hi1, hi2])).map((r) => r.code), [0, 0]);
+
+    // 3) High load with empty pool + 2 concurrent waiters: strictly serialized on slot-1 (never overlap).
+    const log = join(dir, 'hi-serial.log');
+    const seqWorker = `
+      const fs = require('node:fs');
+      const [tag, file] = process.argv.slice(1);
+      fs.appendFileSync(file, tag + ':start\\n');
+      setTimeout(() => { fs.appendFileSync(file, tag + ':end\\n'); process.exit(0); }, 150);
+    `;
+    const s1 = runWithSlot({ ...baseOpts, getLoad1m: () => 25.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', seqWorker, 'X', log] });
+    const s2 = runWithSlot({ ...baseOpts, getLoad1m: () => 25.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', seqWorker, 'Y', log] });
+    const [resS1, resS2] = await Promise.all([s1, s2]);
+    assert.equal(resS1.code, 0);
+    assert.equal(resS2.code, 0);
+    assert.equal(resS1.slot, 1);
+    assert.equal(resS2.slot, 1);
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 4);
+    assert.equal(lines[0].split(':')[0], lines[1].split(':')[0], 'first runner must finish before second starts');
+    assert.equal(lines[2].split(':')[0], lines[3].split(':')[0]);
+    assert.notEqual(lines[0].split(':')[0], lines[2].split(':')[0]);
+
+    // 4) maxLoadPercent=0 disables load gating even at load=50.
+    const off1Ready = join(dir, 'off-r1');
+    const off2Ready = join(dir, 'off-r2');
+    const offGo = join(dir, 'off-go');
+    const off1 = runWithSlot({ ...baseOpts, maxLoadPercent: 0, getLoad1m: () => 50.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', worker, off1Ready, offGo] });
+    const off2 = runWithSlot({ ...baseOpts, maxLoadPercent: 0, getLoad1m: () => 50.0, stderr: { write() {} } }, { command: process.execPath, args: ['-e', worker, off2Ready, offGo] });
+    await waitUntil(() => existsSync(off1Ready) && existsSync(off2Ready));
+    writeFileSync(offGo, '1');
+    assert.deepEqual((await Promise.all([off1, off2])).map((r) => r.code), [0, 0]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--status prints effective slot source and load threshold header', async () => {
+  const dir = makeTempDir('dev-slot-status-');
+  try {
+    const cfgPath = join(dir, 'settings.json');
+    writeFileSync(cfgPath, JSON.stringify({ devSlots: 0, devSlotMaxLoadPercent: 135 }));
+    const autoRes = await runCli(['--status'], cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath }));
+    assert.equal(autoRes.code, 0, autoRes.stderr);
+    assert.match(autoRes.stdout, /pool=test slots=\d+\(auto:\d+cpu\/\d+GiB\) load=/);
+    if (isPosix) {
+      assert.match(autoRes.stdout, /\(135%\)/);
+    } else {
+      assert.match(autoRes.stdout, /load=n\/a/);
+    }
+
+    const cliRes = await runCli(['--slots', '2', '--max-load-percent', '0', '--status'], cleanRawEnv(dir, { HOSTLET_DEV_SLOT_CONFIG: cfgPath }));
+    assert.equal(cliRes.code, 0, cliRes.stderr);
+    assert.match(cliRes.stdout, /slots=2\(cli\)/);
+    if (isPosix) {
+      assert.match(cliRes.stdout, /load=\d+\.\d+\/off/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

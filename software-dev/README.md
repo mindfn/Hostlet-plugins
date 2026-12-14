@@ -65,24 +65,30 @@ origin/main 已包含目标提交时，Git 可以独立通过门禁。新的本�
 
 ## 轻量测试与门禁槽位（`scripts/dev-slot.mjs`）
 
-面向多成员同机并行开发，防止同时执行多套全量测试或 `merge-loop.sh --prepare` 打爆本机 CPU 与文件监听。纯 Node.js（零依赖、零守护进程、不改宿主核心），兼容 macOS、Linux、Windows。
+面向多成员同机并行开发，防止同时执行过多全量测试或 `merge-loop.sh --prepare` 打爆本机算力与文件监听。纯 Node.js（零依赖、零守护进程、不改宿主核心），兼容 macOS、Linux、Windows。
 
 ~~~sh
 # 包裹任意重型测试命令（空闲时零输出，排队时仅写 stderr）
 node <插件目录>/scripts/dev-slot.mjs --label my-suite -- npm test
 
-# 只读查看当前槽位占用与关联进程存活状态
+# 只读查看当前生效槽位、负载阈值、占用与关联进程存活状态
 node <插件目录>/scripts/dev-slot.mjs --status
 ~~~
 
 - **无感接入**：`hostlet` 仓的 `npm test`、`npm run test:host`（经 `scripts/run-test.mjs` 同进程 `import` 调用）与 `scripts/merge-loop.sh --prepare` 会自动解析本机已安装的 `scripts/dev-slot.mjs`；未安装或 `CI` 环境下静默直通。定向单测、`npm run typecheck`、`npm run test:sdk`、`merge-loop.sh --apply` 不排队。
-- **环境变量**：
-  - `HOSTLET_DEV_SLOTS`：并发槽位数，默认 `1`（合法范围 `1..16`）；
+- **自适应默认槽位与控制台配置**：
+  - 默认并发槽位由 `computeAutoSlots(os.availableParallelism(), os.totalmem())` 按每槽 `4` 逻辑核与 `4 GiB` 总内存取较小值并夹紧至 `[1, 16]`（例如 14 核 48 GiB 默认 `3` 槽）；
+  - 机主可在控制台「插件 › software-dev」设置 `devSlots`（`0` 表示自动推导，`1..16` 固定上限）和 `devSlotMaxLoadPercent`（POSIX 系统 1 分钟平均负载准入阈值百分比，默认 `120`，阈值 = `核数 × 百分比 / 100`，`0` 表示关闭），持久化在插件目录 `settings.json`，排队期间修改会在下一轮询周期生效；
+  - POSIX 高负载（`load1m >= threshold`）且已有活跃占用时暂缓新开；高负载空池时允许单任务经 `slot-1` 推进。抢槽后、放行前会复核最新配置、负载与全池占用，不满足时仅撤销自身预约并换新 token 重新排队；Windows 上跳过负载检查。
+- **配置优先级与环境变量**（由高到低：CLI 参数 > 环境变量 > 插件 `settings.json` > 自动推导/默认值）：
+  - `HOSTLET_DEV_SLOTS`（`--slots`）：临时覆盖并发槽位数（`1..16`）；
+  - `HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT`（`--max-load-percent`）：临时覆盖 POSIX 系统 1 分钟平均负载阈值百分比（`0..400`，`0` 关闭）；
+  - `HOSTLET_DEV_SLOT_CONFIG`（`--config`）：显式指定配置文件路径（设为空串可禁用配置文件读取）；
   - `HOSTLET_DEV_SLOT_DIR`：覆盖锁根目录（默认 `${TMPDIR}/hostlet-dev-slots-<uid>`）；
   - `HOSTLET_DEV_SLOT_TIMEOUT`：排队超时秒数，默认 `0`（不限），超时退出码 `124`；
   - `HOSTLET_DEV_SLOT_SKIP=1`：显式跳过排队；
   - `HOSTLET_DEV_SLOT_HELD`：内部重入标记（同池嵌套自动透传且不脱离外层进程组）。
-- **异常与平台边界**：仅持有者自己清理所启动的进程树（POSIX 向 `-pgid` 发信号并排空，Windows 调 `taskkill /T /F`）。等待方只查存活、绝不代发终止信号；若持有者被强杀而关联进程仍在运行，等待方继续等待并在 `stderr` 提示用 `--status` 核对。POSIX 不覆盖自行 `setsid()` 脱离进程组的子进程；Windows 零原生扩展下不保证捕获持有者被强杀且脱离父子链的孙进程。Wasat (@wasat)
+- **异常与平台边界**：仅持有者自己清理所启动的进程树（POSIX 向 `-pgid` 发信号并排空，Windows 调 `taskkill /T /F`）。等待方只查存活、绝不代发终止信号；若持有者被强杀而关联进程仍在运行，等待方继续等待并在 `stderr` 提示用 `--status` 核对。目录读取失败（如 `EACCES`）与空目录严格区分，缩容后高编号旧槽位仍计入活跃占用并参与回收。POSIX 不覆盖自行 `setsid()` 脱离进程组的子进程；Windows 零原生扩展下不保证捕获持有者被强杀且脱离父子链的孙进程。Wasat (@wasat)
 
 ## 开发
 

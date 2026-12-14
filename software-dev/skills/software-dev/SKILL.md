@@ -57,9 +57,10 @@ description: 在 Hostlet 里做多成员软件开发时使用：在主题 tmp/ �
 
 ## 全量测试与门禁槽位
 
-多成员并行跑全量测试或 `merge-loop.sh --prepare` 时，通过本插件自带的轻量外置脚本 `scripts/dev-slot.mjs` 自动错峰（零宿主核心改动、零守护进程、默认单槽）：
+多成员并行跑全量测试或 `merge-loop.sh --prepare` 时，通过本插件自带的轻量外置脚本 `scripts/dev-slot.mjs` 自动错峰（零宿主核心改动、零守护进程）：
 
+- **自适应默认槽位与高负载准入**：默认槽位按本机逻辑核与总内存自动推导（每槽约 `4` 核 / `4 GiB`，夹紧 `[1, 16]`；例如 14 核 48 GiB 默认 `3` 槽）。POSIX 下同时按系统 1 分钟平均负载做准入检查（默认 `120%`，即 `核数 × 1.2`；高负载且已有任务运行时暂缓新开，高负载空池时允许单任务占 `slot-1` 推进，Windows 跳过负载检查）；
+- **控制台配置与临时覆盖**：机主可在控制台「插件 › software-dev」调整「测试并发槽位数（0 自动）」与「系统负载准入阈值（%，0 关闭）」，持久化在插件 `settings.json` 并于下一轮询周期对排队中任务生效；临时覆盖可传 `--slots` / `--max-load-percent` 或设 `HOSTLET_DEV_SLOTS` / `HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT`；
 - **直通不排队**：定向单测（`node --conditions=source --test tests/xxx.test.ts`）、`npm run typecheck`、`npm run test:sdk`、`merge-loop.sh --apply` 直接运行；
 - **自动走槽位**：`hostlet` 仓的 `npm test`、`npm run test:host` 与 `merge-loop.sh --prepare` 在本机装有 `software-dev` 时自动走槽位；空闲时零多余输出，排队时仅向 `stderr` 打印当前占用者 PID、标签与已运行时长；`merge-loop.sh` 内部跑 `npm test` 同池重入自动透传，不会死锁；
-- **跨仓库复用**：在插件仓或其他仓库跑重型全量测试时，可直接套用 `node "${HOSTLET_HOME:-$HOME/.hostlet}/plugins/software-dev/scripts/dev-slot.mjs" --label <标签> -- <命令>`；
-- **查看与覆盖**：`node .../dev-slot.mjs --status` 只读查看占用；设 `HOSTLET_DEV_SLOTS=2` 调大并发槽位数（`1..16`）；紧急排查设 `HOSTLET_DEV_SLOT_SKIP=1` 跳过排队；`CI` 环境自动直通。Wasat (@wasat)
+- **跨仓库复用与查看**：在插件仓或其他仓库跑重型全量测试时，可直接套用 `node "${HOSTLET_HOME:-$HOME/.hostlet}/plugins/software-dev/scripts/dev-slot.mjs" --label <标签> -- <命令>`；`--status` 只读查看生效槽位来源、当前负载与全部占用；紧急排查设 `HOSTLET_DEV_SLOT_SKIP=1` 跳过排队；`CI` 环境自动直通。Wasat (@wasat)

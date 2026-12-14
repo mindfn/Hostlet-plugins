@@ -8,5 +8,42 @@ description:
     en: "Multi-member software engineering: cross-family review signatures and a local Git merge gate."
 steps:
   - text: "在要保护的仓库主工作区运行 `node <本插件目录>/scripts/hooks/review-gate.mjs install` 安装 Git 钩子，详见插件 README。"
+configuration:
+  - key: devSlots
+    label:
+      default: 测试并发槽位数（0 自动）
+      translations:
+        zh: 测试并发槽位数（0 自动）
+        en: Concurrent test slots (0 = auto)
+    kind: number
+    integer: true
+    minimum: 0
+    maximum: 16
+    default: 0
+    unit: count
+    presets: [0, 1, 2, 3, 4]
+    description:
+      default: 同时运行全量测试 / merge-loop --prepare 的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
+      translations:
+        zh: 同时运行全量测试 / merge-loop --prepare 的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
+        en: Maximum concurrent full test / merge-loop --prepare runs. 0 derives automatically from host logical cores and total memory (1 slot per 4 cores and 4 GiB, clamped 1..16); HOSTLET_DEV_SLOTS overrides temporarily.
+  - key: devSlotMaxLoadPercent
+    label:
+      default: 系统负载准入阈值（%，0 关闭）
+      translations:
+        zh: 系统负载准入阈值（%，0 关闭）
+        en: System load admission threshold (%, 0 = off)
+    kind: number
+    integer: true
+    minimum: 0
+    maximum: 400
+    default: 120
+    unit: count
+    presets: [0, 80, 100, 120, 150]
+    description:
+      default: POSIX 系统 1 分钟平均负载（os.loadavg()[0]）达到「本机逻辑核数 × 该百分比 / 100」时，仅在池内完全空闲时放行 1 个任务通过 slot-1，已有任务在跑时暂缓新任务。0 表示关闭负载准入；Windows 自动跳过；环境变量 HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT 可临时覆盖。
+      translations:
+        zh: POSIX 系统 1 分钟平均负载（os.loadavg()[0]）达到「本机逻辑核数 × 该百分比 / 100」时，仅在池内完全空闲时放行 1 个任务通过 slot-1，已有任务在跑时暂缓新任务。0 表示关闭负载准入；Windows 自动跳过；环境变量 HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT 可临时覆盖。
+        en: On POSIX, when the 1-minute system load average (os.loadavg()[0]) reaches (logical cores × percent / 100), admit at most one run via slot-1 only when the pool is empty, and queue others while any run is active. 0 disables load gating; skipped on Windows; HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT overrides temporarily.
 runtime:
   entrypoint: index.ts

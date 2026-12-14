@@ -4,9 +4,9 @@
  * Zero host core changes, zero daemon, zero external dependencies (Node >= 24, POSIX + Windows).
  *
  * Dual-mode:
- *   1) CLI: node dev-slot.mjs [--pool <name>] [--slots <n>] [--label <text>] [--timeout <sec>] -- <cmd> [args...]
+ *   1) CLI: node dev-slot.mjs [--pool <name>] [--slots <n>] [--max-load-percent <p>] [--label <text>] [--timeout <sec>] -- <cmd> [args...]
  *      CLI status: node dev-slot.mjs --status [--pool <name>]
- *   2) Library: import { runWithSlot, readPoolStatus } from './dev-slot.mjs'
+ *   2) Library: import { runWithSlot, readPoolStatus, computeAutoSlots, resolveSlotPolicy } from './dev-slot.mjs'
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -14,8 +14,8 @@ import {
   existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { availableParallelism, homedir, loadavg, tmpdir, totalmem } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -28,6 +28,12 @@ const DEFAULT_POLL_MS = 250;
 const DEFAULT_DRAIN_MS = 3000;
 const DEFAULT_CORRUPT_GRACE_MS = 3000;
 const DEFAULT_ORPHAN_AGE_MS = 60_000;
+const DEFAULT_MAX_LOAD_PERCENT = 120;
+const CORES_PER_SLOT = 4;
+const MEM_GIB_PER_SLOT = 4;
+const MIN_SLOTS = 1;
+const MAX_SLOTS = 16;
+const MAX_LOAD_PERCENT_LIMIT = 400;
 const WAIT_REPORT_INTERVAL_MS = 15_000;
 const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 };
 
@@ -47,6 +53,14 @@ export function isCiEnv(env = process.env) {
 export function isSkipEnv(env = process.env) {
   const value = String(env.HOSTLET_DEV_SLOT_SKIP ?? '').trim().toLowerCase();
   return value === '1' || value === 'true';
+}
+
+export function computeAutoSlots(cores = availableParallelism(), totalMemBytes = totalmem()) {
+  const c = Math.max(1, Math.floor(Number(cores) || 1));
+  const memGiB = Math.floor(Math.max(0, Number(totalMemBytes) || 0) / (1024 ** 3));
+  const byCpu = Math.floor(c / CORES_PER_SLOT);
+  const byMem = Math.floor(memGiB / MEM_GIB_PER_SLOT);
+  return Math.max(MIN_SLOTS, Math.min(MAX_SLOTS, byCpu, byMem));
 }
 
 function defaultSlotRoot(env = process.env) {
@@ -70,13 +84,24 @@ export function resolvePoolDir({ slotDir, pool = 'test', env = process.env } = {
   return { slotRoot, pool: name, poolDir };
 }
 
-function parseSlotCount(raw) {
-  if (raw === undefined || raw === null || raw === '') return 1;
+function parseStrictSlotCount(raw) {
   const text = String(raw).trim();
-  if (!/^\d+$/.test(text)) throw new Error(`Invalid slot count "${raw}": expected integer 1..16`);
+  if (!/^\d+$/.test(text)) throw new Error(`Invalid slot count "${raw}": expected integer ${MIN_SLOTS}..${MAX_SLOTS}`);
   const n = Number(text);
-  if (!Number.isInteger(n) || n < 1 || n > 16) {
-    throw new Error(`Invalid slot count "${raw}": expected integer 1..16`);
+  if (!Number.isInteger(n) || n < MIN_SLOTS || n > MAX_SLOTS) {
+    throw new Error(`Invalid slot count "${raw}": expected integer ${MIN_SLOTS}..${MAX_SLOTS}`);
+  }
+  return n;
+}
+
+function parseStrictMaxLoadPercent(raw) {
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`Invalid max-load-percent "${raw}": expected integer 0..${MAX_LOAD_PERCENT_LIMIT}`);
+  }
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_LOAD_PERCENT_LIMIT) {
+    throw new Error(`Invalid max-load-percent "${raw}": expected integer 0..${MAX_LOAD_PERCENT_LIMIT}`);
   }
   return n;
 }
@@ -129,8 +154,13 @@ function safeStat(path) {
   try { return statSync(path); } catch { return null; }
 }
 
-function safeReaddir(path) {
-  try { return readdirSync(path); } catch { return []; }
+function readDirChecked(path) {
+  try {
+    return { ok: true, entries: readdirSync(path) };
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { ok: false, missing: true, code: 'ENOENT' };
+    return { ok: false, missing: false, code: error && error.code ? String(error.code) : 'ERR' };
+  }
 }
 
 function safeReadJson(path) {
@@ -191,10 +221,168 @@ function formatDuration(ms) {
   return `${min}m${rem}s`;
 }
 
+function readPluginSettingsFile({ configFile, env = process.env, primaryConfigPath } = {}) {
+  const hasExplicitOpt = configFile !== undefined;
+  const hasExplicitEnv = Object.hasOwn(env, 'HOSTLET_DEV_SLOT_CONFIG');
+  if (hasExplicitOpt || hasExplicitEnv) {
+    const raw = hasExplicitOpt ? configFile : env.HOSTLET_DEV_SLOT_CONFIG;
+    if (raw === null || raw === undefined || String(raw).trim() === '') {
+      return { path: null, status: 'disabled', data: null };
+    }
+    const target = resolve(String(raw));
+    const res = safeReadJson(target);
+    return { path: target, ...res };
+  }
+
+  const primary = primaryConfigPath
+    ? resolve(primaryConfigPath)
+    : join(dirname(dirname(SELF_PATH)), 'settings.json');
+  const first = safeReadJson(primary);
+  // Only fall back to HOSTLET_HOME when the primary implicit settings.json is missing (ENOENT).
+  if (first.status !== 'missing') {
+    return { path: primary, ...first };
+  }
+  const fallback = join(env.HOSTLET_HOME || join(homedir(), '.hostlet'), 'plugins', 'software-dev', 'settings.json');
+  if (resolve(fallback) === resolve(primary)) {
+    return { path: primary, ...first };
+  }
+  const second = safeReadJson(fallback);
+  return { path: fallback, ...second };
+}
+
+export function resolveSlotPolicy(options = {}) {
+  const env = options.env ?? process.env;
+  const cores = Math.max(1, Math.floor(options.cores ?? availableParallelism()));
+  const totalMemBytes = options.totalMemBytes ?? totalmem();
+  const memGiB = Math.round(totalMemBytes / (1024 ** 3));
+  const autoSlots = computeAutoSlots(cores, totalMemBytes);
+  const warnings = [];
+
+  const hasCliSlots = options.slots !== undefined && options.slots !== null && options.slots !== '';
+  const hasEnvSlots = env.HOSTLET_DEV_SLOTS !== undefined && env.HOSTLET_DEV_SLOTS !== '';
+  const hasCliLoad = options.maxLoadPercent !== undefined && options.maxLoadPercent !== null && options.maxLoadPercent !== '';
+  const hasEnvLoad = env.HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT !== undefined && env.HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT !== '';
+
+  const needsConfig = !((hasCliSlots || hasEnvSlots) && (hasCliLoad || hasEnvLoad));
+  let settings = null;
+  let configPath = null;
+  if (needsConfig) {
+    const loaded = readPluginSettingsFile({
+      configFile: options.configFile,
+      env,
+      primaryConfigPath: options.primaryConfigPath,
+    });
+    configPath = loaded.path;
+    if (loaded.status === 'ok') {
+      settings = loaded.data;
+    } else if (loaded.status === 'corrupt' || loaded.status === 'unreadable') {
+      warnings.push({
+        key: `cfg:${loaded.path}:${loaded.status}`,
+        text: `[dev-slot] 无法读取插件配置 ${loaded.path}（${loaded.status === 'corrupt' ? 'JSON 无效' : loaded.code}），回退默认策略`,
+      });
+    }
+  }
+
+  let slots;
+  let slotsSource;
+  if (hasCliSlots) {
+    slots = parseStrictSlotCount(options.slots);
+    slotsSource = 'cli';
+  } else if (hasEnvSlots) {
+    slots = parseStrictSlotCount(env.HOSTLET_DEV_SLOTS);
+    slotsSource = 'env';
+  } else if (settings && Object.hasOwn(settings, 'devSlots') && settings.devSlots !== undefined && settings.devSlots !== null) {
+    const val = settings.devSlots;
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_SLOTS) {
+      if (val === 0) {
+        slots = autoSlots;
+        slotsSource = 'auto';
+      } else {
+        slots = val;
+        slotsSource = 'config';
+      }
+    } else {
+      warnings.push({
+        key: `cfg-field:devSlots:${String(val)}`,
+        text: `[dev-slot] 插件配置 devSlots=${JSON.stringify(val)} 无效（需为 0..${MAX_SLOTS} 整数），回退自动推导（${autoSlots}）`,
+      });
+      slots = autoSlots;
+      slotsSource = 'auto';
+    }
+  } else {
+    slots = autoSlots;
+    slotsSource = 'auto';
+  }
+
+  let maxLoadPercent;
+  let loadSource;
+  if (hasCliLoad) {
+    maxLoadPercent = parseStrictMaxLoadPercent(options.maxLoadPercent);
+    loadSource = 'cli';
+  } else if (hasEnvLoad) {
+    maxLoadPercent = parseStrictMaxLoadPercent(env.HOSTLET_DEV_SLOT_MAX_LOAD_PERCENT);
+    loadSource = 'env';
+  } else if (
+    settings
+    && Object.hasOwn(settings, 'devSlotMaxLoadPercent')
+    && settings.devSlotMaxLoadPercent !== undefined
+    && settings.devSlotMaxLoadPercent !== null
+  ) {
+    const val = settings.devSlotMaxLoadPercent;
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= MAX_LOAD_PERCENT_LIMIT) {
+      maxLoadPercent = val;
+      loadSource = 'config';
+    } else {
+      warnings.push({
+        key: `cfg-field:devSlotMaxLoadPercent:${String(val)}`,
+        text: `[dev-slot] 插件配置 devSlotMaxLoadPercent=${JSON.stringify(val)} 无效（需为 0..${MAX_LOAD_PERCENT_LIMIT} 整数），回退默认（${DEFAULT_MAX_LOAD_PERCENT}%）`,
+      });
+      maxLoadPercent = DEFAULT_MAX_LOAD_PERCENT;
+      loadSource = 'default';
+    }
+  } else {
+    maxLoadPercent = DEFAULT_MAX_LOAD_PERCENT;
+    loadSource = 'default';
+  }
+
+  const loadSupported = IS_POSIX || typeof options.getLoad1m === 'function';
+  const rawLoad1m = loadSupported
+    ? Number(typeof options.getLoad1m === 'function' ? options.getLoad1m() : loadavg()[0])
+    : null;
+  const load1m = rawLoad1m !== null && Number.isFinite(rawLoad1m) ? rawLoad1m : null;
+  const loadThreshold = loadSupported && maxLoadPercent > 0 ? (cores * maxLoadPercent) / 100 : null;
+  const highLoad = Boolean(loadThreshold !== null && load1m !== null && load1m >= loadThreshold);
+
+  return {
+    cores,
+    memGiB,
+    autoSlots,
+    slots,
+    slotsSource,
+    maxLoadPercent,
+    loadSource,
+    loadSupported,
+    load1m,
+    loadThreshold,
+    highLoad,
+    configPath,
+    warnings,
+  };
+}
+
 function inspectSlotDir(slotDir, name) {
   const match = SLOT_DIR_RE.exec(name);
   const slotNum = match ? Number(match[1]) : null;
-  const entries = safeReaddir(slotDir);
+  const listed = readDirChecked(slotDir);
+  if (!listed.ok) {
+    if (listed.missing) return null;
+    return {
+      name, slot: slotNum, token: null, owner: null, pidAlive: false,
+      childAlive: false, pgidAlive: false, orphanActive: false, corrupt: false, unreadable: true, empty: false,
+      elapsedMs: 0,
+    };
+  }
+  const entries = listed.entries;
   const ownerFiles = entries.filter((entry) => OWNER_FILE_RE.test(entry));
   if (ownerFiles.length === 0) {
     return {
@@ -208,6 +396,7 @@ function inspectSlotDir(slotDir, name) {
   const filePath = join(slotDir, fileName);
   const parsed = safeReadJson(filePath);
   if (parsed.status !== 'ok') {
+    if (parsed.status === 'missing') return null;
     return {
       name, slot: slotNum, token: fileToken, owner: null, pidAlive: false,
       childAlive: false, pgidAlive: false, orphanActive: false,
@@ -232,13 +421,21 @@ function inspectSlotDir(slotDir, name) {
   };
 }
 
-export function readPoolStatus({ slotDir, pool = 'test', env = process.env } = {}) {
+export function readPoolStatus(options = {}) {
+  const { slotDir, pool = 'test', env = process.env } = options;
   const { slotRoot, pool: poolName, poolDir } = resolvePoolDir({ slotDir, pool, env });
-  const entries = safeReaddir(poolDir)
+  const listed = readDirChecked(poolDir);
+  if (!listed.ok) {
+    if (listed.missing) {
+      return { slotRoot, pool: poolName, poolDir, readable: true, errorCode: null, slots: [] };
+    }
+    return { slotRoot, pool: poolName, poolDir, readable: false, errorCode: listed.code, slots: [] };
+  }
+  const entries = listed.entries
     .filter((entry) => SLOT_DIR_RE.test(entry))
     .sort((a, b) => Number(SLOT_DIR_RE.exec(a)[1]) - Number(SLOT_DIR_RE.exec(b)[1]));
-  const slots = entries.map((name) => inspectSlotDir(join(poolDir, name), name));
-  return { slotRoot, pool: poolName, poolDir, slots };
+  const slots = entries.map((name) => inspectSlotDir(join(poolDir, name), name)).filter(Boolean);
+  return { slotRoot, pool: poolName, poolDir, readable: true, errorCode: null, slots };
 }
 
 /**
@@ -246,7 +443,9 @@ export function readPoolStatus({ slotDir, pool = 'test', env = process.env } = {
  * Waiters only observe liveness and must re-read the same token after confirming holder death.
  */
 function reapStaleSlot(slotDir, { corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS } = {}) {
-  const entries = safeReaddir(slotDir);
+  const listed = readDirChecked(slotDir);
+  if (!listed.ok) return;
+  const entries = listed.entries;
   if (entries.length === 0) {
     // Valid slots are never published empty; safe non-recursive rmdir ignores ENOTEMPTY if replaced concurrently.
     safeRmdirNonRecursive(slotDir);
@@ -291,9 +490,11 @@ function reapStaleSlot(slotDir, { corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS } = 
  * Clean orphaned .pending.<token> / .update.*.tmp / .reap.* files without touching live waiters.
  * Never removes files in-place inside a .pending directory; atomically renames the whole directory first.
  */
-function reapOrphanScratch(poolDir, myToken, { orphanAgeMs = DEFAULT_ORPHAN_AGE_MS } = {}) {
+export function reapOrphanScratch(poolDir, myToken, { orphanAgeMs = DEFAULT_ORPHAN_AGE_MS } = {}) {
+  const listed = readDirChecked(poolDir);
+  if (!listed.ok) return;
   const now = Date.now();
-  for (const entry of safeReaddir(poolDir)) {
+  for (const entry of listed.entries) {
     const full = join(poolDir, entry);
     if (entry.startsWith('.reap.')) {
       const st = safeStat(full);
@@ -339,13 +540,19 @@ function reapOrphanScratch(poolDir, myToken, { orphanAgeMs = DEFAULT_ORPHAN_AGE_
   }
 }
 
-function formatHolderSummary(slots, limit) {
+function formatHolderSummary(status) {
+  if (!status.readable) {
+    return `槽位目录不可列举（${status.errorCode}），暂缓抢占`;
+  }
   const items = [];
-  for (let i = 1; i <= limit; i += 1) {
-    const info = slots.find((s) => s.slot === i);
-    if (!info) continue;
+  for (const info of status.slots) {
+    const num = info.slot ?? '?';
     if (info.unreadable) {
-      items.push(`#${i} owner 不可读（保留占用）`);
+      items.push(`#${num} 不可读（保留占用）`);
+      continue;
+    }
+    if (info.corrupt) {
+      items.push(`#${num} 记录异常`);
       continue;
     }
     if (!info.owner) continue;
@@ -353,25 +560,31 @@ function formatHolderSummary(slots, limit) {
     const extra = info.orphanActive
       ? `（持有者已退出，等待关联进程 ${info.owner.pgid || info.owner.childPid} 结束，可用 --status 核对）`
       : '';
-    items.push(`#${i} pid=${info.owner.pid}${label} 已运行 ${formatDuration(info.elapsedMs)}${extra}`);
+    items.push(`#${num} pid=${info.owner.pid}${label} 已运行 ${formatDuration(info.elapsedMs)}${extra}`);
   }
   return items.length ? items.join('；') : '槽位切换中';
 }
 
-function formatHolderIdentityKey(slots, limit) {
+function formatHolderIdentityKey(status, policy) {
+  const head = [
+    status.readable ? 'r1' : `r0:${status.errorCode}`,
+    `s:${policy.slots}`,
+    policy.highLoad ? 'hi' : 'ok',
+  ];
   const parts = [];
-  for (let i = 1; i <= limit; i += 1) {
-    const info = slots.find((s) => s.slot === i);
-    if (!info) continue;
+  for (const info of status.slots) {
+    const num = info.slot ?? '?';
     if (info.owner) {
-      parts.push(`${i}:${info.token ?? ''}:${info.owner.pid}:${info.orphanActive ? 1 : 0}`);
+      parts.push(`${num}:${info.token ?? ''}:${info.owner.pid}:${info.orphanActive ? 1 : 0}`);
     } else if (info.unreadable) {
-      parts.push(`${i}:unreadable:${info.token ?? ''}`);
+      parts.push(`${num}:unreadable:${info.token ?? ''}`);
     } else if (info.corrupt) {
-      parts.push(`${i}:corrupt:${info.token ?? ''}`);
+      parts.push(`${num}:corrupt:${info.token ?? ''}`);
+    } else if (info.empty) {
+      parts.push(`${num}:empty`);
     }
   }
-  return parts.join('|');
+  return `${head.join(',')}|${parts.join('|')}`;
 }
 
 function normalizeCommands(commands) {
@@ -394,14 +607,17 @@ function runCommandSequenceDirect(commands, baseEnv, baseCwd) {
   return new Promise((resolvePromise, rejectPromise) => {
     let index = 0;
     let activeChild = null;
-    const onSignal = (sig) => {
-      if (!activeChild) return;
-      try { activeChild.kill(sig); } catch { /* ignore */ }
-    };
     const signals = IS_POSIX ? ['SIGINT', 'SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGBREAK'];
-    for (const sig of signals) process.on(sig, onSignal);
+    const handlers = signals.map((sig) => {
+      const fn = () => {
+        if (!activeChild) return;
+        try { activeChild.kill(sig); } catch { /* ignore */ }
+      };
+      process.on(sig, fn);
+      return [sig, fn];
+    });
     const cleanup = () => {
-      for (const sig of signals) process.off(sig, onSignal);
+      for (const [sig, fn] of handlers) process.off(sig, fn);
     };
     const next = () => {
       if (index >= commands.length) {
@@ -475,6 +691,60 @@ async function drainOwnedPosixGroup(pgid, drainMs, signalSentAt = null) {
   return probePgid(pgid) === 'dead';
 }
 
+function createPendingReservation(poolDir, { label, cwd, commandSummary, pool }) {
+  const token = randomBytes(12).toString('hex');
+  const pendingDir = join(poolDir, `.pending.${token}`);
+  const ownerFileName = `owner.${token}.json`;
+  const owner = {
+    version: 1,
+    token,
+    pid: process.pid,
+    ppid: process.ppid,
+    childPid: null,
+    pgid: null,
+    startedAt: Date.now(),
+    label,
+    cwd,
+    command: commandSummary,
+    pool,
+    slot: null,
+  };
+  mkdirSync(pendingDir, { mode: 0o700 });
+  try {
+    writeFileSync(join(pendingDir, ownerFileName), `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+  } catch (error) {
+    try { rmSync(pendingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+  return { token, pendingDir, ownerFileName, owner };
+}
+
+function releaseOwnReservation(slotDir, ownerFileName) {
+  const ownerPath = join(slotDir, ownerFileName);
+  try {
+    unlinkSync(ownerPath);
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') return false;
+  }
+  safeRmdirNonRecursive(slotDir);
+  return !existsSync(ownerPath);
+}
+
+function formatPolicyHeader(policy) {
+  const slotTag = policy.slotsSource === 'auto'
+    ? `${policy.slots}(auto:${policy.cores}cpu/${policy.memGiB}GiB)`
+    : `${policy.slots}(${policy.slotsSource})`;
+  let loadTag;
+  if (!policy.loadSupported || policy.load1m === null) {
+    loadTag = 'n/a';
+  } else if (policy.loadThreshold === null) {
+    loadTag = `${policy.load1m.toFixed(2)}/off`;
+  } else {
+    loadTag = `${policy.load1m.toFixed(2)}/${policy.loadThreshold.toFixed(2)}(${policy.maxLoadPercent}%)`;
+  }
+  return `slots=${slotTag} load=${loadTag}`;
+}
+
 export async function runWithSlot(options = {}, commandsInput) {
   const commands = normalizeCommands(commandsInput);
   const env = options.env ?? process.env;
@@ -489,9 +759,32 @@ export async function runWithSlot(options = {}, commandsInput) {
     pool: options.pool ?? 'test',
     env,
   });
-  const slots = parseSlotCount(options.slots ?? env.HOSTLET_DEV_SLOTS);
   const timeoutSec = parseTimeoutSec(options.timeout ?? env.HOSTLET_DEV_SLOT_TIMEOUT);
   const skip = options.skip ?? (isCiEnv(env) || isSkipEnv(env));
+
+  const warnedKeys = new Set();
+  const readPolicy = () => {
+    const policy = resolveSlotPolicy({
+      slots: options.slots,
+      maxLoadPercent: options.maxLoadPercent,
+      configFile: options.configFile,
+      primaryConfigPath: options.primaryConfigPath,
+      env,
+      cores: options.cores,
+      totalMemBytes: options.totalMemBytes,
+      getLoad1m: options.getLoad1m,
+    });
+    for (const warning of policy.warnings) {
+      if (!warnedKeys.has(warning.key)) {
+        warnedKeys.add(warning.key);
+        stderr.write(`${warning.text}\n`);
+      }
+    }
+    return policy;
+  };
+
+  // Validate explicit CLI / env options upfront even when skipped or re-entrant.
+  let policy = readPolicy();
 
   if (skip) {
     const res = await runCommandSequenceDirect(commands, env, cwd);
@@ -507,31 +800,13 @@ export async function runWithSlot(options = {}, commandsInput) {
     return { ...res, waitedMs: 0, slot: null, skipped: false, reentrant: true };
   }
 
-  const token = randomBytes(12).toString('hex');
-  const pendingDir = join(poolDir, `.pending.${token}`);
-  const ownerFileName = `owner.${token}.json`;
   const commandSummary = commands.map((c) => [c.command, ...c.args].join(' ')).join(' && ').slice(0, 240);
   const label = options.label ? String(options.label) : '';
-  const initialOwner = {
-    version: 1,
-    token,
-    pid: process.pid,
-    ppid: process.ppid,
-    childPid: null,
-    pgid: null,
-    startedAt: Date.now(),
-    label,
-    cwd,
-    command: commandSummary,
-    pool,
-    slot: null,
-  };
-
-  mkdirSync(pendingDir, { mode: 0o700 });
-  writeFileSync(join(pendingDir, ownerFileName), `${JSON.stringify(initialOwner)}\n`, { mode: 0o600 });
+  let pending = createPendingReservation(poolDir, { label, cwd, commandSummary, pool });
 
   let acquiredSlot = null;
   let acquiredDir = null;
+  let unconfirmedClaim = null;
   let waitAbortedSignal = null;
   const waitSignals = IS_POSIX ? ['SIGINT', 'SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGBREAK'];
   const waitHandlers = waitSignals.map((sig) => {
@@ -547,15 +822,51 @@ export async function runWithSlot(options = {}, commandsInput) {
   let lastIdentityKey = '';
   let attempts = 0;
 
-  const tryAcquireOnce = () => {
-    for (let i = 1; i <= slots; i += 1) {
+  const emitWaitingNotice = (currentStatus, currentPolicy, now) => {
+    const waitedMs = now - waitStart;
+    const summary = formatHolderSummary(currentStatus);
+    const identityKey = formatHolderIdentityKey(currentStatus, currentPolicy);
+    if (!notifiedWaiting || identityKey !== lastIdentityKey || now - lastReportAt >= WAIT_REPORT_INTERVAL_MS) {
+      const activeCount = currentStatus.slots.length;
+      let reasonPrefix;
+      if (!currentStatus.readable) {
+        reasonPrefix = notifiedWaiting ? `仍在等待（已等 ${formatDuration(waitedMs)}，池目录不可读）` : `等待槽位（池 ${pool} 目录不可读）`;
+      } else if (currentPolicy.highLoad && activeCount > 0 && activeCount < currentPolicy.slots) {
+        const loadDesc = `系统 1m 负载 ${currentPolicy.load1m.toFixed(2)} >= ${currentPolicy.loadThreshold.toFixed(2)}（${currentPolicy.maxLoadPercent}%）`;
+        reasonPrefix = notifiedWaiting
+          ? `仍在等待（已等 ${formatDuration(waitedMs)}，${loadDesc}）`
+          : `高负载暂缓启动（池 ${pool}，${activeCount}/${currentPolicy.slots} 占用，${loadDesc}）`;
+      } else {
+        reasonPrefix = notifiedWaiting
+          ? `仍在等待（已等 ${formatDuration(waitedMs)}）`
+          : `等待槽位（池 ${pool}，${activeCount}/${currentPolicy.slots} 占用）`;
+      }
+      stderr.write(`[dev-slot] ${reasonPrefix}：${summary}\n`);
+      notifiedWaiting = true;
+      lastReportAt = now;
+      lastIdentityKey = identityKey;
+    }
+  };
+
+  const reapAllSlots = (myToken) => {
+    const listed = readDirChecked(poolDir);
+    if (!listed.ok) return false;
+    for (const entry of listed.entries) {
+      if (SLOT_DIR_RE.test(entry)) {
+        reapStaleSlot(join(poolDir, entry), { corruptGraceMs });
+      }
+    }
+    reapOrphanScratch(poolDir, myToken);
+    return true;
+  };
+
+  const tryClaimCandidates = (candidates) => {
+    for (const i of candidates) {
       const targetDir = join(poolDir, `slot-${i}`);
       try {
-        renameSync(pendingDir, targetDir);
-        if (existsSync(join(targetDir, ownerFileName))) {
-          acquiredSlot = i;
-          acquiredDir = targetDir;
-          return true;
+        renameSync(pending.pendingDir, targetDir);
+        if (existsSync(join(targetDir, pending.ownerFileName))) {
+          return { slot: i, dir: targetDir };
         }
         safeRmdirNonRecursive(targetDir);
       } catch (error) {
@@ -563,7 +874,7 @@ export async function runWithSlot(options = {}, commandsInput) {
         if (!busy) throw error;
       }
     }
-    return false;
+    return null;
   };
 
   try {
@@ -575,36 +886,94 @@ export async function runWithSlot(options = {}, commandsInput) {
       if (attempts > 0 && Date.now() >= waitDeadline) {
         const waitedMs = Date.now() - waitStart;
         const status = readPoolStatus({ slotDir: options.slotDir, pool, env });
-        const summary = formatHolderSummary(status.slots, slots);
+        const summary = formatHolderSummary(status);
         stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
         return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
       }
       attempts += 1;
-      if (tryAcquireOnce()) break;
+      policy = readPolicy();
 
-      for (let i = 1; i <= slots; i += 1) {
-        reapStaleSlot(join(poolDir, `slot-${i}`), { corruptGraceMs });
+      // Reap stale slots across all existing slot numbers (including old high-numbered slots after shrink).
+      reapAllSlots(pending.token);
+      let status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+
+      let candidates = [];
+      if (status.readable) {
+        const activeCount = status.slots.length;
+        if (policy.highLoad) {
+          if (activeCount === 0) candidates = [1];
+        } else if (activeCount < policy.slots) {
+          candidates = Array.from({ length: policy.slots }, (_, idx) => idx + 1);
+        }
       }
-      reapOrphanScratch(poolDir, token);
 
-      if (Date.now() < waitDeadline && tryAcquireOnce()) break;
+      const claimed = candidates.length > 0 && (attempts === 1 || Date.now() < waitDeadline)
+        ? tryClaimCandidates(candidates)
+        : null;
+
+      if (claimed) {
+        unconfirmedClaim = { dir: claimed.dir, ownerFileName: pending.ownerFileName };
+        if (typeof options.afterClaimHook === 'function') {
+          await options.afterClaimHook({ slot: claimed.slot, slotDir: claimed.dir, token: pending.token });
+        }
+        // Post-claim admission recheck before launching gated child.
+        const postPolicy = readPolicy();
+        const postStatus = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        const totalOccupied = postStatus.slots.length;
+        const admitted = postStatus.readable && (
+          postPolicy.highLoad
+            ? (totalOccupied === 1 && claimed.slot === 1)
+            : (totalOccupied <= postPolicy.slots)
+        );
+        if (admitted) {
+          unconfirmedClaim = null;
+          policy = postPolicy;
+          acquiredSlot = claimed.slot;
+          acquiredDir = claimed.dir;
+          break;
+        }
+        // Withdraw only our own reservation and allocate a fresh token for re-queueing (never reuse old .pending.<token>).
+        const oldToken = pending.token;
+        const released = releaseOwnReservation(claimed.dir, pending.ownerFileName);
+        if (!released) {
+          throw new Error(`Failed to withdraw reservation ${claimed.dir}/${pending.ownerFileName}`);
+        }
+        unconfirmedClaim = null;
+        if (waitAbortedSignal) {
+          const code = IS_POSIX ? 128 + (SIGNAL_NUMBERS[waitAbortedSignal] ?? 15) : 1;
+          return { code, signal: waitAbortedSignal, waitedMs: Date.now() - waitStart, slot: null, skipped: false, reentrant: false };
+        }
+        const nowAfterWithdraw = Date.now();
+        if (nowAfterWithdraw >= waitDeadline) {
+          const waitedMs = nowAfterWithdraw - waitStart;
+          const latestStatus = readPoolStatus({ slotDir: options.slotDir, pool, env });
+          const summary = formatHolderSummary(latestStatus);
+          stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
+          return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
+        }
+        pending = createPendingReservation(poolDir, { label, cwd, commandSummary, pool });
+        if (typeof options.onWithdraw === 'function') {
+          await options.onWithdraw({ oldToken, newToken: pending.token, newPendingDir: pending.pendingDir, slot: claimed.slot });
+        }
+        policy = postPolicy;
+        status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        emitWaitingNotice(status, policy, nowAfterWithdraw);
+        const remainingAfterWithdraw = waitDeadline - Date.now();
+        if (remainingAfterWithdraw > 0) {
+          const backoff = 50 + Math.floor(Math.random() * 100);
+          await sleep(Math.min(backoff, remainingAfterWithdraw));
+        }
+        continue;
+      }
 
       const now = Date.now();
       const waitedMs = now - waitStart;
-      const status = readPoolStatus({ slotDir: options.slotDir, pool, env });
-      const summary = formatHolderSummary(status.slots, slots);
-      const identityKey = formatHolderIdentityKey(status.slots, slots);
       if (now >= waitDeadline) {
+        const summary = formatHolderSummary(status);
         stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
         return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
       }
-      if (!notifiedWaiting || identityKey !== lastIdentityKey || now - lastReportAt >= WAIT_REPORT_INTERVAL_MS) {
-        const prefix = notifiedWaiting ? `仍在等待（已等 ${formatDuration(waitedMs)}）` : `等待槽位（池 ${pool}，${slots}/${slots} 占用）`;
-        stderr.write(`[dev-slot] ${prefix}：${summary}\n`);
-        notifiedWaiting = true;
-        lastReportAt = now;
-        lastIdentityKey = identityKey;
-      }
+      emitWaitingNotice(status, policy, now);
 
       const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(pollMs * 0.3)));
       const remainingMs = waitDeadline - Date.now();
@@ -613,8 +982,13 @@ export async function runWithSlot(options = {}, commandsInput) {
     }
   } finally {
     for (const [sig, fn] of waitHandlers) process.off(sig, fn);
-    if (acquiredSlot === null && existsSync(pendingDir)) {
-      try { rmSync(pendingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (acquiredSlot === null) {
+      if (unconfirmedClaim) {
+        releaseOwnReservation(unconfirmedClaim.dir, unconfirmedClaim.ownerFileName);
+      }
+      if (pending && existsSync(pending.pendingDir)) {
+        try { rmSync(pending.pendingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -674,14 +1048,14 @@ export async function runWithSlot(options = {}, commandsInput) {
     gatePid = gate.pid;
     groupConfirmedGone = !IS_POSIX;
     const updatedOwner = {
-      ...initialOwner,
+      ...pending.owner,
       startedAt: Date.now(),
       slot: acquiredSlot,
       childPid: gatePid,
       pgid: IS_POSIX ? gatePid : null,
     };
     try {
-      writeOwnerRecord(poolDir, acquiredDir, token, updatedOwner);
+      writeOwnerRecord(poolDir, acquiredDir, pending.token, updatedOwner);
     } catch (error) {
       try { gate.disconnect(); } catch { /* ignore */ }
       killOwnedTree(gatePid, 'SIGTERM');
@@ -729,7 +1103,7 @@ export async function runWithSlot(options = {}, commandsInput) {
     for (const [sig, fn] of runHandlers) process.off(sig, fn);
     const canRelease = !IS_POSIX || !gatePid || groupConfirmedGone || probePgid(gatePid) === 'dead';
     if (acquiredDir && canRelease) {
-      safeUnlink(join(acquiredDir, ownerFileName));
+      safeUnlink(join(acquiredDir, pending.ownerFileName));
       safeRmdirNonRecursive(acquiredDir);
     }
   }
@@ -762,8 +1136,16 @@ function runGatedChild() {
 }
 
 function printStatus(options) {
+  const policy = resolveSlotPolicy(options);
+  for (const warning of policy.warnings) {
+    process.stderr.write(`${warning.text}\n`);
+  }
   const status = readPoolStatus(options);
-  process.stdout.write(`pool=${status.pool} dir=${status.poolDir}\n`);
+  if (!status.readable) {
+    process.stderr.write(`[dev-slot] 无法列举槽位目录 ${status.poolDir}（${status.errorCode}）\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`pool=${status.pool} ${formatPolicyHeader(policy)} dir=${status.poolDir}\n`);
   if (!status.slots.length) {
     process.stdout.write('  (idle)\n');
     return;
@@ -801,14 +1183,24 @@ function parseCliArgs(argv) {
     if (arg === '--') { i += 1; break; }
     if (arg === '--run-gated') { opts.runGated = true; i += 1; continue; }
     if (arg === '--status') { opts.status = true; i += 1; continue; }
-    if (arg === '--pool' || arg === '--slots' || arg === '--label' || arg === '--timeout' || arg === '--slot-dir') {
+    if (
+      arg === '--pool'
+      || arg === '--slots'
+      || arg === '--max-load-percent'
+      || arg === '--label'
+      || arg === '--timeout'
+      || arg === '--slot-dir'
+      || arg === '--config'
+    ) {
       const value = argv[i + 1];
       if (value === undefined) throw new Error(`Missing value for ${arg}`);
       if (arg === '--pool') opts.pool = value;
       else if (arg === '--slots') opts.slots = value;
+      else if (arg === '--max-load-percent') opts.maxLoadPercent = value;
       else if (arg === '--label') opts.label = value;
       else if (arg === '--timeout') opts.timeout = value;
       else if (arg === '--slot-dir') opts.slotDir = value;
+      else if (arg === '--config') opts.configFile = value;
       i += 2;
       continue;
     }
@@ -841,7 +1233,7 @@ async function main() {
     return;
   }
   if (!cmdArgs.length) {
-    process.stderr.write('Usage: dev-slot.mjs [--pool <name>] [--slots <n>] [--label <text>] [--timeout <sec>] -- <cmd> [args...]\n');
+    process.stderr.write('Usage: dev-slot.mjs [--pool <name>] [--slots <n>] [--max-load-percent <p>] [--label <text>] [--timeout <sec>] -- <cmd> [args...]\n');
     process.exit(2);
   }
   try {
