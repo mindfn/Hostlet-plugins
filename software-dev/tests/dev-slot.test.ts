@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
@@ -8,10 +8,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { probePgid, probePid, readPoolStatus, runWithSlot } from '../scripts/dev-slot.mjs';
 
-const execFileAsync = promisify(execFile);
 const slotScript = fileURLToPath(new URL('../scripts/dev-slot.mjs', import.meta.url));
 const isPosix = process.platform !== 'win32';
 
@@ -348,7 +346,7 @@ test('holder cleans up grandchild before releasing slot when leader exits early 
     const leaderScript = `
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
-      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      const gc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 30000)'], { stdio: 'ignore' });
       fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
       gc.unref();
       process.exit(0);
@@ -364,7 +362,7 @@ test('holder cleans up grandchild before releasing slot when leader exits early 
   }
 });
 
-test('holder SIGTERM cleans process tree and releases slot', async () => {
+test('holder SIGTERM cleans process tree and releases slot (POSIX)', { skip: !isPosix }, async () => {
   const dir = makeTempDir();
   try {
     const env = cleanSlotEnv(dir);
@@ -372,9 +370,9 @@ test('holder SIGTERM cleans process tree and releases slot', async () => {
     const runnerScript = `
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
-      const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      const gc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 30000)'], { stdio: 'ignore' });
       fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
-      setInterval(() => {}, 1000);
+      setTimeout(() => process.exit(0), 30000);
     `;
     const wrapper = spawn(process.execPath, [slotScript, '--label', 'sigterm-test', '--', process.execPath, '-e', runnerScript], {
       env,
@@ -384,21 +382,10 @@ test('holder SIGTERM cleans process tree and releases slot', async () => {
     const gcPid = Number(readFileSync(gcPidFile, 'utf8').trim());
     assert.equal(probePid(gcPid), 'alive');
 
-    if (isPosix) {
-      wrapper.kill('SIGTERM');
-    } else {
-      // On Windows, test library-level cleanup via runWithSlot or process termination.
-      wrapper.kill();
-    }
+    wrapper.kill('SIGTERM');
     await new Promise((resolveExit) => wrapper.once('exit', resolveExit));
-
-    if (isPosix) {
-      await waitUntil(() => probePid(gcPid) === 'dead', 5000, 25);
-      assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
-    } else {
-      // Clean up the grandchild explicitly on Windows if external TerminateProcess bypassed JS signal handlers.
-      try { await execFileAsync('taskkill', ['/PID', String(gcPid), '/T', '/F']); } catch { /* already gone */ }
-    }
+    await waitUntil(() => probePid(gcPid) === 'dead', 5000, 25);
+    assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -521,16 +508,21 @@ test('in-process SIGTERM handler terminates owned process tree across platforms 
       const worker = \`
         const { spawn } = require('node:child_process');
         const fs = require('node:fs');
-        const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+        const gc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 30000)'], { stdio: 'ignore' });
         fs.writeFileSync(\${JSON.stringify(gcFile)}, String(gc.pid));
-        setInterval(() => {}, 1000);
+        setTimeout(() => process.exit(0), 30000);
       \`;
       const pending = runWithSlot({ slotDir: ${JSON.stringify(dir)}, pool: 'test', label: 'tree-kill' }, {
         command: process.execPath,
         args: ['-e', worker],
       });
-      while (!existsSync(gcFile) || !readFileSync(gcFile, 'utf8').trim()) {
+      const deadline = Date.now() + 10000;
+      while ((!existsSync(gcFile) || !readFileSync(gcFile, 'utf8').trim()) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 20));
+      }
+      if (!existsSync(gcFile) || !readFileSync(gcFile, 'utf8').trim()) {
+        process.stderr.write('grandchild pid file timed out\\n');
+        process.exit(2);
       }
       process.emit('SIGTERM');
       const res = await pending;
