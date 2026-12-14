@@ -1,0 +1,160 @@
+{
+  "ns": "member-relay",
+  "icons": {
+    "relay": "<path d=\"M4 12h10l-3-3\"/><path d=\"M20 12H10l3 3\"/><circle cx=\"4\" cy=\"12\" r=\"2\"/><circle cx=\"20\" cy=\"12\" r=\"2\"/>"
+  },
+  "i18n": {
+    "zh": {
+      "title": "成员续借",
+      "failures": "未处理的失败",
+      "available": "手动更换凭证",
+      "plans": "在做的规划",
+      "empty": "这个主题没有未处理的失败。",
+      "emptyMembers": "没有可接手的成员。",
+      "loading": "正在读取",
+      "help": "成员失败时可以换用机主授权的凭证（全局生效、不自动切回）或转交给健康成员；手动操作也需要机主批准。",
+      "choose": "处理",
+      "handoffTitle": "转交工作",
+      "switchTitle": "更换凭证",
+      "switchWarn": "换凭证对该成员全部主题生效：旧账号会话结束、不自动切回。",
+      "confirm": "确认执行",
+      "done": "已提交",
+      "pickOne": "选择处理方式",
+      "emptyPlans": "这个主题没有在做的规划。",
+      "emptyCandidates": "当前没有符合条件的操作。",
+      "handoffTo": "转交给",
+      "switchTo": "全局更换为",
+      "andRetry": "，并重试"
+    },
+    "en": {
+      "title": "Member relay",
+      "failures": "Pending failures",
+      "available": "Switch credentials manually",
+      "plans": "Plans in progress",
+      "empty": "No pending failures in this topic.",
+      "emptyMembers": "No member can take over.",
+      "loading": "Loading",
+      "help": "On failure, rotate to an owner-authorized credential (global, never reverted) or hand off to a healthy member; manual actions need owner approval too.",
+      "choose": "Handle",
+      "handoffTitle": "Hand off work",
+      "switchTitle": "Switch credential",
+      "switchWarn": "Switching applies to every topic of this member: the old session ends and never switches back.",
+      "confirm": "Confirm",
+      "cancel": "Cancel",
+      "done": "Submitted",
+      "pickOne": "Choose how to handle it",
+      "emptyPlans": "No plan in progress in this topic.",
+      "emptyCandidates": "Nothing applicable right now.",
+      "handoffTo": "Hand off to",
+      "switchTo": "Switch globally to",
+      "andRetry": ", and retry"
+    }
+  },
+  "topicViews": [
+    {
+      "id": "member-relay.work",
+      "title": "t:member-relay.title",
+      "icon": "relay",
+      "places": [
+        "main",
+        "panel"
+      ]
+    }
+  ],
+  "requests": {
+    "work": {
+      "path": "work",
+      "query": {
+        "topicId": "host:currentTopic.id"
+      },
+      "invalidateOn": [
+        "memberHealth.changed",
+        "members.changed",
+        "plans.changed"
+      ]
+    }
+  },
+  "views": {
+    "member-relay.work": {
+      "vm": "plugin:member-relay/work",
+      "blocks": [
+        {
+          "type": "section",
+          "title": "t:member-relay.failures",
+          "help": "t:member-relay.help",
+          "blocks": [
+            {
+              "type": "text",
+              "variant": "meta",
+              "text": "t:member-relay.loading",
+              "when": "$.loading"
+            },
+            {
+              "type": "list",
+              "id": "member-relay-failures",
+              "from": "$.failures",
+              "when": "!$.loading",
+              "empty": "t:member-relay.empty",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@title",
+                "sub": "@sub",
+                "act": "plugin:member-relay/handle",
+                "args": {
+                  "work": "@work"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "title": "t:member-relay.plans",
+          "blocks": [
+            {
+              "type": "list",
+              "id": "member-relay-plans",
+              "from": "$.doingPlans",
+              "when": "!$.loading",
+              "empty": "t:member-relay.emptyPlans",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@title",
+                "sub": "@sub",
+                "act": "plugin:member-relay/handle",
+                "args": {
+                  "work": "@work"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "title": "t:member-relay.available",
+          "blocks": [
+            {
+              "type": "list",
+              "id": "member-relay-available",
+              "from": "$.available",
+              "when": "!$.loading",
+              "empty": "t:member-relay.emptyMembers",
+              "row": {
+                "layout": "two",
+                "key": "@memberId",
+                "title": "@name",
+                "sub": "@memberId",
+                "act": "plugin:member-relay/switchFor",
+                "args": {
+                  "memberId": "@memberId"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
