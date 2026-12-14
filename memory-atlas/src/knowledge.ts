@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Caller, Ctx } from 'hostlet/sdk';
 import type { Directory } from './catalog.ts';
+import type { VectorProvider } from './embedding-service.ts';
 import { AtlasIndex } from './indexer.ts';
 import { Ledger, revise } from './ledger.ts';
 import type { Revision } from './ledger.ts';
@@ -41,7 +42,7 @@ export class Knowledge {
   private readonly profiles: Ledger<Profile>;
   private readonly events: Ledger<TimelineEvent>;
 
-  constructor(ctx: Ctx, path: string) {
+  constructor(ctx: Ctx, path: string, vectors?: VectorProvider) {
     this.ctx = ctx;
     this.entities = new Ledger(path, 'entities');
     this.profiles = new Ledger(path, 'profiles');
@@ -49,7 +50,7 @@ export class Knowledge {
     this.index = new AtlasIndex(() => ({
       people: ctx.get('members').list().map((member) => seed('person', member.id, member.name, [member.handle, '@' + member.handle])),
       entities: [...this.entities.latest.values()], profiles: [...this.profiles.latest.values()], events: [...this.events.latest.values()],
-    }), ctx.get('memory'));
+    }), ctx.get('memory'), vectors);
   }
 
   private async sourceExists(source: Source): Promise<boolean> {
@@ -60,12 +61,10 @@ export class Knowledge {
     return matchesOrigin(current, original.origin);
   }
 
-  private async source(input: Source | undefined, caller: Caller): Promise<Source> {
+  private async source(input: Source | undefined, caller: Caller & { messageId?: string }): Promise<Source> {
     let source = input;
-    if (!source && caller.member && caller.topicId) {
-      const turn = this.ctx.get('a2a').live(caller.topicId).find((other) => other.memberId === caller.member?.id);
-      const messageId = turn?.replyTo ?? turn?.read.at(-1);
-      if (messageId) source = { topicId: caller.topicId, messageId };
+    if (!source && caller.topicId && caller.messageId) {
+      source = { topicId: caller.topicId, messageId: caller.messageId };
     }
     if (!source || !(await this.sourceExists(source))) throw new Error('请选择有效出处：主题编号及其中的消息编号或文件路径');
     return source;

@@ -15,7 +15,7 @@ export const BACKENDS = {
   mlx: { label: 'MLX GPU', venv: 'venv-mlx', runtime: ['mlx', 'mlx-embeddings==0.0.5', 'transformers<5', 'huggingface-hub[hf_xet]<1.0', 'socksio==1.0.0'] },
 } as const;
 export type EmbedBackend = keyof typeof BACKENDS;
-type Device = { os: NodeJS.Platform; arch: string };
+export type Device = { os: NodeJS.Platform; arch: string };
 type Capacity = { memoryGB: number; diskGB: number };
 type Model = Capacity & { id: string; about: string; sizeGB: number; dimensions: number; contextTokens: number; recommendedMemoryGB?: number };
 

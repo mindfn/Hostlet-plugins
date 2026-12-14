@@ -1,4 +1,4 @@
-"""Local embedding worker for the memory-embed plugin.
+"""Local embedding worker for the memory-atlas plugin.
 
 Started by the host as a child process. Talks over stdin/stdout, one JSON object per line:
   host -> {"id": 1, "texts": ["..."]}        model -> {"id": 1, "vectors": [[...]]}

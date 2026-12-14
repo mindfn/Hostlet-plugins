@@ -1,9 +1,10 @@
 # Clowder AI
 
-The entity mention projection, staging, generation fencing, checkpoint and
-publication code under src/ is adapted from Clowder AI memory-plugin
-(c9d7f51b7ef8e8be9c2545f1d9abe0c6b1cdc6df). The read-side mention lookup
-also follows SqliteEvidenceStore from edbdd21133eb46878750cdba7251a1702b4d9770.
+The entity mention projection, staging, generation fencing, checkpoint,
+publication, progressive FTS relaxation, RRF/CJK hybrid fusion, MMR dedup,
+and vector lifecycle modules under src/ are adapted from Clowder AI
+memory-plugin (`c9d7f51b7ef8e8be9c2545f1d9abe0c6b1cdc6df`) and the prior
+Clowder AI memory domain (`edbdd21133eb46878750cdba7251a1702b4d9770`).
 
 MIT License
 
@@ -26,6 +27,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Note: assets under the assets/ directory are NOT covered by this license and
-will be governed by a separate LICENSE-ASSETS (restrictive; being finalized).

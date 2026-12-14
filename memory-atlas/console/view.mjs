@@ -67,10 +67,12 @@ function evidenceRow({ id, title, text, source, origin, heading, line, endLine, 
 }
 
 export default function (ui) {
+  const { t } = ui;
   const actions = {}, changes = {};
   const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
   let panel, previous, tab = '', serial = 0, pending = false, error, overview, rebuilding = false;
+  let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
   const ready = () => indexReady(overview);
   const get = (name, params) => ui.request('GET', api + '/' + name + (params ? '?' + new URLSearchParams(params) : ''));
@@ -177,6 +179,12 @@ export default function (ui) {
         ...(overview.available ? [
           { label: '文档', value: overview.documents + ' / ' + corpus },
           { label: '段落块', value: overview.passages },
+          ...(overview.embed ? [{
+            label: '向量覆盖',
+            value: overview.embed.state === 'running'
+              ? overview.embed.vectorized + ' / ' + overview.documents + ' · ' + overview.embed.model
+              : overview.embed.label + '（BM25 + 图谱检索）',
+          }] : []),
           { label: '索引体积', value: (overview.indexBytes / 1024 ** 2).toFixed(1) + ' MiB' },
         ] : []),
         { label: '实体', value: overview.entities }, { label: '别名', value: overview.aliases },
@@ -194,6 +202,19 @@ export default function (ui) {
   }
   function view(input) {
     panel = input;
+    const embed = input?.engine?.embed;
+    const embedOn = embed?.state === 'running' || embed?.state === 'starting';
+    const embedLocked = !!input?.busy || embed?.state === 'installing' || embed?.state === 'starting';
+    const embedEditable = !!embed && !embedLocked && !embedOn;
+    embedCtl = {
+      on: embedOn, locked: embedLocked, editable: embedEditable,
+      missing: embed?.state === 'missing', removable: embedEditable && !!embed?.canUninstall,
+    };
+    const embedSub = embed
+      ? embed.state === 'running'
+        ? `${embed.model} · ${embed.label} · 已向量化 ${embed.vectorized}/${embed.total}`
+        : `${embed.model} · ${embed.label}`
+      : '';
     const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph', showHealth = tab === 'health';
     const data = lists.get(tab), offset = offsets.get(tab) ?? 0;
     const rows = data ? data.items.map((item) => recordRow(tab, item, ui.formatTime)) : [];
@@ -204,6 +225,7 @@ export default function (ui) {
     const g = showGraph && ready() && graph ? graphModel() : null;
     const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
     return {
+      hasEmbed: !!embed, embedOn, embedLocked, embedEditable, embedRemovable: embedCtl.removable, embedSub,
       tab, tabs: Object.entries(tabs).map(([v, label]) => ({ v, label })), showRecords, showGraph, showHealth, error,
       search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], types),
       groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
@@ -431,6 +453,42 @@ export default function (ui) {
     if (v === 'center') camera = initialCamera();
     else camera.zoom = Math.max(0.5, Math.min(4, camera.zoom * (v === 'in' ? 1.25 : 0.8)));
     ui.render();
+  };
+  actions.embedConfigure = async () => {
+    if (!embedCtl.editable) return;
+    try {
+      const preview = await ui.request('GET', api + '/embed/preview');
+      if (ui.signal.aborted || !ui.shown('memory') || !embedCtl.editable) return;
+      const env = preview.environment;
+      const tools = [env.uv && 'uv', env.python3 && 'python3'].filter(Boolean).join(ui.lang() === 'en' ? ', ' : '、');
+      const selectedModel = preview.models.find((option) => option.current);
+      const items = preview.models.map((option) => ({
+        v: option.id, title: option.id + (option.recommended ? t('recommended') : '') + (option.current ? t('current') : ''),
+        sub: [option.about, t('modelSpec', option.sizeGB, option.dimensions, option.contextTokens),
+          t('modelReq', option.memoryGB, option.diskGB), option.hint].join(' · '),
+      }));
+      items.push({ v: 'custom', title: t('customModel'), sub: preview.customHint });
+      const environment = [
+        ({ darwin: 'macOS', win32: 'Windows', linux: 'Linux' })[env.os] || env.os, env.arch,
+        t('envRam', env.memoryGB), t('envDisk', env.diskGB), tools || t('needPython'),
+      ].join(' · ');
+      ui.config.modelInstallDialog(ui.dialog, {
+        id: 'hl-mem-model', title: t('title'), ok: t('install'), environment, items, selected: selectedModel?.id || 'custom',
+        custom: { id: 'hl-mem-custom-model', value: selectedModel ? '' : preview.model, placeholder: t('customPlaceholder') },
+        missing: t('errModelId'), install: (model) => ui.request('POST', api + '/embed/configure', { model, install: true }),
+      });
+    } catch (reason) { ui.fail(reason); }
+  };
+  actions.embedToggle = () => {
+    if (embedCtl.locked) return;
+    if (embedCtl.missing) return actions.embedConfigure();
+    return ui.request('POST', api + '/embed/model/' + (embedCtl.on ? 'stop' : 'start')).catch(ui.fail);
+  };
+  actions.embedUninstall = () => {
+    if (embedCtl.removable) {
+      ui.dialog({ title: t('confirm'), ok: t('uninstall'), danger: true,
+        on: () => ui.request('POST', api + '/embed/model/uninstall') });
+    }
   };
   actions.rebuild = () => {
     ui.dialog({ title: '重建 Atlas 索引？', ok: '重建', on: async () => {

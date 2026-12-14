@@ -9,7 +9,9 @@ import { immediate, publishDocuments, publishEntityMentions, recoverEntityMentio
 import { sourceRevision } from './entity/entity-mention-generation-fence.ts';
 import { SCHEMA } from './schema.ts';
 import { search } from './search.ts';
-import type { IndexRow } from './search.ts';
+import type { IndexRow, SearchVectorQuery } from './search.ts';
+import { countVectors, pendingVectors, saveVectors } from './vector-store.ts';
+import type { VectorEntry } from './vector-store.ts';
 
 type Target = ReturnType<MemoryService['resolveSource']>;
 export type Facts = { people: EntityView[]; entities: Entity[]; profiles: Profile[]; events: TimelineEvent[] };
@@ -34,11 +36,12 @@ function factItem(record: Profile | TimelineEvent, original: MemoryDoc | undefin
   } };
 }
 
-const VERSION = 3;
+const VERSION = 4;
 const encoded = (facts: Snapshot) => JSON.stringify({ ...facts, sources: [...facts.sources] });
 
 export class Store {
   private db!: DatabaseSync;
+  private readDb?: DatabaseSync;
   private filename = '';
   private facts!: Snapshot;
   private catalog!: Catalog;
@@ -54,6 +57,27 @@ export class Store {
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA synchronous=NORMAL');
   }
 
+  private openReader() {
+    this.closeReader();
+    const reader = new DatabaseSync(this.filename, { readOnly: true, timeout: 5000 });
+    reader.exec('PRAGMA cache_size=-32768');
+    this.readDb = reader;
+  }
+
+  private closeReader() {
+    if (this.readDb) {
+      try { this.readDb.close(); } catch { /* ignore */ }
+      this.readDb = undefined;
+    }
+  }
+
+  canRead(): boolean { return this.ready && !!this.readDb; }
+
+  private reader(): DatabaseSync {
+    if (this.readDb) return this.readDb;
+    return this.db;
+  }
+
   async open(filename: string, facts: Snapshot) {
     this.filename = filename;
     this.connect();
@@ -61,11 +85,16 @@ export class Store {
     if (this.ready) {
       await recoverEntityMentionProjections(this.db);
       this.restore();
+      this.openReader();
       await this.updateFacts(facts);
     }
   }
 
-  close() { this.db?.close(); }
+  close() {
+    this.ready = false;
+    this.closeReader();
+    this.db?.close();
+  }
 
   private restore() {
     const row = this.db.prepare('SELECT snapshot FROM facts').get()!;
@@ -85,15 +114,18 @@ export class Store {
   }
 
   fingerprints(): Map<string, string> {
-    const rows = this.db.prepare("SELECT id, fingerprint FROM items WHERE family = 'corpus'").all() as { id: string; fingerprint: string }[];
+    const rows = this.reader().prepare("SELECT id, fingerprint FROM items WHERE family = 'corpus'").all() as { id: string; fingerprint: string }[];
     return new Map(rows.map(({ id, fingerprint }) => [id, fingerprint]));
   }
 
   // The file is a disposable projection. An interrupted load stays at version zero.
   begin() {
     this.ready = false;
+    this.closeReader();
     this.db.close();
     rmSync(this.filename, { force: true });
+    rmSync(this.filename + '-wal', { force: true });
+    rmSync(this.filename + '-shm', { force: true });
     this.connect();
     this.db.exec(SCHEMA);
     this.origins.clear();
@@ -117,6 +149,7 @@ export class Store {
         this.db.exec('PRAGMA user_version=' + VERSION);
       });
     this.ready = true;
+    this.openReader();
   }
 
   private write(items: Item[]) {
@@ -201,14 +234,26 @@ export class Store {
     const previous = db.prepare(`SELECT count(*) AS n FROM entity_mentions WHERE first_hit=1
       AND item IN (SELECT value FROM json_each(?))`).get(JSON.stringify([...ids]));
     const remove = db.prepare("DELETE FROM items WHERE id=? AND family='corpus'");
+    const oldText = db.prepare("SELECT json_extract(doc, '$.text') AS text FROM items WHERE id=? AND family='corpus'");
+    const dropVector = db.prepare('DELETE FROM item_vectors WHERE item=?');
+    const keepVector = db.prepare('UPDATE item_vectors SET fingerprint=? WHERE item=?');
     const clear = [
       db.prepare('DELETE FROM entity_mention_rows WHERE item=?'), db.prepare('DELETE FROM relations WHERE source=?'),
       db.prepare('DELETE FROM seeds WHERE item=?'), db.prepare('DELETE FROM passages WHERE item=?'),
     ];
+    const docById = new Map(docs.map((doc) => [doc.id, doc]));
     for (const id of ids) {
-      // Replacing the item itself would briefly invalidate every incoming thread and chat link.
-      if (docs.length) for (const statement of clear) statement.run(id);
-      else remove.run(id);
+      const next = docById.get(id);
+      if (next) {
+        // Keep existing vector if body text is unchanged and active; otherwise invalidate for background re-embed.
+        const prior = oldText.get(id) as { text?: string } | undefined;
+        if (next.state !== 'active' || prior?.text !== next.text) dropVector.run(id);
+        else keepVector.run(next.fingerprint, id);
+        // Replacing the item itself would briefly invalidate every incoming thread and chat link.
+        for (const statement of clear) statement.run(id);
+      } else {
+        remove.run(id);
+      }
     }
     const postings = new Postings(db, undefined, generation);
     if (docs.length) {
@@ -263,10 +308,27 @@ export class Store {
     }
   }
 
-  search(query: string, opts: MemorySearchFilters) { return search(this.db, this.catalog, query, opts); }
+  pendingVectors(model: string, limit: number) {
+    if (!this.ready) return [];
+    return pendingVectors(this.reader(), model, limit);
+  }
+
+  saveVectors(model: string, entries: VectorEntry[]) {
+    if (!this.ready) return 0;
+    return saveVectors(this.db, model, entries);
+  }
+
+  vectorCount(model: string): number {
+    if (!this.ready) return 0;
+    return countVectors(this.reader(), model);
+  }
+
+  search(query: string, opts: MemorySearchFilters, vectorQuery?: SearchVectorQuery) {
+    return search(this.reader(), this.catalog, query, opts, vectorQuery);
+  }
 
   mentions(id: string, limit: number) {
-    const rows = this.db.prepare(`
+    const rows = this.reader().prepare(`
       SELECT p.body, p.heading, p.start_line AS line, p.end_line AS endLine, p.item AS docId, m.doc
       FROM entity_mentions e JOIN passages p ON e.passage=p.id JOIN items m ON e.item=m.id
       WHERE e.entity=? ORDER BY m.created_at DESC,m.id,p.start_line LIMIT ?
@@ -281,7 +343,7 @@ export class Store {
     if (!this.ready) return;
     const patch = this.sent !== this.catalog ? this.catalog.patch(this.sent) : undefined;
     this.sent = this.catalog;
-    const counts = Object.fromEntries(this.db.prepare('SELECT key,n FROM counts').all().map((row) => [String(row.key), Number(row.n)]));
+    const counts = Object.fromEntries(this.reader().prepare('SELECT key,n FROM counts').all().map((row) => [String(row.key), Number(row.n)]));
     const byKind = Object.fromEntries(edgeKinds.map((kind) => [kind, counts[kind]])) as Record<EdgeKind, number>;
     if (patch) {
       const active = [...this.catalog.entities.values()].filter(({ state }) => state === 'active');
@@ -301,13 +363,13 @@ export class Store {
   }
 
   orphans() {
-    const related = this.db.prepare("SELECT 1 FROM entity_mentions WHERE entity=? UNION ALL SELECT 1 FROM relations WHERE target=? AND kind='about' LIMIT 1");
+    const related = this.reader().prepare("SELECT 1 FROM entity_mentions WHERE entity=? UNION ALL SELECT 1 FROM relations WHERE target=? AND kind='about' LIMIT 1");
     return [...this.catalog.entities.values()].filter(({ id, state }) => state === 'active' && !related.get(id, id))
       .map(({ id, name }) => ({ id, name }));
   }
 
   graph(focus: string | undefined, depth: number, limit: number) {
-    const catalog = this.catalog, db = this.db;
+    const catalog = this.catalog, db = this.reader();
     const get = db.prepare('SELECT id,family,doc FROM items WHERE id=? AND state=?');
     const node = (id: string): GraphNode | undefined => {
       const entity = catalog.resolve(id);
@@ -340,7 +402,8 @@ export class Store {
       }
     } else if (!focus) {
       const top = db.prepare(`
-        SELECT node,count(*) AS degree FROM (SELECT source AS node FROM edges UNION ALL SELECT target AS node FROM edges)
+        WITH e AS MATERIALIZED (SELECT source, target FROM edges)
+        SELECT node,count(*) AS degree FROM (SELECT source AS node FROM e UNION ALL SELECT target AS node FROM e)
         GROUP BY node ORDER BY degree DESC,node LIMIT ?
       `).all(limit) as { node: string }[];
       top.forEach(({ node }) => ids.add(node));

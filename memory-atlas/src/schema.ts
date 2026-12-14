@@ -62,6 +62,16 @@ export const SCHEMA = `
     SELECT source,target,kind FROM relations WHERE visible=1 UNION ALL
     SELECT item,entity,'mentions' FROM entity_mentions WHERE first_hit=1;
 
+  -- Vector projection (adapted from Clowder VectorStore / memory-embed). Unit-normalized Float32Array BLOBs.
+  CREATE TABLE item_vectors (
+    item TEXT PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL
+  );
+  CREATE INDEX item_vectors_model ON item_vectors(model);
+
   CREATE TABLE counts (key TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
   INSERT INTO counts VALUES ('documents',0),('passages',0),('mentions',0),('about',0),
     ('parent',0),('thread',0),('chat_link',0),('topic_ref',0);

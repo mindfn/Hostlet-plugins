@@ -37,7 +37,7 @@ async function assertCapabilities(host: Host, active: boolean) {
   const { groups, ops } = host.runtime.get('entry').ops();
   assert.equal(groups.some(({ name }) => name === 'memory_atlas'), active);
   const atlasOps = ops.filter(({ name }) => name.startsWith('memory_atlas.'));
-  assert.equal(atlasOps.length, active ? 15 : 0);
+  assert.equal(atlasOps.length, active ? 18 : 0);
   assert.deepEqual(atlasOps.filter(({ agent }) => agent === true).map(({ tool }) => tool?.name).sort(),
     active ? ['atlas_entity', 'atlas_event', 'atlas_profile'] : []);
   const status = await host.runtime.get('memory').status();

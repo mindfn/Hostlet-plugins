@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Caller, ConsoleFragment, ExternalPluginContext, Home, MemoryEngineScope, Op, Plugin, Schema } from 'hostlet/sdk';
+import { EmbeddingService } from './src/embedding-service.ts';
 import { Knowledge } from './src/knowledge.ts';
 import type { EntityArgs, EventArgs, Paging, ProfileArgs } from './src/knowledge.ts';
 import { dimensions, entityTypes, eventKinds } from './src/model.ts';
@@ -24,12 +25,21 @@ const requiredId = (args: { id?: string }) => { if (!args.id?.trim()) throw new 
 const compact = (args: Paging): Paging => ({ ...args, limit: Math.max(1, Math.min(12, args.limit ?? 6)) });
 const snippet = (text: string, max = 320) => text.length > max ? text.slice(0, max - 1) + '…' : text;
 
-function registerOperations(scope: MemoryEngineScope, atlas: Knowledge, plugin: string) {
-  scope.group('memory_atlas', '认知图谱、人物画像、实体与事件');
+function registerOperations(scope: MemoryEngineScope, atlas: Knowledge, embed: EmbeddingService, plugin: string) {
+  scope.group('memory_atlas', '认知图谱、人物画像、实体、事件与本地嵌入模型');
   const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run']) =>
     scope.op({ name: 'memory_atlas.' + name, http: route, about, input, run });
 
   op('overview', ['GET', api + '/overview'], '查看索引覆盖、知识统计及引用健康度。', object({}), () => atlas.overview());
+  op('embed_preview', ['GET', api + '/embed/preview'], '查看本机环境和可用的语义模型。', object({}), () => embed.preview());
+  op('embed_configure', ['POST', api + '/embed/configure'], '在语义模型停用时选择模型并按需安装。',
+    object({ model: string, install: boolean }, ['model']),
+    ({ model, install }: { model: string; install?: boolean }) => embed.configure(model, install));
+  op('embed_model', ['POST', api + '/embed/model/:action'], '安装、启动、停止或卸载本地嵌入模型。',
+    object({ action: enumeration(['install', 'start', 'stop', 'uninstall']) }, ['action']),
+    ({ action }: { action: 'install' | 'start' | 'stop' | 'uninstall' }) =>
+      embed.action(action, () => atlas.index.stopVectorFill()));
+
   op('entities', ['GET', api + '/entities'], '浏览实体，提供编号时附带提及和关联知识。', object({ ...paging, query: string, type: entityFields.type }),
     (args: EntityArgs) => args.id ? atlas.getEntity(args) : atlas.listEntities(args));
   op('entity_add', ['POST', api + '/entities'], '登记实体与别名。', object(entityFields, ['name', 'type']), (args: EntityArgs) => atlas.saveEntity(args));
@@ -109,11 +119,12 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
   return {
     name: 'memory-atlas',
     title: '认知图谱记忆',
-    about: '从出处组织人物画像、实体别名、事件时间线和文档关系。',
+    about: '从出处组织人物画像、实体别名、事件时间线和文档关系，装好本地模型后叠加语义混合检索。',
     group: '给成员的工具',
-    needs: ['memory', 'entry', 'members', 'a2a', 'tools'],
-    start(ctx) {
-      const atlas = new Knowledge(ctx, home.path('data', ext.id));
+    needs: ['memory', 'entry', 'members', 'notices', 'i18n', 'tools'],
+    async start(ctx) {
+      const embed = await EmbeddingService.create(ctx, home, ext);
+      const atlas = new Knowledge(ctx, home.path('data', ext.id), embed);
       ctx.on('members.changed', () => atlas.index.factsChanged());
       ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
 
@@ -122,7 +133,7 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
       ctx.get('memory').registerEngine(ctx, atlas.index, {
         panel: { view: 'atlas.memory', fragment },
         skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
-        register: scope => registerOperations(scope, atlas, ctx.name),
+        register: scope => registerOperations(scope, atlas, embed, ctx.name),
       });
     },
   };

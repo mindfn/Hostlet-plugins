@@ -1,10 +1,28 @@
 {
+  "ns": "atlasPanel",
   "views": {
     "atlas.memory": {
       "vm": "plugin:memory-atlas/view",
       "inputVm": true,
       "bare": true,
-      "blocks": [{
+      "blocks": [
+        {
+          "type": "settings",
+          "when": "$.hasEmbed",
+          "rows": [{
+            "label": "t:atlasPanel.model",
+            "sub": "$.embedSub",
+            "ctls": [
+              { "type": "switch", "label": "t:atlasPanel.model", "value": "$.embedOn", "disabled": "$.embedLocked",
+                "act": "plugin:memory-atlas/embedToggle" },
+              { "type": "button", "label": "t:atlasPanel.settings", "icon": "gear", "iconOnly": true,
+                "act": "plugin:memory-atlas/embedConfigure", "when": "$.embedEditable" },
+              { "type": "button", "label": "t:atlasPanel.uninstall", "icon": "delete", "iconOnly": true,
+                "danger": true, "act": "plugin:memory-atlas/embedUninstall", "when": "$.embedRemovable" }
+            ]
+          }]
+        },
+        {
         "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
         "actions": [
           { "type": "button", "label": "打开 Atlas", "act": "plugin:memory-atlas/tab", "args": { "v": "profiles" }, "when": "!$.tab" },
@@ -116,6 +134,44 @@
         { "label": "查看节点", "icon": "right", "act": "plugin:memory-atlas/pickNode", "args": { "id": "@node" }, "when": "@node" }
       ],
       "expand": [{ "type": "markdown", "text": "@body", "when": "@body" }]
+    }
+  },
+  "i18n": {
+    "zh": {
+      "model": "语义模型",
+      "settings": "设置模型",
+      "uninstall": "卸载模型",
+      "confirm": "卸载嵌入模型？卸载后 Atlas 将退化为 BM25 + 实体图谱检索。",
+      "title": "选择语义模型",
+      "install": "保存并安装",
+      "recommended": " · 推荐",
+      "current": " · 当前",
+      "modelSpec": "{0} GB · {1} 维 · {2} tokens",
+      "modelReq": "建议内存 {0} GB、磁盘 {1} GB",
+      "customModel": "自定义模型",
+      "customPlaceholder": "组织名/模型名",
+      "envRam": "{0} GB 内存",
+      "envDisk": "可用磁盘 {0} GB",
+      "needPython": "需要 uv 或 python3",
+      "errModelId": "请填写模型 ID"
+    },
+    "en": {
+      "model": "Semantic model",
+      "settings": "Model settings",
+      "uninstall": "Uninstall model",
+      "confirm": "Uninstall embedding model? Atlas will fall back to BM25 + entity graph search.",
+      "title": "Choose a semantic model",
+      "install": "Save and install",
+      "recommended": " · Recommended",
+      "current": " · Current",
+      "modelSpec": "{0} GB · {1}d · {2} tokens",
+      "modelReq": "Recommended: {0} GB RAM, {1} GB disk",
+      "customModel": "Custom model",
+      "customPlaceholder": "org/model-name",
+      "envRam": "{0} GB RAM",
+      "envDisk": "{0} GB free disk",
+      "needPython": "Requires uv or python3",
+      "errModelId": "Please enter a model ID"
     }
   }
 }
