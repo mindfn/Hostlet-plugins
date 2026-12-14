@@ -1,0 +1,20 @@
+pluginId: member-relay
+version: 0.1.0
+name: "成员续借"
+description:
+  default: 成员因账号额度或服务商故障失败时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
+  translations:
+    zh: 成员因账号额度或服务商故障失败时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
+    en: When a member fails on account quota or provider errors, rotate to owner-authorized credentials, hand off to a healthy member or retry, per owner-approved policies; each action is also callable on its own.
+# Directory holding pdl.json and the view module.
+console: console
+# Policies scope themselves with explicit guards: there is no per-topic on/off.
+topicSwitch: false
+steps:
+  - text:
+      default: 用 relay.policy_save 整组提交策略与凭证授权，机主在审批卡上批准后生效；relay.candidates 只读预览候选。
+      translations:
+        zh: 用 relay.policy_save 整组提交策略与凭证授权，机主在审批卡上批准后生效；relay.candidates 只读预览候选。
+        en: Submit policies and credential grants as one bundle with relay.policy_save for owner approval; preview candidates read-only with relay.candidates.
+runtime:
+  entrypoint: index.ts
