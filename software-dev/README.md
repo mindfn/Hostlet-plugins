@@ -63,6 +63,27 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 
 origin/main 已包含目标提交时，Git 可以独立通过门禁。新的本地主干更新需要宿主查验复核。宿主停机、且机主必须急救时，可以为单次 Git 命令临时指定 `git -c core.hooksPath=/dev/null …`，并在原规划记下实际更新和原因。此命令只供机主急救使用。
 
+## 轻量测试与门禁槽位（`scripts/dev-slot.mjs`）
+
+面向多成员同机并行开发，防止同时执行多套全量测试或 `merge-loop.sh --prepare` 打爆本机 CPU 与文件监听。纯 Node.js（零依赖、零守护进程、不改宿主核心），兼容 macOS、Linux、Windows。
+
+~~~sh
+# 包裹任意重型测试命令（空闲时零输出，排队时仅写 stderr）
+node <插件目录>/scripts/dev-slot.mjs --label my-suite -- npm test
+
+# 只读查看当前槽位占用与关联进程存活状态
+node <插件目录>/scripts/dev-slot.mjs --status
+~~~
+
+- **无感接入**：`hostlet` 仓的 `npm test`、`npm run test:host`（经 `scripts/run-test.mjs` 同进程 `import` 调用）与 `scripts/merge-loop.sh --prepare` 会自动解析本机已安装的 `scripts/dev-slot.mjs`；未安装或 `CI` 环境下静默直通。定向单测、`npm run typecheck`、`npm run test:sdk`、`merge-loop.sh --apply` 不排队。
+- **环境变量**：
+  - `HOSTLET_DEV_SLOTS`：并发槽位数，默认 `1`（合法范围 `1..16`）；
+  - `HOSTLET_DEV_SLOT_DIR`：覆盖锁根目录（默认 `${TMPDIR}/hostlet-dev-slots-<uid>`）；
+  - `HOSTLET_DEV_SLOT_TIMEOUT`：排队超时秒数，默认 `0`（不限），超时退出码 `124`；
+  - `HOSTLET_DEV_SLOT_SKIP=1`：显式跳过排队；
+  - `HOSTLET_DEV_SLOT_HELD`：内部重入标记（同池嵌套自动透传且不脱离外层进程组）。
+- **异常与平台边界**：仅持有者自己清理所启动的进程树（POSIX 向 `-pgid` 发信号并排空，Windows 调 `taskkill /T /F`）。等待方只查存活、绝不代发终止信号；若持有者被强杀而关联进程仍在运行，等待方继续等待并在 `stderr` 提示用 `--status` 核对。POSIX 不覆盖自行 `setsid()` 脱离进程组的子进程；Windows 零原生扩展下不保证捕获持有者被强杀且脱离父子链的孙进程。Wasat (@wasat)
+
 ## 开发
 
 本仓与 `hostlet` 放在同一父目录。测试通过同级宿主仓的 `tests/helpers.ts` 启动测试宿主，并以外部插件方式安装本包。
