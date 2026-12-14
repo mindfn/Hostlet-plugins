@@ -1,8 +1,9 @@
 // worktree.create / worktree.list / worktree.sweep: isolated worktrees under a topic's tmp/, and their safe removal.
 import { appendFileSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
-import type { Caller, Card, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
+import { address, ArgsError, HttpError, object, OWNER_ID, topicPathResource } from 'hostlet/sdk';
+import type { Caller, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
+import { originalApproval } from './approval.ts';
 import { ancestorAsync, branchRefAsync, commitOfAsync, fromOriginAsync, git, gitAsync, gitDirs, repoKeyOf, repositoryAsync, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { idleHours, instanceOf, inUse, inUseNow, linkDependencies, mainTips, merged, mergedBy, nestedGit, nestedNow, tipsReadable, unsaved, unsavedNow, worktrees } from './worktree.ts';
@@ -506,12 +507,14 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     }),
     async run({ paths: list }, caller) {
       // Every removal needs an approval card that froze these exact worktrees: no path-only calls (schedules, console).
-      if (!caller.approved || !caller.grant) throw new HttpError(409, '回收须经过绑定了具体 worktree 的审批卡，请由成员用 worktree.sweep 提请');
+      const source = originalApproval(cards, caller);
+      if (!source || caller.approved !== OWNER_ID || !caller.grant) {
+        throw new HttpError(409, '回收须经过绑定了具体 worktree 的审批卡，请由成员用 worktree.sweep 提请');
+      }
       const bound = JSON.parse(caller.grant) as Snapshot[];
       if (bound.length !== list.length || bound.some((one, i) => one?.path !== list[i])) throw new HttpError(409, '审批卡绑定的 worktree 与这次参数不一致');
       // Only the turn the card recorded may still be live; without one, every live turn counts.
-      const card = caller.approvalCard ? cards.get(caller.approvalCard)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card') : undefined;
-      const exempt = (card?.data as { turnId?: string } | undefined)?.turnId;
+      const exempt = source.card.data?.turnId as string | undefined;
       const scope = caller.member ? caller.topicId : undefined;
       const first = await inventory({ topicId: scope, only: list, exempt });
       const at = (path: string) => first.find((one) => one.path === path)!;
@@ -522,8 +525,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
       }
       const { removed, failure } = await reclaim(list.map((path, i) => ({ path, bound: bound[i]! })), { scope, exempt });
       const result = summary(removed);
-      record({ by: caller.member?.id ?? 'owner', card: caller.approvalCard ?? null, origin: 'approval' }, result, failure);
-      if (removed.length) await deliver(result, caller, removed, failure);
+      record({ by: caller.member?.id ?? 'owner', card: source.id, origin: 'approval' }, result, failure);
+      if (removed.length) await deliver(result, caller, source.id, removed, failure);
       if (failure) throw new HttpError(409, `已回收 ${removed.length} 个：${result.removed.join('、') || '无'}；${failure}`);
       return result;
     },
@@ -606,7 +609,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
   const quote = (value: string) => /^[\w./@:+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 
   /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
-  const deliver = async (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, removed: Item[], failure?: string) => {
+  const deliver = async (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, card: string, removed: Item[], failure?: string) => {
     const topicId = caller.topicId ?? removed[0]?.topic;
     if (!topicId) return;
     const lines = [`已回收 ${result.removed.length} 个 worktree：`, ...result.removed.map((path) => `- ${path}`)];
@@ -617,7 +620,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     }
     ctx.get('messages').publish({
       topicId, from: { kind: 'system', id: '协作开发' }, content: lines.join('\n'),
-      ...(caller.member ? { to: [caller.member.id] } : {}), ...(caller.approvalCard ? { replyTo: caller.approvalCard } : {}),
+      ...(caller.member ? { to: [caller.member.id] } : {}), replyTo: card,
     });
   };
 

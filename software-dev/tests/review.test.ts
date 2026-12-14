@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -111,11 +111,112 @@ async function fixtureHost(dir: string) {
     await entry.invoke('cards.answer', { id, rev: card(id).rev, approved, text: '独立复核',
       ...(!byOwner ? { values: { tests: 'passed', ...(approved ? { highlight: '范围明确' } : { reason: '缺陷', stage: '实现' }) } } : {}),
     }, byOwner ? {} : caller(bob));
-    if (approved) await until(() => card(id).outcome?.ok === true, 'the approved request to complete');
+    if (approved) {
+      await until(() => !!card(id).outcome, 'the approved request to complete');
+      assert.equal(card(id).outcome!.ok, true, card(id).outcome!.text);
+    }
   };
   return { ...t, entry, cards, ann, bob, eve, topic, source, note, plan, caller, request, card, latest, approve, check,
     async stop() { resume(); await t.close(); } };
 }
+
+test('a failed approval stays ineligible and only an identical resubmission can link it and earn a fresh signature', async (suite) => {
+  const r = fixtureRepo();
+  r.git('switch', '-c', 'candidate');
+  const commit = r.add('feature', 'reviewed\n');
+  r.git('switch', 'main');
+  const t = await fixtureHost(r.dir);
+  suite.after(() => t.stop());
+  const env = { ...process.env, HOSTLET_REVIEW_URL: t.host.url, HOSTLET_DEV_PLUGIN: t.installed,
+    HOSTLET_REPO: r.dir, HOSTLET_REVIEW_TMP: r.root, HOSTLET_REVIEW_TOKEN: undefined, NODE_TEST_CONTEXT: undefined };
+  await exec(process.execPath, [helper, 'install', r.dir], { env });
+  const update = { dir: r.dir, old: r.base, new: commit };
+  const intent = () => t.entry.invoke('review.intent', update, t.caller(t.bob)) as Promise<{ token: string }>;
+  const state = () => [r.git('rev-parse', 'HEAD'), r.git('write-tree'), r.git('diff'), r.git('status', '--porcelain')];
+  const op = t.entry.ops().ops.find((one) => one.name === 'review.request')!;
+  const run = op.run.bind(op);
+  await t.request(commit);
+  const failed = t.latest();
+  const retry = { supersedes: failed };
+  await assert.rejects(t.request(commit, retry), /supersedes/);
+  // Sign normally. Only the explicit replay source is wrong, despite a genuine quorum credential.
+  const conflict = suite.mock.method(op, 'run', (args, caller) => run(args, { ...caller, approvalCard: 'another-card' }));
+  await t.entry.invoke('cards.answer', { id: failed, rev: t.card(failed).rev, approved: true,
+    text: '独立复核', values: { tests: 'passed' } }, t.caller(t.bob));
+  await until(() => !!t.card(failed).outcome, 'failed replay');
+  conflict.mock.restore();
+  const original = structuredClone(t.card(failed));
+  assert.equal(original.answer?.via, 'quorum');
+  assert.equal(original.outcome?.ok, false);
+  assert.match(original.outcome!.text!, /原审批卡/);
+  const history = async () => (await t.entry.invoke('review.list', {}) as {
+    items: { card: string; status: string; outcome?: { ok: boolean }; supersedes?: string }[];
+  }).items;
+  const [first] = await history();
+  assert.equal(first!.status, 'approved');
+  assert.equal(first!.outcome?.ok, false);
+  // A missing report or an interrupted operation is not a confirmed failure.
+  for (const outcome of [undefined, { ok: false, unconfirmed: true }]) {
+    const get = t.cards.get.bind(t.cards);
+    const incomplete = suite.mock.method(t.cards, 'get', (id) => id === failed
+      ? { ...get(id)!, parts: [{ ...original, outcome }] } : get(id));
+    await assert.rejects(t.request(commit, retry), /supersedes/);
+    incomplete.mock.restore();
+  }
+  assert.equal((await t.check(commit)).ok, false);
+  assert.equal((await t.check(commit, r.base)).ok, false);
+  await assert.rejects(intent(), /复核签名/);
+  await assert.rejects(t.entry.invoke('review.revoke', { card: failed, text: '失败' }, t.caller(t.bob)), /只有已批准/);
+  const before = state();
+  await assert.rejects(exec('bash', [mergeLoop, '--prepare', commit], { env }), /复核签名/);
+  assert.deepEqual(state(), before);
+  assert.equal(readdirSync(r.root).some((name) => name.startsWith('hostlet-review.')), false);
+  await assert.rejects(t.request(r.base, retry), /supersedes/);
+  await assert.rejects(t.request(commit, { ...retry, branch: 'other' }), /supersedes/);
+  await assert.rejects(t.request(commit, { ...retry, plan: (await t.note('另一项')).id }), /supersedes/);
+  await assert.rejects(t.request(commit, { ...retry, reviewer: '@eve' }), /supersedes/);
+  await assert.rejects(t.entry.say('review.request', { dir: r.dir, branch: 'main', commit, plan: t.plan.id,
+    reviewer: '@bob', ...retry }, t.caller(t.eve)), /supersedes/);
+  await t.request(commit, retry);
+  const fresh = t.latest();
+  assert.notEqual(fresh, failed);
+  assert.equal((await t.check(commit)).ok, false);
+  assert.equal(t.card(fresh).signs?.length ?? 0, 0);
+  // A host without approvalCard still identifies THIS quorum in approved.
+  const legacy = suite.mock.method(op, 'run', (args, { approvalCard, ...caller }) => run(args, caller));
+  await t.approve(fresh);
+  legacy.mock.restore();
+  assert.deepEqual(t.card(failed), original);
+  assert.deepEqual((await history())[0], first);
+  assert.equal((await history())[1]!.supersedes, failed);
+  assert.equal((await t.check(commit)).card, fresh);
+  assert.equal((await t.check(commit, r.base)).card, fresh);
+  await assert.rejects(t.request(commit, { supersedes: fresh }), /supersedes/);
+  const prep = await exec('bash', [mergeLoop, '--prepare', commit], { env });
+  const file = prep.stdout.split(/\r?\n/).find((line) => line.startsWith('验收文件 '))!.slice('验收文件 '.length);
+  const { token } = await intent();
+  await t.entry.invoke('review.revoke', { card: fresh, text: '合入前撤销' }, t.caller(t.bob));
+  await assert.rejects(exec('bash', [mergeLoop, '--apply', file], { env: { ...env, HOSTLET_REVIEW_TOKEN: token } }), /复核签名/);
+  assert.deepEqual(state(), before);
+  assert.equal((await t.check(commit)).ok, false, 'no fallback to the failed card');
+});
+
+test('owner identity alone does not identify the original approval', async (suite) => {
+  const r = fixtureRepo();
+  const t = await fixtureHost(r.dir);
+  suite.after(() => t.stop());
+  const op = t.entry.ops().ops.find((one) => one.name === 'review.request')!;
+  const run = op.run.bind(op);
+  await t.request(r.base);
+  const id = t.latest();
+  suite.mock.method(op, 'run', (args, { approvalCard, ...caller }) => run(args, caller));
+  await t.entry.invoke('cards.answer', { id, rev: t.card(id).rev, approved: true });
+  await until(() => !!t.card(id).outcome, 'owner replay without a source');
+  assert.equal(t.card(id).answer?.via, 'owner');
+  assert.equal(t.card(id).outcome?.ok, false);
+  assert.match(t.card(id).outcome!.text!, /原审批卡/);
+  assert.equal((await t.check(r.base)).ok, false);
+});
 
 test('review binds the resolved SHA and plan, and gates Git updates on the signed candidate and exact merge tree', { timeout: 180_000 }, async (suite) => {
   const r = fixtureRepo();

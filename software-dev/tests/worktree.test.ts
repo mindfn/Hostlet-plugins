@@ -163,6 +163,7 @@ test('a worktree created in a topic is merged and then removed through a real ap
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/task-a'));
   const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
   assert.match(log, /task-a/);
+  assert.equal(JSON.parse(log.trim()).card, id);
 });
 
 test('removal is refused for protection, nested repositories, processes, other turns and a recreated worktree', { timeout: 180_000 }, async (suite) => {
@@ -268,6 +269,16 @@ test('removal needs a card that bound the worktree, and only the card turn is ex
   await t.entry.invoke('schedule.run', { id: task.id }).catch(() => undefined);
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(existsSync(one.path), true, 'a schedule with only a path removes nothing');
+
+  const missing = await t.ask([one.path]);
+  const op = t.entry.ops().ops.find((one) => one.name === 'worktree.sweep')!;
+  const run = op.run.bind(op);
+  const noSource = suite.mock.method(op, 'run', (args, { approvalCard, ...caller }) => run(args, caller));
+  const denied = await t.approve(missing);
+  noSource.mock.restore();
+  assert.equal(denied.ok, false);
+  assert.match(denied.text!, /绑定了具体 worktree 的审批卡/);
+  assert.equal(existsSync(one.path), true, 'without the card there is no removal or turn exemption');
 
   // A member asking outside a turn: the card records no turn, so any live turn at approval keeps the worktree.
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' }) as Member;

@@ -3,7 +3,13 @@ name: software-dev
 description: 在 Hostlet 里做多成员软件开发时使用：在主题 tmp/ 下建隔离 worktree，合入或打回后盘点并回收已合入的 worktree；复核签名与本地 Git 门禁见插件 README。
 ---
 
-# 协作开发：隔离 worktree
+# 协作开发：复核与隔离 worktree
+
+## 复核卡执行失败
+
+签名后等卡片执行结束，用 `review.check` 核对候选及卡号。`review.list` 的 `approved` 只表示作答通过。获准但执行失败（`outcome.ok: false` 且没有 `unconfirmed`）时，修好原因后由原作者在原主题按原参数重发 `review.request`，带 `supersedes` 指向原卡，重新独立复核。不要撤销失败卡或复用它的签名。
+
+合入走 `--prepare`、`review.intent`、`--apply`。直接快进可能在钩子拒绝前留下已暂存的文件。保留现场并核对来源，不要自动清空或还原改动。
 
 一项任务用一个 worktree、一条分支。worktree 都建在归属主题的 `tmp/` 下，归属按位置认定。
 

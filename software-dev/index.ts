@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
+import { originalApproval } from './src/approval.ts';
 import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
 import type { Repository } from './src/git.ts';
 import { worktreeOps } from './src/worktree-ops.ts';
@@ -18,7 +19,7 @@ const requestInput = object({
   plan: { ...text, description: '关联的规划编号' },
   reviewer: { ...text, member: true, description: '点名的跨系列复核人' },
   fixes: object({ commit: text, stage, source: text, missed: { type: 'boolean' } }, ['commit', 'stage']),
-  supersedes: { ...text, description: '同仓库、同规划先前打回或撤销的复核卡编号' },
+  supersedes: { ...text, description: '同仓库同规划打回或撤销的卡号，或原提请获准但执行明确失败的卡号（同一提交、原参数重提）' },
 }, ['dir', 'branch', 'commit', 'plan', 'reviewer']);
 const updateFields = { dir: text, old: text, new: text };
 const updateInput = object(updateFields, ['dir', 'old', 'new']);
@@ -64,6 +65,9 @@ const finiteIntent = 10 * 60_000;
 const transactionWindow = 60_000;
 const transactionId = /^[1-9][0-9]{0,9}$/;
 const sameUpdate = (a: Update, b: Omit<Update, 'card'>) => a.repo === b.repo && a.old === b.old && a.new === b.new;
+const reviewKey = (repo: string, branch: string, commit: string) => JSON.stringify([repo, branch, commit]);
+const requestOf = ({ dir, branch, commit, plan, reviewer, fixes, supersedes }: Request): Request =>
+  ({ dir, branch, commit, plan, reviewer, ...(fixes ? { fixes } : {}), ...(supersedes ? { supersedes } : {}) });
 const locate = (dir: string) => {
   try { return repository(dir); }
   catch { throw new ArgsError('dir 必须指向可读取的 Git 仓库'); }
@@ -119,16 +123,20 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         const start = after === undefined ? 0 : rows.findIndex((row) => row.card === after) + 1;
         if (after !== undefined && !start) throw new ArgsError('分页游标已失效');
         const page = rows.slice(start, start + limit);
-        const items: ReviewRecord[] = page.map((row) => ({ ...row, status: status(row),
-          signatures: cardOf(row.card)?.signs ?? row.decision?.answer?.signs ?? [],
-          updates: ledger.updates.filter((one) => one.card === row.card) }));
+        const items: ReviewRecord[] = page.map((row) => {
+          const card = cardOf(row.card);
+          const result = card?.outcome;
+          return { ...row, status: status(row),
+            ...(result && { outcome: { ok: result.ok, ...(result.unconfirmed && { unconfirmed: true }) } }),
+            signatures: card?.signs ?? row.decision?.answer?.signs ?? [],
+            updates: ledger.updates.filter((one) => one.card === row.card) };
+        });
         return { items: structuredClone(items), next: start + page.length < rows.length ? page.at(-1)!.card : null };
       };
       ctx.provide('review', { list: (opts) => list(opts?.after, opts?.limit) });
-      const approved = (row: Review) => {
-        const card = cardOf(row.card);
-        const answer = card?.answer;
-        if (row.revoked || !answer?.approved || card?.outcome?.ok !== true) return false;
+      const signed = (row: Review, card: Card) => {
+        const answer = card.answer;
+        if (row.revoked || !answer?.approved) return false;
         if (answer.via === 'owner') return answer.by === OWNER_ID;
         if (answer.via !== 'quorum' || !card.quorum) return false;
         const families = models.familiesOf(models.effectiveModel(row.author, row.turnId));
@@ -138,6 +146,10 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
             && !other.some((one) => families.includes(one));
         }).map((vote) => vote.by));
         return valid.size >= card.quorum.need;
+      };
+      const approved = (row: Review) => {
+        const card = cardOf(row.card);
+        return card?.outcome?.ok === true && signed(row, card);
       };
       const byCommit = (repo: Repository, branch: string, commit: string) => ledger.reviews.findLast((row) =>
         row.repo === repo.key && row.branch === branch && row.commit === commit && approved(row));
@@ -224,20 +236,26 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           if (related.some((row) => row.commit === commit && status(row) === 'rejected')) {
             throw new HttpError(409, '这份提交已被打回，请修改并用新的提交提审');
           }
-          if (args.supersedes && !related.some((row) => row.card === args.supersedes && row.plan === args.plan
-              && ['rejected', 'revoked'].includes(status(row)))) {
-            throw new ArgsError('supersedes 必须指向同仓库同规划中已打回或撤销的卡');
-          }
           const normalized = { ...args, dir: repo.dir, commit, ...(fixes ? { fixes } : {}) };
+          if (args.supersedes) {
+            const prior = related.find((row) => row.card === args.supersedes && row.plan === args.plan);
+            const state = prior && status(prior);
+            const card = prior && cardOf(prior.card);
+            const retry = prior && state === 'approved' && card?.state === 'answered' && card.answer?.approved
+              && card.outcome?.ok === false && !card.outcome.unconfirmed
+              && prior.topicId === caller.topicId && prior.author === caller.member.id
+              && isDeepStrictEqual(normalized, { ...requestOf(prior), supersedes: prior.card });
+            if (!retry && state !== 'rejected' && state !== 'revoked') {
+              throw new ArgsError('supersedes 须指向同仓库同规划中打回或撤销的卡，或在原主题按原参数重提本人获准但执行失败的卡');
+            }
+          }
           if (!caller.approved) {
             const accepted = byCommit(repo, args.branch, commit);
             if (accepted) throw new HttpError(409, `这份提交已通过复核（${accepted.card}）`);
             const pending = related.find((row) => row.commit === commit && row.branch === args.branch && status(row) === 'pending'
               && cardOf(row.card)?.state === 'pending' && (cardOf(row.card)?.expiresAt ?? Infinity) > Date.now());
             if (pending) {
-              const { dir, branch, commit, plan, reviewer, fixes, supersedes } = pending;
-              const existing = { dir, branch, commit, plan, reviewer, ...(fixes ? { fixes } : {}), ...(supersedes ? { supersedes } : {}) };
-              if (pending.author !== caller.member.id || !isDeepStrictEqual(normalized, existing)) {
+              if (pending.author !== caller.member.id || !isDeepStrictEqual(normalized, requestOf(pending))) {
                 throw new HttpError(409, `这份提交已在等复核（${pending.card}），请在原卡处理`);
               }
             }
@@ -247,15 +265,18 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         subjects: () => [],
         signers: ({ reviewer }) => [reviewer],
         sign: { members: 1, onReject: 'reject', ownerInbox: false, fields },
-        grant: ({ dir, branch, commit }) => ({ key: JSON.stringify([locate(dir).key, branch, commit]), label: commit, once: true }),
+        grant: ({ dir, branch, commit }) => ({ key: reviewKey(locate(dir).key, branch, commit), label: commit, once: true }),
         stale: ({ dir, commit }) => commitOf(dir, commit) === commit ? undefined : '候选提交已经不在了',
         approval: ({ dir, branch, commit, plan }) => ({
           title: '复核候选提交', target: `${dir} → ${branch} · ${commit}`,
           impact: `通过后允许合入该提交。关联规划 ${address.item('plans', plan)}`,
         }),
         run(args, caller) {
-          if (!caller.approved || !ledger.reviews.some((row) => row.card === caller.approvalCard
-              && row.author === caller.member?.id && row.commit === args.commit)) {
+          const source = originalApproval(cards, caller);
+          const row = source && ledger.reviews.find((one) => one.card === source.id);
+          if (!source || !row || row.author !== caller.member?.id || row.topicId !== caller.topicId
+              || caller.grant !== reviewKey(row.repo, row.branch, row.commit)
+              || !isDeepStrictEqual(args, requestOf(row)) || !signed(row, source.card)) {
             throw new HttpError(409, '复核须由原审批卡执行');
           }
         },
@@ -378,7 +399,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         },
       }));
       ctx.effect(entry.op({
-        name: 'review.list', about: '按提请顺序分页查看复核记录、签名和合入回执。',
+        name: 'review.list', about: '按提请顺序查看复核决定、执行结果、签名和合入回执。approved 仅表示获准，合入资格用 review.check 查验。',
         input: object({ after: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }),
         http: ['GET', '/api/plugins/review/list'], agent: true,
         run({ after, limit = 50 }, caller) {

@@ -21,12 +21,20 @@ node <插件目录>/scripts/hooks/review-gate.mjs install
 仓库自带的合入脚本（例如 hostlet 的 `scripts/merge-loop.sh`）从**本机已安装的插件副本**加载 `scripts/hooks/review-gate.mjs`：默认为 `${HOSTLET_HOME:-~/.hostlet}/plugins/software-dev`，也可以用 `HOSTLET_DEV_PLUGIN` 显式指定插件目录。Windows 下从 Git Bash 运行。
 
 1. 作者调用 `review.request`，传引用仓库、目标分支、候选提交、规划编号和点名的复核者。卡片冻结候选提交的完整 SHA。
-2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。
+2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。等卡片执行成功，再用 `review.check` 查验候选并核对卡号。
 3. 复核者运行 `merge-loop.sh --prepare <候选 SHA>`。脚本先查询已签提交，在临时工作区合入并跑验证，最后查验实际准备的 old → new，输出 `review.intent` 所需的参数和验证文件路径。
 4. 复核者在自己的成员回合调用 `review.intent`，传入 dir、old 和 new。在同次合入的进程环境中设置 `HOSTLET_REVIEW_TOKEN`，再运行 `merge-loop.sh --apply <验证文件>`。凭据有效期十分钟。
 5. 钩子确认 Git 实际更新后，脚本在本地挂上 `refs/notes/review` 并只推送 `main` 到 `origin`（避免向公开仓推送内部评审元数据；私有仓如需同步 notes，可显式设置 `git config hostlet.pushReviewNotes true`）。需要回查时用 `review.merged`。
 
 如果验证期间 main 前进了，就重新运行准备阶段。如果 Git 已更新而推送失败，可以沿用同一份验证文件和凭据重跑 apply。
+
+### 审批结果和重提
+
+`review.list` 的 `status: approved` 只表示同意。插件按原卡核对主题、作者、仓库、分支、提交和完整提请参数。会签的 `approved` 指向该卡，机主作答和手动回收需要宿主在执行时提供 `Caller.approvalCard`。来源缺失或冲突会导致执行失败。合入还要求卡片 `outcome.ok` 为真，并在查验时复核签名及模型系列。
+
+如果原卡已获准且 `outcome.ok` 明确为 `false`，先处理失败原因。原作者可在原主题按相同参数重新提请，用 `supersedes` 指向原卡。新卡需要重新复核签名，旧卡及其结果保留。执行结果缺失或标为 `unconfirmed` 时不能按失败卡关联。打回仍须改提交，打回或撤销后的重提仍按同仓库、同规划关联。
+
+按上述顺序合入。`--prepare` 在建立临时检出前查候选，`review.intent` 和 `--apply` 在更新主工作区前再查整次更新。直接执行 `git merge --ff-only` 时，引用事务钩子拒绝更新之前 Git 可能已经改写索引和工作区。发现差异应先核对来源，保留未提交工作。插件不会自动重置工作区。
 
 ## 隔离 worktree
 
