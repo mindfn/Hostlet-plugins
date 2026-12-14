@@ -63,10 +63,10 @@ function registerOperations(scope: MemoryEngineScope, atlas: Knowledge, plugin: 
 
   tool('atlas_entity', '查实体、别名和出处，或登记、修改、合并、退役实体。', object({
     action: enumeration(['get', 'list', 'upsert', 'merge', 'retire']), ...paging, ...entityFields, query: string, targetId: string,
-  }, ['action']), (args: EntityArgs & { action: string }) => {
+  }, ['action']), async (args: EntityArgs & { action: string }) => {
     switch (args.action) {
       case 'get': {
-        const result = atlas.getEntity({ ...args, limit: 6 });
+        const result = await atlas.getEntity({ ...args, limit: 6 });
         return { ...result, profileItems: result.profileItems.slice(0, 5).map((p) => ({ ...p, text: snippet(p.text) })),
           events: result.events.slice(0, 5).map((e) => ({ ...e, summary: snippet(e.summary) })) };
       }

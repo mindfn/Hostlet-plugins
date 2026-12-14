@@ -94,3 +94,8 @@ export function seed(type: EntityType, key: string, name: string, aliases: strin
 }
 
 export const unregisteredPerson = (name: string) => seed('person', 'name:' + name, name);
+
+export function matchesOrigin(doc: MemoryDoc | undefined, target: MemoryOrigin): doc is MemoryDoc {
+  return !!doc && doc.origin.topicId === target.topicId && doc.origin.resource === target.resource
+    && doc.origin.messageId === target.messageId;
+}

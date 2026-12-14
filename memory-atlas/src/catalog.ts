@@ -3,13 +3,65 @@ import { normalized, uniqueNames, words } from './model.ts';
 
 type Match = { tokens: string[]; id: string };
 
-export class Catalog {
+type Changes<T> = [string, T | undefined][];
+export type DirectoryPatch = {
+  entities: Changes<EntityView>; redirects: Changes<string>; names: Changes<string[]>;
+};
+
+function diff<T>(current: Map<string, T>, old?: Map<string, T>): Changes<T> {
+  const changes: Changes<T> = [];
+  for (const [id, value] of current) {
+    if (!old || (old.get(id) !== value && JSON.stringify(old.get(id)) !== JSON.stringify(value))) changes.push([id, value]);
+  }
+  if (old) for (const id of old.keys()) if (!current.has(id)) changes.push([id, undefined]);
+  return changes;
+}
+
+function apply<T>(map: Map<string, T>, changes: Changes<T>) {
+  for (const [id, value] of changes) {
+    if (value === undefined) map.delete(id);
+    else map.set(id, value);
+  }
+}
+
+// The host only needs name resolution for editing facts. Keep the tokenizer and postings in the worker.
+export class Directory {
   readonly entities = new Map<string, EntityView>();
-  private readonly redirects = new Map<string, string>();
-  private readonly names = new Map<string, string[]>();
+  protected readonly redirects = new Map<string, string>();
+  protected readonly names = new Map<string, string[]>();
+
+  patch(old?: Directory): DirectoryPatch {
+    return { entities: diff(this.entities, old?.entities), redirects: diff(this.redirects, old?.redirects),
+      names: diff(this.names, old?.names) };
+  }
+
+  apply(patch: DirectoryPatch) {
+    apply(this.entities, patch.entities);
+    apply(this.redirects, patch.redirects);
+    apply(this.names, patch.names);
+  }
+
+  get(key: string): EntityView | undefined {
+    return this.entities.get(key);
+  }
+
+  resolve(name: string, type?: EntityType): EntityView | undefined {
+    let key = name;
+    // A merge may target a record that is merged again later.
+    while (this.redirects.has(key)) key = this.redirects.get(key)!;
+    const direct = this.entities.get(key);
+    const choices = direct ? [direct] : (this.names.get(normalized(name)) ?? []).map((id) => this.entities.get(id)!);
+    return choices.find((item) => item.state === 'active' && (!type || item.type === type));
+  }
+}
+
+export class Catalog extends Directory {
   private readonly starts = new Map<string, Match[]>();
 
-  constructor(seeds: EntityView[], curated: Iterable<Entity>) {
+  private readonly tokenized = new Map<string, string[]>();
+
+  constructor(seeds: EntityView[], curated: Iterable<Entity>, previous?: Catalog) {
+    super();
     for (const item of curated) this.entities.set(item.id, { ...item, automatic: false });
     const curatedNames = new Map<string, string>();
     for (const item of this.entities.values()) {
@@ -26,7 +78,7 @@ export class Catalog {
         const target = this.entities.get(known)!;
         target.aliases = uniqueNames([...target.aliases, item.name, ...item.aliases]).filter((name) => normalized(name) !== normalized(target.name));
       } else {
-        this.entities.set(item.id, { ...item });
+        this.entities.set(item.id, item);
       }
     }
     for (const item of this.entities.values()) {
@@ -36,7 +88,8 @@ export class Catalog {
         const matches = this.names.get(key) ?? [];
         if (!matches.includes(item.id)) matches.push(item.id);
         this.names.set(key, matches);
-        const tokens = words(name, false);
+        const tokens = previous?.tokenized.get(name) ?? words(name, false);
+        this.tokenized.set(name, tokens);
         if (!tokens.length) continue;
         const first = tokens[0]!;
         const entries = this.starts.get(first) ?? [];
@@ -44,19 +97,6 @@ export class Catalog {
         this.starts.set(first, entries);
       }
     }
-  }
-
-  get(key: string): EntityView | undefined {
-    return this.entities.get(key);
-  }
-
-  resolve(name: string, type?: EntityType): EntityView | undefined {
-    let key = name;
-    // A merge may target a record that is merged again later.
-    while (this.redirects.has(key)) key = this.redirects.get(key)!;
-    const direct = this.entities.get(key);
-    const choices = direct ? [direct] : (this.names.get(normalized(name)) ?? []).map((id) => this.entities.get(id)!);
-    return choices.find((item) => item.state === 'active' && (!type || item.type === type));
   }
 
   matches(tokens: string[]): Set<string> {

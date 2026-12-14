@@ -85,6 +85,29 @@ function diverse(db: DatabaseSync, ranked: RankedDoc[], limit: number): RankedDo
   return result;
 }
 
+// Clowder operations/search.#resolveEntityHits and SqliteEvidenceStore.hydrateEntityMentionDocs:
+// limit filtered anchors before hydrating full evidence. The view only exposes published heads.
+function hydrateEntityMentionDocs(db: DatabaseSync, ids: string[], scope: ReturnType<typeof filters>) {
+  if (!ids.length) return [];
+  const find = db.prepare(`WITH bindings AS (
+      SELECT source AS item,NULL AS passage,'about' AS kind FROM relations WHERE target=? AND kind='about' AND visible=1
+      UNION ALL
+      SELECT item,passage,'mentions' FROM entity_mentions WHERE entity=? AND first_hit=1
+    ) SELECT b.item,b.passage,b.kind FROM bindings b JOIN items m ON m.id=b.item WHERE 1` +
+    scope.sql + ' ORDER BY b.kind, ' + ORDER + ' LIMIT 32');
+  const read = db.prepare(`SELECT m.id,m.family,m.doc,m.created_at AS createdAt,
+      p.body,p.heading,p.start_line AS line,p.end_line AS endLine
+    FROM items m LEFT JOIN passages p ON p.item=m.id AND p.id=? WHERE m.id=?` + scope.sql);
+  const results: (MatchRow & { entityId: string; kind: string })[] = [];
+  for (const id of ids) {
+    for (const binding of find.all(id, id, ...scope.args)) {
+      const row = read.get(binding.passage ?? null, String(binding.item), ...scope.args) as MatchRow | undefined;
+      if (row) results.push({ ...row, entityId: id, kind: String(binding.kind) });
+    }
+  }
+  return results;
+}
+
 export function search(db: DatabaseSync, catalog: Catalog, query: string, opts: MemorySearchFilters): MemorySearchResult<RankedDoc> {
   const scope = filters(opts), mode = opts.mode ?? 'atlas', queryTokens = words(query).slice(0, 16);
   const cols = 'm.id, m.family, m.doc, m.created_at AS createdAt';
@@ -116,16 +139,9 @@ export function search(db: DatabaseSync, catalog: Catalog, query: string, opts: 
   if (mode !== 'lexical') {
     const resolved = catalog.resolve(query);
     const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
-    const links = db.prepare('SELECT ' + cols + `, e.kind, p.body, p.heading, p.start_line AS line, p.end_line AS endLine
-      FROM edges e JOIN items m ON m.id = e.source
-      LEFT JOIN passages p ON p.id = (SELECT min(passage) FROM entity_mentions WHERE item = m.id AND entity = e.target)
-      WHERE e.target = ? AND e.kind IN ('about','mentions')` + scope.sql +
-      " ORDER BY e.kind, " + ORDER + ' LIMIT 32');
-    for (const id of entityIds) {
-      const focus = words(catalog.get(id)!.name);
-      for (const row of links.all(id, ...scope.args) as (MatchRow & { kind: string })[]) {
-        add({ ...row, score: row.kind === 'about' ? 1 : 0.78, focus });
-      }
+    for (const row of hydrateEntityMentionDocs(db, entityIds, scope)) {
+      const focus = words(catalog.get(row.entityId)!.name);
+      add({ ...row, score: row.kind === 'about' ? 1 : 0.78, focus });
     }
     if (mode === 'atlas') {
       const seeds = [...candidates.values()].filter((row) => row.rank !== undefined).slice(0, MAX_SEEDS);

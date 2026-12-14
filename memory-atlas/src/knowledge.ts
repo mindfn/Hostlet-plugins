@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Caller, Ctx } from 'hostlet/sdk';
-import type { Catalog } from './catalog.ts';
-import { AtlasIndex, matchesOrigin } from './indexer.ts';
+import type { Directory } from './catalog.ts';
+import { AtlasIndex } from './indexer.ts';
 import { Ledger, revise } from './ledger.ts';
 import type { Revision } from './ledger.ts';
-import { normalized, seed, uniqueNames, unregisteredPerson } from './model.ts';
+import { matchesOrigin, normalized, seed, uniqueNames, unregisteredPerson } from './model.ts';
 import type { Dimension, Entity, EntityType, EntityView, EventKind, Profile, Source, TimelineEvent } from './model.ts';
 
 export type Paging = { limit?: number; offset?: number; state?: Revision['state']; id?: string; history?: boolean };
@@ -87,7 +87,7 @@ export class Knowledge {
     return { total: records.length, items: slice(records, args) };
   }
 
-  getEntity(args: EntityArgs) {
+  async getEntity(args: EntityArgs) {
     const found = this.entity(args.id ?? args.name ?? args.query);
     const catalog = this.index.catalog();
     const canonical = catalog.resolve(found.id);
@@ -95,11 +95,11 @@ export class Knowledge {
     const profiles = this.listProfiles({ subject: id, limit: 8 });
     const events = this.listEvents({ entity: id, limit: 8 });
     return { ...found, ...(canonical && canonical.id !== found.id ? { canonical } : {}),
-      profiles: profiles.total, profileItems: profiles.items, events: events.items, mentions: this.index.mentions(id, page(args.limit ?? 8, 30)),
+      profiles: profiles.total, profileItems: profiles.items, events: events.items, mentions: await this.index.mentions(id, page(args.limit ?? 8, 30)),
       ...(args.history ? { history: this.entities.history(found.id) } : {}) };
   }
 
-  saveEntity(args: EntityArgs) {
+  async saveEntity(args: EntityArgs) {
     const base = args.id ? this.entity(args.id) : args.name ? this.index.catalog().resolve(args.name, args.type) : undefined;
     if (base && stale(base, args)) return { conflict: true, record: base };
     if (base?.mergedInto) throw new Error('请修改合并后的实体');
@@ -110,11 +110,11 @@ export class Knowledge {
     const record: Entity = { ...revise(base, base?.id ?? 'ae_' + randomUUID(), args.state ?? base?.state ?? 'active'),
       name, type, aliases, summary: args.summary?.trim() ?? base?.summary ?? '' };
     this.entities.append(record);
-    this.index.factsChanged();
+    await this.index.factsChanged();
     return { conflict: false, record };
   }
 
-  mergeEntity(args: EntityArgs) {
+  async mergeEntity(args: EntityArgs) {
     const source = this.entity(args.id), target = this.entity(args.targetId);
     if (source.id === target.id || source.state !== 'active' || target.state !== 'active' || source.type !== target.type) {
       throw new Error('请选择同一类型的两个不同的有效实体');
@@ -123,7 +123,7 @@ export class Knowledge {
     const aliases = uniqueNames([...target.aliases, source.name, ...source.aliases]).filter((alias) => normalized(alias) !== normalized(target.name));
     const record: Entity = { ...restOf(target), ...revise(target, target.id, 'active'), aliases, summary: target.summary || source.summary };
     this.entities.append(record, { ...restOf(source), ...revise(source, source.id, 'retired'), mergedInto: target.id });
-    this.index.factsChanged();
+    await this.index.factsChanged();
     return { conflict: false, record };
   }
 
@@ -163,11 +163,11 @@ export class Knowledge {
       dimension, text: text(args.text ?? base?.text, '画像内容'),
       source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.profiles.append(record);
-    this.index.factsChanged();
+    await this.index.factsChanged();
     return { conflict: false, record };
   }
 
-  private eventFilters(events: TimelineEvent[], catalog: Catalog) {
+  private eventFilters(events: TimelineEvent[], catalog: Directory) {
     const entities = new Map<string, { id: string; label: string; sub?: string }>();
     const topicIds = new Set<string>();
     for (const event of events) {
@@ -216,12 +216,12 @@ export class Knowledge {
       who: this.personKey(who), entities: [...new Set(entities)], at,
       source: args.source || !base ? await this.source(args.source, caller) : base.source, reason: args.reason ?? base?.reason };
     this.events.append(record);
-    this.index.factsChanged();
+    await this.index.factsChanged();
     return { conflict: false, record };
   }
 
   async overview() {
-    const stats = this.index.overview();
+    const stats = await this.index.overview();
     const status = await this.ctx.get('memory').status();
     const missingSources = [];
     for (const item of [...this.profiles.latest.values(), ...this.events.latest.values()]) {
