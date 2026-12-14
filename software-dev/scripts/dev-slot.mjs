@@ -134,14 +134,19 @@ function safeReaddir(path) {
 }
 
 function safeReadJson(path) {
+  let text;
   try {
-    const text = readFileSync(path, 'utf8');
-    const data = JSON.parse(text);
-    if (!data || typeof data !== 'object') return { ok: false, missing: false };
-    return { ok: true, data };
+    text = readFileSync(path, 'utf8');
   } catch (error) {
-    if (error && error.code === 'ENOENT') return { ok: false, missing: true };
-    return { ok: false, missing: false };
+    if (error && error.code === 'ENOENT') return { status: 'missing' };
+    return { status: 'unreadable', code: error && error.code ? String(error.code) : 'ERR' };
+  }
+  try {
+    const data = JSON.parse(text);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { status: 'corrupt' };
+    return { status: 'ok', data };
+  } catch {
+    return { status: 'corrupt' };
   }
 }
 
@@ -194,7 +199,7 @@ function inspectSlotDir(slotDir, name) {
   if (ownerFiles.length === 0) {
     return {
       name, slot: slotNum, token: null, owner: null, pidAlive: false,
-      childAlive: false, pgidAlive: false, orphanActive: false, corrupt: false, empty: entries.length === 0,
+      childAlive: false, pgidAlive: false, orphanActive: false, corrupt: false, unreadable: false, empty: entries.length === 0,
       elapsedMs: 0,
     };
   }
@@ -202,10 +207,13 @@ function inspectSlotDir(slotDir, name) {
   const fileToken = OWNER_FILE_RE.exec(fileName)[1];
   const filePath = join(slotDir, fileName);
   const parsed = safeReadJson(filePath);
-  if (!parsed.ok) {
+  if (parsed.status !== 'ok') {
     return {
       name, slot: slotNum, token: fileToken, owner: null, pidAlive: false,
-      childAlive: false, pgidAlive: false, orphanActive: false, corrupt: !parsed.missing, empty: false,
+      childAlive: false, pgidAlive: false, orphanActive: false,
+      corrupt: parsed.status === 'corrupt',
+      unreadable: parsed.status === 'unreadable',
+      empty: false,
       elapsedMs: 0,
     };
   }
@@ -220,7 +228,7 @@ function inspectSlotDir(slotDir, name) {
   const elapsedMs = typeof owner.startedAt === 'number' ? Math.max(0, Date.now() - owner.startedAt) : 0;
   return {
     name, slot: slotNum, token: owner.token || fileToken, owner,
-    pidAlive, childAlive, pgidAlive, orphanActive, corrupt: false, empty: false, elapsedMs,
+    pidAlive, childAlive, pgidAlive, orphanActive, corrupt: false, unreadable: false, empty: false, elapsedMs,
   };
 }
 
@@ -251,8 +259,8 @@ function reapStaleSlot(slotDir, { corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS } = 
     const fileToken = match[1];
     const filePath = join(slotDir, entry);
     const first = safeReadJson(filePath);
-    if (first.missing) continue;
-    if (!first.ok) {
+    if (first.status === 'missing' || first.status === 'unreadable') continue;
+    if (first.status === 'corrupt') {
       const st = safeStat(filePath);
       if (st && now - st.mtimeMs >= corruptGraceMs) {
         safeUnlink(filePath);
@@ -265,7 +273,7 @@ function reapStaleSlot(slotDir, { corruptGraceMs = DEFAULT_CORRUPT_GRACE_MS } = 
 
     // Holder is confirmed ESRCH; re-read the exact same owner.<token>.json so we never act on a stale pgid:null snapshot.
     const latest = safeReadJson(filePath);
-    if (latest.missing || !latest.ok) continue;
+    if (latest.status !== 'ok') continue;
     const latestOwner = latest.data;
     if ((latestOwner.token && latestOwner.token !== fileToken) || latestOwner.pid !== owner.pid) continue;
     if (probePid(latestOwner.pid) !== 'dead') continue;
@@ -297,9 +305,9 @@ function reapOrphanScratch(poolDir, myToken, { orphanAgeMs = DEFAULT_ORPHAN_AGE_
     if (entry.startsWith('.update.') && entry.endsWith('.tmp')) {
       const st = safeStat(full);
       const parsed = safeReadJson(full);
-      if (parsed.ok && probePid(parsed.data.pid) === 'dead') {
+      if (parsed.status === 'ok' && probePid(parsed.data.pid) === 'dead') {
         safeUnlink(full);
-      } else if (!parsed.ok && !parsed.missing && st && now - st.mtimeMs >= orphanAgeMs) {
+      } else if (parsed.status === 'corrupt' && st && now - st.mtimeMs >= orphanAgeMs) {
         safeUnlink(full);
       }
       continue;
@@ -310,9 +318,12 @@ function reapOrphanScratch(poolDir, myToken, { orphanAgeMs = DEFAULT_ORPHAN_AGE_
     const ownerPath = join(full, `owner.${token}.json`);
     const parsed = safeReadJson(ownerPath);
     let canReap = false;
-    if (parsed.ok) {
+    if (parsed.status === 'ok') {
       // Live waiter (.pending) is NEVER touched regardless of queue duration.
       canReap = probePid(parsed.data.pid) === 'dead';
+    } else if (parsed.status === 'unreadable') {
+      // Unreadable owner file is never assumed dead.
+      canReap = false;
     } else {
       const st = safeStat(full);
       canReap = Boolean(st && now - st.mtimeMs >= orphanAgeMs);
@@ -332,7 +343,12 @@ function formatHolderSummary(slots, limit) {
   const items = [];
   for (let i = 1; i <= limit; i += 1) {
     const info = slots.find((s) => s.slot === i);
-    if (!info || !info.owner) continue;
+    if (!info) continue;
+    if (info.unreadable) {
+      items.push(`#${i} owner 不可读（保留占用）`);
+      continue;
+    }
+    if (!info.owner) continue;
     const label = info.owner.label ? ` ${info.owner.label}` : '';
     const extra = info.orphanActive
       ? `（持有者已退出，等待关联进程 ${info.owner.pgid || info.owner.childPid} 结束，可用 --status 核对）`
@@ -340,6 +356,22 @@ function formatHolderSummary(slots, limit) {
     items.push(`#${i} pid=${info.owner.pid}${label} 已运行 ${formatDuration(info.elapsedMs)}${extra}`);
   }
   return items.length ? items.join('；') : '槽位切换中';
+}
+
+function formatHolderIdentityKey(slots, limit) {
+  const parts = [];
+  for (let i = 1; i <= limit; i += 1) {
+    const info = slots.find((s) => s.slot === i);
+    if (!info) continue;
+    if (info.owner) {
+      parts.push(`${i}:${info.token ?? ''}:${info.owner.pid}:${info.orphanActive ? 1 : 0}`);
+    } else if (info.unreadable) {
+      parts.push(`${i}:unreadable:${info.token ?? ''}`);
+    } else if (info.corrupt) {
+      parts.push(`${i}:corrupt:${info.token ?? ''}`);
+    }
+  }
+  return parts.join('|');
 }
 
 function normalizeCommands(commands) {
@@ -419,23 +451,28 @@ function killOwnedTree(pid, signal) {
   }
 }
 
-async function drainOwnedPosixGroup(pgid, drainMs) {
-  if (!IS_POSIX || !Number.isInteger(pgid) || pgid <= 0) return;
-  if (probePgid(pgid) === 'dead') return;
-  try { process.kill(-pgid, 'SIGTERM'); } catch { /* ignore */ }
-  const deadline = Date.now() + drainMs;
+async function drainOwnedPosixGroup(pgid, drainMs, signalSentAt = null) {
+  if (!IS_POSIX || !Number.isInteger(pgid) || pgid <= 0) return true;
+  if (probePgid(pgid) === 'dead') return true;
+  let deadline;
+  if (signalSentAt === null) {
+    try { process.kill(-pgid, 'SIGTERM'); } catch { /* ignore */ }
+    deadline = Date.now() + drainMs;
+  } else {
+    deadline = signalSentAt + drainMs;
+  }
   while (Date.now() < deadline) {
-    if (probePgid(pgid) === 'dead') return;
-    await sleep(50);
+    if (probePgid(pgid) === 'dead') return true;
+    await sleep(Math.min(50, Math.max(5, deadline - Date.now())));
   }
   if (probePgid(pgid) !== 'dead') {
     try { process.kill(-pgid, 'SIGKILL'); } catch { /* ignore */ }
-    const killDeadline = Date.now() + 1000;
-    while (Date.now() < killDeadline) {
-      if (probePgid(pgid) === 'dead') return;
+    // Wait until the kernel confirms the owned process group is gone before releasing the slot.
+    while (probePgid(pgid) === 'alive') {
       await sleep(50);
     }
   }
+  return probePgid(pgid) === 'dead';
 }
 
 export async function runWithSlot(options = {}, commandsInput) {
@@ -504,9 +541,30 @@ export async function runWithSlot(options = {}, commandsInput) {
   });
 
   const waitStart = Date.now();
+  const waitDeadline = timeoutSec > 0 ? waitStart + timeoutSec * 1000 : Infinity;
   let notifiedWaiting = false;
   let lastReportAt = 0;
-  let lastSummary = '';
+  let lastIdentityKey = '';
+  let attempts = 0;
+
+  const tryAcquireOnce = () => {
+    for (let i = 1; i <= slots; i += 1) {
+      const targetDir = join(poolDir, `slot-${i}`);
+      try {
+        renameSync(pendingDir, targetDir);
+        if (existsSync(join(targetDir, ownerFileName))) {
+          acquiredSlot = i;
+          acquiredDir = targetDir;
+          return true;
+        }
+        safeRmdirNonRecursive(targetDir);
+      } catch (error) {
+        const busy = error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'EPERM' || error.code === 'EACCES');
+        if (!busy) throw error;
+      }
+    }
+    return false;
+  };
 
   try {
     while (acquiredSlot === null) {
@@ -514,64 +572,44 @@ export async function runWithSlot(options = {}, commandsInput) {
         const code = IS_POSIX ? 128 + (SIGNAL_NUMBERS[waitAbortedSignal] ?? 15) : 1;
         return { code, signal: waitAbortedSignal, waitedMs: Date.now() - waitStart, slot: null, skipped: false, reentrant: false };
       }
-      for (let i = 1; i <= slots; i += 1) {
-        const targetDir = join(poolDir, `slot-${i}`);
-        try {
-          renameSync(pendingDir, targetDir);
-          if (existsSync(join(targetDir, ownerFileName))) {
-            acquiredSlot = i;
-            acquiredDir = targetDir;
-            break;
-          }
-          safeRmdirNonRecursive(targetDir);
-        } catch (error) {
-          const busy = error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'EPERM' || error.code === 'EACCES');
-          if (!busy) throw error;
-        }
+      if (attempts > 0 && Date.now() >= waitDeadline) {
+        const waitedMs = Date.now() - waitStart;
+        const status = readPoolStatus({ slotDir: options.slotDir, pool, env });
+        const summary = formatHolderSummary(status.slots, slots);
+        stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
+        return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
       }
-      if (acquiredSlot !== null) break;
+      attempts += 1;
+      if (tryAcquireOnce()) break;
 
       for (let i = 1; i <= slots; i += 1) {
         reapStaleSlot(join(poolDir, `slot-${i}`), { corruptGraceMs });
       }
       reapOrphanScratch(poolDir, token);
 
-      // Try once more immediately if reaping freed a slot.
-      for (let i = 1; i <= slots; i += 1) {
-        const targetDir = join(poolDir, `slot-${i}`);
-        try {
-          renameSync(pendingDir, targetDir);
-          if (existsSync(join(targetDir, ownerFileName))) {
-            acquiredSlot = i;
-            acquiredDir = targetDir;
-            break;
-          }
-          safeRmdirNonRecursive(targetDir);
-        } catch (error) {
-          const busy = error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'EPERM' || error.code === 'EACCES');
-          if (!busy) throw error;
-        }
-      }
-      if (acquiredSlot !== null) break;
+      if (Date.now() < waitDeadline && tryAcquireOnce()) break;
 
       const now = Date.now();
       const waitedMs = now - waitStart;
       const status = readPoolStatus({ slotDir: options.slotDir, pool, env });
       const summary = formatHolderSummary(status.slots, slots);
-      if (timeoutSec > 0 && waitedMs >= timeoutSec * 1000) {
+      const identityKey = formatHolderIdentityKey(status.slots, slots);
+      if (now >= waitDeadline) {
         stderr.write(`[dev-slot] 等待池 ${pool} 槽位超时（${timeoutSec}s），当前占用：${summary}\n`);
         return { code: 124, signal: null, waitedMs, slot: null, skipped: false, reentrant: false };
       }
-      if (!notifiedWaiting || summary !== lastSummary || now - lastReportAt >= WAIT_REPORT_INTERVAL_MS) {
+      if (!notifiedWaiting || identityKey !== lastIdentityKey || now - lastReportAt >= WAIT_REPORT_INTERVAL_MS) {
         const prefix = notifiedWaiting ? `仍在等待（已等 ${formatDuration(waitedMs)}）` : `等待槽位（池 ${pool}，${slots}/${slots} 占用）`;
         stderr.write(`[dev-slot] ${prefix}：${summary}\n`);
         notifiedWaiting = true;
         lastReportAt = now;
-        lastSummary = summary;
+        lastIdentityKey = identityKey;
       }
 
       const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(pollMs * 0.3)));
-      await sleep(pollMs + jitter);
+      const remainingMs = waitDeadline - Date.now();
+      if (remainingMs <= 0) continue;
+      await sleep(Math.min(pollMs + jitter, remainingMs));
     }
   } finally {
     for (const [sig, fn] of waitHandlers) process.off(sig, fn);
@@ -591,11 +629,31 @@ export async function runWithSlot(options = {}, commandsInput) {
   };
 
   let gate = null;
+  let gatePid = null;
   let receivedSignal = null;
+  let signalSentAt = null;
+  let killEscalationTimer = null;
+  let groupConfirmedGone = true;
+
+  const armKillEscalation = (pid) => {
+    if (!IS_POSIX || !pid || killEscalationTimer) return;
+    killEscalationTimer = setTimeout(() => {
+      killEscalationTimer = null;
+      if (probePgid(pid) === 'alive') {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
+      }
+    }, drainMs);
+    if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
+  };
+
   const runHandlers = waitSignals.map((sig) => {
     const fn = () => {
       receivedSignal = sig;
-      if (gate && gate.pid) killOwnedTree(gate.pid, sig);
+      if (signalSentAt === null) signalSentAt = Date.now();
+      if (gate && gate.pid) {
+        killOwnedTree(gate.pid, sig);
+        armKillEscalation(gate.pid);
+      }
     };
     process.on(sig, fn);
     return [sig, fn];
@@ -613,7 +671,8 @@ export async function runWithSlot(options = {}, commandsInput) {
       gate.once('error', rejectSpawn);
     });
 
-    const gatePid = gate.pid;
+    gatePid = gate.pid;
+    groupConfirmedGone = !IS_POSIX;
     const updatedOwner = {
       ...initialOwner,
       startedAt: Date.now(),
@@ -626,12 +685,14 @@ export async function runWithSlot(options = {}, commandsInput) {
     } catch (error) {
       try { gate.disconnect(); } catch { /* ignore */ }
       killOwnedTree(gatePid, 'SIGTERM');
+      if (IS_POSIX) groupConfirmedGone = await drainOwnedPosixGroup(gatePid, drainMs, Date.now());
       throw error;
     }
 
     if (receivedSignal) {
       try { gate.disconnect(); } catch { /* ignore */ }
       killOwnedTree(gatePid, receivedSignal);
+      armKillEscalation(gatePid);
     } else {
       try {
         gate.send({ type: 'go', commands, cwd });
@@ -643,22 +704,31 @@ export async function runWithSlot(options = {}, commandsInput) {
     const exitResult = await new Promise((resolveExit) => {
       gate.once('exit', (code, signal) => resolveExit({ code, signal }));
     });
+    if (killEscalationTimer) {
+      clearTimeout(killEscalationTimer);
+      killEscalationTimer = null;
+    }
 
     if (IS_POSIX && gatePid) {
-      await drainOwnedPosixGroup(gatePid, drainMs);
+      groupConfirmedGone = await drainOwnedPosixGroup(gatePid, drainMs, signalSentAt);
     }
 
     return {
       code: exitResult.code,
-      signal: exitResult.signal ?? receivedSignal,
+      signal: receivedSignal ?? exitResult.signal,
       waitedMs,
       slot: acquiredSlot,
       skipped: false,
       reentrant: false,
     };
   } finally {
+    if (killEscalationTimer) {
+      clearTimeout(killEscalationTimer);
+      killEscalationTimer = null;
+    }
     for (const [sig, fn] of runHandlers) process.off(sig, fn);
-    if (acquiredDir) {
+    const canRelease = !IS_POSIX || !gatePid || groupConfirmedGone || probePgid(gatePid) === 'dead';
+    if (acquiredDir && canRelease) {
       safeUnlink(join(acquiredDir, ownerFileName));
       safeRmdirNonRecursive(acquiredDir);
     }
@@ -701,6 +771,10 @@ function printStatus(options) {
   for (const item of status.slots) {
     if (item.empty) {
       process.stdout.write(`  #${item.slot ?? '?'} (empty residual directory)\n`);
+      continue;
+    }
+    if (item.unreadable) {
+      process.stdout.write(`  #${item.slot ?? '?'} (unreadable owner file; preserved)\n`);
       continue;
     }
     if (item.corrupt || !item.owner) {

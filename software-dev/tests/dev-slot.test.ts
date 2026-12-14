@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -551,6 +551,110 @@ test('in-process SIGTERM handler terminates owned process tree across platforms 
     assert.equal(summary.slot, 1);
     const gcPid = Number(readFileSync(gcPidFile, 'utf8').trim());
     await waitUntil(() => probePid(gcPid) === 'dead', 5000, 25);
+    assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unreadable valid owner file (EACCES) aged over 3s is preserved and never reaped (POSIX)', { skip: !isPosix }, async () => {
+  const dir = makeTempDir();
+  const poolDir = join(dir, 'test');
+  const slot1 = join(poolDir, 'slot-1');
+  const ownerPath = join(slot1, 'owner.abcdef0123456789abcdef01.json');
+  try {
+    const env = cleanSlotEnv(dir);
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(ownerPath, JSON.stringify({
+      version: 1, token: 'abcdef0123456789abcdef01', pid: process.pid, childPid: null, pgid: null, startedAt: Date.now() - 5000, label: 'locked',
+    }));
+    const old = new Date(Date.now() - 5000);
+    utimesSync(ownerPath, old, old);
+    chmodSync(ownerPath, 0o000);
+
+    const res = await runCli(['--timeout', '0.35', '--', process.execPath, '-e', 'process.stdout.write("unexpected")'], env);
+    assert.equal(res.code, 124);
+    assert.equal(res.stdout, '');
+    assert.equal(existsSync(ownerPath), true, 'unreadable owner file must not be deleted');
+  } finally {
+    try { chmodSync(ownerPath, 0o600); } catch { /* ignore */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('short timeout (50ms) never acquires slot or launches command after deadline expires', async () => {
+  const dir = makeTempDir();
+  try {
+    const env = cleanSlotEnv(dir);
+    const slot1 = join(dir, 'test', 'slot-1');
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(join(slot1, 'owner.aaaa1111bbbb2222cccc3333.json'), JSON.stringify({
+      version: 1, token: 'aaaa1111bbbb2222cccc3333', pid: process.pid, startedAt: Date.now(), label: 'busy',
+    }));
+    const marker = join(dir, 'late-started');
+    const timer = setTimeout(() => { rmSync(slot1, { recursive: true, force: true }); }, 130);
+    const messages = [];
+    try {
+      const res = await runWithSlot(
+        { slotDir: dir, pool: 'test', timeout: 0.05, env, stderr: { write: (s) => { messages.push(s); } } },
+        { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`] },
+      );
+      assert.equal(res.code, 124);
+      assert.equal(existsSync(marker), false, 'command must not start after timeout deadline');
+      assert.ok(res.waitedMs < 200, `expected timeout near 50ms, got ${res.waitedMs}ms`);
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stable holder emits only one waiting notice within 15s interval (no per-second spam)', async () => {
+  const dir = makeTempDir();
+  try {
+    const env = cleanSlotEnv(dir);
+    const slot1 = join(dir, 'test', 'slot-1');
+    mkdirSync(slot1, { recursive: true });
+    writeFileSync(join(slot1, 'owner.1234567890abcdef12345678.json'), JSON.stringify({
+      version: 1, token: '1234567890abcdef12345678', pid: process.pid, startedAt: Date.now(), label: 'steady',
+    }));
+
+    const res = await runCli(['--timeout', '2.3', '--', process.execPath, '-e', 'process.exit(0)'], env);
+    assert.equal(res.code, 124);
+    const lines = res.stderr.trim().split('\n').filter(Boolean);
+    const waitingLines = lines.filter((line) => line.includes('等待槽位') || line.includes('仍在等待'));
+    assert.equal(waitingLines.length, 1, `expected exactly 1 waiting line, got ${waitingLines.length}:\n${res.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SIGTERM escalates to SIGKILL from signal receipt when target ignores SIGTERM and releases only after group exits (POSIX)', { skip: !isPosix }, async () => {
+  const dir = makeTempDir();
+  try {
+    const env = cleanSlotEnv(dir);
+    const startedFile = join(dir, 'started');
+    const holder = spawn(process.execPath, [
+      slotScript, '--label', 'stubborn', '--', process.execPath, '-e',
+      `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(startedFile)}, '1'); setTimeout(() => process.exit(0), 10000);`,
+    ], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitUntil(() => existsSync(startedFile));
+    const status = readPoolStatus({ slotDir: dir, pool: 'test', env });
+    assert.equal(status.slots.length, 1);
+    const pgid = status.slots[0].owner.pgid;
+    assert.ok(pgid && pgid > 1);
+
+    const t0 = Date.now();
+    holder.kill('SIGTERM');
+    const exitCode = await new Promise((resolveExit) => holder.once('exit', (code) => resolveExit(code)));
+    const elapsed = Date.now() - t0;
+    assert.equal(exitCode, 143);
+    assert.ok(elapsed >= 2800 && elapsed < 5000, `expected SIGKILL escalation near 3s, got ${elapsed}ms`);
+    assert.equal(probePgid(pgid), 'dead', 'process group must be dead when slot releases');
     assert.equal(readPoolStatus({ slotDir: dir, pool: 'test', env }).slots.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
