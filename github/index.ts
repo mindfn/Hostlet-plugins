@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Caller, ConsoleFragment, Disposer, ExternalPluginContext, Home, Op, Plugin, Schema, Services, Topic } from 'hostlet/sdk';
+import type { Caller, ExternalPluginContext, Home, Op, Plugin, Schema, Topic } from 'hostlet/sdk';
 import {
   ALL_EVENT_KINDS,
   ITEM_STATES,
@@ -128,15 +128,12 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
     title: 'GitHub 协作',
     about: '跟踪 GitHub 仓库的 PR 与 Issue（单归属路由、行内审查评论、延迟聚合通知与分页评论）。',
     group: '主题页',
-    needs: ['entry', 'topics', 'members', 'a2a', 'push', 'notices', 'works', 'schedule'],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
       const push = ctx.get('push');
       const notices = ctx.get('notices');
-      const works = ctx.get('works');
-      const schedule = ctx.get('schedule');
       const by = 'plugin:' + ctx.name;
       const publisher = members.register(ctx, { name: 'GitHub', handle: 'github', needsHandling: true });
 
@@ -253,7 +250,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           ...(parentId ? { parentId } : {}),
           ...(input.memberId ? { defaultMember: input.memberId } : {}),
         }, input.actor);
-        works.link(created, { title: `${input.repo}#${input.number} ${input.title}`, url: input.url }, input.actor);
+        ctx.when('works')?.link(created, { title: `${input.repo}#${input.number} ${input.title}`, url: input.url }, input.actor);
         return created;
       };
 
@@ -299,25 +296,6 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         },
       });
 
-      // Register console PDL + view module
-      const loadConsoleFragment = (): ConsoleFragment => {
-        const pdl = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
-        const viewModule = readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8');
-        return { ...pdl, components: { module: viewModule } };
-      };
-      let registeredConsole: Services['console'] | undefined;
-      let unregisterConsole: Disposer | undefined;
-      const bindConsole = () => {
-        const registry = ctx.runtime.has('console') ? ctx.get('console') : undefined;
-        if (registry === registeredConsole) return;
-        unregisterConsole?.();
-        registeredConsole = registry;
-        unregisterConsole = registry?.register(ctx.name, loadConsoleFragment());
-      };
-      ctx.on('plugin.changed', bindConsole);
-      bindConsole();
-      ctx.effect(() => unregisterConsole?.());
-
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
       ctx.note?.('session.init', { title: '提 GitHub Issue / PR 优先用插件接口以自动开启跟踪', when: '每段会话开头' });
       ctx.hook('session.init', ({ topicId }) => {
@@ -346,7 +324,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       }));
 
       const scheduleTasks = async () => {
-        const tasks = (await entry.invoke('schedule.tasks', {}).catch(() => [])) as Array<{ key?: string; rule: string; enabled: boolean; next: number }>;
+        const tasks = (ctx.when('schedule') ? await entry.invoke('schedule.tasks', {}).catch(() => []) : []) as Array<{ key?: string; rule: string; enabled: boolean; next: number }>;
         return {
           task: tasks.find(({ key }) => key === REPOSITORY_SCAN_KEY) ?? null,
           trackingTask: tasks.find(({ key }) => key === TRACKING_POLL_KEY) ?? null,
@@ -987,7 +965,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       );
 
       // Reuse the repository scan key so schedule keeps the owner's saved rule and switch.
-      ctx.effect(schedule.register({
+      ctx.when('schedule', (schedule) => schedule.register({
         key: REPOSITORY_SCAN_KEY,
         when: { kind: 'every', minutes: 30 },
         op: 'github.sync',
@@ -995,7 +973,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         about: '定时扫描 GitHub 仓库，刷新看板并发现新 PR / Issue',
         ref: `chat-${hubId}`,
       }, by));
-      ctx.effect(schedule.register({
+      ctx.when('schedule', (schedule) => schedule.register({
         key: TRACKING_POLL_KEY,
         when: { kind: 'every', minutes: 5 },
         op: 'github.sync',

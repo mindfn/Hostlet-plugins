@@ -1,11 +1,12 @@
 {
   "name": "@hostlet-plugins/travel",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "private": true,
   "license": "MIT",
   "type": "module",
   "files": [
     "plugin.yaml",
+    "icon.svg",
     "index.ts",
     "src",
     "console",

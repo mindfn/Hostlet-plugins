@@ -1,7 +1,6 @@
 {
   "name": "@hostlet-plugins/browser",
-  "version": "0.1.0-alpha.1",
-  "private": true,
+  "version": "0.1.4",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -14,5 +13,16 @@
   "dependencies": {
     "@playwright/mcp": "0.0.84"
   },
-  "bundleDependencies": ["@playwright/mcp"]
+  "bundleDependencies": [
+    "@playwright/mcp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "browser"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
+  }
 }

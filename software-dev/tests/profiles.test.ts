@@ -1,15 +1,26 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, Member, ReviewRecord } from 'hostlet/sdk';
+import { ProfilesStore } from '../../../hostlet/src/plugins/model-profiles/storage.ts';
 import type { Observation, ProfileRecord } from '../../../hostlet/src/plugins/model-profiles/types.ts';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
 import { devHost, installDev } from './dev-host.ts';
 
 // How model-profiles reads this plugin's review records end to end. Moved from hostlet's model-profiles tests.
 type Host = Awaited<ReturnType<typeof devHost>>;
+
+function withIndex<T>(t: Host, read: (store: ProfilesStore) => T): T {
+  const topic = t.topics.list().find((item) => item.plugin === 'model-profiles')!;
+  const store = new ProfilesStore(join(t.home, 'topics', topic.id), join(t.home, 'data', 'model-profiles'));
+  try { return read(store); } finally { store.close(); }
+}
+
+function indexedReviews(t: Host) {
+  return withIndex(t, (store) => [...store.readObservationsIndex().values()].filter((o) => o.source === 'review'));
+}
 
 function seedTurn(
   t: Host,
@@ -161,14 +172,8 @@ test('review source attributes full responsibility chain, handles withdraw/super
     return res;
   };
 
-  const readIndexedReview = (): Observation[] => {
-    const idxPath = join(t.home, 'data', 'model-profiles', 'observations.json');
-    if (!existsSync(idxPath)) return [];
-    return (JSON.parse(readFileSync(idxPath, 'utf8')) as Observation[]).filter((o) => o.source === 'review');
-  };
-
   const waitForObs = async (predicate: (list: Observation[]) => boolean, label: string) => {
-    await until(() => predicate(readIndexedReview()), label);
+    await until(() => predicate(indexedReviews(t)), label);
     return (await reviewObs()).observations;
   };
 
@@ -541,13 +546,14 @@ test('review source attributes full responsibility chain, handles withdraw/super
   assert.equal(unknownFix.kind, '事后修复');
   assert.equal(afterFixes.some((o) => o.id.startsWith(`review:${cardFixUnknown}:fix:missed:`)), false);
 
-  // ── 7. Delete observations.json and run profiles.rebuild -> review observations match live 100%! ──
+  // ── 7. Clear the observation index and run profiles.rebuild -> review observations match live 100%! ──
   const liveReviewSnapshot = [...afterFixes].sort((a, b) => a.id.localeCompare(b.id));
-  const indexPath = join(t.home, 'data', 'model-profiles', 'observations.json');
-  unlinkSync(indexPath);
+  withIndex(t, (store) => store.replaceAllObservations(new Map()));
+  assert.deepEqual(indexedReviews(t), []);
   await entry.invoke('profiles.rebuild', { since: 0 });
   const rebuiltReviewSnapshot = [...(await reviewObs()).observations].sort((a, b) => a.id.localeCompare(b.id));
   assert.deepEqual(rebuiltReviewSnapshot, liveReviewSnapshot);
+  assert.deepEqual(indexedReviews(t).sort((a, b) => a.id.localeCompare(b.id)), liveReviewSnapshot);
 });
 
 test('model-profiles attaches to review live when software-dev is installed without restarting model-profiles', { timeout: 120_000 }, async (suite) => {
@@ -604,9 +610,7 @@ test('model-profiles attaches to review live when software-dev is installed with
   }, { member: bob, topicId: topic.id });
 
   await until(() => {
-    const idxPath = join(t.home, 'data', 'model-profiles', 'observations.json');
-    if (!existsSync(idxPath)) return false;
-    const list = JSON.parse(readFileSync(idxPath, 'utf8')) as Observation[];
+    const list = indexedReviews(t);
     return list.some((o) => o.id === `review:${cardId}:highlight:${bob.id}`);
   }, 'review observation ingested live after dynamic enable');
   const dynEvidence = await entry.invoke('profiles.evidence', { model: 'claude-opus-5-5', source: 'review' }) as {
@@ -677,9 +681,7 @@ test('review source syncs missed reviews on startup without manual rebuild and i
   // Re-enable model-profiles -> MUST sync automatically without calling profiles.rebuild!
   await entry.invoke('host.plugin_switch', { name: 'model-profiles', action: 'enable' });
   await until(() => {
-    const idxPath = join(t.home, 'data', 'model-profiles', 'observations.json');
-    if (!existsSync(idxPath)) return false;
-    const list = JSON.parse(readFileSync(idxPath, 'utf8')) as Observation[];
+    const list = indexedReviews(t);
     return list.some((o) => o.id === `review:${cardId}:highlight:${bob.id}`);
   }, 'review settled while disabled is synced automatically on startup');
 

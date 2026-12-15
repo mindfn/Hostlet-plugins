@@ -67,7 +67,7 @@ test('installed entry operations obey topic isolation, owner approval and plugin
   assert.equal(names(child.id).length, 0);
   assert.equal(await skills(child.id), false);
   assert.equal(await skills(other.id), true);
-  await assert.rejects(entry.invoke('computer_use.windows', {}, caller), /关闭/);
+  await assert.rejects(entry.invoke('computer_use.windows', {}, caller), /本主题未启用.*topics\.cap_set/);
   await answer(stale, true);
   await until(() => !!card(stale).outcome, 'closed topic refusal');
   assert.equal(card(stale).outcome.ok, false);

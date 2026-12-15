@@ -5,7 +5,7 @@
 | 文件 | 演示的内容 |
 |---|---|
 | `plugin.yaml` | 清单：ID、双语描述、配置表单（数字、选择、文本、密钥）、控制台目录、入口 |
-| `index.ts` | 工厂函数和 `start(ctx)`：`needs` 依赖、`entry.group` / `entry.op`、三档权限（`add` / `notes` 用 `agent: true`；`remove` 用 `agent: 'approve'`；`clear` 省略 `agent`，仅机主）、数据目录、现读配置、推送事件、登记随包 Skill |
+| `index.ts` | 工厂函数和 `start(ctx)`：按需绑定服务、`entry.group` / `entry.op`、三档权限（`add` / `notes` 用 `agent: true`；`remove` 用 `agent: 'approve'`；`clear` 省略 `agent`，仅机主）、数据目录、现读配置、推送事件、登记随包 Skill |
 | `src/notes.ts` | 业务数据存放在 `home.path('data', <id>)`，重装插件不会丢 |
 | `console/pdl.json` | 主题视图（`topicViews`，可放主视图或面板）、请求和 `invalidateOn`、文案、小节、列表 |
 | `console/view.mjs` | 视图模型（`VM.plugin`）、动作、弹窗、`ui.request` |

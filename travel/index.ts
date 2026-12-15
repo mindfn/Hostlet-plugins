@@ -7,13 +7,11 @@ import {
   HttpError,
   type Caller,
   type ConsoleFragment,
-  type Disposer,
   type ExternalPluginContext,
   type Home,
   type Op,
   type Plugin,
   type Schema,
-  type Services,
 } from 'hostlet/sdk';
 import { buildGpx, buildKml } from './src/exporters.ts';
 import {
@@ -147,7 +145,6 @@ export default function travelPlugin(
     title: '旅行与地图规划',
     about: '接入高德地图、Google Maps 与 Open-Meteo，维护行程唯一真源、交互地图、行程总表、5 泳道图与手机地图同步包。',
     group: '主题页',
-    needs: ['entry', 'topics', 'push'],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
@@ -260,19 +257,7 @@ export default function travelPlugin(
         css: [readFileSync(new URL('./console/components.css', import.meta.url), 'utf8')],
       };
 
-      let consoleSvc: Services['console'] | undefined;
-      let unregisterConsole: Disposer | undefined;
-      const registerConsole = () => {
-        const registry = ctx.runtime.has('console') ? ctx.get('console') : undefined;
-        if (registry === consoleSvc) return;
-        unregisterConsole?.();
-        consoleSvc = registry;
-        unregisterConsole = registry?.register(ctx.name, fragment);
-      };
-      ctx.on('console.ready', registerConsole);
-      ctx.on('plugin.changed', registerConsole);
-      registerConsole();
-      ctx.effect(() => unregisterConsole?.());
+      ctx.when('console', (ui) => ui.register(ctx.name, fragment));
 
       // Hardened Amap JS API 2.0 security proxy:
       // - enforces same-origin browser request context

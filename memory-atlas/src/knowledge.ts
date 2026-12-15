@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Caller, Ctx } from 'hostlet/sdk';
+import type { Caller, Ctx, MemoryService } from 'hostlet/sdk';
 import type { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
 import { AtlasIndex } from './indexer.ts';
@@ -38,23 +38,25 @@ function date(value: string | undefined, inclusiveEnd = false): number | undefin
 export class Knowledge {
   readonly index: AtlasIndex;
   private readonly ctx: Ctx;
+  private readonly memory: MemoryService;
   private readonly entities: Ledger<Entity>;
   private readonly profiles: Ledger<Profile>;
   private readonly events: Ledger<TimelineEvent>;
 
-  constructor(ctx: Ctx, path: string, vectors?: VectorProvider) {
+  constructor(ctx: Ctx, path: string, memory: MemoryService, vectors?: VectorProvider) {
     this.ctx = ctx;
+    this.memory = memory;
     this.entities = new Ledger(path, 'entities');
     this.profiles = new Ledger(path, 'profiles');
     this.events = new Ledger(path, 'events');
     this.index = new AtlasIndex(() => ({
       people: ctx.get('members').list().map((member) => seed('person', member.id, member.name, [member.handle, '@' + member.handle])),
       entities: [...this.entities.latest.values()], profiles: [...this.profiles.latest.values()], events: [...this.events.latest.values()],
-    }), ctx.get('memory'), vectors);
+    }), memory, vectors);
   }
 
   private async sourceExists(source: Source): Promise<boolean> {
-    const memory = this.ctx.get('memory');
+    const memory = this.memory;
     const original = memory.resolveSource(source);
     if (!original) return false;
     const current = await memory.get(original.id);
@@ -221,7 +223,7 @@ export class Knowledge {
 
   async overview() {
     const stats = await this.index.overview();
-    const status = await this.ctx.get('memory').status();
+    const status = await this.memory.status();
     const missingSources = [];
     for (const item of [...this.profiles.latest.values(), ...this.events.latest.values()]) {
       if (item.state === 'active' && !(await this.sourceExists(item.source))) {

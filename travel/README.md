@@ -21,3 +21,7 @@
 npm run typecheck
 npm test
 ```
+
+### 宿主要求
+
+需要支持 `ctx.when` 的 Hostlet。控制台服务恢复后，旅行看板自动重新挂载。 Dex (@codex)

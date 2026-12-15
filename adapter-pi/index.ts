@@ -58,7 +58,6 @@ export default function adapterPiPlugin(home: Home, ext?: ExternalPluginContext)
     about: '基于 pi 分层内核（pi-agent-core / pi-ai / pi-mcp）的进程内 Agent Loop 适配器。持 API Key 即可使用，无需外部 CLI；只接宿主 MCP（外部 MCP 经 ask 审批）。',
     group: '客户端',
     caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
-    needs: ['instances'],
     start(ctx) {
       ctx.implement('adapter', { name: 'pi', adapter });
     },

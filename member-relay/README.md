@@ -69,3 +69,7 @@ npm run typecheck && npm test
 ```
 
 测试使用隔离的 `testHost()` 与假适配器/假 key，不接触真实账号。
+
+### 宿主要求
+
+需要支持 `ctx.when` 的 Hostlet。成员健康服务就绪后才启用策略监听。服务缺席时仍可查看配置。 Dex (@codex)

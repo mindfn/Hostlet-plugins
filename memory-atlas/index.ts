@@ -121,19 +121,20 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
     title: '认知图谱记忆',
     about: '从出处组织人物画像、实体别名、事件时间线和文档关系，装好本地模型后叠加语义混合检索。',
     group: '给成员的工具',
-    needs: ['memory', 'entry', 'members', 'notices', 'i18n', 'tools'],
     async start(ctx) {
       const embed = await EmbeddingService.create(ctx, home, ext);
-      const atlas = new Knowledge(ctx, home.path('data', ext.id), embed);
-      ctx.on('members.changed', () => atlas.index.factsChanged());
-      ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
+      ctx.when('memory', (memory) => {
+        const atlas = new Knowledge(ctx, home.path('data', ext.id), memory, embed);
+        ctx.on('members.changed', () => atlas.index.factsChanged());
+        ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
 
-      const fragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
-      fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
-      ctx.get('memory').registerEngine(ctx, atlas.index, {
-        panel: { view: 'atlas.memory', fragment },
-        skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
-        register: scope => registerOperations(scope, atlas, embed, ctx.name),
+        const fragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
+        fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
+        memory.registerEngine(ctx, atlas.index, {
+          panel: { view: 'atlas.memory', fragment },
+          skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
+          register: scope => registerOperations(scope, atlas, embed, ctx.name),
+        });
       });
     },
   };

@@ -203,7 +203,14 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const ctx = {
       name: 'github',
       runtime: { has: (name: string) => name in services },
-      get: (name: string) => services[name],
+      get: (name: string) => {
+        assert.ok(!['works', 'schedule', 'console'].includes(name), 'only core services use get');
+        return services[name];
+      },
+      when(name: string, use?: (service: unknown) => () => void) {
+        if (!use) return services[name];
+        if (services[name]) disposers.push(use(services[name]));
+      },
       effect: (fn: () => void) => { disposers.push(fn); },
       on: () => () => {},
       note: () => {},
@@ -672,7 +679,14 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
     const ctx = {
       name: 'github',
       runtime: { has: (name: string) => name in services },
-      get: (name: string) => services[name],
+      get: (name: string) => {
+        assert.ok(!['works', 'schedule', 'console'].includes(name), 'only core services use get');
+        return services[name];
+      },
+      when(name: string, use?: (service: unknown) => () => void) {
+        if (!use) return services[name];
+        if (services[name]) disposers.push(use(services[name]));
+      },
       effect: (fn: () => void) => { disposers.push(fn); },
       on: (event: string, fn: (payload: { scope: string; key?: string }) => void) => {
         if (event === 'config.changed') configListeners.push(fn);

@@ -1,5 +1,5 @@
 pluginId: member-relay
-version: 0.1.0
+version: 0.1.1
 name: "成员续借"
 description:
   default: 成员因账号额度或服务商故障失败时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。

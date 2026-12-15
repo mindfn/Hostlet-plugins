@@ -29,7 +29,6 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
   return {
     name: ext.id,
     group: '扩展',
-    needs: ['members', 'topics', 'instances', 'messages', 'entry', 'memberHealth', 'a2a', 'notices'],
     start(ctx) {
       const entry = ctx.get('entry');
       const members = ctx.get('members');
@@ -37,9 +36,13 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
       const instances = ctx.get('instances');
       const messages = ctx.get('messages');
       const a2a = ctx.get('a2a');
-      const memberHealth = ctx.get('memberHealth');
+      const health = () => {
+        const service = ctx.when('memberHealth');
+        if (!service) throw new HttpError(409, '请先启用成员健康服务');
+        return service;
+      };
       const notices = ctx.get('notices');
-      const models = () => ctx.runtime.has('models') ? ctx.get('models') : undefined;
+      const models = () => ctx.when('models');
       const api = `/api/plugins/${ext.id}`;
       const dir = home.path('data', ext.id);
       const storedFile = join(dir, 'policies.json');
@@ -67,7 +70,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         stored && stored.approved.by === OWNER_ID && stored.approved.digest === bundleDigest(stored.bundle) ? stored : undefined;
       const grantsFor = (memberId: string): Grant[] => (active()?.bundle.grants ?? []).filter((grant) => grant.memberId === memberId);
       const deps = (): CandidateDeps => ({
-        entry, members, instances, a2a, messages, memberHealth, models: models(),
+        entry, members, instances, a2a, messages, memberHealth: health(), models: models(),
         grants: grantsFor,
       });
 
@@ -151,16 +154,14 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         const resolved: Resolved = { work: trusted, sourceIds: [] };
         const planIds: string[] = [];
         if (work.replyId && work.turnId) {
-          const visible = memberHealth.status(work.memberId, viewerId).failures
+          const visible = health().status(work.memberId, viewerId).failures
             .some((one) => one.topicId === work.topicId && one.replyId === work.replyId && one.turnId === work.turnId);
           if (!visible) throw new HttpError(409, '这条失败不存在或已处理');
           const reply = messages.forMember(viewerId).get(work.replyId);
           if (!reply) throw new HttpError(404, '看不到这条失败消息');
           const turn = a2a.turns(work.topicId, { turnId: work.turnId })[0];
           if (!turn) throw new HttpError(404, '找不到这次尝试');
-          const related = ctx.runtime.has('plans')
-            ? ctx.get('plans').affectedWork(turn, reply)
-            : [];
+          const related = ctx.when('plans')?.affectedWork(turn, reply) ?? [];
           sourceIds.add(work.replyId);
           const replyShape = reply as { thread?: string; replyTo?: string; read?: string[] };
           if (replyShape.thread) sourceIds.add(replyShape.thread);
@@ -201,8 +202,8 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
 
         // Review context is derived, never trusted from input: a pending review row anchored to this work marks
         // it as a review of the row's author; the author turn decides the family. Pages are scanned to the end.
-        if (ctx.runtime.has('review')) {
-          const review = ctx.get('review');
+        const review = ctx.when('review');
+        if (review) {
           let after: string | undefined;
           for (;;) {
             const page = review.list({ ...(after ? { after } : {}), limit: 100 });
@@ -236,7 +237,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           if (stopped || approved !== active() || before !== JSON.stringify(members.get(resolved.work.memberId)))
             throw new HttpError(409, '状态已变化，请重新批准');
           if (needFailure && resolved.failure) {
-            const still = memberHealth.status(resolved.work.memberId, OWNER_ID).failures
+            const still = health().status(resolved.work.memberId, OWNER_ID).failures
               .some((one) => one.topicId === resolved.work.topicId && one.replyId === resolved.failure!.replyId && one.turnId === resolved.failure!.turnId);
             if (!still) throw new HttpError(409, '这条失败已被处理');
           }
@@ -340,7 +341,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         http: ['GET', `${api}/work`],
         async run({ topicId }: { topicId: string }) {
           liveTopic(topicId);
-          const plans = ctx.runtime.has('plans')
+          const plans = ctx.when('plans')
             ? (await entry.invoke('plans.list', { topic: topicId }, {}) as { id: string; title: string; state: string; assignee?: string; at?: string; topicId?: string; suspended?: boolean }[])
                 .filter((plan) => plan.state === 'doing' && !plan.suspended && (plan.at ?? plan.topicId) === topicId && plan.assignee)
                 .map((plan) => ({ planId: plan.id, title: plan.title, memberId: plan.assignee! }))
@@ -350,7 +351,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
               .filter((member) => member.kind === 'agent' && a2a.worksIn(topicId, member.id))
               .map((member) => ({
                 memberId: member.id, name: member.name,
-                failures: memberHealth.status(member.id, OWNER_ID).failures
+                failures: health().status(member.id, OWNER_ID).failures
                   .filter((one) => one.topicId === topicId)
                   .map((one) => ({ replyId: one.replyId, turnId: one.turnId, failure: one.failure })),
               }))
@@ -545,7 +546,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
 
       /** Live-mode staleness guard shared by every step: bundle replacement, unload and a consumed failure all stop the pass. */
       const stillCurrent = (approved: Stored | undefined, work: Work) => () =>
-        !stopped && active() === approved && memberHealth.status(work.memberId, OWNER_ID).failures
+        !stopped && active() === approved && health().status(work.memberId, OWNER_ID).failures
           .some((one) => one.turnId === work.turnId && one.replyId === work.replyId && one.topicId === work.topicId);
 
       async function runAction(policy: Policy, action: Action, resolved: Resolved): Promise<'done' | 'next' | 'stop'> {
@@ -676,7 +677,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         if (!approved) return;
         const member = members.get(memberId);
         if (!member?.adapter || !member.enabled) return;
-        const status = memberHealth.status(memberId, OWNER_ID);
+        const status = health().status(memberId, OWNER_ID);
         for (const failure of status.failures) {
           if (stopped || active() !== approved) return;
           const work: Work = { memberId, topicId: failure.topicId, replyId: failure.replyId, turnId: failure.turnId };
@@ -713,10 +714,10 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           running.delete(memberId);
         }
       }
-      ctx.on('memberHealth.changed', ({ memberId }) => {
+      ctx.when('memberHealth', () => ctx.on('memberHealth.changed', ({ memberId }) => {
         pending.add(memberId);
         if (!running.has(memberId)) void drain(memberId);
-      });
+      }));
     },
   };
 }

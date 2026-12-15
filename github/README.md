@@ -20,3 +20,7 @@ Hostlet 独立外部插件：轻量化 GitHub 仓库看板与单归属 PR / Issu
 npm run typecheck
 npm test
 ```
+
+### 宿主要求
+
+需要支持 `ctx.when` 的 Hostlet。定时扫描和跟踪轮询随日程服务启停，控制台由清单挂载。素材服务缺席时仍能查看仓库与跟踪记录。 Dex (@codex)

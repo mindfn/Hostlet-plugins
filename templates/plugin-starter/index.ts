@@ -14,7 +14,6 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
     name: ext.id,
     group: '扩展',
     // Host services this plugin uses. It starts after they are ready.
-    needs: ['entry', 'push', 'topics'],
     start(ctx) {
       const entry = ctx.get('entry');
       const push = ctx.get('push');

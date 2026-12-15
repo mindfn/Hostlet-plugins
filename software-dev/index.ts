@@ -81,10 +81,9 @@ const commitAt = (dir: string, ref: string) => {
 export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id,
-    needs: ['entry', 'topics', 'plans', 'cards', 'models', 'a2a', 'messages', 'notices'],
     start(ctx) {
-      const entry = ctx.get('entry'), topics = ctx.get('topics'), plans = ctx.get('plans');
-      const cards = ctx.get('cards'), models = ctx.get('models'), a2a = ctx.get('a2a');
+      const entry = ctx.get('entry'), topics = ctx.get('topics');
+      const a2a = ctx.get('a2a');
       const file = home.path('data', ext.id, 'reviews.json');
       const empty: Ledger = { reviews: [], intents: [], prepared: [], updates: [] };
       let ledger = home.checkOnly ? empty : readJson(file, empty);
@@ -92,7 +91,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         writeDocuments(home, [{ path: file, value: next }]);
         ledger = next;
       };
-      const cardOf = (id: string) => cards.get(id)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card');
+      const cardOf = (id: string) => ctx.when('cards')?.get(id)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card');
       const refs = (caller: Caller) => caller.topicId ? topics.refsOf(caller.topicId).flatMap(({ path }) => {
         try { return [realpathSync.native(path)]; } catch { return []; }
       }) : [];
@@ -139,6 +138,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         if (row.revoked || !answer?.approved) return false;
         if (answer.via === 'owner') return answer.by === OWNER_ID;
         if (answer.via !== 'quorum' || !card.quorum) return false;
+        const models = ctx.when('models');
+        if (!models) return false;
         const families = models.familiesOf(models.effectiveModel(row.author, row.turnId));
         const valid = new Set(answer.signs?.filter((vote) => {
           const other = models.familiesOf(models.effectiveModel(vote.by, vote.turnId));
@@ -202,10 +203,12 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       ctx.on('approval.requested', (event) => {
         if (event.op !== requestName || ledger.reviews.some((row) => row.card === event.card)) return;
         const args = event.args as Request;
+        const source = ctx.when('plans')?.source(args.plan);
+        if (!source) throw new ArgsError('找不到提请复核时的规划出处');
         const repo = locate(args.dir);
         save({ ...ledger, reviews: [...ledger.reviews, {
           ...args, repo: repo.key, card: event.card, topicId: event.topicId, author: event.by, turnId: event.turnId,
-          at: cards.get(event.card)?.createdAt ?? Date.now(), source: plans.source(args.plan)!,
+          at: ctx.when('cards')?.get(event.card)?.createdAt ?? Date.now(), source,
         }] });
       });
       ctx.on('approval.settled', (event) => {
@@ -231,6 +234,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           if (fixes && (!commitOf(repo.dir, target) || !ancestor(repo.dir, fixes.commit, target))) {
             throw new ArgsError('fixes.commit 必须已合入目标分支');
           }
+          const plans = ctx.when('plans');
+          if (!plans || !ctx.when('cards') || !ctx.when('models')) throw new ArgsError('复核需要启用规划、卡片和模型服务');
           if (!plans.source(args.plan)) throw new ArgsError('找不到这条规划');
           const related = ledger.reviews.filter((row) => row.repo === repo.key);
           if (related.some((row) => row.commit === commit && status(row) === 'rejected')) {
@@ -272,6 +277,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           impact: `通过后允许合入该提交。关联规划 ${address.item('plans', plan)}`,
         }),
         run(args, caller) {
+          const cards = ctx.when('cards');
+          if (!cards) throw new ArgsError('卡片服务不可用，无法核对复核签名');
           const source = originalApproval(cards, caller);
           const row = source && ledger.reviews.find((one) => one.card === source.id);
           if (!source || !row || row.author !== caller.member?.id || row.topicId !== caller.topicId

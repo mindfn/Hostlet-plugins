@@ -98,3 +98,7 @@ node <插件目录>/scripts/dev-slot.mjs --status
 npm run typecheck
 npm test
 ~~~
+
+### 宿主要求
+
+需要支持 `ctx.when` 的 Hostlet。工作树清单与复核记录可独立读取。提请复核时会检查规划、卡片和模型服务。日程恢复后自动重新登记回收任务。 Dex (@codex)

@@ -38,7 +38,7 @@ function native<T>(binary: string, command: string, args: object, signal: AbortS
 
 export default function computerUse(_home: Home, ext: ExternalPluginContext): Plugin {
   return {
-    name: 'computer-use', group: '给成员的工具', needs: ['entry', 'topics'],
+    name: 'computer-use', group: '给成员的工具',
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');

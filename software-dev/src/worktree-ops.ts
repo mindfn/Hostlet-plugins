@@ -47,7 +47,7 @@ const text = { type: 'string', minLength: 1 } as const;
 const paths = { type: 'array', items: text, minItems: 1, maxItems: 50 } as const;
 
 export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Deps) {
-  const entry = ctx.get('entry'), topics = ctx.get('topics'), a2a = ctx.get('a2a'), cards = ctx.get('cards');
+  const entry = ctx.get('entry'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   const log = home.path('data', ext.id, 'sweeps.jsonl');
 
   /**
@@ -82,8 +82,9 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
 
   /** Reasons the host's storage rules protect this path (kept, pinned, mounted, or holding another checkout). */
   const guarded = async (topicId: string, topicDir: string, path: string): Promise<string[]> => {
-    if (!ctx.runtime.has('storage.topicResources')) return ['无法确认保留状态（存储服务未启用）'];
-    const guard = await ctx.get('storage.topicResources').protection(topicId, topicPathResource(topicId, relative(topicDir, path)));
+    const resources = ctx.when('storage.topicResources');
+    if (!resources) return ['无法确认保留状态（存储服务未启用）'];
+    const guard = await resources.protection(topicId, topicPathResource(topicId, relative(topicDir, path)));
     if (!guard) return ['无法确认保留状态'];
     const reasons: string[] = [];
     if (guard.retained || guard.pinned) reasons.push('有人保留或置顶了它');
@@ -133,7 +134,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
         if (owner) {
           const others = a2a.live(owner.topic.id).filter((turn) => turn.turnId !== exempt);
           if (others.length) reasons.push('归属主题有进行中的回合');
-          if (ctx.runtime.has('background') && ctx.get('background').running(owner.topic.id).length) reasons.push('归属主题有在跑的后台作业');
+          if (ctx.when('background')?.running(owner.topic.id).length) reasons.push('归属主题有在跑的后台作业');
           reasons.push(...await guarded(owner.topic.id, owner.dir, path));
         }
       }
@@ -168,7 +169,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     const marks = markedNow(place.topic.id, place.dir, one.path);
     if (marks.length) return marks.join('；');
     if (a2a.live(place.topic.id).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
-    if (ctx.runtime.has('background') && ctx.get('background').running(place.topic.id).length) return '归属主题有在跑的后台作业';
+    if (ctx.when('background')?.running(place.topic.id).length) return '归属主题有在跑的后台作业';
     if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
     const tips = mainTips(one.repoKey);
     if (!tipsReadable(tips)) return '无法读取 main 的当前提交';
@@ -219,7 +220,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
 
   /** The keep marks recorded right now, read synchronously from the host's storage rules. */
   const markedNow = (topicId: string, topicDir: string, path: string): string[] => {
-    const service = ctx.runtime.has('storage.topicResources') ? ctx.get('storage.topicResources') : undefined;
+    const service = ctx.when('storage.topicResources');
     if (!service || typeof service.marks !== 'function') return ['无法确认保留状态（宿主不提供同步保留查询）'];
     const marks = service.marks(topicId, topicPathResource(topicId, relative(topicDir, path)));
     if (!marks) return ['无法确认保留状态'];
@@ -507,6 +508,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     }),
     async run({ paths: list }, caller) {
       // Every removal needs an approval card that froze these exact worktrees: no path-only calls (schedules, console).
+      const cards = ctx.when('cards');
+      if (!cards) throw new HttpError(409, '卡片服务不可用，无法核对审批');
       const source = originalApproval(cards, caller);
       if (!source || caller.approved !== OWNER_ID || !caller.grant) {
         throw new HttpError(409, '回收须经过绑定了具体 worktree 的审批卡，请由成员用 worktree.sweep 提请');
@@ -625,22 +628,10 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
   };
 
   // Daily inventory, registered on every start under the same key: the schedule keeps its own time and switch.
-  let unschedule: (() => void) | undefined;
-  const arm = () => {
-    if (unschedule || home.checkOnly || !ctx.runtime.has('schedule')) return;
-    unschedule = ctx.get('schedule').register({
-      key: SCHEDULE_KEY, when: { kind: 'daily', time: '04:00' }, op: 'worktree.reclaim', args: {},
-      about: '自动回收主题 tmp/ 下已合入、闲置超过 24 小时且通过全部检查的 worktree（分支保留，按主题发知会）',
-    }, 'plugin:' + ext.id);
-  };
-  ctx.on('plugin.changed', ({ name }) => {
-    if (name !== 'schedule') return;
-    unschedule = undefined;
-    arm();
-  });
-  if (ctx.runtime.ready) arm();
-  else ctx.hook('host.ready', arm);
-  ctx.effect(() => unschedule?.());
+  if (!home.checkOnly) ctx.when('schedule', (schedule) => schedule.register({
+    key: SCHEDULE_KEY, when: { kind: 'daily', time: '04:00' }, op: 'worktree.reclaim', args: {},
+    about: '自动回收主题 tmp/ 下已合入、闲置超过 24 小时且通过全部检查的 worktree（分支保留，按主题发知会）',
+  }, 'plugin:' + ext.id));
 }
 
 export type { Topic };

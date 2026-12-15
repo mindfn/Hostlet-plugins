@@ -17,7 +17,7 @@ export interface BrowserSettings {
   idleTimeoutMinutes: number;
 }
 
-export type Init = { key: string; settings: BrowserSettings; profileDir: string };
+export type Init = { key: string; settings: BrowserSettings; profileDir: string; entryUrl: string };
 type Usage = ReturnType<BrowserSessionHost['status']>;
 export type WorkerEvent = { type: 'ready'; port: number } | { type: 'heartbeat'; usage: Usage } | { type: 'retiring' };
 type Endpoint = { port: number; key: string };
@@ -41,14 +41,16 @@ const emptyUsage = { browserRunning: false, sessions: 0, pages: 0 };
 export class BrowserProcess {
   private readonly settings: BrowserSettings;
   private readonly profileDir: string;
+  private readonly entryUrl: string;
   private readonly spawn: () => ChildProcess;
   private readonly timing: Timing;
   private current?: Generation;
   private stopped = false;
 
-  constructor(settings: BrowserSettings, profileDir: string, spawn = forkWorker, timing: Timing = {}) {
+  constructor(settings: BrowserSettings, profileDir: string, entryUrl: string, spawn = forkWorker, timing: Timing = {}) {
     this.settings = settings;
     this.profileDir = profileDir;
+    this.entryUrl = entryUrl;
     this.spawn = spawn;
     this.timing = timing;
   }
@@ -100,7 +102,7 @@ export class BrowserProcess {
   private start(): Generation {
     const child = this.spawn();
     const key = randomBytes(32).toString('hex');
-    const init: Init = { key, settings: this.settings, profileDir: this.profileDir };
+    const init: Init = { key, settings: this.settings, profileDir: this.profileDir, entryUrl: this.entryUrl };
     const ready = Promise.withResolvers<Endpoint>();
     const exited = Promise.withResolvers<void>();
     let lastBeat = Date.now();

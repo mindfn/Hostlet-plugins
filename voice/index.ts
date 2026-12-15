@@ -25,7 +25,7 @@ function protectedWords(text: string) {
 }
 export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opts: VoiceOptions = {}): Plugin {
   return {
-    name: 'voice', title: '语音输入与朗读', group: '扩展', needs: ['entry', 'topics', 'members', 'messages', 'push'],
+    name: 'voice', title: '语音输入与朗读', group: '扩展',
     start(ctx) {
       const entry = ctx.get('entry'), members = ctx.get('members'), topics = ctx.get('topics'), messages = ctx.get('messages');
       const memory = new Map<string, Setting>();

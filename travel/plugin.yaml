@@ -1,5 +1,6 @@
 pluginId: travel
-version: 0.1.0-alpha.6
+version: 0.1.0-alpha.7
+icon: icon.svg
 name: 旅行与地图规划
 topicSwitch:
   default: false

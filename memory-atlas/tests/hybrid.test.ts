@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
-import type { Ctx, MemoryDoc, RankedDoc } from 'hostlet/sdk';
+import type { Ctx, MemoryDoc, MemoryService, RankedDoc } from 'hostlet/sdk';
 import type { EmbedStatus, VectorProvider } from '../src/embedding-service.ts';
 import { AtlasIndex } from '../src/indexer.ts';
 import { Knowledge } from '../src/knowledge.ts';
@@ -215,12 +215,11 @@ test('Knowledge resolves default source from caller.messageId without a2a and pr
     get(service: string) {
       if (service === 'a2a') throw new Error('Atlas must not depend on a2a');
       if (service === 'members') return { list: () => [], owner: () => ({ id: 'owner', name: 'Owner' }) };
-      if (service === 'memory') return fakeMemory;
       throw new Error('unexpected service ' + service);
     },
   } as unknown as Ctx;
 
-  const knowledge = new Knowledge(fakeCtx, dir);
+  const knowledge = new Knowledge(fakeCtx, dir, fakeMemory as unknown as MemoryService);
   try {
     await knowledge.index.open({ dir, changed() {} });
     await knowledge.index.rebuild(stream([...docs.values()]));

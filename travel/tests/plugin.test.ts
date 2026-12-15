@@ -59,6 +59,7 @@ function createHarness(opts: {
   const ctx = {
     name: 'travel',
     get: (n: string) => services[n],
+    when: (n: string, use: (service: unknown) => unknown) => use(services[n]),
     effect: () => {},
     on: (name: string, fn: (payload: any) => void) => {
       const list = listeners.get(name) ?? [];

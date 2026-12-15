@@ -25,7 +25,7 @@ npm run typecheck && npm test                    # 测试会把插件装进临�
 ```
 my-notes/
 ├── plugin.yaml          # 清单：ID、名称、配置表单、控制台目录、入口
-├── index.ts             # 入口：导出工厂函数，返回 { name, needs, start }
+├── index.ts             # 入口：导出工厂函数，返回 { name, start }
 ├── src/                 # 业务代码
 ├── console/
 │   ├── pdl.json         # 界面声明：视图、插槽、请求、文案
@@ -71,7 +71,6 @@ import { object, type ExternalPluginContext, type Home, type Plugin } from 'host
 export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id,
-    needs: ['entry', 'push', 'topics'],   // 依赖的宿主服务，就绪后才启动
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('my_notes', '读写主题便签'));
@@ -157,3 +156,7 @@ Skill 从人会怎么开口写起：先查什么，参数怎么推出来，调�
 ## 边界：什么该做成插件
 
 Hostlet 的核心只负责主题、成员、消息、回合和插件运行时。凡是某个场景、某个外部服务或某种界面需要的能力，都做成插件，通过服务、钩子、操作和事件与核心组合。如果你发现插件必须改动核心才能实现，先开 Issue 说明需要什么通用能力，不要在插件里绕过宿主的接口。
+
+### 服务与撤回
+
+核心服务由 `ctx.get('entry')` 等接口取得。插件同时启动，不能假设其他插件已经就绪。持续注册用 `ctx.when('schedule', schedule => schedule.register(task, actor))`，将撤回函数返回给宿主。日程停用时宿主撤回任务，服务回来后重新注册。单次操作可用 `ctx.when('schedule')` 读取当前服务，缺失时返回 `undefined`。不要在启动时等待其他插件。Dex (@codex)
