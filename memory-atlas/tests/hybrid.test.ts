@@ -402,3 +402,85 @@ test('active-note separate recall + coverage gate + recency passes positive and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('entity leg hydrates active notes separately even after >32 newer chat mentions on the same entity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-entity-note-'));
+  const now = Date.now();
+  const facts: Facts = {
+    people: [],
+    entities: [{
+      id: 'ae_titan_bus',
+      name: 'TitanBus',
+      type: 'tool',
+      aliases: ['titan_bus'],
+      summary: 'High-frequency test entity',
+      version: 1,
+      state: 'active',
+      createdAt: now - 10_000,
+      updatedAt: now - 10_000,
+    }],
+    profiles: [],
+    events: [],
+  };
+  const makeDoc = (id: string, kind: MemoryDoc['kind'], text: string, createdAt: number, extra: Partial<MemoryDoc> = {}): MemoryDoc => ({
+    id,
+    kind,
+    topicId: 'top_ent',
+    topicPath: ['Entity Test'],
+    title: extra.title ?? '',
+    text,
+    who: 'Wasat',
+    createdAt,
+    updatedAt: createdAt,
+    state: extra.state ?? 'active',
+    tags: [],
+    fingerprint: id,
+    origin: { topicId: 'top_ent', messageId: kind === 'message' ? id : undefined, url: '#' + id },
+    meta: extra.meta,
+    ...extra,
+  });
+
+  const index = new AtlasIndex(() => facts, {
+    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
+  });
+
+  try {
+    await index.open({ dir, changed() {} });
+    const docs: MemoryDoc[] = [
+      // Active note mentions alias "titan_bus" (no lexical match for query "TitanBus")
+      makeDoc('note_entity_rule', 'note', '关于 titan_bus 驱动对齐与限流红线的正式规则', now - 100_000, {
+        title: 'titan_bus 正式规则',
+        meta: { authorId: 'mem_a' },
+      }),
+      // Retired note should NOT be hydrated by active-note entity query
+      makeDoc('note_entity_retired', 'note', '已废弃的 titan_bus 旧规则', now - 90_000, {
+        state: 'retired',
+        meta: { authorId: 'mem_a' },
+      }),
+      // 40 newer messages (> LIMIT 32!) all mentioning TitanBus
+      ...Array.from({ length: 40 }, (_, i) =>
+        makeDoc(`msg_chatter_${i}`, 'message', `讨论 titan_bus 临时日志批次 ${i}`, now - (40 - i) * 1000, {
+          meta: { authorId: 'mem_b' },
+        })),
+    ];
+
+    await index.rebuild(stream(docs));
+
+    // Query by canonical name "TitanBus": only entity alias resolution finds "titan_bus" docs.
+    // Even with 40 newer messages (>32), the active note must survive in both entity and atlas modes.
+    const entRes = await index.search('TitanBus', { mode: 'entity', limit: 50 });
+    assert.ok(entRes.hits.some((h) => h.id === 'note_entity_rule'), 'entity mode must recall active note beyond LIMIT 32');
+    assert.equal(entRes.hits.some((h) => h.id === 'note_entity_retired'), false);
+
+    const atlasRes = await index.search('TitanBus', { mode: 'atlas', limit: 10 });
+    assert.ok(atlasRes.hits.some((h) => h.id === 'note_entity_rule'), 'atlas mode must recall active note beyond LIMIT 32');
+    assert.ok(atlasRes.hits.findIndex((h) => h.id === 'note_entity_rule') < 3, 'active note should rank in top 3');
+
+    // authorId filter is inherited by the separate active-note entity query
+    const authorBRes = await index.search('TitanBus', { mode: 'entity', authorId: 'mem_b', limit: 50 });
+    assert.equal(authorBRes.hits.some((h) => h.id === 'note_entity_rule'), false);
+  } finally {
+    await index.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

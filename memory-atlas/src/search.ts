@@ -193,25 +193,46 @@ export function applyMMR(ranked: RankedDoc[], limit: number, lambda = MMR_LAMBDA
 
 // Clowder operations/search.#resolveEntityHits and SqliteEvidenceStore.hydrateEntityMentionDocs:
 // limit filtered anchors before hydrating full evidence. The view only exposes published heads.
-function hydrateEntityMentionDocs(db: DatabaseSync, ids: string[], scope: ReturnType<typeof filters>) {
-  if (!ids.length) return [];
+// When searching across kinds, active notes are also hydrated separately so high-volume chat
+// mentions cannot push relevant notes past the per-entity LIMIT 32 window.
+function hydrateEntityMentionDocs(
+  db: DatabaseSync,
+  ids: string[],
+  scope: ReturnType<typeof filters>,
+  separateNotes = false,
+) {
+  type EntityHit = MatchRow & { entityId: string; kindTag: string };
+  if (!ids.length) return { main: [] as EntityHit[], notes: [] as EntityHit[] };
   const find = db.prepare(`WITH bindings AS (
       SELECT source AS item,NULL AS passage,'about' AS kind FROM relations WHERE target=? AND kind='about' AND visible=1
       UNION ALL
       SELECT item,passage,'mentions' FROM entity_mentions WHERE entity=? AND first_hit=1
     ) SELECT b.item,b.passage,b.kind FROM bindings b JOIN items m ON m.id=b.item WHERE 1` +
     scope.sql + ' ORDER BY b.kind, ' + ORDER + ' LIMIT 32');
+  const findNotes = separateNotes ? db.prepare(
+    `SELECT em.item, em.passage, 'mentions' AS kind
+     FROM entity_mentions em JOIN items m ON m.id = em.item
+     WHERE em.entity = ? AND em.first_hit = 1 AND m.family = 'corpus' AND m.kind = 'note' AND m.state = 'active'` +
+    scope.sql + ' ORDER BY ' + ORDER + ' LIMIT 32',
+  ) : undefined;
   const read = db.prepare(`SELECT m.id,m.family,m.kind,m.doc,m.created_at AS createdAt,
       p.body,p.heading,p.start_line AS line,p.end_line AS endLine
     FROM items m LEFT JOIN passages p ON p.item=m.id AND p.id=? WHERE m.id=?`);
-  const results: (MatchRow & { entityId: string; kindTag: string })[] = [];
+  const main: EntityHit[] = [];
+  const notes: EntityHit[] = [];
   for (const id of ids) {
     for (const binding of find.all(id, id, ...scope.args)) {
       const row = read.get(binding.passage ?? null, String(binding.item)) as MatchRow | undefined;
-      if (row) results.push({ ...row, entityId: id, kindTag: String(binding.kind) });
+      if (row) main.push({ ...row, entityId: id, kindTag: String(binding.kind) });
+    }
+    if (findNotes) {
+      for (const binding of findNotes.all(id, ...scope.args)) {
+        const row = read.get(binding.passage ?? null, String(binding.item)) as MatchRow | undefined;
+        if (row) notes.push({ ...row, entityId: id, kindTag: String(binding.kind) });
+      }
     }
   }
-  return results;
+  return { main, notes };
 }
 
 function lexicalSearch(
@@ -413,35 +434,58 @@ export function search(
     // Leg 3: Entity / Alias resolution (hydrateEntityMentionDocs).
     // Deduplicate per document so the Entity leg contributes at most one bounded RRF score
     // (like BM25, Vector NN, and Graph) rather than stacking N * 0.9/K across multiple automatic entities.
+    // Active notes are hydrated separately so high-volume messages cannot push notes past LIMIT 32.
     const resolved = catalog.resolve(query);
     const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
-    const entityRows = hydrateEntityMentionDocs(db, entityIds, scope);
-    const aboutDocs = new Map<string, { row: MatchRow; focus: string[]; hits: number }>();
-    const mentionDocs = new Map<string, { row: MatchRow; focus: string[]; hits: number }>();
-    for (const row of entityRows) {
-      const focus = words(catalog.get(row.entityId)!.name);
-      const bucket = row.kindTag === 'about' ? aboutDocs : mentionDocs;
-      const existing = bucket.get(row.id);
-      if (!existing) bucket.set(row.id, { row, focus, hits: 1 });
-      else existing.hits++;
-    }
-    const orderEntity = (entries: Iterable<{ row: MatchRow; focus: string[]; hits: number }>) =>
+    const entityHits = hydrateEntityMentionDocs(db, entityIds, scope, separateNotes);
+    type EntityEntry = { row: MatchRow; focus: string[]; hits: number };
+    const aboutDocs = new Map<string, EntityEntry>();
+    const mentionMain = new Map<string, EntityEntry>();
+    const mentionNotes = new Map<string, EntityEntry>();
+    const accumulate = (rows: typeof entityHits.main, mentions: Map<string, EntityEntry>, collectAbout: boolean) => {
+      for (const row of rows) {
+        const focus = words(catalog.get(row.entityId)!.name);
+        if (row.kindTag === 'about') {
+          if (!collectAbout) continue;
+          const existing = aboutDocs.get(row.id);
+          if (!existing) aboutDocs.set(row.id, { row, focus, hits: 1 });
+          else existing.hits++;
+        } else {
+          const existing = mentions.get(row.id);
+          if (!existing) mentions.set(row.id, { row, focus, hits: 1 });
+          else existing.hits++;
+        }
+      }
+    };
+    accumulate(entityHits.main, mentionMain, true);
+    accumulate(entityHits.notes, mentionNotes, false);
+    const orderEntity = (entries: Iterable<EntityEntry>) =>
       [...entries].sort((a, b) => b.hits - a.hits || b.row.createdAt - a.row.createdAt || a.row.id.localeCompare(b.row.id));
     for (const [rank, { row, focus }] of orderEntity(aboutDocs.values()).entries()) {
       addScore(row, 1.35 / (RRF_K + rank), focus);
     }
-    for (const [rank, { row, focus }] of orderEntity(mentionDocs.values()).entries()) {
-      if (aboutDocs.has(row.id)) continue;
-      // When a multi-token query already has strong BM25 hits, gate entity-only mentions
-      // by query-token coverage so a brand-new note matching only a single anchor entity
-      // cannot outrank documents that match the full multi-term query.
-      let weight = 0.9;
-      if (mainTopMatched > 1 && uniqueTokens.length > 1 && !bm25Rrf.has(row.id)) {
-        const matched = queryTokenMatchCount(parseDoc(row), uniqueTokens);
-        const rel = matched / mainTopMatched;
-        if (matched < 2 || rel < NOTE_MIN_REL_COVERAGE) weight = 0.25 * rel;
+    const mentionRrf = new Map<string, { row: MatchRow; score: number; focus: string[] }>();
+    const scoreMentions = (entries: EntityEntry[]) => {
+      for (const [rank, { row, focus }] of entries.entries()) {
+        if (aboutDocs.has(row.id)) continue;
+        // When a multi-token query already has strong BM25 hits, gate entity-only mentions
+        // by query-token coverage so a brand-new note matching only a single anchor entity
+        // cannot outrank documents that match the full multi-term query.
+        let weight = 0.9;
+        if (mainTopMatched > 1 && uniqueTokens.length > 1 && !bm25Rrf.has(row.id)) {
+          const matched = queryTokenMatchCount(parseDoc(row), uniqueTokens);
+          const rel = matched / mainTopMatched;
+          if (matched < 2 || rel < NOTE_MIN_REL_COVERAGE) weight = 0.25 * rel;
+        }
+        const score = weight / (RRF_K + rank);
+        const existing = mentionRrf.get(row.id);
+        if (!existing || score > existing.score) mentionRrf.set(row.id, { row: existing?.row ?? row, score, focus });
       }
-      addScore(row, weight / (RRF_K + rank), focus);
+    };
+    scoreMentions(orderEntity(mentionMain.values()));
+    scoreMentions(orderEntity(mentionNotes.values()));
+    for (const { row, score, focus } of mentionRrf.values()) {
+      addScore(row, score, focus);
     }
 
     // Leg 4: 1-hop Graph expansion from interleaved seeds (main BM25 + qualified notes + NN).
@@ -490,7 +534,8 @@ export function search(
     if (mode !== 'lexical') {
       const resolved = catalog.resolve(query);
       const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
-      for (const row of hydrateEntityMentionDocs(db, entityIds, scope)) {
+      const entityHits = hydrateEntityMentionDocs(db, entityIds, scope, separateNotes);
+      for (const row of [...entityHits.main, ...entityHits.notes]) {
         const focus = words(catalog.get(row.entityId)!.name);
         setMaxScore(row, row.kindTag === 'about' ? 1 : 0.78, focus);
       }
