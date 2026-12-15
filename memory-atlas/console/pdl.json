@@ -24,13 +24,9 @@
         },
         {
         "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
-        "actions": [
-          { "type": "button", "label": "打开 Atlas", "act": "plugin:memory-atlas/tab", "args": { "v": "profiles" }, "when": "!$.tab" },
-          { "type": "button", "label": "收起 Atlas", "act": "plugin:memory-atlas/tab", "args": { "v": "" }, "when": "$.tab" }
-        ],
         "blocks": [
-          { "type": "toolbar", "when": "$.tab", "items": [
-            { "type": "seg", "variant": "tabs", "value": "$.tab", "options": "$.tabs", "act": "plugin:memory-atlas/tab" }
+          { "type": "toolbar", "items": [
+            { "type": "seg", "label": "Atlas · 认知图谱", "value": "$.tab", "options": "$.tabs", "act": "plugin:memory-atlas/tab" }
           ] },
           { "type": "notice", "tone": "danger", "text": "$.error", "when": "$.error" },
           { "type": "view", "id": "atlas.records", "data": "@", "when": "$.showRecords" },

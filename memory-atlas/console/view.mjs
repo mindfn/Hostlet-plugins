@@ -71,7 +71,7 @@ export default function (ui) {
   const actions = {}, changes = {};
   const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
-  let panel, previous, tab = '', serial = 0, pending = false, error, overview, rebuilding = false;
+  let panel, previous, tab = 'profiles', serial = 0, pending = false, error, overview, rebuilding = false;
   let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
   const ready = () => indexReady(overview);
@@ -330,7 +330,9 @@ export default function (ui) {
   }
   let graphTab;
   function tabTo(next) {
+    if (!Object.hasOwn(tabs, next)) return;
     graphTab?.abort();
+    graphTab = undefined;
     if (next === 'graph') {
       graphTab = new AbortController();
       bindNodeDrag(AbortSignal.any([ui.signal, graphTab.signal]));
@@ -338,10 +340,7 @@ export default function (ui) {
     tab = next;
     detailSerial++;
     error = undefined;
-    if (next) return refresh();
-    serial++;
-    pending = false;
-    ui.render();
+    return refresh();
   }
   const record = (id) => lists.get(tab)?.items.find((item) => item.id === id);
   const sourceFields = (source) => [
@@ -524,6 +523,8 @@ export default function (ui) {
       return tabTo(Object.hasOwn(tabs, legacy) ? legacy : 'profiles');
     },
     dispose() {
+      graphTab?.abort();
+      graphTab = undefined;
       serial++;
       detailSerial++;
       for (const key of [...Object.keys(records), 'graph']) ui.search.clear('atlas-' + key);
