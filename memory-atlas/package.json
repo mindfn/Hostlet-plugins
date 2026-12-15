@@ -1,12 +1,12 @@
 {
   "name": "@hostlet-plugins/memory-atlas",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "private": true,
   "license": "MIT",
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
-    "test": "node --conditions=source --test --test-timeout=30000 tests/*.test.ts"
+    "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=30000 tests/*.test.ts"
   }
 }

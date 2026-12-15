@@ -2,7 +2,8 @@ import { join } from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { setImmediate as yieldToIo, setTimeout as wait } from 'node:timers/promises';
-import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode, MemoryOrigin, MemoryService } from 'hostlet/sdk';
+import { resolveSource, whereOf } from 'hostlet/sdk';
+import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode, MemoryOrigin } from 'hostlet/sdk';
 import { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
 import type { Mention } from './model.ts';
@@ -16,8 +17,6 @@ const ENTITY: MemorySearchMode = { id: 'entity', label: '实体与人物', about
 const TIMELINE: MemorySearchMode = { id: 'timeline', label: '时间线', about: '按事件和文档时间回放，输入 * 可浏览最新记录' };
 const LEXICAL: MemorySearchMode = { id: 'lexical', label: '关键词', about: '加权全文检索' };
 
-type Locations = Pick<MemoryService, 'resolveSource' | 'where'>;
-
 type State = NonNullable<ReturnType<Store['snapshot']>>;
 type Reply = { id: number; snapshot?: State; value?: unknown; error?: Error };
 
@@ -26,7 +25,6 @@ export class AtlasIndex implements MemoryEngine {
   readonly title = '认知图谱记忆';
   readonly about = '从出处检索人物画像、认知事件、文档和关系，装好本地模型后叠加语义混合检索。';
   private readonly facts: () => Facts;
-  private readonly locations: Locations;
   private readonly vectors?: VectorProvider;
   private notify?: MemoryEngineContext['changed'];
   private factsRevision = 0;
@@ -41,15 +39,14 @@ export class AtlasIndex implements MemoryEngine {
   private vectorEpoch = 0;
   private activeQueries = 0;
 
-  constructor(facts: () => Facts, locations: Locations, vectors?: VectorProvider) {
+  constructor(facts: () => Facts, vectors?: VectorProvider) {
     this.facts = facts;
-    this.locations = locations;
     this.vectors = vectors;
   }
 
   private inputs(): Snapshot {
     const facts = this.facts();
-    const sources = new Map([...facts.profiles, ...facts.events].map((item) => [item.id, this.locations.resolveSource(item.source)]));
+    const sources = new Map([...facts.profiles, ...facts.events].map((item) => [item.id, resolveSource(item.source)]));
     return { ...facts, sources };
   }
 
@@ -255,7 +252,7 @@ export class AtlasIndex implements MemoryEngine {
     const rows = await this.call('mentions', id, limit);
     return rows.map((row) => {
       const { source, heading, line, endLine } = row;
-      const url = this.locations.where(source, { heading, line, endLine }).url;
+      const url = whereOf(source, { heading, line, endLine }).url;
       return { ...row, source: { ...source, url } };
     });
   }

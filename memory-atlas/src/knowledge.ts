@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { Caller, Ctx, MemoryService } from 'hostlet/sdk';
+import { resolveSource } from 'hostlet/sdk';
+import type { Caller, Ctx, MemoryRead, MemoryStatus } from 'hostlet/sdk';
 import type { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
 import { AtlasIndex } from './indexer.ts';
@@ -35,15 +36,20 @@ function date(value: string | undefined, inclusiveEnd = false): number | undefin
   return inclusiveEnd && /^\d{4}-\d{2}-\d{2}$/.test(value) ? at + 86_400_000 - 1 : at;
 }
 
+export interface KnowledgeMemory {
+  get(id: string): Promise<MemoryRead | undefined>;
+  status(): Promise<MemoryStatus>;
+}
+
 export class Knowledge {
   readonly index: AtlasIndex;
   private readonly ctx: Ctx;
-  private readonly memory: MemoryService;
+  private readonly memory: KnowledgeMemory;
   private readonly entities: Ledger<Entity>;
   private readonly profiles: Ledger<Profile>;
   private readonly events: Ledger<TimelineEvent>;
 
-  constructor(ctx: Ctx, path: string, memory: MemoryService, vectors?: VectorProvider) {
+  constructor(ctx: Ctx, path: string, memory: KnowledgeMemory, vectors?: VectorProvider) {
     this.ctx = ctx;
     this.memory = memory;
     this.entities = new Ledger(path, 'entities');
@@ -52,14 +58,13 @@ export class Knowledge {
     this.index = new AtlasIndex(() => ({
       people: ctx.get('members').list().map((member) => seed('person', member.id, member.name, [member.handle, '@' + member.handle])),
       entities: [...this.entities.latest.values()], profiles: [...this.profiles.latest.values()], events: [...this.events.latest.values()],
-    }), memory, vectors);
+    }), vectors);
   }
 
   private async sourceExists(source: Source): Promise<boolean> {
-    const memory = this.memory;
-    const original = memory.resolveSource(source);
+    const original = resolveSource(source);
     if (!original) return false;
-    const current = await memory.get(original.id);
+    const current = await this.memory.get(original.id);
     return matchesOrigin(current, original.origin);
   }
 
@@ -230,7 +235,7 @@ export class Knowledge {
         missingSources.push({ id: item.id, title: 'subject' in item ? item.text.slice(0, 80) : item.title, source: item.source });
       }
     }
-    return { ...stats, engineId: status.engineId, counts: status.counts, sync: status.engineId === 'atlas' ? status.sync : undefined,
+    return { ...stats, engineId: status.engineId, counts: status.counts, sync: status.sync,
       missingSources, recentProfiles: this.listProfiles({ limit: 3 }).items, recentEvents: this.listEvents({ limit: 3 }).items };
   }
 }

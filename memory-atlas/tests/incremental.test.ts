@@ -26,9 +26,7 @@ async function* stream(items: MemoryDoc[]) { yield* items; }
 async function fixture(run: (index: AtlasIndex, facts: Facts, dir: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-projection-'));
   const facts: Facts = { people: [], entities: [], profiles: [], events: [] };
-  const index = new AtlasIndex(() => facts, {
-    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
-  });
+  const index = new AtlasIndex(() => facts);
   try {
     await index.open({ dir, changed() {} });
     assert.equal(index.needsRebuild(), true);

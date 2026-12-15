@@ -1,6 +1,6 @@
 import { rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import type { MemoryDoc, MemorySearchFilters, MemoryOrigin, MemoryService } from 'hostlet/sdk';
+import type { MemoryDoc, MemorySearchFilters, MemoryOrigin, resolveSource } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
 import { edgeKinds, matchesOrigin, passages, structural, words } from './model.ts';
 import type { EdgeKind, Entity, EntityView, Family, Profile, TimelineEvent } from './model.ts';
@@ -13,7 +13,7 @@ import type { IndexRow, SearchVectorQuery } from './search.ts';
 import { countVectors, pendingVectors, saveVectors } from './vector-store.ts';
 import type { VectorEntry } from './vector-store.ts';
 
-type Target = ReturnType<MemoryService['resolveSource']>;
+type Target = ReturnType<typeof resolveSource>;
 export type Facts = { people: EntityView[]; entities: Entity[]; profiles: Profile[]; events: TimelineEvent[] };
 type Item = { id: string; family: Family; doc: MemoryDoc };
 type Positioned = { id: number; item: string; body: string; tokens: string; heading: string; line: number; endLine: number };

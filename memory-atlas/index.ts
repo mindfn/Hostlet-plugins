@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Caller, ConsoleFragment, ExternalPluginContext, Home, MemoryEngineScope, Op, Plugin, Schema } from 'hostlet/sdk';
+import { mountMemoryPlugin } from 'hostlet/sdk';
+import type { Caller, Ctx, ExternalPluginContext, Home, MemoryPluginHandle, Op, Plugin, Schema } from 'hostlet/sdk';
 import { EmbeddingService } from './src/embedding-service.ts';
 import { Knowledge } from './src/knowledge.ts';
 import type { EntityArgs, EventArgs, Paging, ProfileArgs } from './src/knowledge.ts';
@@ -25,10 +25,18 @@ const requiredId = (args: { id?: string }) => { if (!args.id?.trim()) throw new 
 const compact = (args: Paging): Paging => ({ ...args, limit: Math.max(1, Math.min(12, args.limit ?? 6)) });
 const snippet = (text: string, max = 320) => text.length > max ? text.slice(0, max - 1) + '…' : text;
 
-function registerOperations(scope: MemoryEngineScope, atlas: Knowledge, embed: EmbeddingService, plugin: string) {
-  scope.group('memory_atlas', '认知图谱、人物画像、实体、事件与本地嵌入模型');
+function registerOperations(ctx: Ctx, memory: MemoryPluginHandle, atlas: Knowledge, embed: EmbeddingService) {
+  const entry = ctx.get('entry');
+  const plugin = ctx.name;
+  ctx.effect(entry.group('memory_atlas', '认知图谱、人物画像、实体、事件与本地嵌入模型'));
   const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run']) =>
-    scope.op({ name: 'memory_atlas.' + name, http: route, about, input, run });
+    ctx.effect(entry.op({
+      name: 'memory_atlas.' + name,
+      http: route,
+      about,
+      input,
+      run: (args, caller) => memory.withReady(() => run(args, caller)),
+    }));
 
   op('overview', ['GET', api + '/overview'], '查看索引覆盖、知识统计及引用健康度。', object({}), () => atlas.overview());
   op('embed_preview', ['GET', api + '/embed/preview'], '查看本机环境和可用的语义模型。', object({}), () => embed.preview());
@@ -68,8 +76,15 @@ function registerOperations(scope: MemoryEngineScope, atlas: Knowledge, embed: E
 
   // Route-backed declarations give HTTP and MCP one schema check and the same authenticated caller.
   const tool = (name: string, about: string, input: Schema, run: (args: any, caller: Caller) => unknown) =>
-    scope.op({ name: 'memory_atlas.' + name, about, input, run, http: ['POST', api + '/tools/' + name],
-      agent: true, tool: { name, server: plugin, plugin } });
+    ctx.effect(entry.op({
+      name: 'memory_atlas.' + name,
+      about,
+      input,
+      http: ['POST', api + '/tools/' + name],
+      agent: true,
+      tool: { name, server: plugin, plugin },
+      run: (args, caller) => memory.withReady(() => run(args, caller)),
+    }));
 
   tool('atlas_entity', '查实体、别名和出处，或登记、修改、合并、退役实体。', object({
     action: enumeration(['get', 'list', 'upsert', 'merge', 'retire']), ...paging, ...entityFields, query: string, targetId: string,
@@ -121,21 +136,24 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
     title: '认知图谱记忆',
     about: '从出处组织人物画像、实体别名、事件时间线和文档关系，装好本地模型后叠加语义混合检索。',
     group: '给成员的工具',
+    icon: 'memory',
     async start(ctx) {
       const embed = await EmbeddingService.create(ctx, home, ext);
-      ctx.when('memory', (memory) => {
-        const atlas = new Knowledge(ctx, home.path('data', ext.id), memory, embed);
-        ctx.on('members.changed', () => atlas.index.factsChanged());
-        ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
-
-        const fragment = JSON.parse(readFileSync(new URL('./console/pdl.json', import.meta.url), 'utf8')) as ConsoleFragment;
-        fragment.components = { module: readFileSync(new URL('./console/view.mjs', import.meta.url), 'utf8') };
-        memory.registerEngine(ctx, atlas.index, {
-          panel: { view: 'atlas.memory', fragment },
-          skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
-          register: scope => registerOperations(scope, atlas, embed, ctx.name),
-        });
+      let atlas!: Knowledge;
+      const memory = mountMemoryPlugin(ctx, {
+        dir: home.path('data', ext.id, 'index'),
+        skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
+        engine: (corpus) => {
+          atlas = new Knowledge(ctx, home.path('data', ext.id), {
+            get: (id) => corpus.read(id),
+            status: () => memory.service.status(),
+          }, embed);
+          return atlas.index;
+        },
       });
+      ctx.on('members.changed', () => atlas.index.factsChanged());
+      ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));
+      registerOperations(ctx, memory, atlas, embed);
     },
   };
 }

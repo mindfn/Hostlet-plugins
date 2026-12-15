@@ -1,11 +1,12 @@
 const api = '/api/memory-atlas';
-const tabs = { profiles: '人物画像', entities: '实体与别名', events: '事件时间线', graph: '知识图谱', health: '索引与健康度' };
+const atlasTabs = { profiles: '人物画像', entities: '实体与别名', events: '事件时间线', graph: '知识图谱' };
 const records = { profiles: '画像', entities: '实体', events: '认知事件' };
 const dimensions = { taste: '品味', principle: '原则', fact: '事实', habit: '习惯' };
 const entityTypes = { person: '人物', project: '项目主题', concept: '概念', tool: '工具组件', artifact: '产物文件' };
 const eventKinds = { decision: '决定', correction: '纠错', milestone: '里程碑', preference: '偏好' };
 const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', thread: '同楼回复', chat_link: '文内链接', mentions: '实体提及', about: '认知关联' };
 const nodeKinds = { entity: '实体', document: '文档', profile: '画像', event: '事件' };
+const kindKeys = [['topic', 'kindTopic'], ['message', 'kindMessage'], ['note', 'kindNote'], ['page', 'kindPage'], ['file', 'kindFile']];
 const values = (map) => Object.entries(map).map(([id, label]) => ({ id, label }));
 const field = (key, label, value = '', opts) => ({ id: 'atlas-edit-' + key, label, value, ...opts });
 const required = { req: true };
@@ -71,9 +72,13 @@ export default function (ui) {
   const actions = {}, changes = {};
   const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
-  let panel, previous, tab = 'profiles', serial = 0, pending = false, error, overview, rebuilding = false;
-  let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false };
+  let tab = 'overview', serial = 0, statusRead = 0, notesRead = 0, visible = false, pending = false, error;
+  let status, overview, notesList = [], found, submitted, mode, searchReq, searchRefresh = false, busyAction = false;
+  let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false, retryable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
+
+  const validTabs = new Set(['overview', 'search', 'notes', ...Object.keys(atlasTabs)]);
+  const modeOf = () => mode ?? status?.modes[0]?.id;
   const ready = () => indexReady(overview);
   const get = (name, params) => ui.request('GET', api + '/' + name + (params ? '?' + new URLSearchParams(params) : ''));
   const control = (label, action, args, icon) => ({ type: 'button', label, act: ui.key(action), args, icon });
@@ -88,7 +93,7 @@ export default function (ui) {
     events: [
       { id: 'kind', label: '事件类型', icon: 'tag', values: values(eventKinds) },
       { id: 'since', label: '起始日期', icon: 'clock', date: true, values: [
-        { id: 'today', label: '今天', days: 0 }, { id: 'week', label: '近 7 天', days: 6 }, { id: 'month', label: '近 30 天', days: 29 }
+        { id: 'today', label: '今天', days: 0 }, { id: 'week', label: '近 7 天', days: 6 }, { id: 'month', label: '近 30 天', days: 29 },
       ] },
       { id: 'until', label: '结束日期', icon: 'clock', date: true, values: [] }, stateFilter,
     ],
@@ -118,6 +123,7 @@ export default function (ui) {
     const chosen = (type) => new Set(conds.filter((cond) => cond.type === type).map(({ id }) => id));
     return [chosen('node'), chosen('edge')];
   };
+
   function graphModel() {
     const [kinds, relations] = graphFilters();
     const shown = graph.nodes.filter((node) => !kinds.size || kinds.has(node.kind));
@@ -125,9 +131,11 @@ export default function (ui) {
       const [x, y] = points.get(node.id);
       const caption = node.label.length > 12 ? node.label.slice(0, 11) + '…' : node.label;
       const label = shown.length <= 10 || node.id === selected || node.id === graph.focus || (shown.length <= 22 && node.kind === 'entity');
-      return { id: node.id, x, y, text: label ? caption : '',
+      return {
+        id: node.id, x, y, text: label ? caption : '',
         shape: 'bubble', hub: node.id === selected, tip: node.label + ' · ' + nodeKinds[node.kind],
-        act: ui.key('pickNode'), args: { id: node.id } };
+        act: ui.key('pickNode'), args: { id: node.id },
+      };
     });
     const ids = new Set(nodes.map(({ id }) => id));
     const width = graphWidth / camera.zoom, height = graphHeight / camera.zoom;
@@ -155,6 +163,7 @@ export default function (ui) {
       ],
     };
   }
+
   function nodeEvidence() {
     const node = graph?.nodes.find(({ id }) => id === selected);
     if (!node) return;
@@ -171,9 +180,10 @@ export default function (ui) {
       })) }],
     };
   }
+
   function healthModel() {
     if (!overview) return {};
-    const corpus = Object.values(overview.counts).reduce((total, n) => total + n, 0);
+    const corpus = Object.values(overview.counts || {}).reduce((total, n) => total + n, 0);
     return {
       metrics: [
         ...(overview.available ? [
@@ -190,9 +200,7 @@ export default function (ui) {
         { label: '实体', value: overview.entities }, { label: '别名', value: overview.aliases },
         { label: '画像', value: overview.profiles }, { label: '事件', value: overview.events },
       ],
-      relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({ label: edgeKinds[kind], value })) : [],
-      syncTimes: overview.sync && '最近同步 ' + (ui.formatTime(overview.sync.syncedAt) || '—') +
-        ' · 最近重建 ' + (ui.formatTime(overview.sync.rebuiltAt) || '—'),
+      relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({ label: edgeKinds[kind], value })) : null,
       healthGroups: [
         { title: '出处待核查 · ' + overview.missingSources.length, keep: true, items: overview.missingSources.slice(0, 12).map(evidenceRow) },
         ...(overview.available ? [{ title: '孤立实体 · ' + overview.orphans.length, keep: true,
@@ -200,11 +208,13 @@ export default function (ui) {
       ],
     };
   }
-  function view(input) {
-    panel = input;
-    const embed = input?.engine?.embed;
+
+  function view() {
+    const m = status, e = m?.engine, f = found;
+    const busy = busyAction || m?.sync.state === 'syncing';
+    const embed = e?.embed;
     const embedOn = embed?.state === 'running' || embed?.state === 'starting';
-    const embedLocked = !!input?.busy || embed?.state === 'installing' || embed?.state === 'starting';
+    const embedLocked = busy || embed?.state === 'installing' || embed?.state === 'starting';
     const embedEditable = !!embed && !embedLocked && !embedOn;
     const embedError = embed?.error ? embed.error.split('\n')[0] : '';
     const embedRetryable = !!embed && !embedLocked && embed.state === 'missing' && (!!embed.interrupted || !!embedError);
@@ -231,10 +241,29 @@ export default function (ui) {
           : undefined;
     const embedLogs = Array.isArray(embed?.log) ? embed.log : [];
     const showEmbedLog = !!embed && embedLogs.length > 0 && (embed.state === 'failed' || (embed.state === 'missing' && !!embedError));
-    const embedLogLast = embedLogs.at(-1) || '';
-    const embedLogCount = embedLogs.length;
-    const embedLogText = embedLogs.join('\n');
-    const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph', showHealth = tab === 'health';
+
+    const states = { syncing: t('syncSyncing'), ready: t('syncReady'), error: t('syncError') };
+    const counts = m?.counts;
+    const countsText = counts && [
+      t('cntTopic', counts.topic), t('cntMessage', counts.message), t('cntNote', counts.note),
+      t('cntPage', counts.page), t('cntFile', counts.file),
+    ].join(' · ');
+
+    const hits = f?.hits.filter((x) => !ui.isMessageDeleted(x.id) && (!x.topicId || ui.topicRef(x.topicId))).map((x) => ({
+      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
+      sub: [x.path, x.who === x.where.file ? '' : x.who, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.createdAt), x.where.label].filter(Boolean).join(' · '),
+      score: x.score == null ? '' : Math.round(x.score * 100) + '%',
+      url: x.where.url === '#memory' ? '' : x.where.url,
+    }));
+    const degradedKeys = { broad: 'degradedBroad', busy: 'degradedBusy', connection: 'degradedConnection', author: 'degradedAuthor' };
+    const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
+    const notes = (notesList || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => ({
+      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
+      sub: [x.path || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
+    }));
+
+    const showOverview = tab === 'overview', showSearch = tab === 'search', showNotes = tab === 'notes';
+    const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph';
     const data = lists.get(tab), offset = offsets.get(tab) ?? 0;
     const rows = data ? data.items.map((item) => recordRow(tab, item, ui.formatTime)) : [];
     const grouped = data && (tab === 'profiles' || tab === 'events');
@@ -243,17 +272,54 @@ export default function (ui) {
       : [{ items: rows }];
     const g = showGraph && ready() && graph ? graphModel() : null;
     const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
+
     return {
+      tab,
+      tabs: [
+        { v: 'overview', label: t('tabOverview') },
+        { v: 'search', label: t('tabSearch') },
+        { v: 'notes', label: t('tabNotes') },
+        ...Object.entries(atlasTabs).map(([v, label]) => ({ v, label })),
+      ],
+      showOverview, showSearch, showNotes, showRecords, showGraph, error,
+      loaded: !!m, busy,
+      engineTitle: m?.title, engineAbout: m?.about, engineState: e?.label, engineTone: e?.tone,
+      syncText: m ? states[m.sync.state] : t('loading'),
+      syncTone: m?.sync.state === 'error' ? 'danger' : m?.sync.state === 'syncing' ? 'warn' : '',
+      countsText, syncedAt: m && (ui.formatTime(m.sync.syncedAt) || '—'), rebuiltAt: m && (ui.formatTime(m.sync.rebuiltAt) || '—'),
+      syncError: m?.sync.error,
       hasEmbed: !!embed, embedOn, embedLocked, embedEditable, embedRemovable: embedCtl.removable,
-      embedSub, embedTone, embedRetryable, showEmbedLog, embedLogLast, embedLogCount, embedLogText,
-      tab, tabs: Object.entries(tabs).map(([v, label]) => ({ v, label })), showRecords, showGraph, showHealth, error,
+      embedSub, embedTone, embedRetryable, showEmbedLog,
+      embedLogLast: embedLogs.at(-1) || '', embedLogCount: embedLogs.length, embedLogText: embedLogs.join('\n'),
+      ...healthModel(),
+      mode: modeOf(), hasModes: (m?.modes.length || 0) > 1,
+      modes: m?.modes.map((x) => ({ v: x.id, label: x.label, sub: x.about })) || [],
+      memSearch: {
+        key: 'memory', inputId: 'hl-mem-q', placeholder: t('searchPlaceholder'), scope: false, defaultScope: false,
+        types: [
+          { id: 'kind', label: t('kindLabel'), icon: 'tag', multiple: true,
+            values: kindKeys.map(([id, key]) => ({ id, label: t(key) })) },
+          { id: 'since', label: t('sinceLabel'), icon: 'clock', date: true,
+            values: [
+              { id: 'today', label: t('labelSearch.today'), days: 0 },
+              { id: 'yesterday', label: t('labelSearch.yesterday'), days: 1, untilDays: 1 },
+              { id: 'week', label: t('labelSearch.week'), days: 6 },
+              { id: 'month', label: t('labelSearch.month'), days: 29 },
+            ] },
+        ],
+        enter: ui.key('memSearch'), change: ui.key('memSearch'),
+      },
+      searched: !!f,
+      by: f && t(f.partial ? 'searchPartial' : 'searchStats', byLabel, f.total, hits.length),
+      hits: hits || [],
+      notes,
       search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], types),
       groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
       pages: data && data.total > pageSize ? (offset + 1) + '–' + Math.min(offset + pageSize, data.total) + ' / ' + data.total : '',
       firstPage: !offset, lastPage: data && offset + pageSize >= data.total,
       graphSearch, depth, graph: g, graphVisible: !!g, hasNodes: !!g?.nodes.length,
       graphLoading: showGraph && pending && !g, nodeDetail: g && nodeEvidence(), pickNode: g?.nodes.length && !selected,
-      indexReady: ready(), overview, rebuilding, ...healthModel(),
+      indexReady: ready(), overview,
       indexNotice: !overview ? (pending ? '正在读取索引状态' : '')
         : overview.sync?.state === 'error' ? overview.sync.error : !ready() ? 'Atlas 索引正在同步' : '',
     };
@@ -265,12 +331,13 @@ export default function (ui) {
     selected = id;
     ui.render();
     if (graph.nodes.find((node) => node.id === id)?.kind !== 'entity') return;
-    const found = await get('entities', { id, limit: 8 });
+    const foundEntity = await get('entities', { id, limit: 8 });
     if (request === detailSerial && selected === id && tab === 'graph') {
-      detail = found;
+      detail = foundEntity;
       ui.render();
     }
   }
+
   function setGraph(next) {
     const key = JSON.stringify([focus, depth, next.nodes.map(({ id }) => id), next.edges]);
     graph = next;
@@ -280,8 +347,45 @@ export default function (ui) {
     camera = initialCamera();
     return pickNode(next.focus);
   }
-  async function refresh() {
+
+  function readNotes() {
+    const read = ++notesRead;
+    return ui.request('GET', '/api/notes?scope=all').then((items) => {
+      if (read !== notesRead) return;
+      notesList = items;
+      ui.render();
+    });
+  }
+
+  function find(q) {
+    submitted = q;
+    if (!q) { searchReq = null; found = null; ui.render(); return Promise.resolve(); }
+    const params = new URLSearchParams({ q });
+    if (mode) params.set('mode', mode);
+    const ls = ui.search.value('memory', { defaultScope: false }), conds = ls.conds || [];
+    const kinds = conds.filter((c) => c.type === 'kind').map((c) => c.id);
+    const since = conds.find((c) => c.type === 'since') || {};
+    if (kinds.length) params.set('kinds', kinds.join(','));
+    if (since.since) params.set('since', since.since);
+    if (since.until) params.set('until', since.until);
+    const request = searchReq = ui.request('GET', '/api/memory/search?' + params);
+    return request.then((r) => {
+      if (searchReq === request) { found = r; ui.render(); }
+    }, (err) => {
+      if (searchReq === request) throw err;
+    });
+  }
+
+  async function refreshTab() {
     if (ui.signal.aborted || !tab || !ui.shown('memory')) return;
+    if (tab === 'search') {
+      if (searchRefresh && submitted && status?.sync.state === 'ready') {
+        searchRefresh = false;
+        return find(submitted).catch(ui.fail);
+      }
+      return;
+    }
+    if (tab === 'notes') return readNotes().catch(ui.fail);
     const kind = tab, request = ++serial;
     pending = true;
     error = undefined;
@@ -293,16 +397,18 @@ export default function (ui) {
           lists.set(kind, data);
           if (data.total > 0 && (offsets.get(kind) ?? 0) >= data.total) {
             offsets.set(kind, Math.floor((data.total - 1) / pageSize) * pageSize);
-            return refresh();
+            return refreshTab();
           }
         }
       } else {
-        const status = await get('overview');
-        if (request !== serial) return;
-        overview = status;
-        if (kind === 'graph' && indexReady(status)) {
-          const next = await get('graph', { focus, depth, limit: 48 });
-          if (request === serial) await setGraph(next);
+        if (status?.sync.state === 'ready') {
+          const ov = await get('overview');
+          if (request !== serial) return;
+          overview = ov;
+          if (kind === 'graph' && indexReady(ov)) {
+            const next = await get('graph', { focus, depth, limit: 48 });
+            if (request === serial) await setGraph(next);
+          }
         }
       }
     } catch (reason) {
@@ -311,7 +417,23 @@ export default function (ui) {
       if (request === serial) { pending = false; ui.render(); }
     }
   }
-  // Drag only our own node actions. The shared graph redraws the edges from the same coordinates.
+
+  function readStatus() {
+    const read = ++statusRead;
+    return ui.request('GET', '/api/memory').then((value) => {
+      if (read !== statusRead) return;
+      const previous = status, oldMode = modeOf();
+      status = value;
+      if (value.sync.state === 'ready' && mode && !value.modes.some((entry) => entry.id === mode)) mode = undefined;
+      ui.render();
+      const indexChanged = previous?.sync.syncedAt !== value.sync.syncedAt
+        || previous?.engine?.factsRevision !== value.engine?.factsRevision
+        || previous?.sync.state !== value.sync.state;
+      if (oldMode !== modeOf() || indexChanged) searchRefresh = true;
+      if (!previous || indexChanged) return refreshTab();
+    });
+  }
+
   function bindNodeDrag(signal) {
     let drag;
     const selector = 'svg [data-act="' + ui.key('pickNode') + '"]';
@@ -319,10 +441,12 @@ export default function (ui) {
       if (!e.isPrimary || e.button !== 0) return;
       const node = e.target.closest(selector);
       if (!node) return;
-      e.preventDefault(); // Dragging a node must not select its label and open the text selection menu.
+      e.preventDefault();
       const { id } = ui.actionArgs(node), svg = node.ownerSVGElement;
-      drag = { id, svg, points, start: points.get(id), matrix: svg.getScreenCTM().inverse(),
-        pointer: e.pointerId, x: e.clientX, y: e.clientY };
+      drag = {
+        id, svg, points, start: points.get(id), matrix: svg.getScreenCTM().inverse(),
+        pointer: e.pointerId, x: e.clientX, y: e.clientY,
+      };
     }, { signal });
     document.addEventListener('pointermove', (e) => {
       if (drag?.pointer !== e.pointerId) return;
@@ -348,9 +472,11 @@ export default function (ui) {
     document.addEventListener('pointerup', end, { signal });
     document.addEventListener('pointercancel', end, { signal });
   }
+
   let graphTab;
   function tabTo(next) {
-    if (!Object.hasOwn(tabs, next)) return;
+    if (next === 'health') next = 'overview';
+    if (!validTabs.has(next)) return;
     graphTab?.abort();
     graphTab = undefined;
     if (next === 'graph') {
@@ -360,8 +486,10 @@ export default function (ui) {
     tab = next;
     detailSerial++;
     error = undefined;
-    return refresh();
+    ui.render();
+    return refreshTab();
   }
+
   const record = (id) => lists.get(tab)?.items.find((item) => item.id === id);
   const sourceFields = (source) => [
     field('source-topic', '出处主题编号', source?.topicId, required),
@@ -395,26 +523,73 @@ export default function (ui) {
       body: () => {
         const at = new Date(entered('at')).getTime(), who = entered('who');
         if (!Number.isFinite(at)) throw new Error('请填写发生时间。');
-        return { title: entered('title'), kind: entered('kind'), at, ...(who ? { who } : {}),
-          entities: names(entered('entities')), summary: entered('summary'), source: sourceValue() };
+        return {
+          title: entered('title'), kind: entered('kind'), at, ...(who ? { who } : {}),
+          entities: names(entered('entities')), summary: entered('summary'), source: sourceValue(),
+        };
       },
     };
   };
+
   async function save(method, path, body) {
     const result = await ui.request(method, api + '/' + path, body);
     if (result.conflict) {
-      await refresh();
+      await refreshTab();
       throw new Error('记录已更新到 v' + result.record.version + '，请重新打开该记录。');
     }
+    await refreshTab();
   }
+
   actions.tab = ({ v }) => tabTo(v);
   actions.openSource = ({ address }) => {
     ui.closeDialog();
     if (ui.route().panelWide) ui.setPanelWide(false);
     return ui.go(address);
   };
-  actions.filter = () => { offsets.set(tab, 0); return refresh(); };
-  actions.page = ({ v }) => { offsets.set(tab, (offsets.get(tab) ?? 0) + Number(v) * pageSize); return refresh(); };
+  actions.memSearch = () => {
+    if (busyAction || status?.sync.state !== 'ready') return;
+    const ls = ui.search.value('memory', { defaultScope: false });
+    return find((ls.q || '').trim()).catch(ui.fail);
+  };
+  changes.mode = (e) => {
+    const id = e.target.value;
+    mode = id === status?.modes[0]?.id ? undefined : id;
+    if (submitted) return find(submitted).catch(ui.fail);
+    ui.render();
+  };
+  actions.note = (d = {}) => {
+    const note = d.id && (notesList || []).find((x) => x.id === d.id);
+    const topic = ui.route().route === 'chat' && ui.topicById(ui.topic()?.id);
+    const fields = [
+      { id: 'hl-mem-title', label: t('noteTitle'), value: note?.title || '' },
+      { id: 'hl-mem-note', label: t('noteContent'), value: note?.text || '', area: true, rows: 5, req: true },
+      { id: 'hl-mem-tags', label: t('noteTags'), value: note?.tags.join(', ') || '', placeholder: t('noteTagsPh') },
+    ];
+    if (note) fields.push({ id: 'hl-mem-state', label: t('noteState'), value: note.state, options: [['active', t('noteActive')], ['retired', t('retired')]] });
+    else if (topic && topic.archivedAt == null) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
+    ui.dialog({
+      title: note ? t('noteEdit') : t('noteNew'), ok: note ? t('save') : t('noteSaveNew'), fields,
+      on() {
+        const text = ui.val('hl-mem-note');
+        if (!text) return false;
+        const body = { text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map((s) => s.trim()).filter(Boolean) };
+        if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
+        else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
+        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) =>
+          Promise.all([readNotes(), readStatus()]).then(() => {
+            if (r.conflict) throw new Error(t('noteConflict', r.note.version));
+          }));
+      },
+    });
+  };
+  actions.forget = (d) => {
+    ui.dialog({
+      title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true,
+      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)).then(() => Promise.all([readNotes(), readStatus()])),
+    });
+  };
+  actions.filter = () => { offsets.set(tab, 0); return refreshTab(); };
+  actions.page = ({ v }) => { offsets.set(tab, (offsets.get(tab) ?? 0) + Number(v) * pageSize); return refreshTab(); };
   actions.edit = ({ id } = {}) => {
     const kind = tab, item = record(id), editor = getEditor(kind, item);
     ui.dialog({
@@ -443,11 +618,13 @@ export default function (ui) {
   };
   actions.entityDetail = async ({ id }) => {
     try {
-      const [item, status] = await Promise.all([get('entities', { id, limit: 12 }), get('overview')]);
+      const [item, ov] = await Promise.all([get('entities', { id, limit: 12 }), get('overview')]);
       if (ui.signal.aborted || tab !== 'entities' || !ui.shown('memory')) return;
-      overview = status;
-      ui.dialog({ title: '提及与关联记录', detail: entityEvidence(item, true),
-        body: { type: 'view', id: 'atlas.evidence', data: '$.detail' } });
+      overview = ov;
+      ui.dialog({
+        title: '提及与关联记录', detail: entityEvidence(item, true),
+        body: { type: 'view', id: 'atlas.evidence', data: '$.detail' },
+      });
     } catch (reason) { ui.fail(reason); }
   };
   actions.focusEntity = ({ id }) => {
@@ -459,9 +636,9 @@ export default function (ui) {
     focus = conditions('graph').q.trim();
     const [kinds] = graphFilters(), node = graph?.nodes.find(({ id }) => id === selected);
     if (node && kinds.size && !kinds.has(node.kind)) { selected = undefined; detail = undefined; }
-    return refresh();
+    return refreshTab();
   };
-  changes.depth = (event) => { depth = event.target.value; return refresh(); };
+  changes.depth = (event) => { depth = event.target.value; return refreshTab(); };
   actions.pickNode = ({ id }) => pickNode(id).catch(ui.fail);
   actions.pan = ({ x, y }) => {
     camera.x = x + graphWidth / camera.zoom / 2;
@@ -509,42 +686,51 @@ export default function (ui) {
   };
   actions.embedUninstall = () => {
     if (embedCtl.removable) {
-      ui.dialog({ title: t('confirm'), ok: t('uninstall'), danger: true,
-        on: () => ui.request('POST', api + '/embed/model/uninstall') });
+      ui.dialog({
+        title: t('confirm'), ok: t('uninstall'), danger: true,
+        on: () => ui.request('POST', api + '/embed/model/uninstall'),
+      });
     }
   };
   actions.rebuild = () => {
-    ui.dialog({ title: '重建 Atlas 索引？', ok: '重建', on: async () => {
-      rebuilding = true;
+    busyAction = true;
+    ui.render();
+    return ui.request('POST', '/api/memory/rebuild').then(() => {
+      searchRefresh = true;
+      return readStatus();
+    }).catch(ui.fail).finally(() => {
+      busyAction = false;
       ui.render();
-      try { await ui.request('POST', '/api/memory/rebuild', { engineId: 'atlas' }); }
-      finally { rebuilding = false; ui.render(); }
-    } });
+    });
   };
+
+  function changed(event) {
+    if (event?.indexed) searchRefresh = true;
+    if (ui.shown('memory')) return readStatus().catch(ui.fail);
+  }
 
   return {
     models: { view }, actions, changes,
+    events: { 'memory.changed': changed },
     update() {
-      if (!ui.shown('memory')) {
-        if (previous) serial++;
-        previous = undefined;
+      const shown = ui.shown('memory');
+      if (!shown) {
+        if (visible) serial++;
+        visible = false;
         return;
       }
-      // A change can withdraw the routes. Only refresh from a confirmed, active panel.
-      if (!panel?.engine || panel.busy) return;
-      const prior = previous;
-      previous = panel;
-      if (prior) {
-        const indexChanged = (tab === 'graph' || tab === 'health') && prior.sync.syncedAt !== panel.sync.syncedAt;
-        if (indexChanged || prior.engine.factsRevision !== panel.engine.factsRevision) return refresh();
-        return;
+      if (!visible) {
+        visible = true;
+        const url = new URL(location.href);
+        const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
+        if (legacy !== null) {
+          url.searchParams.delete('memory-atlas');
+          history.replaceState(history.state, '', url);
+          const mapped = legacy === 'health' ? 'overview' : legacy;
+          if (validTabs.has(mapped)) tab = mapped;
+        }
+        return readStatus().catch(ui.fail);
       }
-      const url = new URL(location.href);
-      const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
-      if (legacy === null) return refresh();
-      url.searchParams.delete('memory-atlas');
-      history.replaceState(history.state, '', url);
-      return tabTo(Object.hasOwn(tabs, legacy) ? legacy : 'profiles');
     },
     dispose() {
       graphTab?.abort();

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
-import type { Ctx, MemoryDoc, MemoryService, RankedDoc } from 'hostlet/sdk';
+import { whereOf, type Ctx, type MemoryDoc, type RankedDoc } from 'hostlet/sdk';
 import type { EmbedStatus, VectorProvider } from '../src/embedding-service.ts';
 import { AtlasIndex } from '../src/indexer.ts';
 import { Knowledge } from '../src/knowledge.ts';
@@ -116,9 +116,7 @@ test('hybrid RRF fuses BM25 + semantic vectors with CJK boost, degrades when mod
     return [0, 0, 0, 1];
   };
   const provider = createStubProvider(encode, { delayMs: 15 });
-  const index = new AtlasIndex(() => facts, {
-    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
-  }, provider);
+  const index = new AtlasIndex(() => facts, provider);
 
   try {
     await index.open({ dir, changed() {} });
@@ -203,13 +201,11 @@ test('Knowledge resolves default source from caller.messageId without a2a and pr
     ['msg_explicit', message('msg_explicit', 'explicit evidence')],
   ]);
   const fakeMemory = {
-    resolveSource(src: { topicId: string; messageId?: string }) {
-      if (!src.messageId || !docs.has(src.messageId)) return undefined;
-      return { id: src.messageId, origin: docs.get(src.messageId)!.origin };
+    get: async (id: string) => {
+      const doc = docs.get(id);
+      return doc ? { ...doc, where: whereOf({ ...doc, url: '' }) } : undefined;
     },
-    get: async (id: string) => docs.get(id),
-    where: ({ url }: { url: string }) => ({ url, label: url }),
-    status: async () => ({ sync: { state: 'ready' }, counts: { message: 2 } }),
+    status: async () => ({ plugin: 'memory-atlas', engineId: 'atlas', title: 'Atlas', about: '', modes: [], sync: { state: 'ready' as const }, counts: { topic: 0, message: 2, note: 0, page: 0, file: 0 } }),
   };
   const fakeCtx = {
     get(service: string) {
@@ -219,7 +215,7 @@ test('Knowledge resolves default source from caller.messageId without a2a and pr
     },
   } as unknown as Ctx;
 
-  const knowledge = new Knowledge(fakeCtx, dir, fakeMemory as unknown as MemoryService);
+  const knowledge = new Knowledge(fakeCtx, dir, fakeMemory);
   try {
     await knowledge.index.open({ dir, changed() {} });
     await knowledge.index.rebuild(stream([...docs.values()]));
@@ -251,9 +247,9 @@ test('Knowledge resolves default source from caller.messageId without a2a and pr
   }
 });
 
-test('Atlas exposes and withdraws model preview/configure routes along with active engine lifecycle', async () => {
+test('Atlas exposes and withdraws model preview/configure routes along with active plugin lifecycle', async () => {
   const repo = fileURLToPath(new URL('../', import.meta.url));
-  const hostRepo = realpathSync(join(repo, '..', '..', 'hostlet'));
+  const hostRepo = realpathSync(process.env.HOSTLET_REPO || join(repo, '..', '..', 'hostlet'));
   const home = mkdtempSync(join(tmpdir(), 'atlas-embed-routes-'));
   process.env.HOSTLET_PORT = '0';
   process.env.HOSTLET_HOST = '127.0.0.1';
@@ -264,12 +260,19 @@ test('Atlas exposes and withdraws model preview/configure routes along with acti
   host.runtime.get('a2a').hold(true);
   const req = (path: string, method = 'GET', body?: object) =>
     fetch(host.url + path, { method, headers: { origin: host.url, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const enablePlugin = async (name: string) => {
+    const first = await req(`/api/plugins/${name}/switch`, 'POST', { action: 'enable' });
+    if (first.status === 200) return;
+    assert.equal(first.status, 409);
+    const { plan } = await first.json() as { plan: string };
+    assert.equal((await req(`/api/plugins/${name}/switch`, 'POST', { action: 'enable', confirm: true, plan })).status, 200);
+  };
   try {
     assert.equal((await req('/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: repo } })).status, 200);
     // Inactive (fts-tree active): embed routes must be 404
     assert.equal((await req('/api/memory-atlas/embed/preview')).status, 404);
-    // Activate Atlas
-    assert.equal((await req('/api/memory/engine', 'POST', { id: 'atlas' })).status, 200);
+    // Activate Atlas via unique memory capability group
+    await enablePlugin('memory-atlas');
     const previewRes = await req('/api/memory-atlas/embed/preview');
     assert.equal(previewRes.status, 200);
     const preview = await previewRes.json();
@@ -282,7 +285,7 @@ test('Atlas exposes and withdraws model preview/configure routes along with acti
     assert.equal(cfgRes.status, 200);
     assert.equal((await cfgRes.json()).model, 'BAAI/bge-small-zh-v1.5');
     // Switch back to fts-tree: embed routes withdrawn cleanly
-    assert.equal((await req('/api/memory/engine', 'POST', { id: 'fts-tree' })).status, 200);
+    await enablePlugin('fts-tree');
     assert.equal((await req('/api/memory-atlas/embed/preview')).status, 404);
   } finally {
     await host.stop();
@@ -329,9 +332,7 @@ test('active-note separate recall + coverage gate + recency passes positive and 
     ...extra,
   });
 
-  const index = new AtlasIndex(() => facts, {
-    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
-  });
+  const index = new AtlasIndex(() => facts);
 
   try {
     await index.open({ dir, changed() {} });
@@ -439,9 +440,7 @@ test('entity leg hydrates active notes separately even after >32 newer chat ment
     ...extra,
   });
 
-  const index = new AtlasIndex(() => facts, {
-    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
-  });
+  const index = new AtlasIndex(() => facts);
 
   try {
     await index.open({ dir, changed() {} });
@@ -484,9 +483,9 @@ test('entity leg hydrates active notes separately even after >32 newer chat ment
   }
 });
 
-test('interrupted install survives upstream memory/plugin reload with preserved log and 1-click retry', async () => {
+test('interrupted install survives plugin reload with preserved log and 1-click retry', async () => {
   const repo = fileURLToPath(new URL('../', import.meta.url));
-  const hostRepo = realpathSync(join(repo, '..', '..', 'hostlet'));
+  const hostRepo = realpathSync(process.env.HOSTLET_REPO || join(repo, '..', '..', 'hostlet'));
   const home = mkdtempSync(join(tmpdir(), 'atlas-install-interrupt-'));
   process.env.HOSTLET_PORT = '0';
   process.env.HOSTLET_HOST = '127.0.0.1';
@@ -499,7 +498,10 @@ test('interrupted install survives upstream memory/plugin reload with preserved 
     fetch(host.url + path, { method, headers: { origin: host.url, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
   try {
     assert.equal((await req('/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: repo } })).status, 200);
-    assert.equal((await req('/api/memory/engine', 'POST', { id: 'atlas' })).status, 200);
+    const previewRes = await req('/api/plugins/memory-atlas/switch', 'POST', { action: 'enable' });
+    assert.equal(previewRes.status, 409);
+    const { plan } = await previewRes.json() as { plan: string };
+    assert.equal((await req('/api/plugins/memory-atlas/switch', 'POST', { action: 'enable', confirm: true, plan })).status, 200);
     // Select a model without finishing install, then simulate an in-progress install interrupted by reload/crash
     assert.equal((await req('/api/memory-atlas/embed/configure', 'POST', { model: 'BAAI/bge-small-zh-v1.5', install: false })).status, 200);
     mkdirSync(join(home, 'data', 'memory-atlas'), { recursive: true });
@@ -511,7 +513,6 @@ test('interrupted install survives upstream memory/plugin reload with preserved 
       log: ['fastembed ONNX · 剩余 20 GB', '$ uv pip install fastembed', '$ python embed.py --download'],
       updatedAt: Date.now(),
     }));
-    // Memory rebinds Atlas without restarting its plugin. Its routes mount after reconciliation.
     const waitAtlasEmbed = async () => {
       for (let i = 0; i < 60; i++) {
         const s = await (await req('/api/memory')).json();
@@ -520,7 +521,7 @@ test('interrupted install survives upstream memory/plugin reload with preserved 
       }
       return await (await req('/api/memory')).json();
     };
-    const reloadRes = await req('/api/plugins/memory/reload', 'POST');
+    const reloadRes = await req('/api/plugins/memory-atlas/reload', 'POST');
     assert.equal(reloadRes.status, 200);
 
     const status = await waitAtlasEmbed();
@@ -540,13 +541,13 @@ test('interrupted install survives upstream memory/plugin reload with preserved 
     assert.ok(duringInstall.engine?.embed?.progress, 'installing state must surface live phase/progress');
     assert.deepEqual(duringInstall.engine?.log ?? [], [], 'installing progress must stay out of top-level 操作日志');
 
-    // Reloading upstream memory plugin MID-INSTALL must interrupt cleanly and persist the interrupted error + log!
-    assert.equal((await req('/api/plugins/memory/reload', 'POST')).status, 200);
-    const afterUpstreamReload = await waitAtlasEmbed();
-    assert.equal(afterUpstreamReload.engine?.embed?.state, 'missing');
-    assert.equal(afterUpstreamReload.engine?.embed?.interrupted, true);
-    assert.match(afterUpstreamReload.engine?.embed?.error ?? '', /中断|interrupted/i);
-    assert.ok(Array.isArray(afterUpstreamReload.engine?.embed?.log) && afterUpstreamReload.engine.embed.log.length > 0);
+    // Reloading memory-atlas plugin MID-INSTALL must interrupt cleanly and persist the interrupted error + log!
+    assert.equal((await req('/api/plugins/memory-atlas/reload', 'POST')).status, 200);
+    const afterReload = await waitAtlasEmbed();
+    assert.equal(afterReload.engine?.embed?.state, 'missing');
+    assert.equal(afterReload.engine?.embed?.interrupted, true);
+    assert.match(afterReload.engine?.embed?.error ?? '', /中断|interrupted/i);
+    assert.ok(Array.isArray(afterReload.engine?.embed?.log) && afterReload.engine.embed.log.length > 0);
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });

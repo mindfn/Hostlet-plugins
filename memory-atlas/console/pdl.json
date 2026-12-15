@@ -1,50 +1,184 @@
 {
   "ns": "atlasPanel",
+  "topicViews": [
+    {
+      "id": "memory",
+      "view": "ws.memory",
+      "title": "t:atlasPanel.memoryTitle",
+      "icon": "memory",
+      "group": "code",
+      "about": "t:atlasPanel.memoryAbout",
+      "places": ["main", "panel"]
+    }
+  ],
   "views": {
-    "atlas.memory": {
+    "page.memory": {
       "vm": "plugin:memory-atlas/view",
-      "inputVm": true,
+      "page": true,
+      "route": "memory",
+      "space": "workspace",
+      "blocks": [
+        { "type": "head", "title": "t:atlasPanel.memoryTitle" },
+        { "type": "view", "id": "atlas.memory", "data": "@" }
+      ]
+    },
+    "ws.memory": {
+      "vm": "plugin:memory-atlas/view",
+      "blocks": [
+        { "type": "view", "id": "atlas.memory", "data": "@" }
+      ]
+    },
+    "atlas.memory": {
+      "blocks": [
+        {
+          "type": "toolbar",
+          "items": [
+            { "type": "seg", "label": "t:atlasPanel.memoryTitle", "value": "$.tab", "options": "$.tabs", "act": "plugin:memory-atlas/tab" }
+          ]
+        },
+        { "type": "notice", "tone": "danger", "text": "$.error", "when": "$.error" },
+        { "type": "view", "id": "atlas.overview", "data": "@", "when": "$.showOverview" },
+        { "type": "view", "id": "atlas.search", "data": "@", "when": "$.showSearch" },
+        { "type": "view", "id": "atlas.notes", "data": "@", "when": "$.showNotes" },
+        { "type": "view", "id": "atlas.records", "data": "@", "when": "$.showRecords" },
+        { "type": "view", "id": "atlas.graph", "data": "@", "when": "$.showGraph" }
+      ]
+    },
+    "atlas.overview": {
       "bare": true,
       "blocks": [
         {
-          "type": "settings",
-          "when": "$.hasEmbed",
-          "rows": [{
-            "label": "t:atlasPanel.model",
-            "ctls": [
-              { "type": "text", "variant": "value", "text": "$.embedSub", "tone": "$.embedTone", "when": "$.embedSub" },
-              { "type": "button", "label": "t:atlasPanel.retry", "icon": "refresh",
-                "act": "plugin:memory-atlas/embedRetry", "when": "$.embedRetryable" },
-              { "type": "switch", "label": "t:atlasPanel.model", "value": "$.embedOn", "disabled": "$.embedLocked",
-                "act": "plugin:memory-atlas/embedToggle" },
-              { "type": "button", "label": "t:atlasPanel.settings", "icon": "gear", "iconOnly": true,
-                "act": "plugin:memory-atlas/embedConfigure", "when": "$.embedEditable" },
-              { "type": "button", "label": "t:atlasPanel.uninstall", "icon": "delete", "iconOnly": true,
-                "danger": true, "act": "plugin:memory-atlas/embedUninstall", "when": "$.embedRemovable" }
-            ]
-          }]
+          "type": "section",
+          "title": "t:atlasPanel.indexSection",
+          "help": "$.engineAbout",
+          "actions": [
+            { "type": "status", "text": "$.engineState", "tone": "$.engineTone", "when": "$.engineState" },
+            {
+              "type": "button",
+              "label": "t:atlasPanel.rebuild",
+              "icon": "refresh",
+              "act": "plugin:memory-atlas/rebuild",
+              "when": "$.loaded",
+              "disabled": "$.busy"
+            }
+          ],
+          "blocks": [
+            {
+              "type": "settings",
+              "rows": [
+                { "label": "t:atlasPanel.engineLabel", "when": "$.engineTitle", "control": { "type": "status", "text": "$.engineTitle" } },
+                { "label": "t:atlasPanel.statusLabel", "control": { "type": "status", "text": "$.syncText", "tone": "$.syncTone" } },
+                { "label": "t:atlasPanel.corpus", "when": "$.countsText", "value": "$.countsText" },
+                { "label": "t:atlasPanel.lastSynced", "when": "$.loaded", "value": "$.syncedAt" },
+                { "label": "t:atlasPanel.lastRebuilt", "when": "$.loaded", "value": "$.rebuiltAt" },
+                {
+                  "label": "t:atlasPanel.model",
+                  "when": "$.hasEmbed",
+                  "ctls": [
+                    { "type": "text", "variant": "value", "text": "$.embedSub", "tone": "$.embedTone", "when": "$.embedSub" },
+                    { "type": "button", "label": "t:atlasPanel.retry", "icon": "refresh", "act": "plugin:memory-atlas/embedRetry", "when": "$.embedRetryable" },
+                    { "type": "switch", "label": "t:atlasPanel.model", "value": "$.embedOn", "disabled": "$.embedLocked", "act": "plugin:memory-atlas/embedToggle" },
+                    { "type": "button", "label": "t:atlasPanel.settings", "icon": "gear", "iconOnly": true, "act": "plugin:memory-atlas/embedConfigure", "when": "$.embedEditable" },
+                    { "type": "button", "label": "t:atlasPanel.uninstall", "icon": "delete", "iconOnly": true, "danger": true, "act": "plugin:memory-atlas/embedUninstall", "when": "$.embedRemovable" }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "disclosure",
+              "key": "atlas.embed.log",
+              "title": "t:atlasPanel.installLog",
+              "sub": "$.embedLogLast",
+              "count": "$.embedLogCount",
+              "when": "$.showEmbedLog",
+              "blocks": [{ "type": "pre", "text": "$.embedLogText" }]
+            },
+            { "type": "notice", "tone": "danger", "text": "$.syncError", "when": "$.syncError" },
+            { "type": "kv", "from": "$.metrics", "when": "$.metrics" }
+          ]
         },
+        { "type": "section", "title": "关系分布", "when": "$.relations", "blocks": [{ "type": "kv", "from": "$.relations" }] },
+        { "type": "list", "id": "atlas-health", "groups": "$.healthGroups", "row": "atlas.evidenceRow", "when": "$.healthGroups" }
+      ]
+    },
+    "atlas.search": {
+      "bare": true,
+      "blocks": [
         {
-          "type": "disclosure",
-          "key": "atlas.embed.log",
-          "title": "t:atlasPanel.installLog",
-          "sub": "$.embedLogLast",
-          "count": "$.embedLogCount",
-          "when": "$.showEmbedLog",
-          "blocks": [{ "type": "pre", "text": "$.embedLogText" }]
-        },
+          "type": "section",
+          "title": "t:atlasPanel.tabSearch",
+          "blocks": [
+            {
+              "type": "toolbar",
+              "items": [
+                { "type": "component", "use": "labelSearch", "props": "$.memSearch" },
+                {
+                  "type": "select",
+                  "id": "hl-mem-mode",
+                  "label": "t:atlasPanel.searchMode",
+                  "options": "$.modes",
+                  "value": "$.mode",
+                  "change": "plugin:memory-atlas/mode",
+                  "disabled": "$.busy",
+                  "when": "$.hasModes"
+                }
+              ]
+            },
+            { "type": "text", "variant": "meta", "text": "$.by", "when": "$.searched" },
+            {
+              "type": "list",
+              "id": "hl-mem-hits",
+              "expand": "many",
+              "when": "$.searched",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@title",
+                "sub": "@sub",
+                "cols": [{ "v": "@score", "w": "num", "when": "@score" }],
+                "acts": [
+                  { "label": "t:atlasPanel.openSource", "icon": "jump", "act": "plugin:memory-atlas/openSource", "args": { "address": "@url" }, "when": "@url" }
+                ],
+                "expand": [{ "type": "markdown", "text": "@text" }]
+              },
+              "from": "$.hits",
+              "empty": "t:atlasPanel.noHits"
+            }
+          ]
+        }
+      ]
+    },
+    "atlas.notes": {
+      "bare": true,
+      "blocks": [
         {
-        "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
-        "blocks": [
-          { "type": "toolbar", "items": [
-            { "type": "seg", "label": "Atlas · 认知图谱", "value": "$.tab", "options": "$.tabs", "act": "plugin:memory-atlas/tab" }
-          ] },
-          { "type": "notice", "tone": "danger", "text": "$.error", "when": "$.error" },
-          { "type": "view", "id": "atlas.records", "data": "@", "when": "$.showRecords" },
-          { "type": "view", "id": "atlas.graph", "data": "@", "when": "$.showGraph" },
-          { "type": "view", "id": "atlas.health", "data": "@", "when": "$.showHealth" }
-        ]
-      }]
+          "type": "section",
+          "title": "t:atlasPanel.tabNotes",
+          "actions": [
+            { "type": "button", "icon": "plus", "label": "t:atlasPanel.addNote", "act": "plugin:memory-atlas/note" }
+          ],
+          "blocks": [
+            {
+              "type": "list",
+              "id": "hl-mem-notes",
+              "expand": "many",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@title",
+                "sub": "@sub",
+                "acts": [
+                  { "label": "t:atlasPanel.editNote", "icon": "edit", "act": "plugin:memory-atlas/note", "args": { "id": "@key" }, "when": "@editable" },
+                  { "label": "t:atlasPanel.deleteNote", "icon": "delete", "act": "plugin:memory-atlas/forget", "args": { "id": "@key" }, "when": "@editable" }
+                ],
+                "expand": [{ "type": "markdown", "text": "@text" }]
+              },
+              "from": "$.notes",
+              "empty": "t:atlasPanel.noNotes"
+            }
+          ]
+        }
+      ]
     },
     "atlas.records": {
       "bare": true,
@@ -102,24 +236,6 @@
         { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.evidenceRow", "expand": "many",
           "empty": "暂无关联记录。", "when": "!$.pending" }
       ]
-    },
-    "atlas.health": {
-      "bare": true,
-      "blocks": [
-        { "type": "notice", "text": "$.indexNotice", "when": "$.indexNotice" },
-        { "type": "section", "title": "语料覆盖", "when": "$.overview",
-          "actions": [
-            { "type": "button", "label": "重建 Atlas 索引", "icon": "refresh", "act": "plugin:memory-atlas/rebuild",
-              "when": "$.indexReady", "disabled": "$.rebuilding" }
-          ],
-          "blocks": [
-            { "type": "kv", "from": "$.metrics", "when": "$.metrics" },
-            { "type": "text", "variant": "meta", "text": "$.syncTimes", "when": "$.syncTimes" }
-          ]
-        },
-        { "type": "section", "title": "关系分布", "when": "$.relations", "blocks": [{ "type": "kv", "from": "$.relations" }] },
-        { "type": "list", "id": "atlas-health", "groups": "$.healthGroups", "row": "atlas.evidenceRow", "when": "$.healthGroups" }
-      ]
     }
   },
   "rows": {
@@ -145,6 +261,66 @@
   },
   "i18n": {
     "zh": {
+      "memoryTitle": "记忆",
+      "memoryAbout": "认知混合检索、人物画像、实体别名、事件时间线、知识图谱与笔记",
+      "tabOverview": "概览",
+      "tabSearch": "找一找",
+      "tabNotes": "笔记",
+      "indexSection": "索引与状态",
+      "engineLabel": "记忆插件",
+      "statusLabel": "状态",
+      "rebuild": "重建索引",
+      "corpus": "语料",
+      "lastSynced": "上次同步",
+      "lastRebuilt": "上次重建",
+      "syncSyncing": "正在同步索引…",
+      "syncReady": "索引已同步",
+      "syncError": "同步失败",
+      "loading": "正在读取…",
+      "cntTopic": "{0} 个主题",
+      "cntMessage": "{0} 条消息",
+      "cntNote": "{0} 条笔记",
+      "cntPage": "{0} 个页面小节",
+      "cntFile": "{0} 份文件",
+      "searchPlaceholder": "消息、文件、画像或笔记",
+      "searchMode": "检索模式",
+      "kindLabel": "类型",
+      "sinceLabel": "起始时间",
+      "kindTopic": "主题",
+      "kindMessage": "消息",
+      "kindNote": "笔记",
+      "kindPage": "页面小节",
+      "kindFile": "文件",
+      "noHits": "没有找到。",
+      "openSource": "打开出处",
+      "searchPartial": "{0} · 至少 {1} 条，显示 {2} 条，可收窄查询",
+      "searchStats": "{0} · 共 {1} 条，显示 {2} 条",
+      "degradedBroad": "候选过多",
+      "degradedBusy": "并发检索较多，可稍后重试",
+      "degradedConnection": "引擎连接中断",
+      "degradedAuthor": "按原文作者过滤",
+      "byDegraded": "{0}（已降级：{1}）",
+      "addNote": "记一条",
+      "editNote": "编辑笔记",
+      "deleteNote": "彻底删除",
+      "noNotes": "还没有笔记。",
+      "global": "全局",
+      "retired": "已退役",
+      "save": "保存",
+      "delete": "删除",
+      "noteTitle": "标题",
+      "noteContent": "内容",
+      "noteTags": "标签",
+      "noteTagsPh": "以逗号分隔",
+      "noteState": "状态",
+      "noteActive": "有效",
+      "noteScope": "范围",
+      "noteEdit": "编辑笔记",
+      "noteNew": "记一条笔记",
+      "noteSaveNew": "记下",
+      "noteConflict": "笔记已更新到 v{0}。请重新打开笔记后编辑。",
+      "noteDeleteTitle": "彻底删除笔记？",
+      "noteDeleteText": "会同时删除这条笔记的所有历史版本。",
       "model": "语义模型",
       "settings": "设置模型",
       "uninstall": "卸载模型",
@@ -166,6 +342,66 @@
       "errModelId": "请填写模型 ID"
     },
     "en": {
+      "memoryTitle": "Memory",
+      "memoryAbout": "Cognitive hybrid search, profiles, entities, events, knowledge graph, and notes",
+      "tabOverview": "Overview",
+      "tabSearch": "Search",
+      "tabNotes": "Notes",
+      "indexSection": "Index & status",
+      "engineLabel": "Memory plugin",
+      "statusLabel": "Status",
+      "rebuild": "Rebuild index",
+      "corpus": "Corpus",
+      "lastSynced": "Last synced",
+      "lastRebuilt": "Last rebuilt",
+      "syncSyncing": "Syncing index…",
+      "syncReady": "Index synced",
+      "syncError": "Sync failed",
+      "loading": "Loading…",
+      "cntTopic": "{0} topics",
+      "cntMessage": "{0} messages",
+      "cntNote": "{0} notes",
+      "cntPage": "{0} page sections",
+      "cntFile": "{0} files",
+      "searchPlaceholder": "Messages, files, profiles, or notes",
+      "searchMode": "Search mode",
+      "kindLabel": "Type",
+      "sinceLabel": "Since",
+      "kindTopic": "Topic",
+      "kindMessage": "Message",
+      "kindNote": "Note",
+      "kindPage": "Page section",
+      "kindFile": "File",
+      "noHits": "No matches found.",
+      "openSource": "Open source",
+      "searchPartial": "{0} · at least {1} found, showing {2}. Narrow the search for more.",
+      "searchStats": "{0} · {1} total, showing {2}",
+      "degradedBroad": "too many candidates",
+      "degradedBusy": "busy, try again later",
+      "degradedConnection": "engine disconnected",
+      "degradedAuthor": "filtered by original author",
+      "byDegraded": "{0} (fallback: {1})",
+      "addNote": "Add note",
+      "editNote": "Edit note",
+      "deleteNote": "Delete permanently",
+      "noNotes": "No notes yet.",
+      "global": "Global",
+      "retired": "Retired",
+      "save": "Save",
+      "delete": "Delete",
+      "noteTitle": "Title",
+      "noteContent": "Content",
+      "noteTags": "Tags",
+      "noteTagsPh": "Comma-separated",
+      "noteState": "State",
+      "noteActive": "Active",
+      "noteScope": "Scope",
+      "noteEdit": "Edit note",
+      "noteNew": "Add note",
+      "noteSaveNew": "Save",
+      "noteConflict": "This note was updated to v{0}. Reopen it before editing.",
+      "noteDeleteTitle": "Delete note permanently?",
+      "noteDeleteText": "This will also delete all version history of this note.",
       "model": "Semantic model",
       "settings": "Model settings",
       "uninstall": "Uninstall model",
@@ -182,7 +418,7 @@
       "customModel": "Custom model",
       "customPlaceholder": "org/model-name",
       "envRam": "{0} GB RAM",
-      "envDisk": "{0} GB free disk",
+      "envDisk": "Available disk {0} GB",
       "needPython": "Requires uv or python3",
       "errModelId": "Please enter a model ID"
     }
