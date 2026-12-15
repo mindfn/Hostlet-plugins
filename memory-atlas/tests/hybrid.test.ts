@@ -10,7 +10,7 @@ import type { Ctx, MemoryDoc, RankedDoc } from 'hostlet/sdk';
 import type { EmbedStatus, VectorProvider } from '../src/embedding-service.ts';
 import { AtlasIndex } from '../src/indexer.ts';
 import { Knowledge } from '../src/knowledge.ts';
-import { applyMMR, buildProgressiveFtsQueries, hasCJKCharacters } from '../src/search.ts';
+import { applyMMR, buildProgressiveFtsQueries, hasCJKCharacters, KIND_HALF_LIVES, recencyFactor } from '../src/search.ts';
 import type { Facts } from '../src/store.ts';
 import { normalizeVector } from '../src/vector-store.ts';
 
@@ -288,5 +288,117 @@ test('Atlas exposes and withdraws model preview/configure routes along with acti
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('recencyFactor applies Clowder KIND_HALF_LIVES T/(T+days): message=14, note/facts=none, others=45', () => {
+  const now = Date.UTC(2026, 11, 15, 14, 0, 0);
+  const DAY = 86_400_000;
+  assert.equal(KIND_HALF_LIVES.message, 14);
+  assert.equal(KIND_HALF_LIVES.note, null);
+  assert.equal(KIND_HALF_LIVES.file, 45);
+
+  assert.ok(Math.abs(recencyFactor('corpus', 'message', now - 14 * DAY, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(recencyFactor('corpus', 'message', now - 3 * DAY, now) - 14 / 17) < 1e-9);
+  assert.equal(recencyFactor('corpus', 'note', now - 120 * DAY, now), 1.0);
+  assert.equal(recencyFactor('profile', 'message', now - 120 * DAY, now), 1.0);
+  assert.equal(recencyFactor('event', 'message', now - 120 * DAY, now), 1.0);
+  assert.ok(Math.abs(recencyFactor('corpus', 'file', now - 45 * DAY, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(recencyFactor('corpus', 'page', now - 45 * DAY, now) - 0.5) < 1e-9);
+});
+
+test('active-note separate recall + coverage gate + recency passes positive and negative cases', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-note-rank-'));
+  const facts: Facts = { people: [], entities: [], profiles: [], events: [] };
+  const now = Date.now();
+  const DAY = 86_400_000;
+  const makeDoc = (id: string, kind: MemoryDoc['kind'], text: string, ageDays: number, extra: Partial<MemoryDoc> = {}): MemoryDoc => ({
+    id,
+    kind,
+    topicId: 'top_950dt',
+    topicPath: ['CANNBench 950DT'],
+    title: extra.title ?? '',
+    text,
+    who: extra.who ?? 'Wasat',
+    createdAt: now - ageDays * DAY,
+    updatedAt: now - ageDays * DAY,
+    state: extra.state ?? 'active',
+    tags: extra.tags ?? [],
+    fingerprint: id,
+    origin: { topicId: 'top_950dt', messageId: kind === 'message' ? id : undefined, url: '#' + id },
+    meta: extra.meta,
+    ...extra,
+  });
+
+  const index = new AtlasIndex(() => facts, {
+    resolveSource: () => undefined, where: ({ url }) => ({ url, label: url }),
+  });
+
+  try {
+    await index.open({ dir, changed() {} });
+    const docs: MemoryDoc[] = [
+      // Positive case: 3-day-old stale chat + recent file match ALL 6 terms (including "cache")
+      makeDoc('msg_stale_old', 'message', '950dt L2 cache NOTALLOC_CLEAN 200 209 200 209 L2 cache stale rule', 3.03, { meta: { authorId: 'mem_a' } }),
+      makeDoc('msg_recent_full', 'message', '950dt L2 cache NOTALLOC_CLEAN 200 209 today summary', 0.01, { meta: { authorId: 'mem_b' } }),
+      makeDoc('file_playbook', 'file', '# Playbook\n950dt L2 cache NOTALLOC_CLEAN 200 209 playbook notes', 1.4, {
+        title: 'cross-op-playbook.md',
+        origin: { topicId: 'top_950dt', doc: 'cross-op-playbook.md', url: '#file' },
+      }),
+      // Fresh active note matches 5/6 terms (missing only "cache", has A5_16_200 -> 200)
+      makeDoc('note_active_rule', 'note', '950dt L2 NOTALLOC_CLEAN A5_16_200 209 现行有效规则覆盖旧消息', 0, {
+        title: '950DT 现行硬红线',
+        meta: { authorId: 'mem_a' },
+      }),
+      // Retired note matching 5/6 terms should NOT be boosted as an active note
+      makeDoc('note_retired_old', 'note', '950dt L2 NOTALLOC_CLEAN 200 209 retired rule', 0, {
+        state: 'retired',
+        meta: { authorId: 'mem_a' },
+      }),
+      // Negative case: older originals match all 3 terms ("950dt Transpose NDDMA")
+      makeDoc('msg_transpose_1', 'message', '950dt Transpose NDDMA uint64 alignment boundary analysis', 2.8, { meta: { authorId: 'mem_b' } }),
+      makeDoc('file_npu_guide', 'file', '# NPU Guide\n950dt Transpose NDDMA hardware reference manual', 3.5, {
+        title: 'npu-arch-guide.md',
+        origin: { topicId: 'top_950dt', doc: 'npu-arch-guide.md', url: '#guide' },
+      }),
+      // 11 fresh active notes that match ONLY "950dt" (1/3 coverage) — must NEVER outrank originals!
+      ...Array.from({ length: 11 }, (_, i) =>
+        makeDoc(`note_only_950dt_${i}`, 'note', `950dt general checklist item ${i} about host pool and quota`, 0, {
+          title: `950dt note ${i}`,
+        })),
+    ];
+
+    await index.rebuild(stream(docs));
+
+    // 1) Positive case in both atlas and lexical modes: active note enters top 2 and beats 3-day-old stale chat,
+    //    even though file_playbook matches all 6 terms.
+    for (const mode of ['atlas', 'lexical'] as const) {
+      const pos = await index.search('950dt L2 cache NOTALLOC_CLEAN 200 209', { mode, limit: 10 });
+      const noteRank = pos.hits.findIndex((h) => h.id === 'note_active_rule');
+      const staleRank = pos.hits.findIndex((h) => h.id === 'msg_stale_old');
+      assert.ok(noteRank >= 0 && noteRank < 2, `${mode}: expected active note in top 2, got rank ${noteRank + 1}`);
+      assert.ok(staleRank === -1 || noteRank < staleRank, `${mode}: expected active note ahead of stale message`);
+      assert.equal(pos.hits.some((h) => h.id === 'note_retired_old'), false);
+    }
+
+    // 2) Negative case in both atlas and lexical modes: 1/3-coverage notes must NOT outrank 3/3 originals.
+    for (const mode of ['atlas', 'lexical'] as const) {
+      const neg = await index.search('950dt Transpose NDDMA', { mode, limit: 10 });
+      const top2Ids = neg.hits.slice(0, 2).map((h) => h.id);
+      assert.ok(top2Ids.includes('file_npu_guide') && top2Ids.includes('msg_transpose_1'),
+        `${mode}: expected 3/3 originals in top 2, got ${JSON.stringify(top2Ids)}`);
+      const firstNoteIdx = neg.hits.findIndex((h) => h.kind === 'note');
+      assert.ok(firstNoteIdx === -1 || firstNoteIdx >= 2,
+        `${mode}: 1/3-coverage notes must not outrank 3/3 originals (first note at ${firstNoteIdx + 1})`);
+    }
+
+    // 3) authorId filter is inherited by both main recall and active-note separate recall.
+    const byAuthorB = await index.search('950dt L2 cache NOTALLOC_CLEAN 200 209', {
+      mode: 'lexical', authorId: 'mem_b', limit: 10,
+    });
+    assert.equal(byAuthorB.hits.some((h) => h.id === 'note_active_rule'), false);
+    assert.equal(byAuthorB.hits[0]?.id, 'msg_recent_full');
+  } finally {
+    await index.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -5,6 +5,7 @@ import type { MemoryDoc } from 'hostlet/sdk';
 export type VectorBatchItem = { id: string; fingerprint: string; text: string };
 export type VectorEntry = { id: string; fingerprint: string; vector: Float32Array };
 export type VectorHit = { id: string; score: number };
+export type VectorRecall = { main: VectorHit[]; notes: VectorHit[] };
 export type VectorScope = { sql: string; args: SQLInputValue[] };
 
 export const MIN_SIMILARITY = 0.35;
@@ -86,41 +87,70 @@ export function searchVectors(
   k: number,
   minSimilarity = MIN_SIMILARITY,
 ): VectorHit[] {
-  if (k <= 0 || queryVector.length === 0) return [];
+  return searchVectorsWithNotes(db, model, queryVector, scope, k, false, minSimilarity).main;
+}
+
+type TopK = { items: VectorHit[]; minIdx: number; minScore: number };
+
+function pushTopK(bucket: TopK, hit: VectorHit, k: number) {
+  const { items } = bucket;
+  if (items.length < k) {
+    items.push(hit);
+    if (hit.score < bucket.minScore) {
+      bucket.minScore = hit.score;
+      bucket.minIdx = items.length - 1;
+    }
+    return;
+  }
+  if (hit.score <= bucket.minScore) return;
+  items[bucket.minIdx] = hit;
+  let minIdx = 0;
+  let minScore = items[0]!.score;
+  for (let i = 1; i < items.length; i++) {
+    if (items[i]!.score < minScore) {
+      minScore = items[i]!.score;
+      minIdx = i;
+    }
+  }
+  bucket.minIdx = minIdx;
+  bucket.minScore = minScore;
+}
+
+/** Single-pass streaming cosine NN search, optionally also tracking top-K active notes separately. */
+export function searchVectorsWithNotes(
+  db: DatabaseSync,
+  model: string,
+  queryVector: Float32Array,
+  scope: VectorScope,
+  k: number,
+  separateNotes: boolean,
+  minSimilarity = MIN_SIMILARITY,
+): VectorRecall {
+  if (k <= 0 || queryVector.length === 0) return { main: [], notes: [] };
   const q = normalizeVector(queryVector);
   const dim = q.length;
-  const top: VectorHit[] = [];
-  let minIdx = -1;
-  let minScore = Infinity;
-
-  const updateMin = () => {
-    minIdx = 0;
-    minScore = top[0]!.score;
-    for (let i = 1; i < top.length; i++) {
-      if (top[i]!.score < minScore) {
-        minScore = top[i]!.score;
-        minIdx = i;
-      }
-    }
-  };
+  const main: TopK = { items: [], minIdx: -1, minScore: Infinity };
+  const notes: TopK = { items: [], minIdx: -1, minScore: Infinity };
 
   const stmt = db.prepare(
-    `SELECT m.id, v.vector FROM item_vectors v JOIN items m ON m.id = v.item WHERE v.model = ? AND v.dim = ?${scope.sql}`,
+    `SELECT m.id, m.kind, m.state, v.vector FROM item_vectors v JOIN items m ON m.id = v.item WHERE v.model = ? AND v.dim = ?${scope.sql}`,
   );
-  for (const row of stmt.iterate(model, dim, ...scope.args) as Iterable<{ id: string; vector: Uint8Array }>) {
+  for (const row of stmt.iterate(model, dim, ...scope.args) as Iterable<{ id: string; kind: string; state: string; vector: Uint8Array }>) {
     const raw = row.vector;
     if (raw.byteLength !== dim * 4) continue;
     const vec = new Float32Array(raw.buffer, raw.byteOffset, dim);
     let dot = 0;
     for (let i = 0; i < dim; i++) dot += vec[i]! * q[i]!;
     if (dot < minSimilarity) continue;
-    if (top.length < k) {
-      top.push({ id: row.id, score: dot });
-      if (top.length === k) updateMin();
-    } else if (dot > minScore) {
-      top[minIdx] = { id: row.id, score: dot };
-      updateMin();
+    const hit = { id: row.id, score: dot };
+    pushTopK(main, hit, k);
+    if (separateNotes && row.kind === 'note' && row.state === 'active') {
+      pushTopK(notes, hit, k);
     }
   }
-  return top.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  const sortHits = (list: VectorHit[]) => list.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  return {
+    main: sortHits(main.items),
+    notes: separateNotes ? sortHits(notes.items) : [],
+  };
 }

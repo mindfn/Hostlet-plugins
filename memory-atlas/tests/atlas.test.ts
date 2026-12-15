@@ -243,7 +243,15 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     const after = await search(host, 'updatedcorpusmarker', { mode: 'lexical' });
     assert.deepEqual(new Set(after.hits.map(({ kind }) => kind)), new Set(['file', 'message', 'note']));
     await memory.rebuild();
-    assert.deepEqual(await search(host, 'updatedcorpusmarker', { mode: 'lexical' }), after);
+    const rebuilt = await search(host, 'updatedcorpusmarker', { mode: 'lexical' });
+    const withoutScore = (res: typeof after) => ({
+      ...res,
+      hits: res.hits.map(({ score: _score, ...rest }) => rest),
+    });
+    assert.deepEqual(withoutScore(rebuilt), withoutScore(after));
+    for (let i = 0; i < after.hits.length; i++) {
+      assert.ok(Math.abs((rebuilt.hits[i]!.score ?? 0) - (after.hits[i]!.score ?? 0)) < 1e-4);
+    }
     assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
     assert.equal(existsSync(join(home, 'plugins', 'memory', 'atlas-store')), false);
     const db = new DatabaseSync(join(home, 'plugins', 'memory', 'engines', 'atlas', 'index.db'), { readOnly: true });

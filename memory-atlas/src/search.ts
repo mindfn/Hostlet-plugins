@@ -1,15 +1,15 @@
-// Adapted from Clowder AI's SqliteEvidenceStore.ts, retrieval-fts.ts, and mmr.ts.
-// See THIRD_PARTY_NOTICES.md.
+// Adapted from Clowder AI's SqliteEvidenceStore.ts, KnowledgeResolver.ts, retrieval-fts.ts,
+// consumption-prior.ts (KIND_HALF_LIVES), and mmr.ts. See THIRD_PARTY_NOTICES.md.
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type { MemoryDoc, MemorySearchFilters, MemorySearchResult, RankedDoc } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
 import { words } from './model.ts';
 import type { Family } from './model.ts';
-import { searchVectors } from './vector-store.ts';
+import { searchVectorsWithNotes } from './vector-store.ts';
 
-export type IndexRow = { id: string; family: Family; doc: string; createdAt: number };
+export type IndexRow = { id: string; family: Family; kind?: string; doc: string; createdAt: number };
 type MatchRow = IndexRow & { body?: string; heading?: string; line?: number; endLine?: number; rank?: number };
-type Candidate = MatchRow & { score: number; focus?: string[]; exact?: boolean };
+type Candidate = MatchRow & { score: number; focus?: string[] };
 
 export type SearchVectorQuery = { model: string; vector: Float32Array };
 
@@ -22,9 +22,28 @@ const MAX_SEEDS = 16;
 export const RRF_K = 60;
 export const CJK_NN_WEIGHT = 1.5;
 const MMR_LAMBDA = 0.7;
-const RECENCY_HALF_LIFE_DAYS = 30;
-const RECENCY_GAMMA = 0.002;
 const DAY_MS = 86_400_000;
+const NOTE_MIN_REL_COVERAGE = 0.6;
+const NOTE_NN_MIN_REL_SIM = 0.85;
+
+// Clowder consumption-prior.ts KIND_HALF_LIVES:
+// chat messages decay with T=14d (thread), notes & Atlas facts never decay (null), others T=45d.
+export const KIND_HALF_LIVES: Record<string, number | null> = {
+  message: 14,
+  note: null,
+  file: 45,
+  page: 45,
+  topic: 45,
+};
+export const DEFAULT_HALF_LIFE_DAYS = 45;
+
+export function recencyFactor(family: Family, kind: string | undefined, createdAt: number, now = Date.now()): number {
+  if (family !== 'corpus') return 1.0;
+  const halfLife = kind && Object.hasOwn(KIND_HALF_LIVES, kind) ? KIND_HALF_LIVES[kind]! : DEFAULT_HALF_LIFE_DAYS;
+  if (halfLife === null) return 1.0;
+  const ageDays = Math.max(0, (now - createdAt) / DAY_MS);
+  return halfLife / (halfLife + ageDays);
+}
 
 export function hasCJKCharacters(text: string): boolean {
   return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text);
@@ -67,15 +86,48 @@ export function buildProgressiveFtsQueries(tokens: string[]): string[] {
   return queries;
 }
 
+function shouldRecallNotesSeparately(kinds?: string[]): boolean {
+  if (!kinds || !kinds.length) return true;
+  return kinds.includes('note') && kinds.some((kind) => kind !== 'note');
+}
+
 function filters(opts: MemorySearchFilters) {
   const where: string[] = [];
   const args: SQLInputValue[] = [];
   if (!opts.includeRetired) where.push("m.state = 'active'");
+  if (opts.authorId !== undefined) {
+    where.push("json_extract(m.doc, '$.meta.authorId') = ?");
+    args.push(opts.authorId);
+  }
   if (opts.topicIds) { where.push('m.topic_id IN (SELECT value FROM json_each(?))'); args.push(list(opts.topicIds)); }
   if (opts.kinds) { where.push('m.kind IN (SELECT value FROM json_each(?))'); args.push(list(opts.kinds)); }
   if (opts.since !== undefined) { where.push('m.created_at >= ?'); args.push(opts.since); }
   if (opts.until !== undefined) { where.push('m.created_at <= ?'); args.push(opts.until); }
   return { sql: where.map((test) => ' AND ' + test).join(''), args };
+}
+
+function docTokenSet(doc: MemoryDoc): Set<string> {
+  const raw = [doc.title, doc.text, ...doc.topicPath, ...doc.tags, doc.who].join(' ');
+  const tokens = new Set<string>();
+  for (const token of words(raw)) {
+    tokens.add(token);
+    if (/[._/-]/.test(token)) {
+      for (const part of token.split(/[._/-]+/)) {
+        if (part) tokens.add(part);
+      }
+    }
+  }
+  return tokens;
+}
+
+export function queryTokenMatchCount(doc: MemoryDoc, uniqueQueryTokens: string[]): number {
+  if (!uniqueQueryTokens.length) return 0;
+  const tokens = docTokenSet(doc);
+  let matched = 0;
+  for (const token of uniqueQueryTokens) {
+    if (tokens.has(token)) matched++;
+  }
+  return matched;
 }
 
 function excerpt(text: string, tokens: string[]) {
@@ -85,8 +137,12 @@ function excerpt(text: string, tokens: string[]) {
   return (start ? '…' : '') + text.slice(start);
 }
 
-function hit(row: Candidate, tokens: string[]): RankedDoc {
-  const doc = JSON.parse(row.doc) as MemoryDoc;
+function hit(row: Candidate, tokens: string[], parsedDocs: Map<string, MemoryDoc>): RankedDoc {
+  let doc = parsedDocs.get(row.id);
+  if (!doc) {
+    doc = JSON.parse(row.doc) as MemoryDoc;
+    parsedDocs.set(row.id, doc);
+  }
   const text = row.body ?? doc.text;
   return { ...doc, score: row.score, match: {
     text: excerpt(text, row.focus ?? tokens),
@@ -145,14 +201,14 @@ function hydrateEntityMentionDocs(db: DatabaseSync, ids: string[], scope: Return
       SELECT item,passage,'mentions' FROM entity_mentions WHERE entity=? AND first_hit=1
     ) SELECT b.item,b.passage,b.kind FROM bindings b JOIN items m ON m.id=b.item WHERE 1` +
     scope.sql + ' ORDER BY b.kind, ' + ORDER + ' LIMIT 32');
-  const read = db.prepare(`SELECT m.id,m.family,m.doc,m.created_at AS createdAt,
+  const read = db.prepare(`SELECT m.id,m.family,m.kind,m.doc,m.created_at AS createdAt,
       p.body,p.heading,p.start_line AS line,p.end_line AS endLine
     FROM items m LEFT JOIN passages p ON p.item=m.id AND p.id=? WHERE m.id=?`);
-  const results: (MatchRow & { entityId: string; kind: string })[] = [];
+  const results: (MatchRow & { entityId: string; kindTag: string })[] = [];
   for (const id of ids) {
     for (const binding of find.all(id, id, ...scope.args)) {
       const row = read.get(binding.passage ?? null, String(binding.item)) as MatchRow | undefined;
-      if (row) results.push({ ...row, entityId: id, kind: String(binding.kind) });
+      if (row) results.push({ ...row, entityId: id, kindTag: String(binding.kind) });
     }
   }
   return results;
@@ -163,15 +219,16 @@ function lexicalSearch(
   queryTokens: string[],
   scope: ReturnType<typeof filters>,
   poolLimit: number,
+  extraWhere = '',
 ): MatchRow[] {
   const ftsQueries = buildProgressiveFtsQueries(queryTokens);
   if (!ftsQueries.length) return [];
   const statement = db.prepare(
-    `SELECT m.id, m.family, m.doc, m.created_at AS createdAt,
+    `SELECT m.id, m.family, m.kind, m.doc, m.created_at AS createdAt,
       p.body, p.heading, p.start_line AS line, p.end_line AS endLine,
       bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank
     FROM words JOIN passages p ON p.id = words.rowid JOIN items m ON m.id = p.item
-    WHERE words MATCH ?` + scope.sql + ' ORDER BY rank, ' + ORDER + ', p.start_line LIMIT ?',
+    WHERE words MATCH ?` + scope.sql + extraWhere + ' ORDER BY rank, ' + ORDER + ', p.start_line LIMIT ?',
   );
   for (const ftsQuery of ftsQueries) {
     const seen = new Set<string>();
@@ -187,14 +244,39 @@ function lexicalSearch(
   return [];
 }
 
-function recencyBonus(row: IndexRow, now: number): number {
-  // Timeless cognitive facts, notes, and files never decay (T = infinity).
-  if (row.family !== 'corpus') return 0;
-  const doc = JSON.parse(row.doc) as MemoryDoc;
-  if (doc.kind !== 'message') return 0;
-  const ageDays = Math.max(0, (now - row.createdAt) / DAY_MS);
-  const decay = RECENCY_HALF_LIFE_DAYS / (RECENCY_HALF_LIFE_DAYS + ageDays);
-  return RECENCY_GAMMA * (decay - 0.5);
+// Active-note separate recall + coverage-gated RRF fusion:
+// Active notes relax independently so high-volume messages or files matching all terms never
+// prevent relevant notes from entering the candidate pool, while low-coverage notes (e.g. matching
+// only 1 anchor token in a multi-term query) are filtered out rather than unconditionally boosted.
+function recallLexicalWithActiveNotes(
+  db: DatabaseSync,
+  queryTokens: string[],
+  uniqueTokens: string[],
+  scope: ReturnType<typeof filters>,
+  poolLimit: number,
+  separateNotes: boolean,
+  parseDoc: (row: IndexRow) => MemoryDoc,
+) {
+  const mainRows = lexicalSearch(db, queryTokens, scope, poolLimit);
+  const noteRows = separateNotes
+    ? lexicalSearch(db, queryTokens, scope, poolLimit, " AND m.family = 'corpus' AND m.kind = 'note' AND m.state = 'active'")
+    : [];
+
+  const mainTopMatched = mainRows.length
+    ? Math.max(...mainRows.slice(0, 5).map((row) => queryTokenMatchCount(parseDoc(row), uniqueTokens)))
+    : 0;
+
+  const qualifiedNotes: { row: MatchRow; score: number }[] = [];
+  for (const [noteRank, row] of noteRows.entries()) {
+    const matched = queryTokenMatchCount(parseDoc(row), uniqueTokens);
+    if (mainTopMatched > 0 && uniqueTokens.length > 1) {
+      const rel = matched / mainTopMatched;
+      if (matched < mainTopMatched && (matched < 2 || rel < NOTE_MIN_REL_COVERAGE)) continue;
+    }
+    const missing = Math.max(0, mainTopMatched - matched);
+    qualifiedNotes.push({ row, score: 1.0 / (RRF_K + noteRank + missing) });
+  }
+  return { mainRows, qualifiedNotes, mainTopMatched };
 }
 
 export function search(
@@ -209,25 +291,45 @@ export function search(
   // Degrade semantic mode cleanly to lexical if embedding model is unavailable.
   const mode = requestedMode === 'semantic' && !vectorQuery ? 'lexical' : requestedMode;
   const queryTokens = words(query).slice(0, 16);
-  const cols = 'm.id, m.family, m.doc, m.created_at AS createdAt';
+  const uniqueTokens = [...new Set(queryTokens)];
+  const cols = 'm.id, m.family, m.kind, m.doc, m.created_at AS createdAt';
   const poolSize = Math.min(Math.max(opts.limit * 4, 20), 100);
+  const separateNotes = shouldRecallNotesSeparately(opts.kinds);
+  const now = Date.now();
+  const parsedDocs = new Map<string, MemoryDoc>();
+  const parseDoc = (row: IndexRow): MemoryDoc => {
+    let doc = parsedDocs.get(row.id);
+    if (!doc) {
+      doc = JSON.parse(row.doc) as MemoryDoc;
+      parsedDocs.set(row.id, doc);
+    }
+    return doc;
+  };
 
   if (/^atlas_(?:event|profile)_[\w-]+$/.test(query)) {
     const rows = db.prepare('SELECT ' + cols + ' FROM items m WHERE m.id = ?' + scope.sql + ' ORDER BY ' + ORDER)
       .all(query, ...scope.args) as IndexRow[];
-    return { by: 'exact', total: rows.length, hits: rows.slice(0, opts.limit).map((row) => hit({ ...row, score: 1 }, queryTokens)) };
+    return { by: 'exact', total: rows.length, hits: rows.slice(0, opts.limit).map((row) => hit({ ...row, score: 1 }, queryTokens, parsedDocs)) };
   }
 
-  // Layer 13: pure semantic NN ordering (Clowder mode=semantic)
+  // Layer 13: semantic NN ordering (main pool + active-note pool, ranked by true similarity * recency)
   if (mode === 'semantic' && vectorQuery) {
-    const nnHits = searchVectors(db, vectorQuery.model, vectorQuery.vector, scope, poolSize);
+    const nn = searchVectorsWithNotes(db, vectorQuery.model, vectorQuery.vector, scope, poolSize, separateNotes);
     const read = db.prepare('SELECT ' + cols + ' FROM items m WHERE m.id = ?');
-    const hits: RankedDoc[] = [];
-    for (const item of nnHits.slice(0, opts.limit)) {
+    const seen = new Map<string, Candidate>();
+    for (const item of [...nn.main, ...nn.notes]) {
+      if (seen.has(item.id)) continue;
       const row = read.get(item.id) as IndexRow | undefined;
-      if (row) hits.push(hit({ ...row, score: item.score }, queryTokens));
+      if (!row) continue;
+      const score = item.score * recencyFactor(row.family, row.kind, row.createdAt, now);
+      seen.set(item.id, { ...row, score });
     }
-    return { by: 'semantic', total: nnHits.length, hits };
+    const ordered = [...seen.values()].sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    return {
+      by: 'semantic',
+      total: ordered.length,
+      hits: ordered.slice(0, opts.limit).map((row) => hit(row, queryTokens, parsedDocs)),
+    };
   }
 
   const candidates = new Map<string, Candidate>();
@@ -258,80 +360,139 @@ export function search(
     }
   };
 
-  // Leg 1: BM25 (FTS5 + Progressive Relaxation)
-  const bm25Rows = queryTokens.length && mode !== 'entity'
-    ? lexicalSearch(db, queryTokens, scope, mode === 'atlas' ? poolSize : Math.max(poolSize, opts.limit))
-    : [];
+  // Leg 1: BM25 (FTS5 + Progressive Relaxation + coverage-gated active-note recall)
+  const bm25Limit = mode === 'atlas' ? poolSize : Math.max(poolSize, opts.limit);
+  const { mainRows, qualifiedNotes, mainTopMatched } = queryTokens.length && mode !== 'entity'
+    ? recallLexicalWithActiveNotes(db, queryTokens, uniqueTokens, scope, bm25Limit, separateNotes, parseDoc)
+    : { mainRows: [] as MatchRow[], qualifiedNotes: [] as { row: MatchRow; score: number }[], mainTopMatched: 0 };
+
+  // Merge main BM25 and qualified active notes using max per doc (never double-counting notes already in main).
+  const bm25Rrf = new Map<string, { row: MatchRow; score: number }>();
+  for (const [rank, row] of mainRows.entries()) {
+    bm25Rrf.set(row.id, { row, score: 1.0 / (RRF_K + rank) });
+  }
+  let noteLegChangedPool = false;
+  for (const { row, score } of qualifiedNotes) {
+    const existing = bm25Rrf.get(row.id);
+    if (!existing || score > existing.score) {
+      bm25Rrf.set(row.id, { row: existing?.row ?? row, score });
+      noteLegChangedPool = true;
+    }
+  }
 
   if (mode === 'atlas') {
-    const useRrf = true;
     const nnWeight = hasCJKCharacters(query) ? CJK_NN_WEIGHT : 1.0;
 
-    // BM25 RRF contribution
-    for (const [rank, row] of bm25Rows.entries()) {
-      addScore(row, 1.0 / (RRF_K + rank));
+    // BM25 RRF contributions (main + coverage-qualified active notes)
+    for (const { row, score } of bm25Rrf.values()) {
+      addScore(row, score);
     }
 
-    // Leg 2: Vector NN RRF contribution (when model is running)
-    const nnHits = vectorQuery ? searchVectors(db, vectorQuery.model, vectorQuery.vector, scope, poolSize) : [];
-    if (nnHits.length) {
+    // Leg 2: Vector NN RRF contributions (main + similarity-qualified active notes, no double-counting)
+    const nn = vectorQuery
+      ? searchVectorsWithNotes(db, vectorQuery.model, vectorQuery.vector, scope, poolSize, separateNotes)
+      : { main: [], notes: [] };
+    if (nn.main.length || nn.notes.length) {
       const read = db.prepare('SELECT ' + cols + ' FROM items m WHERE m.id = ?');
-      for (const [rank, item] of nnHits.entries()) {
-        const row = read.get(item.id) as IndexRow | undefined;
-        if (row) addScore(row, nnWeight / (RRF_K + rank));
+      const nnRrf = new Map<string, number>();
+      const mainTopSim = nn.main[0]?.score ?? 0;
+      for (const [rank, item] of nn.main.entries()) {
+        nnRrf.set(item.id, nnWeight / (RRF_K + rank));
+      }
+      for (const [rank, item] of nn.notes.entries()) {
+        if (mainTopSim > 0 && item.score < mainTopSim * NOTE_NN_MIN_REL_SIM) continue;
+        const score = nnWeight / (RRF_K + rank);
+        if (score > (nnRrf.get(item.id) ?? 0)) nnRrf.set(item.id, score);
+      }
+      for (const [id, score] of nnRrf) {
+        const row = read.get(id) as IndexRow | undefined;
+        if (row) addScore(row, score);
       }
     }
 
-    // Leg 3: Entity / Alias resolution (hydrateEntityMentionDocs)
+    // Leg 3: Entity / Alias resolution (hydrateEntityMentionDocs).
+    // Deduplicate per document so the Entity leg contributes at most one bounded RRF score
+    // (like BM25, Vector NN, and Graph) rather than stacking N * 0.9/K across multiple automatic entities.
     const resolved = catalog.resolve(query);
     const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
     const entityRows = hydrateEntityMentionDocs(db, entityIds, scope);
-    let aboutRank = 0;
-    let mentionRank = 0;
+    const aboutDocs = new Map<string, { row: MatchRow; focus: string[]; hits: number }>();
+    const mentionDocs = new Map<string, { row: MatchRow; focus: string[]; hits: number }>();
     for (const row of entityRows) {
       const focus = words(catalog.get(row.entityId)!.name);
-      if (row.kind === 'about') {
-        // Curated cognitive facts (profiles/events) for matched entities surface strongly
-        addScore(row, 1.35 / (RRF_K + aboutRank++), focus);
-      } else {
-        addScore(row, 0.9 / (RRF_K + mentionRank++), focus);
+      const bucket = row.kindTag === 'about' ? aboutDocs : mentionDocs;
+      const existing = bucket.get(row.id);
+      if (!existing) bucket.set(row.id, { row, focus, hits: 1 });
+      else existing.hits++;
+    }
+    const orderEntity = (entries: Iterable<{ row: MatchRow; focus: string[]; hits: number }>) =>
+      [...entries].sort((a, b) => b.hits - a.hits || b.row.createdAt - a.row.createdAt || a.row.id.localeCompare(b.row.id));
+    for (const [rank, { row, focus }] of orderEntity(aboutDocs.values()).entries()) {
+      addScore(row, 1.35 / (RRF_K + rank), focus);
+    }
+    for (const [rank, { row, focus }] of orderEntity(mentionDocs.values()).entries()) {
+      if (aboutDocs.has(row.id)) continue;
+      // When a multi-token query already has strong BM25 hits, gate entity-only mentions
+      // by query-token coverage so a brand-new note matching only a single anchor entity
+      // cannot outrank documents that match the full multi-term query.
+      let weight = 0.9;
+      if (mainTopMatched > 1 && uniqueTokens.length > 1 && !bm25Rrf.has(row.id)) {
+        const matched = queryTokenMatchCount(parseDoc(row), uniqueTokens);
+        const rel = matched / mainTopMatched;
+        if (matched < 2 || rel < NOTE_MIN_REL_COVERAGE) weight = 0.25 * rel;
       }
+      addScore(row, weight / (RRF_K + rank), focus);
     }
 
-    // Leg 4: 1-hop Graph expansion from top lexical + NN seeds
-    const seedIds = [...new Set([
-      ...bm25Rows.slice(0, MAX_SEEDS).map((r) => r.id),
-      ...nnHits.slice(0, MAX_SEEDS).map((r) => r.id),
-    ])].slice(0, MAX_SEEDS);
-    if (seedIds.length && useRrf) {
+    // Leg 4: 1-hop Graph expansion from interleaved seeds (main BM25 + qualified notes + NN).
+    // Only newly discovered neighbors receive a single bounded graph RRF contribution so chat
+    // thread siblings cannot self-echo and inflate stale messages above qualified notes.
+    const seedIds: string[] = [];
+    const seenSeeds = new Set<string>();
+    const addSeed = (id: string) => {
+      if (seenSeeds.size >= MAX_SEEDS || seenSeeds.has(id)) return;
+      seenSeeds.add(id);
+      seedIds.push(id);
+    };
+    const qualifiedNoteIds = qualifiedNotes.map((n) => n.row.id);
+    const maxLen = Math.max(mainRows.length, qualifiedNoteIds.length, nn.main.length);
+    for (let i = 0; i < maxLen && seenSeeds.size < MAX_SEEDS; i++) {
+      if (mainRows[i]) addSeed(mainRows[i]!.id);
+      if (qualifiedNoteIds[i]) addSeed(qualifiedNoteIds[i]!);
+      if (nn.main[i]) addSeed(nn.main[i]!.id);
+    }
+    if (seedIds.length) {
       const related = db.prepare('SELECT ' + cols + `
         FROM (SELECT target AS node FROM edges WHERE source=? UNION SELECT source AS node FROM edges WHERE target=?) near
         JOIN items m ON m.id = near.node WHERE 1` + scope.sql + ' ORDER BY ' + ORDER + ' LIMIT 8');
+      const expanded = new Map<string, { row: IndexRow; seedRank: number }>();
       for (const [seedRank, seedId] of seedIds.entries()) {
         for (const row of related.all(seedId, seedId, ...scope.args) as IndexRow[]) {
-          addScore(row, 0.55 / (RRF_K + seedRank));
+          if (candidates.has(row.id) || expanded.has(row.id)) continue;
+          expanded.set(row.id, { row, seedRank });
         }
       }
-    }
-
-    // Gentle recency adjustment on ephemeral messages only
-    const now = Date.now();
-    for (const candidate of candidates.values()) {
-      candidate.score += recencyBonus(candidate, now);
+      for (const { row, seedRank } of expanded.values()) {
+        addScore(row, 0.55 / (RRF_K + seedRank));
+      }
     }
   } else {
     // lexical / entity / timeline modes
-    let best = 0;
-    for (const row of bm25Rows) {
-      best ||= -row.rank!;
-      setMaxScore(row, 0.9 * (-row.rank! / best));
+    if (noteLegChangedPool) {
+      for (const { row, score } of bm25Rrf.values()) addScore(row, score);
+    } else {
+      let best = 0;
+      for (const row of mainRows) {
+        best ||= -row.rank!;
+        setMaxScore(row, 0.9 * (-row.rank! / best));
+      }
     }
     if (mode !== 'lexical') {
       const resolved = catalog.resolve(query);
       const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
       for (const row of hydrateEntityMentionDocs(db, entityIds, scope)) {
         const focus = words(catalog.get(row.entityId)!.name);
-        setMaxScore(row, row.kind === 'about' ? 1 : 0.78, focus);
+        setMaxScore(row, row.kindTag === 'about' ? 1 : 0.78, focus);
       }
       if (mode === 'timeline' && query === '*') {
         for (const row of db.prepare('SELECT ' + cols + " FROM items m WHERE m.family IS NOT 'profile'" + scope.sql + ' ORDER BY ' + ORDER)
@@ -340,7 +501,15 @@ export function search(
     }
   }
 
-  const eventSources = new Set([...candidates.values()].filter(({ family }) => family === 'event').map(({ doc }) => (JSON.parse(doc) as MemoryDoc).id));
+  // Layer 10: Kind-based recency decay T / (T + ageDays) (KIND_HALF_LIVES: message=14, note=null, rest=45)
+  // Applied only after relevance gating so recency adjusts relative order among relevant candidates.
+  if (mode !== 'timeline') {
+    for (const candidate of candidates.values()) {
+      candidate.score *= recencyFactor(candidate.family, candidate.kind, candidate.createdAt, now);
+    }
+  }
+
+  const eventSources = new Set([...candidates.values()].filter(({ family }) => family === 'event').map((row) => parseDoc(row).id));
   const order = [...candidates.values()].filter((row) => mode !== 'timeline' || (
     row.family !== 'profile' && (row.family === 'event' || !eventSources.has(row.id))
   )).sort((a, b) =>
@@ -350,7 +519,7 @@ export function search(
 
   const anchored = new Map<string, RankedDoc>();
   for (const row of order) {
-    const doc = hit(row, queryTokens);
+    const doc = hit(row, queryTokens, parsedDocs);
     const previous = anchored.get(doc.id);
     if (!previous) anchored.set(doc.id, doc);
     else if (row.family !== 'corpus' && mode !== 'timeline' && previous.match?.text && previous.match.text.length < 220) {
