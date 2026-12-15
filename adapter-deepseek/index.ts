@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acpClientPlugin, type AcpRpcError } from 'hostlet/adapter-kit';
-import type { ApiKey, Home, Plugin } from 'hostlet/sdk';
+import type { ApiKey, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { CREDENTIALS_FILE, readAccountToken } from './credentials.ts';
 
@@ -113,12 +113,16 @@ function buildKeyPatch(key: ApiKey, modelId: string, contextWindow?: number): { 
   };
 }
 
-export function deepseekAdapterPlugin(home: Home): Plugin {
+export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): Plugin {
+  const pluginId = ext?.id ?? 'adapter-deepseek';
+  const version = ext?.manifest?.version;
+  const icon = `/api/plugins/${encodeURIComponent(pluginId)}/icon${version ? `?v=${encodeURIComponent(version)}` : ''}`;
   return acpClientPlugin(
     sdk,
     {
       id: 'deepseek',
       title: 'DeepSeek',
+      icon,
       command: 'dsh',
       args: ['--profile', 'acp'],
       memberTemplate: { name: 'DeepSeek' },

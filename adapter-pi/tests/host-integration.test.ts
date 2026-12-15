@@ -15,6 +15,7 @@ process.env.HOSTLET_LOG = 'silent';
 // @ts-expect-error test-only virtual specifier resolved by tests/sdk-loader.mjs
 const { startHost } = (await import('hostlet/main')) as {
   startHost(argv: string[]): Promise<{
+    url: string;
     runtime: { get(name: string): any };
     stop(): Promise<void>;
   }>;
@@ -172,11 +173,21 @@ test('adapter-pi installs from npm pack archive into isolated host, runs platfor
 
   // 1. Install from local archive and verify adapter registration.
   await entry.invoke('host.plugin_install', { source: { kind: 'local-archive', path: tgzPath } });
-  const plugins = await entry.invoke('host.plugins', {}) as Array<{ name: string; state: string; external?: boolean }>;
+  const plugins = await entry.invoke('host.plugins', {}) as Array<{ name: string; state: string; external?: boolean; icon?: string }>;
   const piPlugin = plugins.find((p) => p.name === 'adapter-pi');
   assert.equal(piPlugin?.state, 'started');
   assert.equal(piPlugin?.external, true);
+  assert.match(piPlugin?.icon ?? '', /^\/api\/plugins\/adapter-pi\/icon(?:\?|$)/);
   assert.ok(instances.adapters().some((a: { name: string }) => a.name === 'pi'));
+  const adaptersRes = await fetch(`${host.url}/api/adapters`);
+  assert.equal(adaptersRes.status, 200);
+  const adapters = await adaptersRes.json() as Array<{ name: string; icon?: string }>;
+  const piClient = adapters.find((a) => a.name === 'pi');
+  assert.match(piClient?.icon ?? '', /^\/api\/plugins\/adapter-pi\/icon(?:\?|$)/);
+  const iconRes = await fetch(`${host.url}${piClient!.icon}`);
+  assert.equal(iconRes.status, 200);
+  assert.match(iconRes.headers.get('content-type') ?? '', /^image\/svg\+xml\b/);
+  assert.match(await iconRes.text(), /<title>Pi<\/title>/);
 
   // 2. Register two Hostlet API keys pointing to local mock OpenAI endpoint and create a pi member.
   const key1 = await entry.invoke('keys.save', {

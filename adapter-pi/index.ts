@@ -29,9 +29,10 @@ async function piOptions(_fresh?: boolean, key?: ApiKey): Promise<ConfigField[]>
   return fields;
 }
 
-export function createPiAdapter(deps: PiInstanceDependencies): Adapter {
+export function createPiAdapter(deps: PiInstanceDependencies, options?: { icon?: string }): Adapter {
   return {
     title: 'Pi（内置）',
+    ...(options?.icon ? { icon: options.icon } : {}),
     memberTemplate: {
       name: 'Pi',
       color: { primary: '#6E7BF2' },
@@ -47,8 +48,10 @@ export function createPiAdapter(deps: PiInstanceDependencies): Adapter {
 
 export default function adapterPiPlugin(home: Home, ext?: ExternalPluginContext): Plugin {
   const pluginId = ext?.id ?? 'adapter-pi';
+  const version = ext?.manifest?.version;
+  const icon = `/api/plugins/${encodeURIComponent(pluginId)}/icon${version ? `?v=${encodeURIComponent(version)}` : ''}`;
   const sessionsDir = home.path('data', pluginId, 'sessions');
-  const adapter = createPiAdapter({ sessionsDir });
+  const adapter = createPiAdapter({ sessionsDir }, { icon });
   return {
     name: pluginId,
     title: 'Pi（内置）',

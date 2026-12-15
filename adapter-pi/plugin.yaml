@@ -1,5 +1,6 @@
 pluginId: adapter-pi
-version: 0.1.0-alpha.1
+version: 0.1.0-alpha.2
+icon: icon.svg
 name: Pi（内置）
 description:
   default: 基于 pi 分层内核（pi-agent-core / pi-ai / pi-mcp）的进程内 Agent Loop 适配器，用户持 API Key 即可使用，无需另装外部客户端。

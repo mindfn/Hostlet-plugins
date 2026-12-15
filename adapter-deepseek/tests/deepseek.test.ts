@@ -23,17 +23,24 @@ async function installedHost(t: TestContext) {
 
 test('installs the external DeepSeek adapter with account and API key capabilities', async (t) => {
   const { h, entry } = await installedHost(t);
-  const plugins = await entry.invoke('host.plugins', {}) as { name: string; state: string; external?: boolean }[];
+  const plugins = await entry.invoke('host.plugins', {}) as { name: string; state: string; external?: boolean; icon?: string }[];
   const plugin = plugins.find(({ name }) => name === 'adapter-deepseek');
   assert.equal(plugin?.state, 'started');
   assert.equal(plugin.external, true);
+  assert.match(plugin.icon ?? '', /^\/api\/plugins\/adapter-deepseek\/icon(?:\?|$)/);
 
   const response = await fetch(`${h.host.url}/api/adapters`);
   assert.equal(response.status, 200);
-  const clients = await response.json() as { name: string; capabilities: { accountMethods?: unknown[] } }[];
-  assert.deepEqual(clients.find(({ name }) => name === 'deepseek')?.capabilities.accountMethods, [
+  const clients = await response.json() as { name: string; icon?: string; capabilities: { accountMethods?: unknown[] } }[];
+  const deepseekClient = clients.find(({ name }) => name === 'deepseek');
+  assert.deepEqual(deepseekClient?.capabilities.accountMethods, [
     { id: 'login', name: 'DeepSeek 账号登录' },
   ]);
+  assert.match(deepseekClient?.icon ?? '', /^\/api\/plugins\/adapter-deepseek\/icon(?:\?|$)/);
+  const iconResponse = await fetch(`${h.host.url}${deepseekClient!.icon}`);
+  assert.equal(iconResponse.status, 200);
+  assert.match(iconResponse.headers.get('content-type') ?? '', /^image\/svg\+xml\b/);
+  assert.match(await iconResponse.text(), /<title>DeepSeek<\/title>/);
 
   const adapter = h.instances.adapters().find(({ name }) => name === 'deepseek')?.adapter;
   assert.ok(adapter);
@@ -144,8 +151,8 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
     { mode: 0o600 },
   );
   chmodSync(credFile, 0o600);
-  const browserOnly = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
-  assert.equal(browserOnly.find((k) => k.id === created.id)?.loggedIn, false);
+  const browserOnly = await entry.invoke('keys.credential_status', { id: created.id }) as { loggedIn?: boolean };
+  assert.equal(browserOnly.loggedIn, false);
 
   // Write a simulated dsh web account login grant alongside the browser-session record.
   writeFileSync(
@@ -169,8 +176,8 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
   );
   chmodSync(credFile, 0o600);
 
-  const listed = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
-  assert.equal(listed.find((k) => k.id === created.id)?.loggedIn, true);
+  const listed = await entry.invoke('keys.credential_status', { id: created.id }) as { loggedIn?: boolean };
+  assert.equal(listed.loggedIn, true);
 
   const member = h.members.save({
     name: 'DS Account Member', handle: 'dsacct', adapter: 'deepseek', key: created.id,
@@ -191,8 +198,8 @@ test('manages isolated DeepSeek accounts: login detection, account route patch, 
 
   // Logout via Hostlet keys plugin removes credentialFile directly without rewriting dsh's store.
   await entry.invoke('keys.account_logout', { id: created.id });
-  const afterLogout = await entry.invoke('keys.list', {}) as { id: string; loggedIn?: boolean }[];
-  assert.equal(afterLogout.find((k) => k.id === created.id)?.loggedIn, false);
+  const afterLogout = await entry.invoke('keys.credential_status', { id: created.id }) as { loggedIn?: boolean };
+  assert.equal(afterLogout.loggedIn, false);
   assert.equal(existsSync(credFile), false);
 });
 
