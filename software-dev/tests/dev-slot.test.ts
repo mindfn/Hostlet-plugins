@@ -500,14 +500,21 @@ test('queued waiter cleans up its .pending directory when terminated (POSIX)', {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const poolDir = join(dir, 'test');
-    await waitUntil(() => readdirSync(poolDir).some((name) => name.startsWith('.pending.')));
-    waiter.kill('SIGTERM');
-    const exitCode = await new Promise((resolveExit) => waiter.once('exit', (code) => resolveExit(code)));
-    assert.equal(exitCode, 143);
-    assert.equal(readdirSync(poolDir).some((name) => name.startsWith('.pending.')), false);
-
-    writeFileSync(release, '1');
-    assert.equal((await holder).code, 0);
+    // The reservation exists before the CLI has installed its signal handlers.
+    // A wait notice proves the process has entered the queue.
+    let notice = '';
+    waiter.stderr.on('data', (chunk) => { notice += chunk; });
+    const exited = new Promise((done) => waiter.once('exit', (code) => done(code)));
+    try {
+      await waitUntil(() => notice.includes('等待槽位'));
+      assert.ok(readdirSync(poolDir).some((name) => name.startsWith('.pending.')));
+      waiter.kill('SIGTERM');
+      assert.equal(await exited, 143);
+      assert.equal(readdirSync(poolDir).some((name) => name.startsWith('.pending.')), false);
+    } finally {
+      writeFileSync(release, '1');
+      assert.equal((await holder).code, 0);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

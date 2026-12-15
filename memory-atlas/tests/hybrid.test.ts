@@ -511,11 +511,11 @@ test('interrupted install survives upstream memory/plugin reload with preserved 
       log: ['fastembed ONNX · 剩余 20 GB', '$ uv pip install fastembed', '$ python embed.py --download'],
       updatedAt: Date.now(),
     }));
-    // Reload upstream memory plugin (which stops & restarts dependent Atlas, reproducing Pinion's incident!)
+    // Memory rebinds Atlas without restarting its plugin. Its routes mount after reconciliation.
     const waitAtlasEmbed = async () => {
       for (let i = 0; i < 60; i++) {
         const s = await (await req('/api/memory')).json();
-        if (s.engineId === 'atlas' && s.engine?.embed) return s;
+        if (s.engineId === 'atlas' && s.engine?.embed && s.sync?.state === 'ready') return s;
         await wait(50);
       }
       return await (await req('/api/memory')).json();
