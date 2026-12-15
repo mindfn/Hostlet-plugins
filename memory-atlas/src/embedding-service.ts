@@ -1,6 +1,6 @@
 // Adapted from Hostlet memory-embed and Clowder AI's EmbeddingService.ts / MemoryEmbeddingLifecycle.ts.
 // See THIRD_PARTY_NOTICES.md.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +34,11 @@ const messages = {
     stopped: '模型已停止',
     installed: 'Atlas 记忆模型 {model} 已安装。',
     installFailed: 'Atlas 嵌入模型没装成：{error}',
+    installInterrupted: '安装被中断，可重试',
+    phaseVenv: '准备运行环境…',
+    phaseRuntime: '安装运行库…',
+    phaseDownload: '下载模型…',
+    phaseDownloadMb: '下载模型 · 已下载 {mb} MB',
   },
   en: {
     stopFirst: 'Stop the model before changing this setting',
@@ -49,6 +54,11 @@ const messages = {
     stopped: 'The model stopped',
     installed: 'Atlas memory model {model} is installed.',
     installFailed: 'Failed to install Atlas embedding model: {error}',
+    installInterrupted: 'Installation was interrupted. Retry to continue.',
+    phaseVenv: 'Preparing Python environment…',
+    phaseRuntime: 'Installing runtime packages…',
+    phaseDownload: 'Downloading model…',
+    phaseDownloadMb: 'Downloading model · {mb} MB',
   },
 };
 
@@ -78,8 +88,39 @@ export interface EmbedStatus {
   vectorized: number;
   total: number;
   canUninstall: boolean;
+  progress?: string;
+  interrupted?: boolean;
   log: string[];
   error: string;
+}
+
+type PersistedInstallState = {
+  status: 'installing' | 'interrupted' | 'failed';
+  model: string;
+  backend: EmbedBackend;
+  phase?: string;
+  error?: string;
+  log: string[];
+  updatedAt: number;
+};
+
+function dirBytes(root: string): number {
+  if (!existsSync(root)) return 0;
+  let total = 0;
+  const stack = [root];
+  while (stack.length) {
+    const current = stack.pop()!;
+    let entries;
+    try { entries = readdirSync(current, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      try {
+        if (entry.isDirectory()) stack.push(full);
+        else if (entry.isFile()) total += statSync(full).size;
+      } catch { /* ignore transient download temp files */ }
+    }
+  }
+  return total;
 }
 
 export interface VectorProvider {
@@ -97,6 +138,7 @@ export class EmbeddingService implements VectorProvider {
   private readonly ext: ExternalPluginContext;
   private readonly dir: string;
   private readonly marker: string;
+  private readonly installStatePath: string;
   private readonly modelsDir: string;
   private readonly homeRoot: string;
   private readonly device: Device;
@@ -110,6 +152,8 @@ export class EmbeddingService implements VectorProvider {
   private onReady?: () => void;
   private currentState: ModelState = 'missing';
   private lastError = '';
+  private installProgress = '';
+  private installInterrupted = false;
   private lines: string[] = [];
   private dimensions = 0;
   private child?: Child;
@@ -126,6 +170,7 @@ export class EmbeddingService implements VectorProvider {
     this.dir = home.path('data', ext.id);
     this.homeRoot = home.path();
     this.marker = join(this.dir, 'installed.json');
+    this.installStatePath = join(this.dir, 'install-state.json');
     this.modelsDir = join(this.dir, 'models');
     this.device = device;
     this.preferred = this.saved()?.model ?? defaultModel(device);
@@ -170,6 +215,26 @@ export class EmbeddingService implements VectorProvider {
     return existsSync(this.marker) ? JSON.parse(readFileSync(this.marker, 'utf8')) : undefined;
   }
 
+  private readInstallState(): PersistedInstallState | undefined {
+    if (!existsSync(this.installStatePath)) return undefined;
+    try { return JSON.parse(readFileSync(this.installStatePath, 'utf8')) as PersistedInstallState; } catch { return undefined; }
+  }
+
+  private writeInstallState(state: PersistedInstallState) {
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      const tmp = this.installStatePath + '.tmp';
+      writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+      renameSync(tmp, this.installStatePath);
+    } catch { /* best-effort state persistence */ }
+  }
+
+  private clearInstallState() {
+    this.installInterrupted = false;
+    this.installProgress = '';
+    rmSync(this.installStatePath, { force: true });
+  }
+
   model(): string { return String(this.ext.config.get('model') || this.preferred); }
   vectorModel(): string { return vectorModelKey(this.runningModelId || this.model()); }
   private autoStart(): boolean { return this.ext.config.get('autoStart') !== false; }
@@ -204,8 +269,26 @@ export class EmbeddingService implements VectorProvider {
     this.active = true;
     this.onChanged = changed;
     this.onReady = onReady;
-    this.set(this.installed() ? 'stopped' : 'missing');
-    if (this.autoStart() && this.installed()) this.start();
+    if (this.installed()) {
+      this.clearInstallState();
+      this.set('stopped');
+      if (this.autoStart()) this.start();
+      return;
+    }
+    const persisted = this.readInstallState();
+    if (persisted && persisted.model === this.model()) {
+      this.lines = Array.isArray(persisted.log) ? persisted.log.slice(-40) : [];
+      if (persisted.status === 'failed') {
+        this.installInterrupted = false;
+        this.set('missing', persisted.error || this.text('installInterrupted'));
+      } else {
+        this.installInterrupted = true;
+        this.set('missing', this.text('installInterrupted'));
+      }
+      return;
+    }
+    this.installInterrupted = false;
+    this.set('missing');
   }
 
   async close() {
@@ -215,7 +298,8 @@ export class EmbeddingService implements VectorProvider {
     const run = this.stop();
     await Promise.all([this.cancelInstall(), run?.exited]);
     this.currentState = this.installed() ? 'stopped' : 'missing';
-    this.lastError = '';
+    this.installProgress = '';
+    if (!this.installInterrupted) this.lastError = '';
   }
 
   async dispose() {
@@ -240,6 +324,7 @@ export class EmbeddingService implements VectorProvider {
       }
       this.dimensions = 0;
       this.lines = [];
+      this.clearInstallState();
       this.set(this.installed() ? 'stopped' : 'missing');
     }
     if (install) this.beginInstall();
@@ -260,10 +345,12 @@ export class EmbeddingService implements VectorProvider {
       if (this.currentState === 'installing') throw this.failure(409, 'installing');
       const run = this.stop();
       await Promise.all([run?.exited, onStop?.()]);
-      for (const path of [this.venvOf('fastembed'), this.venvOf('mlx'), this.modelsDir, this.marker]) {
+      for (const path of [this.venvOf('fastembed'), this.venvOf('mlx'), this.modelsDir, this.marker, this.installStatePath]) {
         rmSync(path, { recursive: true, force: true });
       }
       this.dimensions = 0;
+      this.installInterrupted = false;
+      this.installProgress = '';
       this.lines = ['已卸载嵌入模型与运行环境，当前退化为 BM25 + 实体图谱检索。'];
       this.set('missing');
     }
@@ -282,6 +369,12 @@ export class EmbeddingService implements VectorProvider {
     }
   }
 
+  private setPhase(phase: string, model: string, backend: EmbedBackend) {
+    this.installProgress = phase;
+    this.writeInstallState({ status: 'installing', model, backend, phase, log: this.lines.slice(-40), updatedAt: Date.now() });
+    this.onChanged?.();
+  }
+
   private async runInstall(abort: AbortController) {
     const { signal } = abort;
     const selected = this.model();
@@ -291,8 +384,12 @@ export class EmbeddingService implements VectorProvider {
     const venv = this.venvOf(backend);
     const notices = this.ctx.get('notices');
     this.lines = [];
+    this.installInterrupted = false;
+    this.installProgress = this.text('phaseVenv');
     notices.removeKey('memory.install');
+    this.writeInstallState({ status: 'installing', model: selected, backend, phase: this.installProgress, log: [], updatedAt: Date.now() });
     this.set('installing');
+    let progressTimer: ReturnType<typeof setInterval> | undefined;
     try {
       const available = diskFreeGB(this.diskPath());
       if (available < 1) throw new Error(this.text('diskFull', { available: available.toFixed(1) }));
@@ -303,10 +400,12 @@ export class EmbeddingService implements VectorProvider {
       if (!uv && !(await onPath('python3'))) throw new Error(this.text('noPython'));
       signal.throwIfAborted();
       if (!existsSync(python)) {
+        this.setPhase(this.text('phaseVenv'), selected, backend);
         if (uv) await this.step(signal, 'uv', ['venv', '--python', backend === 'mlx' ? 'cpython-3.12-macos-aarch64-none' : '3.12', venv]);
         else if (backend === 'mlx') await this.step(signal, '/usr/bin/arch', ['-arm64', 'python3', '-m', 'venv', venv]);
         else await this.step(signal, 'python3', ['-m', 'venv', venv]);
       }
+      this.setPhase(this.text('phaseRuntime'), selected, backend);
       const pip = uv ? ['pip', 'install', '--python', python] : ['-m', 'pip', 'install'];
       try {
         await this.step(signal, uv ? 'uv' : python, [...pip, ...runtime]);
@@ -315,6 +414,20 @@ export class EmbeddingService implements VectorProvider {
         this.note(`装运行库没成功（${errorText(problem).split('\n').pop()}），换镜像再试一次。`);
         await this.step(signal, uv ? 'uv' : python, [...pip, '--index-url', PIP_MIRROR, ...runtime]);
       }
+      this.setPhase(this.text('phaseDownload'), selected, backend);
+      const baseBytes = dirBytes(this.modelsDir);
+      let lastMb = -1;
+      progressTimer = setInterval(() => {
+        if (signal.aborted) return;
+        const deltaMb = Math.max(0, Math.round((dirBytes(this.modelsDir) - baseBytes) / 1_048_576));
+        if (deltaMb > 0 && deltaMb !== lastMb) {
+          lastMb = deltaMb;
+          this.installProgress = this.text('phaseDownloadMb', { mb: deltaMb });
+          this.writeInstallState({ status: 'installing', model: selected, backend, phase: this.installProgress, log: this.lines.slice(-40), updatedAt: Date.now() });
+          this.onChanged?.();
+        }
+      }, 1500);
+      progressTimer.unref?.();
       for (let attempt = 1; ; attempt++) {
         try {
           await this.step(signal, python, [...this.modelArgs(selected, backend), '--download'], {
@@ -331,6 +444,7 @@ export class EmbeddingService implements VectorProvider {
       signal.throwIfAborted();
       writeFileSync(this.marker + '.tmp', JSON.stringify({ backend, model: selected, runtime }, null, 2) + '\n');
       renameSync(this.marker + '.tmp', this.marker);
+      this.clearInstallState();
       this.note('装好了。');
       notices.add({
         from: this.sender,
@@ -343,7 +457,12 @@ export class EmbeddingService implements VectorProvider {
       if (this.autoStart() && this.installed()) this.start();
     } catch (problem) {
       if (signal.aborted) return;
-      const errLine = errorText(problem).split('\n').pop() ?? '';
+      const errText = errorText(problem);
+      const errLine = errText.split('\n').pop() ?? '';
+      this.installProgress = '';
+      this.installInterrupted = false;
+      this.note(errText);
+      this.writeInstallState({ status: 'failed', model: selected, backend, error: errText, log: this.lines.slice(-40), updatedAt: Date.now() });
       notices.add({
         from: this.sender,
         text: this.text('installFailed', { error: errLine }),
@@ -351,7 +470,9 @@ export class EmbeddingService implements VectorProvider {
         open: address.page('memory'),
         key: 'memory.install',
       });
-      this.set('missing', errorText(problem));
+      this.set('missing', errText);
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
   }
 
@@ -367,7 +488,21 @@ export class EmbeddingService implements VectorProvider {
 
   private async cancelInstall() {
     const abort = this.installAbort;
+    const runningInstall = !!this.installation;
     this.installAbort = undefined;
+    if (runningInstall) {
+      const selected = this.model();
+      const interruptedMsg = this.text('installInterrupted');
+      this.installInterrupted = true;
+      this.installProgress = '';
+      this.lastError = interruptedMsg;
+      const log = [...this.lines.slice(-39), interruptedMsg];
+      this.lines = log;
+      this.writeInstallState({
+        status: 'interrupted', model: selected, backend: backendOf(selected),
+        error: interruptedMsg, log, updatedAt: Date.now(),
+      });
+    }
     abort?.abort();
     this.installer?.kill(true);
     await this.installation;
@@ -474,6 +609,8 @@ export class EmbeddingService implements VectorProvider {
       vectorized,
       total,
       canUninstall,
+      ...(this.installProgress ? { progress: this.installProgress } : {}),
+      ...(this.installInterrupted ? { interrupted: true } : {}),
       log: this.lines,
       error: this.lastError,
     };

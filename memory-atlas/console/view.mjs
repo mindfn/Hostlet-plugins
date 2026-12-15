@@ -206,15 +206,34 @@ export default function (ui) {
     const embedOn = embed?.state === 'running' || embed?.state === 'starting';
     const embedLocked = !!input?.busy || embed?.state === 'installing' || embed?.state === 'starting';
     const embedEditable = !!embed && !embedLocked && !embedOn;
+    const embedError = embed?.error ? embed.error.split('\n')[0] : '';
+    const embedRetryable = !!embed && !embedLocked && embed.state === 'missing' && (!!embed.interrupted || !!embedError);
     embedCtl = {
       on: embedOn, locked: embedLocked, editable: embedEditable,
       missing: embed?.state === 'missing', removable: embedEditable && !!embed?.canUninstall,
+      retryable: embedRetryable,
     };
     const embedSub = embed
       ? embed.state === 'running'
         ? `${embed.model} · ${embed.label} · 已向量化 ${embed.vectorized}/${embed.total}`
-        : `${embed.model} · ${embed.label}`
+        : embed.state === 'installing'
+          ? `${embed.model} · ${embed.progress || embed.label}（${t('installingWait')}）`
+          : embedError
+            ? `${embed.model} · ${embedError}`
+            : `${embed.model} · ${embed.label}`
       : '';
+    const embedTone = embed?.state === 'running'
+      ? 'ok'
+      : embed?.state === 'installing' || embed?.state === 'starting'
+        ? 'warn'
+        : embedError || embed?.state === 'failed'
+          ? 'danger'
+          : undefined;
+    const embedLogs = Array.isArray(embed?.log) ? embed.log : [];
+    const showEmbedLog = !!embed && embedLogs.length > 0 && (embed.state === 'failed' || (embed.state === 'missing' && !!embedError));
+    const embedLogLast = embedLogs.at(-1) || '';
+    const embedLogCount = embedLogs.length;
+    const embedLogText = embedLogs.join('\n');
     const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph', showHealth = tab === 'health';
     const data = lists.get(tab), offset = offsets.get(tab) ?? 0;
     const rows = data ? data.items.map((item) => recordRow(tab, item, ui.formatTime)) : [];
@@ -225,7 +244,8 @@ export default function (ui) {
     const g = showGraph && ready() && graph ? graphModel() : null;
     const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
     return {
-      hasEmbed: !!embed, embedOn, embedLocked, embedEditable, embedRemovable: embedCtl.removable, embedSub,
+      hasEmbed: !!embed, embedOn, embedLocked, embedEditable, embedRemovable: embedCtl.removable,
+      embedSub, embedTone, embedRetryable, showEmbedLog, embedLogLast, embedLogCount, embedLogText,
       tab, tabs: Object.entries(tabs).map(([v, label]) => ({ v, label })), showRecords, showGraph, showHealth, error,
       search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], types),
       groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
@@ -482,6 +502,10 @@ export default function (ui) {
     if (embedCtl.locked) return;
     if (embedCtl.missing) return actions.embedConfigure();
     return ui.request('POST', api + '/embed/model/' + (embedCtl.on ? 'stop' : 'start')).catch(ui.fail);
+  };
+  actions.embedRetry = () => {
+    if (!embedCtl.retryable) return;
+    return ui.request('POST', api + '/embed/model/install').catch(ui.fail);
   };
   actions.embedUninstall = () => {
     if (embedCtl.removable) {

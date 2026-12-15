@@ -11,8 +11,10 @@
           "when": "$.hasEmbed",
           "rows": [{
             "label": "t:atlasPanel.model",
-            "sub": "$.embedSub",
             "ctls": [
+              { "type": "text", "variant": "value", "text": "$.embedSub", "tone": "$.embedTone", "when": "$.embedSub" },
+              { "type": "button", "label": "t:atlasPanel.retry", "icon": "refresh",
+                "act": "plugin:memory-atlas/embedRetry", "when": "$.embedRetryable" },
               { "type": "switch", "label": "t:atlasPanel.model", "value": "$.embedOn", "disabled": "$.embedLocked",
                 "act": "plugin:memory-atlas/embedToggle" },
               { "type": "button", "label": "t:atlasPanel.settings", "icon": "gear", "iconOnly": true,
@@ -21,6 +23,15 @@
                 "danger": true, "act": "plugin:memory-atlas/embedUninstall", "when": "$.embedRemovable" }
             ]
           }]
+        },
+        {
+          "type": "disclosure",
+          "key": "atlas.embed.log",
+          "title": "t:atlasPanel.installLog",
+          "sub": "$.embedLogLast",
+          "count": "$.embedLogCount",
+          "when": "$.showEmbedLog",
+          "blocks": [{ "type": "pre", "text": "$.embedLogText" }]
         },
         {
         "type": "section", "id": "atlas-management", "title": "Atlas · 认知图谱", "keep": true,
@@ -137,6 +148,9 @@
       "model": "语义模型",
       "settings": "设置模型",
       "uninstall": "卸载模型",
+      "retry": "重试安装",
+      "installLog": "安装日志",
+      "installingWait": "安装完成后自动启用",
       "confirm": "卸载嵌入模型？卸载后 Atlas 将退化为 BM25 + 实体图谱检索。",
       "title": "选择语义模型",
       "install": "保存并安装",
@@ -155,6 +169,9 @@
       "model": "Semantic model",
       "settings": "Model settings",
       "uninstall": "Uninstall model",
+      "retry": "Retry install",
+      "installLog": "Install log",
+      "installingWait": "enables automatically when done",
       "confirm": "Uninstall embedding model? Atlas will fall back to BM25 + entity graph search.",
       "title": "Choose a semantic model",
       "install": "Save and install",

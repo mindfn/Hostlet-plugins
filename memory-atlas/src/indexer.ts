@@ -281,14 +281,23 @@ export class AtlasIndex implements MemoryEngine {
     const embedRow = embed
       ? hybrid
         ? `${embed.label} · ${embed.model} · 已向量化 ${embed.vectorized}/${stats.documents}`
-        : `${embed.label}（当前为 BM25 + 图谱检索）`
+        : embed.state === 'installing'
+          ? `${embed.label}${embed.progress ? ' · ' + embed.progress : ''}（当前为 BM25 + 图谱检索）`
+          : embed.error
+            ? `${embed.error.split('\n')[0]}（当前为 BM25 + 图谱检索）`
+            : `${embed.label}（当前为 BM25 + 图谱检索）`
       : undefined;
+    // Install progress and install/startup failure logs render on the 语义模型 row
+    // (and its inline 安装日志 disclosure), not duplicated in the base 操作日志 disclosure.
+    const topLog = embed && embed.state !== 'installing' && embed.state !== 'missing' && embed.state !== 'failed'
+      ? embed.log
+      : [];
     return {
       state: 'ready',
       label: hybrid ? '认知混合检索' : '认知图谱（无向量）',
       tone: 'ok' as const,
       factsRevision: this.factsRevision,
-      ...(embed ? { embed, log: embed.log, error: embed.error } : {}),
+      ...(embed ? { embed, log: topLog, error: embed.state === 'failed' ? embed.error : '' } : {}),
       rows: [
         { label: '文档数', value: String(stats.documents) },
         { label: '段落块数', value: String(stats.passages) },

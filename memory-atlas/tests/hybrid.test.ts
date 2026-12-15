@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -482,5 +482,74 @@ test('entity leg hydrates active notes separately even after >32 newer chat ment
   } finally {
     await index.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('interrupted install survives upstream memory/plugin reload with preserved log and 1-click retry', async () => {
+  const repo = fileURLToPath(new URL('../', import.meta.url));
+  const hostRepo = realpathSync(join(repo, '..', '..', 'hostlet'));
+  const home = mkdtempSync(join(tmpdir(), 'atlas-install-interrupt-'));
+  process.env.HOSTLET_PORT = '0';
+  process.env.HOSTLET_HOST = '127.0.0.1';
+  process.env.HOSTLET_LOG = 'silent';
+  const { startHost } = await import(pathToFileURL(join(hostRepo, 'src/main.ts')).href);
+  const host = await startHost(['--home', home]);
+  assert.deepEqual(host.problems, []);
+  host.runtime.get('a2a').hold(true);
+  const req = (path: string, method = 'GET', body?: object) =>
+    fetch(host.url + path, { method, headers: { origin: host.url, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  try {
+    assert.equal((await req('/api/plugins/install', 'POST', { source: { kind: 'local-directory', path: repo } })).status, 200);
+    assert.equal((await req('/api/memory/engine', 'POST', { id: 'atlas' })).status, 200);
+    // Select a model without finishing install, then simulate an in-progress install interrupted by reload/crash
+    assert.equal((await req('/api/memory-atlas/embed/configure', 'POST', { model: 'BAAI/bge-small-zh-v1.5', install: false })).status, 200);
+    mkdirSync(join(home, 'data', 'memory-atlas'), { recursive: true });
+    writeFileSync(join(home, 'data', 'memory-atlas', 'install-state.json'), JSON.stringify({
+      status: 'installing',
+      model: 'BAAI/bge-small-zh-v1.5',
+      backend: 'fastembed',
+      phase: '下载模型 · 已下载 16 MB',
+      log: ['fastembed ONNX · 剩余 20 GB', '$ uv pip install fastembed', '$ python embed.py --download'],
+      updatedAt: Date.now(),
+    }));
+    // Reload upstream memory plugin (which stops & restarts dependent Atlas, reproducing Pinion's incident!)
+    const waitAtlasEmbed = async () => {
+      for (let i = 0; i < 60; i++) {
+        const s = await (await req('/api/memory')).json();
+        if (s.engineId === 'atlas' && s.engine?.embed) return s;
+        await wait(50);
+      }
+      return await (await req('/api/memory')).json();
+    };
+    const reloadRes = await req('/api/plugins/memory/reload', 'POST');
+    assert.equal(reloadRes.status, 200);
+
+    const status = await waitAtlasEmbed();
+    const embed = status.engine?.embed;
+    assert.equal(embed?.state, 'missing');
+    assert.equal(embed?.interrupted, true);
+    assert.match(embed?.error ?? '', /中断|interrupted/i);
+    assert.ok(Array.isArray(embed?.log) && embed.log.some((l: string) => l.includes('uv pip install')));
+    // Base memory page's top-level 操作日志 must NOT be polluted by interrupted install logs
+    assert.deepEqual(status.engine?.log ?? [], []);
+
+    // Triggering 1-click retry transitions immediately into installing without requiring re-selection
+    const retryRes = await req('/api/memory-atlas/embed/model/install', 'POST');
+    assert.equal(retryRes.status, 200);
+    const duringInstall = await waitAtlasEmbed();
+    assert.equal(duringInstall.engine?.embed?.state, 'installing');
+    assert.ok(duringInstall.engine?.embed?.progress, 'installing state must surface live phase/progress');
+    assert.deepEqual(duringInstall.engine?.log ?? [], [], 'installing progress must stay out of top-level 操作日志');
+
+    // Reloading upstream memory plugin MID-INSTALL must interrupt cleanly and persist the interrupted error + log!
+    assert.equal((await req('/api/plugins/memory/reload', 'POST')).status, 200);
+    const afterUpstreamReload = await waitAtlasEmbed();
+    assert.equal(afterUpstreamReload.engine?.embed?.state, 'missing');
+    assert.equal(afterUpstreamReload.engine?.embed?.interrupted, true);
+    assert.match(afterUpstreamReload.engine?.embed?.error ?? '', /中断|interrupted/i);
+    assert.ok(Array.isArray(afterUpstreamReload.engine?.embed?.log) && afterUpstreamReload.engine.embed.log.length > 0);
+  } finally {
+    await host.stop();
+    rmSync(home, { recursive: true, force: true });
   }
 });
