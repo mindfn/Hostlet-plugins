@@ -1,5 +1,6 @@
 pluginId: adapter-pi
-version: 0.1.0-alpha.2
+version: 0.1.0-alpha.3
+implements: [adapter]
 icon: icon.svg
 name: Pi（内置）
 description:

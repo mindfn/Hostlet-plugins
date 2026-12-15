@@ -37,7 +37,7 @@ async function installed() {
   const t = await testHost();
   const entry = t.host.runtime.get('entry');
   const echo = t.instances.adapters().find((one) => one.name === 'echo')!.adapter;
-  t.instances.registerAdapter('fixture', {
+  t.registerAdapter('fixture', {
     ...echo,
     title: 'Fixture client',
     protocols: ['openai'],

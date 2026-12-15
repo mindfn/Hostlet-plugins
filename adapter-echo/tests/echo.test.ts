@@ -64,7 +64,7 @@ test('external adapter-echo installs into a clean host, runs directives and appe
   const first = a2a.turns(topic.id, { memberId: member.id })[0]!;
   const firstMsg = messages.get(first.replyId)!;
   assert.equal(firstMsg.content, 'Hello from external echo');
-  assert.ok(firstMsg.parts.some((part) => part.type === 'tool' && part.name === 'echo.tool'));
+  assert.ok(first.trace?.parts.some((part) => part.type === 'tool' && part.name === 'echo.tool'));
   assert.equal(first.usage?.contextUsed, 250);
   assert.equal(first.usage?.contextSize, 1000);
 

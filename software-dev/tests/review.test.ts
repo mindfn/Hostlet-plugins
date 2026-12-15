@@ -88,7 +88,7 @@ async function fixtureHost(dir: string) {
   const memberOf = (turn: string) => t.a2a.live(topic.id).find((row) => row.turnId === turn)?.memberId
     ?? t.a2a.turns(topic.id).find((row) => row.id === turn)?.memberId;
   const familyTag: Record<string, string[]> = { 'claude-x': ['anthropic'], 'claude-y': ['anthropic'], 'gpt-x': ['openai'] };
-  models.registerFamilyResolver((model) => familyTag[model]);
+  t.registerFamilyResolver((model) => familyTag[model]);
   Object.assign(models, {
     memberModel: (id: string) => ({ model: family[id], turnId: 'seen', at: Date.now() }),
     turnModel: (turn: string) => family[memberOf(turn) ?? ''],

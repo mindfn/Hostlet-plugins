@@ -644,7 +644,7 @@ test('review source syncs missed reviews on startup without manual rebuild and i
     'gpt-6.2-sol': ['openai'],
     'gemini-4-neon': ['google'],
   };
-  models.registerFamilyResolver((m) => familyTag[m]);
+  t.registerFamilyResolver((m) => familyTag[m]);
   Object.assign(models, {
     memberModel: (id: string) => ({ model: modelMap[id] ?? null, turnId: `t_${id}`, at: Date.now() }),
     turnModel: (turnId: string) => {
