@@ -112,7 +112,12 @@ export class BridgeStore {
 
   enqueue(member: string, topic: string, host: string, text: string, credential?: string) {
     this.db.prepare('INSERT INTO outbound(member,topic,host,text,credential) VALUES(?,?,?,?,?) ' +
-      'ON CONFLICT(member,host) DO UPDATE SET credential=COALESCE(outbound.credential,excluded.credential)').run(member, topic, host, text, credential ?? null);
+      'ON CONFLICT(member,host) DO UPDATE SET credential=COALESCE(outbound.credential,excluded.credential), ' +
+      "state=CASE WHEN outbound.state='signing' THEN 'queued' ELSE outbound.state END").run(member, topic, host, text, credential ?? null);
+  }
+  /** Keep firstTry and the provider's deduplication deadline if a retry resumes after signing. */
+  holdForSigners(row: OutgoingRow) {
+    this.db.prepare("UPDATE outbound SET state='signing', text='', error=NULL WHERE member=? AND host=? AND state='queued'").run(row.member, row.host);
   }
   next(now: number) {
     return this.db.prepare("SELECT * FROM outbound WHERE state='queued' AND due<=? ORDER BY rowid LIMIT 1").get(now) as OutgoingRow | undefined;

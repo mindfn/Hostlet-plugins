@@ -8,6 +8,7 @@ interface Pending { id: string; floor: string | null; control: string | null; re
 type SendResult = { state: 'sent'; providerId?: string } | { state: 'failed'; reason: string };
 const OUTBOX_CLOSED = 1;
 const OUTBOX_SENT = 2;
+const OUTBOX_SIGNING = 3;
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -128,8 +129,13 @@ export class Store {
   }
 
   queue(id: string, floor: string | null, credential?: string) {
-    this.db.prepare('INSERT INTO outbox (id, floor, credential) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING')
-      .run(id, floor, credential ?? null);
+    this.db.prepare('INSERT INTO outbox (id, floor, credential) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET done = 0 WHERE done = ?')
+      .run(id, floor, credential ?? null, OUTBOX_SIGNING);
+  }
+
+  /** Keep retry history until the same card comes back for the owner to decide. */
+  holdForSigners(id: string) {
+    this.db.prepare('UPDATE outbox SET done = ? WHERE id = ? AND done = 0').run(OUTBOX_SIGNING, id);
   }
 
   /** Enqueue a direct WeChat response inside the caller's route or inbound transaction. */

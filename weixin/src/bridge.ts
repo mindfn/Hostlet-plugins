@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mentions } from 'hostlet/sdk';
 import type { Message, PluginMember, PluginMemberAttachment, Services } from 'hostlet/sdk';
+import { approvalSummary, awaitingSigners, isOwnerApproval } from '../../shared/im-cards.mts';
 import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
 import { TopicRouter } from '../../shared/im-routing.mts';
 import { downloadMedia, getUpdates, ILinkError, sendFile, sendImage, sendText, uploadMedia, WEIXIN_MEDIA_MAX_BYTES } from './ilink.ts';
@@ -19,17 +20,12 @@ interface Host {
   messages: Services['messages'];
 }
 
-function canForward(message: Message, memberId: string): boolean {
+function canForward(message: Message, memberId: string, allowPush: boolean): boolean {
   return message.from.kind === 'member' && message.from.id !== memberId &&
     (message.visibility === undefined || message.visibility === 'all') &&
     message.seq !== null && (message.status === null || message.status === 'completed') &&
-    (!!message.content.trim() || message.attachments.length > 0) && message.parts.every((part) => part.type !== 'card' || isApproval(part));
-}
-
-/** An approval card asked on a member's behalf (no turn permission `ask`): its text form can be shown and answered. */
-function isApproval(part: Message['parts'][number]): boolean {
-  return part.type === 'card' && part.ask === undefined && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval'
-    && part.state === 'pending' && typeof part.by === 'string';
+    (!!message.content.trim() || message.attachments.length > 0) &&
+    message.parts.every((part) => part.type !== 'card' || (allowPush && isOwnerApproval(part)));
 }
 
 function downloadFailureText(media: InboundMedia): string {
@@ -142,16 +138,20 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         parts.push({ kind: 'text', text: item.control });
       } else {
         const message = host.messages.get(item.id);
-        // An approval card is a push to the owner whatever floor it is in: it goes only when push is on.
-        const allowed = message?.parts.some(isApproval) ? allowProactivePush : item.floor ? !!host.messages.get(item.floor) : allowProactivePush;
-        if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id)) {
-          store.settle(item.id);
+        const card = message?.parts.find(isOwnerApproval);
+        const allowed = item.floor && !card ? !!host.messages.get(item.floor) : allowProactivePush;
+        if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id, allowProactivePush)) {
+          // A queued card may have opened to signers. Leave its id available if they later block.
+          if (message?.parts.some(awaitingSigners)) store.holdForSigners(item.id);
+          else store.settle(item.id);
           sendingError = undefined;
           transportBackoff = SEND_RETRY_DELAY_MS;
           continue;
         }
         topicId = message.topicId;
-        if (message.content.trim()) {
+        if (card) {
+          parts.push({ kind: 'text', text: approvalSummary(card, host.members.get(card.by)?.name ?? card.by) });
+        } else if (message.content.trim()) {
           const name = host.members.get(message.from.id)?.name ?? message.from.id;
           parts.push({ kind: 'text', text: `【${name}】\n${message.content.trim()}` });
         }
@@ -254,12 +254,12 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
       return router.select(topicId, (notice) => store.queueControl('im-' + randomUUID(), notice));
     },
     queue(message: Message, credential?: string) {
-      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, member.id)) return;
+      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, member.id, allowProactivePush)) return;
       if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
       const floor = message.thread ?? message.replyTo;
       if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
       // An approval card waiting for the owner is pushed to the owner's chat as text, to be answered there.
-      else if (allowProactivePush && (credential || message.parts.some(isApproval))) store.queue(message.id, null, credential);
+      else if (allowProactivePush && (credential || message.parts.some(isOwnerApproval))) store.queue(message.id, null, credential);
     },
     status() {
       return {

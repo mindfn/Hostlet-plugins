@@ -4,14 +4,12 @@ import {
   ApiError, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, inboundText, inferFeishuFileType, namespace, parseMessage,
   type Account, type Binding, type FeishuApi, type Inbound, type InboundMedia,
 } from './feishu.ts';
+import { approvalSummary, awaitingSigners, isApproval, isOwnerApproval } from '../../shared/im-cards.mts';
 import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
 import { discardedRepliesNotice, TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
-/** An approval card asked on a member's behalf (no turn permission `ask`), still waiting: its text form can be answered. */
-const isApproval = (part: Message['parts'][number]) => part.type === 'card' && part.ask === undefined
-  && typeof part.kind === 'string' && part.kind.split('.')[0] === 'approval' && part.state === 'pending' && typeof part.by === 'string';
 type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const inboundHash = (content: string, attachments: number) => attachments ? hash(content + '\0att:' + attachments) : hash(content);
@@ -138,10 +136,10 @@ export class Bridge {
     if (!this.active(route, message.topicId) || !published(message) || message.from.kind !== 'member' ||
         this.byMember.has(message.from.id)) return false;
     if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
+    // Neither a direct mention nor an IM-origin thread can bypass the owner and signing checks.
+    if (message.parts.some(isApproval)) return this.allowProactivePush && !!route.binding.owner &&
+      message.parts.every((part) => !isApproval(part) || isOwnerApproval(part));
     if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
-    // An approval card waiting for the owner is a push to the scanned owner's own chat, whatever floor it is in:
-    // it goes only when push is on, and never on another route.
-    if (message.parts.some(isApproval)) return this.allowProactivePush && !!route.binding.owner;
     const head = message.thread && this.reader(route).get(message.thread);
     return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
   }
@@ -248,7 +246,8 @@ export class Bridge {
   private queue(route: Route, message: Message, credential?: string) {
     if (!this.canForward(route, message, credential)) return;
     const author = this.ctx.get('members').get(message.from.id)?.name ?? message.from.id;
-    const text = message.content.trim() ? author + '\n' + message.content : '';
+    // Resolve approvals from the current card at delivery. Never persist the host's full card text.
+    const text = !message.parts.some(isApproval) && message.content.trim() ? author + '\n' + message.content : '';
     this.store.enqueue(route.member.id, message.topicId, message.id, text, credential);
     this.wake();
   }
@@ -282,7 +281,8 @@ export class Bridge {
     const source = control ? undefined : this.source(route, row);
     // Settings-managed replies must still belong to the configured context, including after an upgrade.
     if (control ? row.topic !== this.controlTopic(route) : !source) {
-      this.store.finish(row, 'skipped');
+      if (!control && this.reader(route).get(row.host)?.parts.some(awaitingSigners)) this.store.holdForSigners(row);
+      else this.store.finish(row, 'skipped');
       return;
     }
     const now = Date.now();
@@ -304,8 +304,11 @@ export class Bridge {
   }
 
   private async deliver(route: Route, source: Message | undefined, row: OutgoingRow) {
+    // This also replaces full-text snapshots left in the outbox by older versions.
+    const card = source?.parts.find(isOwnerApproval);
+    const text = card ? approvalSummary(card, this.ctx.get('members').get(card.by)?.name ?? card.by) : row.text;
     const parts: OutboundPart[] = [
-      ...(row.text.trim() ? chunks(row.text).map((text): OutboundPart => ({ kind: 'text', text })) : []),
+      ...(text.trim() ? chunks(text).map((text): OutboundPart => ({ kind: 'text', text })) : []),
       ...(source?.attachments.map((path): OutboundPart => ({ kind: 'attachment', path })) ?? []),
     ];
     const parent = (source?.replyTo && this.store.external(row.member, source.replyTo))

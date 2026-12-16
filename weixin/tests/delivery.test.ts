@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ConfigurationOperationResult, Plugin } from 'hostlet/sdk';
 import { encryptAesEcb, getUpdates, providerOrigin } from '../src/ilink.ts';
 import { ilinkFixture, inbound, peer, pin, token } from './ilink-fixture.ts';
+import { signingCards } from '../../shared/test-im-cards.mts';
 import { installEchoAdapter } from '../../shared/test-echo.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -188,17 +189,47 @@ test('owner replies to a card with push ' + push, async () => {
       catch(e){return 'ERR '+(e as Error).message;}
     };
 
+    const signing = signingCards(rt().get('cards'), before.id, assistant.id, explicit.id);
     // The latest message pushed to the chat is a pending approval card: an unquoted yes answers it and it runs once.
     const card=(await ask('b')).match(/msg_[a-z0-9]+/)![0];
     if(push)await until(()=>sentOnce(card)===1,'approval card reached the chat');
     await delay(push?300:800);
     assert.equal(sentOnce(card),push?1:0);
+    assert.ok(!provider.attempts.some((m) => signing.ids.some((id) => m.client_id === 'hostlet-' + id)));
+    if (push) {
+      const summary = sentText(provider.sent.find((m) => m.client_id === 'hostlet-' + card)!);
+      assert.match(summary, /^【审批】示例成员 提请：执行 demo.flip\n理由：回环验收/);
+      assert.match(summary, /回复「可以」批准，「不行」拒绝/);
+      assert.doesNotMatch(summary, /JSON|[{}]|cards\.answer|values|what/);
+    }
     const yes=await ownerSays('1000','可以',['route2','card-reply']);
     assert.equal(yes.replyTo===card,push);
     const settled=await settle(yes,card);
     if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
     else await delay(500);
     assert.deepEqual(state.runs, push ? ['flip b'] : [], settled);
+
+    signing.block();
+    if (push) await until(() => signing.ids.every((id) => sentOnce(id) === 1), 'blocked cards reached the owner');
+    else await delay(800);
+    for (const id of signing.ids) {
+      assert.equal(sentOnce(id), push ? 1 : 0);
+      if (push) {
+        const summary = sentText(provider.sent.find((m) => m.client_id === 'hostlet-' + id)!);
+        assert.match(summary, /会签验收\n目标：候选提交\n会签已停止，待你裁决/);
+        assert.doesNotMatch(summary, /JSON|payload|cards\.answer|values/);
+      }
+    }
+
+    if (push) {
+      const no = await ownerSays('1003', '不行', ['card-reply', 'blocked-reply']);
+      assert.ok(no.replyTo && signing.ids.includes(no.replyTo));
+      const blocked = rt().get('cards').get(no.replyTo)!.parts[0]!;
+      assert.ok(blocked.type === 'card' && blocked.quorum?.blocked);
+      assert.match(String(await rt().get('entry').say('cards.answer', {
+        id: no.replyTo, rev: blocked.rev, approved: false, on: no.id,
+      }, caller)), /已按机主原话拒绝/);
+    }
 
     // The latest pushed is an ordinary message: the yes answers that message and settles no card.
     const pending=(await ask('c')).match(/msg_[a-z0-9]+/)![0];
@@ -210,7 +241,7 @@ test('owner replies to a card with push ' + push, async () => {
     const plain=rt().get('a2a').send({topicId:before.id,from:{kind:'member',id:assistant.id},content:'楼内普通回信',replyTo:floorHead.id,targets:[]}).message;
     await until(()=>sentOnce(plain.id)===1,'ordinary floor reply sent');
     await delay(300); // the bridge records what it pushed right after the platform accepts it
-    const toPlain=await ownerSays('1001','好的',['card-reply','plain-reply']);
+    const toPlain=await ownerSays('1001','好的',[push ? 'blocked-reply' : 'card-reply','plain-reply']);
     assert.equal(toPlain.replyTo,plain.id);
     assert.match(await settle(toPlain,pending),/^ERR/);
     assert.equal(state.runs.includes('flip c'),false);

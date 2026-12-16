@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { RegistrationFixture, qrAppId, qrSecret, scanner } from './registration-fixture.mjs';
+import { signingCards } from '../../shared/test-im-cards.mts';
 import { installEchoAdapter } from '../../shared/test-echo.mjs';
 
 const require = createRequire(import.meta.url);
@@ -495,19 +496,47 @@ async function verifyRegistration(manualRoutes) {
     const entry = host.runtime.get('entry'), membersService = host.runtime.get('members');
     const requester = membersService.list().find((m) => m.adapter === 'echo') ?? membersService.save({ name: 'Echo ' + region, handle: 'echo-' + region, adapter: 'echo' });
     const target = membersService.save({ name: 'Target ' + region, handle: 'target-' + region, adapter: 'echo' });
+    const cursor = attempts.length;
+    const signing = signingCards(host.runtime.get('cards'), topicId, requester.id, target.id);
+    const reviews = () => attempts.slice(cursor).filter((m) => m.text.includes('会签验收'));
     const asked = String(await entry.say('members.save', { id: target.id, options: { effort: 'high' } }, { member: requester, topicId, why: '验收' }));
     const cardId = asked.match(/msg_[a-z0-9]+/)[0];
-    await until(() => sent.some((m) => m.text.includes('修改成员设置')), 'approval card pushed to the chat');
+    const summary = await until(() => attempts.slice(cursor).find((m) => m.text.includes('修改成员设置')), 'approval card pushed to the chat');
+    assert.ok(summary.text.startsWith('【审批】' + requester.name + ' 提请：修改成员设置'));
+    assert.match(summary.text, /理由：验收/);
+    assert.match(summary.text, /回复「可以」批准，「不行」拒绝/);
+    assert.doesNotMatch(summary.text, /JSON|[{}]|effort|cards\.answer|values/);
     await delay(200);
-    const yes = region + ' 可以';
+    assert.equal(reviews().length, 0);
+    // Both regions use this topic and the same short answer. Only accept a new message from this chat.
+    const original = host.runtime.get('cards').get(cardId);
+    const yes = '可以';
     await sendFrame(event('om_' + region + '_yes', chat, yes));
-    const yesReply = await until(() => timeline(topicId).find((m) => m.content === yes), 'owner yes');
+    const yesReply = await until(() => timeline(topicId).find((m) =>
+      m.seq > original.seq && m.from.id === memberId && m.content === yes), 'owner yes');
     assert.equal(yesReply.replyTo, cardId);
     // An ordinary message replied to answers no card; the reply to the card answers it as the owner.
-    const rev = host.runtime.get('cards').get(cardId).parts[0].rev;
+    const rev = original.parts[0].rev;
     await assert.rejects(entry.say('cards.answer', { id: cardId, rev, approved: true, on: plainReply.id }, { member: requester, topicId }), /不是直接回复这张卡/);
     assert.match(String(await entry.say('cards.answer', { id: cardId, rev, approved: true, on: yesReply.id }, { member: requester, topicId })), /已按机主原话批准/);
     await until(() => membersService.get(target.id).options?.effort === 'high', 'approved change applied');
+    signing.block();
+    await until(() => reviews().length >= 2, 'blocked reviews reach the owner');
+    assert.equal(reviews().length, 2);
+    for (const review of reviews()) {
+      assert.match(review.text, /会签验收\n目标：候选提交\n会签已停止，待你裁决/);
+      assert.doesNotMatch(review.text, /JSON|payload|cards\.answer|values/);
+    }
+    const named = reviews().find((m) => m.text.includes('提请：会签验收'));
+    const quoted = await until(() => sent.find((m) => m.uuid === named.uuid), 'first review receipt');
+    await sendFrame(event('om_' + region + '_no', chat, '不行', quoted.id));
+    const no = await until(() => timeline(topicId).find((m) =>
+      m.seq > yesReply.seq && m.from.id === memberId && m.content === '不行'), 'owner rejection');
+    assert.equal(no.replyTo, signing.ids[0]);
+    const blocked = host.runtime.get('cards').get(no.replyTo).parts[0];
+    assert.match(String(await entry.say('cards.answer', { id: no.replyTo, rev: blocked.rev, approved: false, on: no.id },
+      { member: requester, topicId })), /已按机主原话拒绝/);
+    passed(region + ' 成员会签期间不推送，阻断后推送摘要，机主短回复批准和引用拒绝均关联原卡');
     // After switching topics, nothing has been pushed there yet: a reply answers nothing.
     const elsewhere = host.runtime.get('topics').create({ title: region + ' 切换后的主题' });
     assert.equal((await http('/api/plugins/feishu/route/select', { conversation: memberId, topicId: elsewhere.id })).state, 'done');
