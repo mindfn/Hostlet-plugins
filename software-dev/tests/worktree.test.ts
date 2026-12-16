@@ -1050,6 +1050,41 @@ test('direct sweep freezes batch identities before first await so replacement du
   assert.equal(existsSync(target.path), true, 'replacement checkout must not be removed');
 });
 
+for (const phase of [1, 2] as const) {
+  test(`replacement during ${phase === 1 ? 'batch inventory protection query' : 'per-path removal check'} keeps the replacement and preserves batch atomicity`, { timeout: 90_000 }, async (suite) => {
+    const t = await fixtureHost();
+    suite.after(() => t.stop());
+    const a = await t.create('aaa-clean');
+    const b = await t.create('bbb-original');
+    const service = t.host.runtime.get('storage.topicResources');
+    const original = service.protection.bind(service);
+    let count = 0;
+    let changed = false;
+    let firstExistedWhenChanged = false;
+    service.protection = async (id, path) => {
+      const result = await original(id, path);
+      if (path.endsWith('/tmp/bbb-original') && ++count === phase) {
+        firstExistedWhenChanged = existsSync(a.path);
+        t.r.git('worktree', 'remove', b.path);
+        t.r.git('worktree', 'add', '-q', '-b', 'replacement-at-b', b.path, 'main');
+        linkDependencies(t.r.dir, b.path);
+        changed = true;
+      }
+      return result;
+    };
+    suite.after(() => { service.protection = original; });
+    await assert.rejects(t.sweep([a.path, b.path]), (error: Error & { status?: number }) => {
+      assert.equal(error.status, 409);
+      assert.match(error.message, /和核对时不是同一个 worktree 或提交已变/);
+      return true;
+    });
+    assert.equal(changed, true);
+    assert.equal(existsSync(b.path), true, 'replacement checkout must stay');
+    assert.equal(firstExistedWhenChanged, phase === 1);
+    assert.equal(existsSync(a.path), phase === 1, 'a replacement during batch inventory must reject the whole batch');
+  });
+}
+
 test('scheduled sweep by the same member and calls without matching turn messageId never exempt an active turn', { timeout: 90_000 }, async (suite) => {
   const t = await fixtureHost();
   let wake: (() => void) | undefined;

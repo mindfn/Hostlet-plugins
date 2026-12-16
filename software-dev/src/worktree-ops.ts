@@ -563,7 +563,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
         const one = at(path);
         if (!one) return [{ path, reasons: ['worktree 路径已变化或不可读'] }];
         const reasons = [...one.reasons];
-        if (!same(snapshot(one), bound[i])) reasons.push('和核对时不是同一个 worktree 或提交已变');
+        if (!same(snapshot(one), bound[i]) || !same(identify(path), bound[i])) reasons.push('和核对时不是同一个 worktree 或提交已变');
         if (one.action === 'kept' || reasons.length) {
           return [{ path: one.path, reasons: reasons.length ? reasons : ['读不到 worktree 的 Git 目录'] }];
         }
