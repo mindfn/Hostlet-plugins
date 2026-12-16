@@ -47,7 +47,6 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id,
     group: '连接器',
-    needs: ['entry', 'topics', 'members', 'messages', 'a2a', 'config'],
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');

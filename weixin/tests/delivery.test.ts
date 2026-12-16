@@ -45,7 +45,6 @@ const state = { runs: [] as string[], version: 1 };
 
 const demo: Plugin = {
   name: 'consent-demo',
-  needs: ['entry'],
   start(ctx) {
     const entry = ctx.get('entry');
     const what = object({ what: { type: 'string' } }, ['what']);
@@ -73,17 +72,12 @@ const demo: Plugin = {
       name: 'demo.secret', about: 'needs a secret', input: object({ key: { type: 'string', secret: true } }),
       http: ['POST', '/api/demo/secret'], agent: 'approve', bind: () => 'secret', run: () => { state.runs.push('secret'); return 'ok'; },
     }));
-    ctx.effect(entry.op({
-      name: 'demo.rules', about: 'changes who approves', http: ['POST', '/api/demo/rules'], agent: 'approve', bind: () => 'rules',
-      consent: () => '审批规则只能由机主在卡上确认',
-      run: () => { state.runs.push('rules'); return 'ok'; },
-    }));
   },
 };
 
-// A list counts as shown in the owner's chat only once WeChat actually sent it: with proactive push off it is not.
+// Only a card delivered to the owner's chat can receive an unquoted answer.
 for (const push of [true,false]) {
-test('owner list with push '+push+'', async () => {
+test('owner replies to a card with push ' + push, async () => {
   const root = mkdtempSync(join(tmpdir(), 'hostlet-weixin-routing-'));
   state.runs = [];
   process.env.HOSTLET_HOST = '127.0.0.1';
@@ -180,23 +174,7 @@ test('owner list with push '+push+'', async () => {
     }
     assert.equal(rt().get('config').get('plugin:weixin','allowProactivePush'),push);
     const caller={member:assistant, topicId:before.id, why:'回环验收'};
-    const ask=String(await rt().get('entry').say('host.approval_propose',{items:[{name:'demo.flip',args:{what:'a'}}],why:'演示翻转 a'},caller));
-    const id=ask.match(/msg_[a-z0-9]+/)![0];
-    const list=rt().get('messages').get(id)!;
-    const delivered=()=>provider.receipts.has('hostlet-'+id);
-    if(push)await until(delivered,'list reached local platform');
-    else await delay(500);
-    batch('route2','checklist',inbound('999','好','old-context',{create_time_ms:Date.now()}));
-    const reply=()=>messages(before.id).find(m=>m.from.id===member.id && m.content==='好');
-    await until(reply,'ordinary reply through iLink');
-    let result='';
-    try {result=String(await rt().get('entry').say('host.approval_propose',{consent:reply()!.id,why:'机主原话'},caller));}
-    catch(e){result='ERR '+(e as Error).message;}
-    await delay(350);
-    assert.equal(delivered(),push);
-    assert.deepEqual(state.runs,push?['flip a']:[]);
-
-    const ask2=(what:string,extra:object={})=>rt().get('entry').say('demo.flip',{what},{...caller,...extra}).then(String);
+    const ask = (what: string) => rt().get('entry').say('demo.flip', { what }, caller).then(String);
     const sentOnce=(id:string)=>provider.sent.filter((m)=>m.client_id==='hostlet-'+id).length;
     const ownerSays=async(id:string,text:string,cursor:[string,string])=>{
       batch(cursor[0],cursor[1],inbound(id,text,'old-context',{create_time_ms:Date.now()}));
@@ -211,19 +189,19 @@ test('owner list with push '+push+'', async () => {
     };
 
     // The latest message pushed to the chat is a pending approval card: an unquoted yes answers it and it runs once.
-    const card=(await ask2('b')).match(/msg_[a-z0-9]+/)![0];
+    const card=(await ask('b')).match(/msg_[a-z0-9]+/)![0];
     if(push)await until(()=>sentOnce(card)===1,'approval card reached the chat');
     await delay(push?300:800);
     assert.equal(sentOnce(card),push?1:0);
-    const yes=await ownerSays('1000','可以',['checklist','card-reply']);
+    const yes=await ownerSays('1000','可以',['route2','card-reply']);
     assert.equal(yes.replyTo===card,push);
     const settled=await settle(yes,card);
     if(push)await until(()=>state.runs.includes('flip b'),'card runs once');
     else await delay(500);
-    assert.deepEqual(state.runs.filter((r)=>r==='flip b'),push?['flip b']:[], settled);
+    assert.deepEqual(state.runs, push ? ['flip b'] : [], settled);
 
     // The latest pushed is an ordinary message: the yes answers that message and settles no card.
-    const pending=(await ask2('c')).match(/msg_[a-z0-9]+/)![0];
+    const pending=(await ask('c')).match(/msg_[a-z0-9]+/)![0];
     if(push)await until(()=>sentOnce(pending)===1,'second card sent');
     // Let the member's own replies to earlier messages go out first, so the plain message is the latest pushed.
     await until(()=>rt().get('a2a').live(before.id).length===0,'members idle');

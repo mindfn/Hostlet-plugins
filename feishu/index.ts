@@ -11,7 +11,6 @@ import { listenWebhook } from './src/webhook.ts';
 export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: ext.id, title: '飞书 / Lark', group: '协作',
-    needs: ['a2a', 'members', 'messages', 'topics', 'entry', 'config'],
     async start(ctx) {
       const entry = ctx.get('entry');
       ctx.on('config.changed', ({ scope }: { scope?: string }) => {
