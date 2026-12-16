@@ -42,7 +42,7 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 
 - `worktree.create { dir, name, branch?, base? }`：在当前主题的 `tmp/<name>` 下建 worktree 和新分支。如果 `tmp/` 实际指向主题以外，直接拒绝。主仓已安装的依赖以链接方式接入，不复制；仓内本地包及其 `.bin` 命令指向新检出。
 - `worktree.list { scope?, paths?, notify? }`：只读盘点，逐个说明能不能回收、为什么。成员只能看所在主题，也不能发知会。
-- `worktree.sweep { paths }`：免批直接回收（`agent: true`）。成员仅限回收所在主题 `tmp/` 下、来自本主题引用仓库的 worktree；发起调用的当前回合本身豁免，但主题内其他进行中回合与后台作业仍严格拦截。执行前先整批核对全部安全条件并冻结各 worktree 的实例快照与 HEAD，再逐条执行异步与同步末检；任何一项不满足即拒绝，删除用 `git worktree remove`（不带 `--force`）。本地分支一律保留，返回值与按主题发出的知会会对照 main 说明每个分支能否删除（并写入 `sweeps.jsonl` 审计日志）：已合入且没有被检出的分支会附上组合命令：先用 `merge-base --is-ancestor` 现场核对已合入 main，再用 `git branch -d --` 删除（Git 检查使用状态；`branch -d` 自身在有 upstream 时对照 upstream，否则对照 HEAD，所以合入判断不交给它）。
+- `worktree.sweep { paths }`：默认免批直接回收（`agent: true`）。成员仅限回收所在主题 `tmp/` 下、来自本主题引用仓库的 worktree；仅当直调携带与当前活动回合匹配的来源消息时豁免发起回合本身，日程任务、回合外调用、其他进行中回合与后台作业仍严格拦截。执行前在首次异步等待之前先同步冻结整批实例快照与 HEAD，再整批盘点核对并在逐条删除前执行异步与同步末检；任一目标不满足条件或已变化即拒绝，删除用 `git worktree remove`（不带 `--force`）。若机主通过宿主审批规则将其收紧回审批卡，发卡时会绑定实例快照并在回放时核验原卡与绑定，防止旧卡误删替换检出。本地分支一律保留，返回值与按主题发出的知会会对照 main 说明每个分支能否删除（并写入 `sweeps.jsonl` 审计日志）：已合入且没有被检出的分支会附上组合命令：先用 `merge-base --is-ancestor` 现场核对已合入 main，再用 `git branch -d --` 删除（Git 检查使用状态；`branch -d` 自身在有 upstream 时对照 upstream，否则对照 HEAD，所以合入判断不交给它）。
 
 能回收的条件：
 - 已合入 main；

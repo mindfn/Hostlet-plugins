@@ -96,7 +96,8 @@ async function fixtureHost(repoName?: string) {
   const resume = pauseTurnInput(t);
   t.say(topic.id, `${mention('ann')} 开工`);
   await until(() => t.a2a.live(topic.id).length === 1, 'a live turn');
-  const caller = { member: ann, topicId: topic.id };
+  const turn = t.a2a.live(topic.id).find((one) => one.memberId === ann.id)!;
+  const caller = { member: ann, topicId: topic.id, messageId: turn.replyTo ?? turn.read.at(-1) ?? turn.messageId };
   const create = (name: string) => entry.invoke('worktree.create', { dir: r.dir, name }, caller) as Promise<{ path: string; branch: string }>;
   const commitAndMerge = (path: string, file: string) => {
     writeFileSync(join(path, file), file + '\n');
@@ -105,9 +106,9 @@ async function fixtureHost(repoName?: string) {
     r.git('merge', '--ff-only', r.at(path, 'rev-parse', 'HEAD'));
   };
   const list = async (paths: string[]) => (await entry.invoke('worktree.list', { paths }, caller) as { items: { path: string; action: string; reasons: string[] }[] }).items;
-  const sweep = (paths: string[], who: { member?: Member; topicId?: string } = caller) =>
+  const sweep = (paths: string[], who: { member?: Member; topicId?: string; messageId?: string } = caller) =>
     entry.invoke('worktree.sweep', { paths }, who) as Promise<{ removed: string[]; branches: { repo: string; branch: string; head: string | null; hint: string }[] }>;
-  return { ...t, r, topic, ann, entry, cards, caller, create, commitAndMerge, list, sweep,
+  return { ...t, resume, r, topic, ann, entry, cards, caller, create, commitAndMerge, list, sweep,
     async stop() { resume(); await t.close(); } };
 }
 
@@ -979,7 +980,7 @@ test('a dangling loose main symbolic ref does not authorize reclamation using an
   }
 });
 
-test('when the owner tightens worktree.sweep via approval rules, replay honors the card turn and posts a thread receipt', { timeout: 90_000 }, async (suite) => {
+test('when the owner tightens worktree.sweep via approval rules, replay enforces instance binding, card turn, and thread receipt', { timeout: 90_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   await t.entry.invoke('host.config_set', { scope: 'settings', updates: { 'approval.rules': [{ op: 'worktree.sweep', tier: 'owner' }] } });
@@ -991,11 +992,23 @@ test('when the owner tightens worktree.sweep via approval rules, replay honors t
     await until(() => card(id).outcome !== undefined, 'approval replay');
     return card(id).outcome!;
   };
+
+  // Replacing the checkout at the same path while awaiting approval must fail and preserve the replacement.
+  await t.entry.say('worktree.sweep', { paths: [made.path] }, { ...t.caller, why: '核对原实例绑定' });
+  const replacedCard = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
+  t.r.git('worktree', 'remove', made.path);
+  t.r.git('worktree', 'add', '-q', '-b', 'new-checkout', made.path, 'main');
+  linkDependencies(t.r.dir, made.path);
+  const replacedResult = await approve(replacedCard);
+  assert.equal(replacedResult.ok, false);
+  assert.match(replacedResult.text!, /批准的对象已经变了|和核对时不是同一个 worktree/);
+  assert.equal(existsSync(made.path), true, 'replacement checkout must not be swept by old card');
+
+  // Re-asking binds the replacement; if Ann starts a different turn before approval replay, the new turn blocks removal.
   await t.entry.say('worktree.sweep', { paths: [made.path] }, { ...t.caller, why: '提前清理' });
   const id = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
   const askedTurn = card(id).data!.turnId as string;
   const live = a2a(t).live.bind(t.a2a);
-  // If Ann starts a different turn before approval replay, the new turn blocks removal.
   a2a(t).live = (topicId) => live(topicId).map((turn) => ({ ...turn, turnId: turn.turnId === askedTurn ? 'turn_newer' : turn.turnId }));
   try {
     const blocked = await approve(id);
@@ -1011,11 +1024,66 @@ test('when the owner tightens worktree.sweep via approval rules, replay honors t
     assert.equal(ok.ok, true, ok.text);
     assert.equal(existsSync(made.path), false);
     const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id2 && m.from.kind === 'system');
-    assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*tightened 已合入 main/);
+    assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*new-checkout 已合入 main/);
     const lastLog = JSON.parse(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').at(-1)!);
     assert.equal(lastLog.origin, 'approval');
     assert.equal(lastLog.card, id2);
   } finally {
     a2a(t).live = live;
   }
+});
+
+test('direct sweep freezes batch identities before first await so replacement during initial inventory rejects the whole batch', { timeout: 90_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const clean = await t.create('aaa-clean');
+  t.commitAndMerge(clean.path, 'clean.txt');
+  const target = await t.create('case-inventory');
+  t.commitAndMerge(target.path, 'target.txt');
+  const pending = t.sweep([clean.path, target.path]);
+  // Before inventory() completes, remove target and recreate a new checkout at the same path.
+  t.r.git('worktree', 'remove', target.path);
+  t.r.git('worktree', 'add', '-q', '-b', 'case-new-at-same-path', target.path, 'main');
+  linkDependencies(t.r.dir, target.path);
+  await assert.rejects(pending, /和核对时不是同一个 worktree 或提交已变/);
+  assert.equal(existsSync(clean.path), true, 'sibling worktree must stay when another target changed');
+  assert.equal(existsSync(target.path), true, 'replacement checkout must not be removed');
+});
+
+test('scheduled sweep by the same member and calls without matching turn messageId never exempt an active turn', { timeout: 90_000 }, async (suite) => {
+  const t = await fixtureHost();
+  let wake: (() => void) | undefined;
+  suite.after(async () => { wake?.(); await t.stop(); });
+  const made = await t.create('case-schedule');
+  t.commitAndMerge(made.path, 'integrated.txt');
+
+  // Missing or mismatched messageId must not exempt Ann's active turn.
+  await assert.rejects(t.sweep([made.path], { member: t.ann, topicId: t.topic.id }), /归属主题有进行中的回合/);
+  await assert.rejects(t.sweep([made.path], { member: t.ann, topicId: t.topic.id, messageId: 'msg_unrelated_turn' }), /归属主题有进行中的回合/);
+  assert.equal(existsSync(made.path), true);
+
+  // Schedule created by Ann in Turn 1 runs while Ann is in Turn 2: Turn 2 must block removal.
+  const firstTurn = t.a2a.live(t.topic.id)[0]!.turnId;
+  await t.entry.say('schedule.create', {
+    when: { kind: 'daily', time: '04:27' }, op: 'worktree.sweep', args: { paths: [made.path] }, about: 'same-author-sweep',
+  }, { ...t.caller, why: '测试日程不继承后续回合豁免' });
+  const cardId = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
+  const card = () => t.cards.get(cardId)!.parts[0] as Card;
+  await t.entry.invoke('cards.answer', { id: cardId, rev: card().rev, approved: true, text: '确认' }, {});
+  await until(() => card().outcome !== undefined, 'schedule.create approval');
+  assert.equal(card().outcome!.ok, true, card().outcome!.text);
+  const task = JSON.parse(readFileSync(join(t.home, 'plugins', 'schedule', 'tasks.json'), 'utf8'))
+    .find((one: { about?: string }) => one.about === 'same-author-sweep') as { id: string; by: string; topicId: string };
+  assert.equal(task.by, t.ann.id);
+  assert.equal(task.topicId, t.topic.id);
+
+  t.resume();
+  await until(() => t.a2a.live(t.topic.id).length === 0, 'first turn to finish');
+  wake = pauseTurnInput(t);
+  t.say(t.topic.id, `${mention('ann')} 第二个独立回合`);
+  await until(() => t.a2a.live(t.topic.id).length === 1, 'second turn to start');
+  const secondTurn = t.a2a.live(t.topic.id)[0]!.turnId;
+  assert.notEqual(firstTurn, secondTurn);
+  await assert.rejects(t.entry.invoke('schedule.run', { id: task.id }, {}), /归属主题有进行中的回合/);
+  assert.equal(existsSync(made.path), true, 'scheduled sweep must not delete while author is in a later live turn');
 });

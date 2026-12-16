@@ -217,7 +217,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         save({ ...ledger, reviews: ledger.reviews.map((row) => row.card === event.card
           ? { ...row, decision: { resolution, via, answer, note } } : row) });
       });
-      worktreeOps(ctx, { home, ext, roundOf,
+      worktreeOps(ctx, { home, ext,
         mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) });
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
       ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
