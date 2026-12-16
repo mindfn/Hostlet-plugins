@@ -43,7 +43,7 @@ description: 在 Hostlet 里做多成员软件开发时使用：在主题 tmp/ �
 
 **做完就离开目录**：关掉在 worktree 里面跑的终端或进程，否则会被视为占用。
 
-要提前回收某个 worktree（比如刚合入，但合入时被回合占用挡住了），先用 `worktree.list { paths }` 查看原因，再用 `worktree.sweep { paths }` 提请，这一步需要机主批准。
+要提前回收某个 worktree（比如刚合入，但合入时被回合占用挡住了），先用 `worktree.list { paths }` 查看原因，确认满足全部条件后直接调 `worktree.sweep { paths }` 免批回收（仅限本主题 `tmp/` 下来自本主题引用仓库的 worktree；发起调用的当前回合自身不算占用，其余在跑回合或后台作业仍拦截；不带 `--force`，本地分支保留并在返回值和主题知会里给出清理建议）。
 
 回收后分支保留。回执和知会会对照 main 判断：已合入且没有被检出的分支，给出一条组合命令：先 `git merge-base --is-ancestor refs/heads/<分支> refs/heads/main` 现场核对已合入 main，再 `git branch -d -- <分支>`（由 Git 检查是否仍在使用）；其余情况说明保留原因。不要单独用 `git branch -d` 判断是否合入：分支配了 upstream 时它对照 upstream，没配时才对照当前 HEAD。
 

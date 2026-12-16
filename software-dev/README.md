@@ -30,7 +30,7 @@ node <插件目录>/scripts/hooks/review-gate.mjs install
 
 ### 审批结果和重提
 
-`review.list` 的 `status: approved` 只表示同意。插件按原卡核对主题、作者、仓库、分支、提交和完整提请参数。会签的 `approved` 指向该卡，机主作答和手动回收需要宿主在执行时提供 `Caller.approvalCard`。来源缺失或冲突会导致执行失败。合入还要求卡片 `outcome.ok` 为真，并在查验时复核签名及模型系列。
+`review.list` 的 `status: approved` 只表示同意。插件按原卡核对主题、作者、仓库、分支、提交和完整提请参数。会签的 `approved` 指向该卡，机主作答复核需要宿主在执行时提供 `Caller.approvalCard`。来源缺失或冲突会导致执行失败。合入还要求卡片 `outcome.ok` 为真，并在查验时复核签名及模型系列。
 
 如果原卡已获准且 `outcome.ok` 明确为 `false`，先处理失败原因。原作者可在原主题按相同参数重新提请，用 `supersedes` 指向原卡。新卡需要重新复核签名，旧卡及其结果保留。执行结果缺失或标为 `unconfirmed` 时不能按失败卡关联。打回仍须改提交，打回或撤销后的重提仍按同仓库、同规划关联。
 
@@ -42,7 +42,7 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 
 - `worktree.create { dir, name, branch?, base? }`：在当前主题的 `tmp/<name>` 下建 worktree 和新分支。如果 `tmp/` 实际指向主题以外，直接拒绝。主仓已安装的依赖以链接方式接入，不复制；仓内本地包及其 `.bin` 命令指向新检出。
 - `worktree.list { scope?, paths?, notify? }`：只读盘点，逐个说明能不能回收、为什么。成员只能看所在主题，也不能发知会。
-- `worktree.sweep { paths }`：每次都要机主批准（不可放宽到免批）。审批卡绑定仓库、worktree 实例和 HEAD。执行前会对所有 worktree 统一检查一次，每删一个之前再单独检查；删除用 `git worktree remove`，不带 `--force`。本地分支一律保留，结果会回到审批卡所在的楼里，并对照 main 说明每个分支能否删除：已合入、且没有被检出的分支会附上组合命令：先用 `merge-base --is-ancestor` 现场核对已合入 main，再用 `git branch -d --` 删除（Git 检查使用状态；`branch -d` 自身在有 upstream 时对照 upstream，否则对照 HEAD，所以合入判断不交给它）。
+- `worktree.sweep { paths }`：免批直接回收（`agent: true`）。成员仅限回收所在主题 `tmp/` 下、来自本主题引用仓库的 worktree；发起调用的当前回合本身豁免，但主题内其他进行中回合与后台作业仍严格拦截。执行前先整批核对全部安全条件并冻结各 worktree 的实例快照与 HEAD，再逐条执行异步与同步末检；任何一项不满足即拒绝，删除用 `git worktree remove`（不带 `--force`）。本地分支一律保留，返回值与按主题发出的知会会对照 main 说明每个分支能否删除（并写入 `sweeps.jsonl` 审计日志）：已合入且没有被检出的分支会附上组合命令：先用 `merge-base --is-ancestor` 现场核对已合入 main，再用 `git branch -d --` 删除（Git 检查使用状态；`branch -d` 自身在有 upstream 时对照 upstream，否则对照 HEAD，所以合入判断不交给它）。
 
 能回收的条件：
 - 已合入 main；

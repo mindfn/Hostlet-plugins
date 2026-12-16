@@ -96,8 +96,7 @@ async function fixtureHost(repoName?: string) {
   const resume = pauseTurnInput(t);
   t.say(topic.id, `${mention('ann')} 开工`);
   await until(() => t.a2a.live(topic.id).length === 1, 'a live turn');
-  const caller = { member: ann, topicId: topic.id, why: '任务已合入' };
-  const card = (id: string) => cards.get(id)!.parts[0] as Card;
+  const caller = { member: ann, topicId: topic.id };
   const create = (name: string) => entry.invoke('worktree.create', { dir: r.dir, name }, caller) as Promise<{ path: string; branch: string }>;
   const commitAndMerge = (path: string, file: string) => {
     writeFileSync(join(path, file), file + '\n');
@@ -106,20 +105,13 @@ async function fixtureHost(repoName?: string) {
     r.git('merge', '--ff-only', r.at(path, 'rev-parse', 'HEAD'));
   };
   const list = async (paths: string[]) => (await entry.invoke('worktree.list', { paths }, caller) as { items: { path: string; action: string; reasons: string[] }[] }).items;
-  const ask = async (paths: string[]) => {
-    await entry.say('worktree.sweep', { paths }, caller);
-    return cards.pending({ topicId: topic.id }).at(-1)!.id;
-  };
-  const approve = async (id: string) => {
-    await entry.invoke('cards.answer', { id, rev: card(id).rev, approved: true, text: '可以' }, {});
-    await until(() => card(id).outcome !== undefined, 'the approval to run');
-    return card(id).outcome!;
-  };
-  return { ...t, r, topic, ann, entry, cards, caller, create, commitAndMerge, list, ask, approve,
+  const sweep = (paths: string[], who: { member?: Member; topicId?: string } = caller) =>
+    entry.invoke('worktree.sweep', { paths }, who) as Promise<{ removed: string[]; branches: { repo: string; branch: string; head: string | null; hint: string }[] }>;
+  return { ...t, r, topic, ann, entry, cards, caller, create, commitAndMerge, list, sweep,
     async stop() { resume(); await t.close(); } };
 }
 
-test('a worktree created in a topic is merged and then removed through a real approval, keeping its branch', { timeout: 120_000 }, async (suite) => {
+test('a worktree created in a topic is merged and then removed directly without approval, keeping its branch', { timeout: 120_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   const made = await t.create('task-a');
@@ -133,21 +125,26 @@ test('a worktree created in a topic is merged and then removed through a real ap
   t.r.at(made.path, 'add', 'a.txt');
   t.r.at(made.path, 'commit', '-m', 'a');
   assert.equal((await t.list([made.path]))[0]!.reasons.join(), '提交还没有合入 main');
+  await assert.rejects(t.sweep([made.path]), /提交还没有合入 main/);
+  assert.equal(existsSync(made.path), true);
   t.r.git('merge', '--ff-only', 'task-a');
   assert.deepEqual(await t.list([made.path]), [{ ...(await t.list([made.path]))[0]!, action: 'removable', reasons: [] }]);
   await assert.rejects(t.entry.invoke('worktree.list', { scope: 'all' }, t.caller), /成员只能盘点所在主题/);
   // The main checkout is on another branch, as hostlet-plugins was in the first 4170 run: the hint must judge against main.
   t.r.git('switch', '-q', '-c', 'elsewhere', 'HEAD~1');
-  const id = await t.ask([made.path]);
-  const outcome = await t.approve(id);
-  assert.equal(outcome.ok, true, outcome.text);
+  // Ann's own active turn is exempted and sweep runs directly with no approval card.
+  const result = await t.sweep([made.path]);
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0, 'no approval card is created');
+  assert.deepEqual(result.removed, [made.path]);
   assert.equal(existsSync(made.path), false);
   assert.equal((await worktrees(t.r.dir)).length, 1);
   assert.equal(t.r.git('rev-parse', '--verify', 'refs/heads/task-a').length, 40, 'the branch is kept');
-  const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
+  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:manual:${t.topic.id}`);
+  assert.ok(notice, 'a topic notice is added');
   // No checkout has main: the hint says where to run it, rather than a command that would compare with `elsewhere`.
-  const hinted = /task-a 已合入 main，不再需要时在检出 main 的工作区里执行 `(git merge-base --is-ancestor refs\/heads\/task-a refs\/heads\/main && git branch -d -- task-a)`/.exec(receipt!.content);
-  assert.ok(hinted, receipt!.content);
+  const hinted = /task-a 已合入 main，不再需要时在检出 main 的工作区里执行 `(git merge-base --is-ancestor refs\/heads\/task-a refs\/heads\/main && git branch -d -- task-a)`/.exec(result.branches[0]!.hint);
+  assert.ok(hinted, result.branches[0]!.hint);
+  assert.match(notice.text, /task-a 已合入 main/);
   t.r.git('switch', '-q', 'main');
   // With an upstream that has a commit main lacks, branch -d alone would compare with the upstream and delete it.
   const upstream = t.r.git('commit-tree', t.r.git('rev-parse', 'main^{tree}'), '-p', 'task-a', '-m', 'upstream only');
@@ -163,10 +160,13 @@ test('a worktree created in a topic is merged and then removed through a real ap
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/task-a'));
   const log = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8');
   assert.match(log, /task-a/);
-  assert.equal(JSON.parse(log.trim()).card, id);
+  const entry = JSON.parse(log.trim());
+  assert.equal(entry.origin, 'manual');
+  assert.equal(entry.by, t.ann.id);
+  assert.equal(entry.card, undefined);
 });
 
-test('removal is refused for protection, nested repositories, processes, other turns and a recreated worktree', { timeout: 180_000 }, async (suite) => {
+test('removal is refused for protection, dirty tree, nested repositories, processes, other turns and a recreated worktree', { timeout: 180_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   const reasons = async (path: string) => (await t.list([path]))[0]!.reasons.join('；');
@@ -175,52 +175,68 @@ test('removal is refused for protection, nested repositories, processes, other t
   t.commitAndMerge(kept.path, 'k.txt');
   await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/tmp/kept`, on: true });
   assert.match(await reasons(kept.path), /有人保留或置顶/);
+  await assert.rejects(t.sweep([kept.path]), /有人保留或置顶/);
+  assert.equal(existsSync(kept.path), true);
+
+  const dirty = await t.create('dirty');
+  t.commitAndMerge(dirty.path, 'd.txt');
+  writeFileSync(join(dirty.path, 'draft.txt'), 'unsaved\n');
+  await assert.rejects(t.sweep([dirty.path]), /有未提交或未跟踪的改动/);
+  assert.equal(existsSync(dirty.path), true);
 
   const nested = await t.create('nested');
   t.commitAndMerge(nested.path, 'n.txt');
   mkdirSync(join(nested.path, 'inner'));
   t.r.at(t.r.root, 'init', join(nested.path, 'inner'));
   assert.match(await reasons(nested.path), /里面还有别的 Git 仓库/);
+  await assert.rejects(t.sweep([nested.path]), /里面还有别的 Git 仓库/);
+  assert.equal(existsSync(nested.path), true);
 
   const busy = await t.create('busy');
   t.commitAndMerge(busy.path, 'b.txt');
   const child = spawn('sleep', ['30'], { cwd: busy.path, stdio: 'ignore' });
   suite.after(() => { child.kill(); });
   await until(async () => /有进程正在使用/.test(await reasons(busy.path)), 'lsof to see the process');
+  await assert.rejects(t.sweep([busy.path]), /有进程正在使用/);
   child.kill();
   await once(child, 'exit');
 
   const turns = await t.create('turns');
   t.commitAndMerge(turns.path, 't.txt');
-  const id = await t.ask([turns.path]);
-  const asked = (t.cards.get(id)!.parts[0] as Card).data!.turnId as string;
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' }) as Member;
   const a2a = t.a2a as { live: (topicId: string) => LiveTurn[] };
   const live = a2a.live.bind(a2a);
-  // The requesting turn ended and the same member opened another: approval no longer covers that new turn.
-  a2a.live = (topicId) => live(topicId).map((turn) => ({ ...turn, turnId: turn.turnId === asked ? 'turn_new' : turn.turnId }));
+  // Another member has a live turn in the same topic: Ann's direct sweep is blocked.
+  a2a.live = (topicId) => [...live(topicId), { turnId: 'turn_bob', memberId: bob.id, topicId } as LiveTurn];
   try {
-    const refused = await t.approve(id);
-    assert.equal(refused.ok, false);
-    assert.match(refused.text!, /归属主题有进行中的回合/);
+    await assert.rejects(t.sweep([turns.path]), /归属主题有进行中的回合/);
     assert.equal(existsSync(turns.path), true);
-    // With the requesting turn ended and nothing else live, the same request goes through.
-    const again = await t.ask([turns.path]);
-    a2a.live = () => [];
-    const done = await t.approve(again);
-    assert.equal(done.ok, true, done.text);
+    // Once only Ann's own turn is live, Ann's direct sweep succeeds without approval.
+    a2a.live = live;
+    const done = await t.sweep([turns.path]);
+    assert.deepEqual(done.removed, [turns.path]);
     assert.equal(existsSync(turns.path), false);
   } finally {
     a2a.live = live;
   }
 
+  // A worktree deleted and recreated at the same path during sweep is rejected at the final gate.
   const swapped = await t.create('swapped');
   t.commitAndMerge(swapped.path, 's.txt');
-  const card = await t.ask([swapped.path]);
-  t.r.git('worktree', 'remove', swapped.path);
-  t.r.git('worktree', 'add', swapped.path, 'swapped');
-  execFileSync('ln', ['-s', join(t.r.dir, 'node_modules'), join(swapped.path, 'node_modules')]);
-  const stale = await t.approve(card);
-  assert.equal(stale.ok, false, 'a worktree recreated at the same path is not what was approved');
+  const service = t.host.runtime.get('storage.topicResources');
+  const original = service.protection.bind(service);
+  let checks = 0;
+  service.protection = async (topicId, resource) => {
+    const res = await original(topicId, resource);
+    if (resource.endsWith('/tmp/swapped') && ++checks === 2) {
+      t.r.git('worktree', 'remove', swapped.path);
+      t.r.git('worktree', 'add', swapped.path, 'swapped');
+      linkDependencies(t.r.dir, swapped.path);
+    }
+    return res;
+  };
+  suite.after(() => { service.protection = original; });
+  await assert.rejects(t.sweep([swapped.path]), /swapped 停止：和核对时不是同一个 worktree 或提交已变/);
   assert.equal(existsSync(swapped.path), true);
 });
 
@@ -260,38 +276,63 @@ test('occupancy is scoped to the folder: inside counts, outside does not, and an
   await until(async () => await inUse(inside) === true, 'an open file inside to count');
 });
 
-test('removal needs a card that bound the worktree, and only the card turn is exempt', { timeout: 120_000 }, async (suite) => {
+test('direct sweep requires no approval card, enforces topic scope, and blocks other turns or background jobs', { timeout: 120_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
-  const one = await t.create('path-only');
-  await assert.rejects(t.entry.invoke('worktree.sweep', { paths: [one.path] }), /绑定了具体 worktree 的审批卡/);
-  const task = await t.entry.invoke('schedule.create', { when: { kind: 'once', at: Date.now() + 60_000 }, op: 'worktree.sweep', args: { paths: [one.path] } }) as { id: string };
-  await t.entry.invoke('schedule.run', { id: task.id }).catch(() => undefined);
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.equal(existsSync(one.path), true, 'a schedule with only a path removes nothing');
-
-  const missing = await t.ask([one.path]);
   const op = t.entry.ops().ops.find((one) => one.name === 'worktree.sweep')!;
-  const run = op.run.bind(op);
-  const noSource = suite.mock.method(op, 'run', (args, { approvalCard, ...caller }) => run(args, caller));
-  const denied = await t.approve(missing);
-  noSource.mock.restore();
-  assert.equal(denied.ok, false);
-  assert.match(denied.text!, /绑定了具体 worktree 的审批卡/);
-  assert.equal(existsSync(one.path), true, 'without the card there is no removal or turn exemption');
+  assert.equal(op.agent, true);
+  assert.equal(op.loosen, undefined);
 
-  // A member asking outside a turn: the card records no turn, so any live turn at approval keeps the worktree.
+  const one = await t.create('direct-one');
+  // Main working tree is refused as not a linked worktree.
+  await assert.rejects(t.sweep([t.r.dir]), /不是可识别的 worktree/);
+  // Another topic's worktree is refused for a member.
+  const otherTopic = t.topics.create({ title: '另一个主题', refs: [{ path: t.r.dir }] });
+  const otherPath = join(realpathSync.native(otherTopic.dir), 'tmp', 'elsewhere');
+  mkdirSync(join(realpathSync.native(otherTopic.dir), 'tmp'), { recursive: true });
+  t.r.git('worktree', 'add', '-q', '-b', 'elsewhere-wt', otherPath, 'main');
+  await assert.rejects(t.sweep([otherPath]), /只能回收所在主题 tmp\/ 下/);
+  assert.equal(existsSync(otherPath), true);
+
+  // A worktree outside any topic's tmp/ is refused even for the owner.
+  const stray = join(t.r.root, 'stray-wt');
+  t.r.git('worktree', 'add', '-q', '-b', 'stray-wt', stray, 'main');
+  await assert.rejects(t.sweep([stray], {}), /不在任何主题的 tmp\/ 下/);
+  assert.equal(existsSync(stray), true);
+
+  // A member outside its own live turn gets no turn exemption while Ann's turn is running.
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' }) as Member;
-  await t.entry.say('worktree.sweep', { paths: [one.path] }, { member: bob, topicId: t.topic.id, why: '收尾' });
-  const id = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
-  assert.equal((t.cards.get(id)!.parts[0] as Card).data!.turnId, undefined);
-  const outcome = await t.approve(id);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /归属主题有进行中的回合/);
+  await assert.rejects(t.sweep([one.path], { member: bob, topicId: t.topic.id }), /归属主题有进行中的回合/);
+  // Owner also gets no turn exemption while Ann's turn is running.
+  await assert.rejects(t.sweep([one.path], {}), /归属主题有进行中的回合/);
   assert.equal(existsSync(one.path), true);
+
+  // A running background job in the topic blocks even Ann's own turn.
+  const bg = t.host.runtime.get('background');
+  const origRunning = bg.running.bind(bg);
+  bg.running = (topicId: string) => topicId === t.topic.id ? [{ id: 'job_1' } as never] : origRunning(topicId);
+  try {
+    await assert.rejects(t.sweep([one.path]), /归属主题有在跑的后台作业/);
+    assert.equal(existsSync(one.path), true);
+  } finally {
+    bg.running = origRunning;
+  }
+
+  // entry.say also executes directly with zero approval cards created.
+  await t.entry.say('worktree.sweep', { paths: [one.path] }, t.caller);
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0);
+  assert.equal(existsSync(one.path), false);
+
+  // Owner can directly sweep a clean, merged worktree in a topic with no live turns.
+  const ownerRes = await t.sweep([otherPath], {});
+  assert.deepEqual(ownerRes.removed, [otherPath]);
+  assert.equal(existsSync(otherPath), false);
+  const lastLog = JSON.parse(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').at(-1)!);
+  assert.equal(lastLog.by, 'owner');
+  assert.equal(lastLog.origin, 'manual');
 });
 
-test('a card is not sent for a worktree of a repository the topic does not reference', { timeout: 60_000 }, async (suite) => {
+test('a member cannot sweep a worktree of a repository the topic does not reference', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   const other = fixtureRepo();
@@ -299,13 +340,13 @@ test('a card is not sent for a worktree of a repository the topic does not refer
   other.git('worktree', 'add', '-b', 'foreign', path, 'main');
   await assert.rejects(t.entry.say('worktree.sweep', { paths: [path] }, t.caller), /来自本主题引用仓库/);
   assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0);
+  assert.equal(existsSync(path), true);
 });
 
 test('the last look before each removal sees what arrived during the checks, and a partial run is logged', { timeout: 120_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
   const first = await t.create('first'), second = await t.create('second');
-  const id = await t.ask([first.path, second.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   let checks = 0;
@@ -317,13 +358,12 @@ test('the last look before each removal sees what arrived during the checks, and
   };
   suite.after(() => { service.protection = original; });
   a2a(t).live = () => [];
-  const outcome = await t.approve(id);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /已回收 1 个[\s\S]*second 停止：有被忽略的内容：late.log/);
+  await assert.rejects(t.sweep([first.path, second.path]), /已回收 1 个[\s\S]*second 停止：有被忽略的内容：late.log/);
   assert.equal(existsSync(first.path), false);
   assert.equal(existsSync(join(second.path, 'late.log')), true);
   const entries = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(entries.at(-1).removed, [first.path]);
+  assert.equal(entries.at(-1).origin, 'manual');
   assert.match(entries.at(-1).failure, /late.log/);
 });
 
@@ -385,18 +425,14 @@ test('the last look reads HEAD, merge state and turns after the slow checks', { 
   // A detached commit made while lsof runs for the last look.
   const detached = join(realpathSync.native(t.topic.dir), 'tmp', 'detached');
   t.r.git('worktree', 'add', '--detach', detached, 'main');
-  const id = await t.ask([detached]);
   const mark = join(realpathSync(testDirectory('scan-')), 'scan');
-  const outcome = await withLsof(
+  await assert.rejects(withLsof(
     'if test -f "$SCAN"; then git -C "$TREE" commit -q --allow-empty -m late; else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"',
-    { SCAN: mark, TREE: detached }, () => t.approve(id));
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /detached 停止：和批准时不是同一个 worktree 或提交已变/);
+    { SCAN: mark, TREE: detached }, () => t.sweep([detached])), /detached 停止：和核对时不是同一个 worktree 或提交已变/);
   assert.equal(existsSync(detached), true);
 
   // A turn that starts while protection is being checked.
   const busy = await t.create('busy-turn');
-  const card = await t.ask([busy.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   let checks = 0, live = false;
@@ -407,9 +443,7 @@ test('the last look reads HEAD, merge state and turns after the slow checks', { 
     return result;
   };
   suite.after(() => { service.protection = original; });
-  const refused = await t.approve(card);
-  assert.equal(refused.ok, false);
-  assert.match(refused.text!, /busy-turn 停止：归属主题有进行中的回合/);
+  await assert.rejects(t.sweep([busy.path]), /busy-turn 停止：归属主题有进行中的回合/);
   assert.equal(existsSync(busy.path), true);
 });
 
@@ -450,15 +484,13 @@ test('a repository that appears inside during the last process scan stops the re
   suite.after(() => t.stop());
   a2a(t).live = () => [];
   const made = await t.create('nested-late');
-  const id = await t.ask([made.path]);
   const mark = join(realpathSync(testDirectory('scan-')), 'scan');
   const inner = join(made.path, 'packages');
-  const outcome = await withLsof('if test -f "$SCAN"; then\n'
+  await assert.rejects(withLsof('if test -f "$SCAN"; then\n'
     + '  git -C "$INNER" init -q\n  git -C "$INNER" add -A\n'
     + '  git -C "$INNER" -c user.name=F -c user.email=f@example.invalid commit -q -m nested\n'
-    + 'else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"', { SCAN: mark, INNER: inner }, () => t.approve(id));
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /nested-late 停止：里面还有别的 Git 仓库/);
+    + 'else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"', { SCAN: mark, INNER: inner }, () => t.sweep([made.path])),
+    /nested-late 停止：里面还有别的 Git 仓库/);
   assert.equal(existsSync(join(inner, '.git')), true);
 });
 
@@ -482,7 +514,6 @@ test('a process that enters during the last protection query stops the removal',
   suite.after(() => t.stop());
   a2a(t).live = () => [];
   const made = await t.create('late-occupant');
-  const id = await t.ask([made.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   let checks = 0;
@@ -496,10 +527,8 @@ test('a process that enters during the last protection query stops the removal',
     return result;
   };
   suite.after(() => { service.protection = original; child?.kill(); });
-  const outcome = await t.approve(id);
+  await assert.rejects(t.sweep([made.path]), /late-occupant 停止：有进程正在使用/);
   assert.equal(checks, 3);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /late-occupant 停止：有进程正在使用/);
   assert.equal(existsSync(made.path), true);
 });
 
@@ -515,7 +544,6 @@ test('content written during the asynchronous recheck is seen, and the host keep
   a2a(t).live = () => [];
   const made = await t.create('final-await');
   t.commitAndMerge(made.path, 'f.txt');
-  const id = await t.ask([made.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   let checks = 0;
@@ -526,9 +554,7 @@ test('content written during the asynchronous recheck is seen, and the host keep
     return result;
   };
   suite.after(() => { service.protection = original; });
-  const outcome = await t.approve(id);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /final-await 停止：有被忽略的内容：arrived.log/);
+  await assert.rejects(t.sweep([made.path]), /final-await 停止：有被忽略的内容：arrived.log/);
   assert.equal(readFileSync(join(made.path, 'arrived.log'), 'utf8'), 'draft\n');
 });
 
@@ -578,7 +604,7 @@ test('after a pushed reviewed merge, the finished worktrees are reclaimed and ch
   assert.equal(existsSync(moved.path), true);
   assert.equal(existsSync(dirty.path), true);
   const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:merge:${topic.id}`);
-  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*dirty：有未提交或未跟踪的改动[\s\S]*最后核对时保留[\s\S]*moved 停止：(和批准时不是同一个 worktree 或)?提交已变/);
+  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*dirty：有未提交或未跟踪的改动[\s\S]*最后核对时保留[\s\S]*moved 停止：(和核对时不是同一个 worktree 或)?提交已变/);
   assert.match(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8'), /"origin":"merge"/);
 });
 
@@ -653,10 +679,8 @@ test('a keep mark saved while the last protection query runs, on the worktree or
       }
       return pending;
     };
-    const outcome = await t.approve(await t.ask([made.path]));
+    await assert.rejects(t.sweep([made.path]), new RegExp(name + ' 停止：有人保留或置顶了它'));
     assert.equal(saved, true);
-    assert.equal(outcome.ok, false, name);
-    assert.match(outcome.text!, new RegExp(name + ' 停止：有人保留或置顶了它'));
     assert.equal(existsSync(made.path), true, name);
     await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/${target}`, on: false });
   }
@@ -670,7 +694,6 @@ test('a manual sweep that fails on its second worktree still records and reports
   t.commitAndMerge(one.path, '1.txt');
   const two = await t.create('two');
   t.commitAndMerge(two.path, '2.txt');
-  const id = await t.ask([one.path, two.path]);
   const service = t.host.runtime.get('storage.topicResources');
   const original = service.protection.bind(service);
   let calls = 0;
@@ -679,14 +702,13 @@ test('a manual sweep that fails on its second worktree still records and reports
     return original(topicId, resource);
   };
   suite.after(() => { service.protection = original; });
-  const outcome = await t.approve(id);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /已回收 1 个[\s\S]*two 停止：[\s\S]*storage unavailable/);
+  await assert.rejects(t.sweep([one.path, two.path]), /已回收 1 个[\s\S]*two 停止：[\s\S]*storage unavailable/);
   const entries = readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(entries.at(-1).removed, [one.path]);
+  assert.equal(entries.at(-1).origin, 'manual');
   assert.equal(existsSync(two.path), true);
-  const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
-  assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*其余未回收/);
+  const notice = t.host.runtime.get('notices').list().find((m) => m.key === `software-dev:worktrees:manual:${t.topic.id}`);
+  assert.match(notice!.text, /已回收 1 个[\s\S]*其余未回收/);
 });
 
 test('a topic that stops referencing the repository during the last protection query keeps its worktree', { timeout: 60_000 }, async (suite) => {
@@ -720,26 +742,27 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   a2a(t).live = () => [];
   const made = await t.create('spaced');
   t.commitAndMerge(made.path, 's.txt');
-  const id = await t.ask([made.path]);
-  assert.equal((await t.approve(id)).ok, true);
-  const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id && m.from.kind === 'system');
-  const command = /`(git -C .+ branch -d -- spaced)`/.exec(receipt!.content)?.[1];
+  const res = await t.sweep([made.path]);
+  assert.deepEqual(res.removed, [made.path]);
+  const command = /`(git -C .+ branch -d -- spaced)`/.exec(res.branches[0]!.hint)?.[1];
   assert.match(command!, /'.*my repo'/);
+  const notice = t.host.runtime.get('notices').list().find((m) => m.key === `software-dev:worktrees:manual:${t.topic.id}`);
+  assert.match(notice!.text, /git -C .+ branch -d -- spaced/);
   execFileSync('/bin/sh', ['-c', command!]);
   assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/spaced'));
 
   // Git cannot list worktrees right after the removal: the removal is still reported, the branch state as unknown.
   const flaky = await t.create('flaky');
   t.commitAndMerge(flaky.path, 'f.txt');
-  const card = await t.ask([flaky.path]);
   const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
   const mark = join(realpathSync(testDirectory('flaky-')), 'removed');
-  const outcome = await withTool('git', 'case " $* " in *" worktree remove "*) "$REAL" "$@"; s=$?; : > "$MARK"; exit $s;; esac\n'
-    + 'if test -f "$MARK"; then case " $* " in *" worktree list "*) exit 1;; esac; fi\nexec "$REAL" "$@"', { REAL: realGit, MARK: mark }, () => t.approve(card));
-  assert.equal(outcome.ok, true, outcome.text);
+  const flakyRes = await withTool('git', 'case " $* " in *" worktree remove "*) "$REAL" "$@"; s=$?; : > "$MARK"; exit $s;; esac\n'
+    + 'if test -f "$MARK"; then case " $* " in *" worktree list "*) exit 1;; esac; fi\nexec "$REAL" "$@"', { REAL: realGit, MARK: mark }, () => t.sweep([flaky.path]));
+  assert.deepEqual(flakyRes.removed, [flaky.path]);
   assert.equal(existsSync(flaky.path), false);
-  const flakyReceipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === card && m.from.kind === 'system');
-  assert.match(flakyReceipt!.content, /已回收 1 个 worktree[\s\S]*分支 flaky 保留，状态未能确认/);
+  assert.match(flakyRes.branches[0]!.hint, /分支 flaky 保留，状态未能确认/);
+  const flakyNotice = t.host.runtime.get('notices').list().find((m) => m.key === `software-dev:worktrees:manual:${t.topic.id}`);
+  assert.match(flakyNotice!.text, /已回收 1 个[\s\S]*分支 flaky 保留，状态未能确认/);
 });
 
 /** A shim that, for calls whose arguments contain `match`, signals READY and waits for RELEASE before running the tool. */
@@ -802,17 +825,14 @@ test('an ignored draft written while the last content check runs keeps the workt
   a2a(t).live = () => [];
   const made = await t.create('late-draft');
   t.commitAndMerge(made.path, 'l.txt');
-  const id = await t.ask([made.path]);
-  const outcome = await holding('git', 'ls-files -v', async (ready, release) => {
-    const pending = t.approve(id);
+  await assert.rejects(holding('git', 'ls-files -v', async (ready, release) => {
+    const pending = t.sweep([made.path]);
     await ready();
     // What a host job would do: write an ignored file and finish, all before the check resumes.
     writeFileSync(join(made.path, 'draft.log'), 'draft\n');
     release();
     return pending;
-  }, 3); // The approval's inventory, the per-path inventory, then the asynchronous precheck; the synchronous last look sees it.
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /late-draft 停止：有被忽略的内容：draft.log/);
+  }, 3), /late-draft 停止：有被忽略的内容：draft.log/); // The batch inventory, the per-path inventory, then the asynchronous precheck; the synchronous last look sees it.
   assert.equal(readFileSync(join(made.path, 'draft.log'), 'utf8'), 'draft\n');
 });
 
@@ -851,17 +871,14 @@ test('a tracked change hidden by assume-unchanged after the asynchronous prechec
   a2a(t).live = () => [];
   const made = await t.create('hidden');
   t.commitAndMerge(made.path, 'h.txt');
-  const id = await t.ask([made.path]);
-  const outcome = await holding('git', 'ls-files -v', async (ready, release) => {
-    const pending = t.approve(id);
+  await assert.rejects(holding('git', 'ls-files -v', async (ready, release) => {
+    const pending = t.sweep([made.path]);
     await ready();
     t.r.at(made.path, 'update-index', '--assume-unchanged', 'h.txt');
     writeFileSync(join(made.path, 'h.txt'), 'changed\n');
     release();
     return pending;
-  }, 3);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.text!, /hidden 停止：有 skip-worktree 或 assume-unchanged 标记的文件/);
+  }, 3), /hidden 停止：有 skip-worktree 或 assume-unchanged 标记的文件/);
   assert.equal(readFileSync(join(made.path, 'h.txt'), 'utf8'), 'changed\n');
 });
 
@@ -926,11 +943,8 @@ test('an unreadable loose main ref does not authorize reclamation using an earli
   try {
     assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/main'));
     const items = await t.list([made.path]);
-    const id = await t.ask([made.path]);
-    const outcome = await t.approve(id);
-
     assert.equal(items[0]?.action, 'kept');
-    assert.equal(outcome.ok, false);
+    await assert.rejects(t.sweep([made.path]), /无法读取 main 的当前提交/);
     assert.equal(existsSync(made.path), true);
   } finally {
     chmodSync(loose, 0o600);
@@ -956,13 +970,52 @@ test('a dangling loose main symbolic ref does not authorize reclamation using an
   try {
     assert.throws(() => t.r.git('rev-parse', '--verify', 'refs/heads/main'));
     const items = await t.list([made.path]);
-    const id = await t.ask([made.path]);
-    const outcome = await t.approve(id);
     assert.equal(items[0]?.action, 'kept');
-    assert.equal(outcome.ok, false);
+    await assert.rejects(t.sweep([made.path]), /无法读取 main 的当前提交/);
     assert.equal(existsSync(made.path), true);
   } finally {
     rmSync(loose);
     renameSync(saved, loose);
+  }
+});
+
+test('when the owner tightens worktree.sweep via approval rules, replay honors the card turn and posts a thread receipt', { timeout: 90_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  await t.entry.invoke('host.config_set', { scope: 'settings', updates: { 'approval.rules': [{ op: 'worktree.sweep', tier: 'owner' }] } });
+  const made = await t.create('tightened');
+  t.commitAndMerge(made.path, 't.txt');
+  const card = (id: string) => t.cards.get(id)!.parts[0] as Card;
+  const approve = async (id: string) => {
+    await t.entry.invoke('cards.answer', { id, rev: card(id).rev, approved: true, text: '批准' }, {});
+    await until(() => card(id).outcome !== undefined, 'approval replay');
+    return card(id).outcome!;
+  };
+  await t.entry.say('worktree.sweep', { paths: [made.path] }, { ...t.caller, why: '提前清理' });
+  const id = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
+  const askedTurn = card(id).data!.turnId as string;
+  const live = a2a(t).live.bind(t.a2a);
+  // If Ann starts a different turn before approval replay, the new turn blocks removal.
+  a2a(t).live = (topicId) => live(topicId).map((turn) => ({ ...turn, turnId: turn.turnId === askedTurn ? 'turn_newer' : turn.turnId }));
+  try {
+    const blocked = await approve(id);
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.text!, /归属主题有进行中的回合/);
+    assert.equal(existsSync(made.path), true);
+
+    // Asking again and approving once no other turn is live succeeds and posts the thread receipt.
+    await t.entry.say('worktree.sweep', { paths: [made.path] }, { ...t.caller, why: '再次清理' });
+    const id2 = t.cards.pending({ topicId: t.topic.id }).at(-1)!.id;
+    a2a(t).live = () => [];
+    const ok = await approve(id2);
+    assert.equal(ok.ok, true, ok.text);
+    assert.equal(existsSync(made.path), false);
+    const receipt = t.messages.page(t.topic.id, { limit: 200 }).find((m) => m.replyTo === id2 && m.from.kind === 'system');
+    assert.match(receipt!.content, /已回收 1 个 worktree[\s\S]*tightened 已合入 main/);
+    const lastLog = JSON.parse(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8').trim().split('\n').at(-1)!);
+    assert.equal(lastLog.origin, 'approval');
+    assert.equal(lastLog.card, id2);
+  } finally {
+    a2a(t).live = live;
   }
 });

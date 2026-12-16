@@ -1,9 +1,8 @@
 // worktree.create / worktree.list / worktree.sweep: isolated worktrees under a topic's tmp/, and their safe removal.
 import { appendFileSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { address, ArgsError, HttpError, object, OWNER_ID, topicPathResource } from 'hostlet/sdk';
+import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
-import { originalApproval } from './approval.ts';
 import { ancestorAsync, branchRefAsync, commitOfAsync, fromOriginAsync, git, gitAsync, gitDirs, repoKeyOf, repositoryAsync, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { idleHours, instanceOf, inUse, inUseNow, linkDependencies, mainTips, merged, mergedBy, nestedGit, nestedNow, tipsReadable, unsaved, unsavedNow, worktrees } from './worktree.ts';
@@ -159,7 +158,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
   /**
    * The gate right before removal: synchronous, and starting no process, so nothing on the host runs between it and
    * the removal. It confirms what the asynchronous recheck relied on, from memory and the repository's own files:
-   * the recorded keep marks, ownership and repository references, live turns and jobs, the approved instance and its
+   * the recorded keep marks, ownership and repository references, live turns and jobs, the checked instance and its
    * HEAD, the main tips "merged" was judged against and, for the daily run, the raw idle timestamps.
    */
   const gate = (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): string | undefined => {
@@ -170,7 +169,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
     if (marks.length) return marks.join('；');
     if (a2a.live(place.topic.id).some((turn) => turn.turnId !== exempt)) return '归属主题有进行中的回合';
     if (ctx.when('background')?.running(place.topic.id).length) return '归属主题有在跑的后台作业';
-    if (!same(identify(one.path), bound)) return '和批准时不是同一个 worktree 或提交已变';
+    if (!same(identify(one.path), bound)) return '和核对时不是同一个 worktree 或提交已变';
     const tips = mainTips(one.repoKey);
     if (!tipsReadable(tips)) return '无法读取 main 的当前提交';
     if (!one.tips || tips.main !== one.tips.main || tips.origin !== one.tips.origin) return 'main 在核对期间前进了，请稍后再回收';
@@ -235,16 +234,12 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
   const snapshot = (one: Found): Snapshot | undefined => one.instance && {
     path: one.path, repo: one.repoKey, head: one.head, gitdir: one.instance.gitdir, ino: one.instance.ino, birth: one.instance.birth,
   };
-  /** Identity for approval binding and the gate, from the repository's files only (no process). */
+  /** Identity for validation and the gate, from the repository's files only (no process). */
   const identify = (path: string): Snapshot | undefined => {
     const at = real(path);
     const instance = at && instanceOf(at);
     if (!at || !instance || !instance.head) return undefined;
     return { path: at, repo: instance.common, head: instance.head, gitdir: instance.gitdir, ino: instance.ino, birth: instance.birth };
-  };
-  const keyOf = (list: string[]) => {
-    const snaps = list.map(identify);
-    return snaps.every(Boolean) ? JSON.stringify(snaps) : undefined;
   };
   const same = (a: Snapshot | undefined, b: Snapshot | undefined) => !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
   const listed = (items: Found[]) => items.map((one) => `- ${one.path}：${one.reasons.join('；') || '可回收'}`).join('\n');
@@ -483,61 +478,72 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
 
   ctx.effect(entry.op({
     name: 'worktree.sweep',
-    about: '回收已合入、干净、无人占用且未被保留的 worktree（不带 --force）；本地分支保留，回执按是否已合入 main 给出处理建议。',
+    about: '回收已合入、干净、无人占用且未被保留的 worktree（不带 --force）；本地分支保留，结果和知会按是否已合入 main 给出处理建议。',
     input: object({ paths: { ...paths, description: '要回收的 worktree 路径' } }, ['paths']),
-    http: ['POST', '/api/plugins/software-dev/worktree/sweep'], agent: 'approve', loosen: 'owner',
+    http: ['POST', '/api/plugins/software-dev/worktree/sweep'], agent: true,
     normalize: ({ paths: list }) => ({ paths: [...new Set(list.map((path) => real(path) ?? path))].sort() }),
     validate({ paths: list }, caller) {
-      // The host drops a failing bind, so refuse here, before a card is sent and again before it runs. Validation is
-      // synchronous: identity and place only. The full check (protection, turns, processes) runs in run().
+      // Synchronous fast check: identity and topic/repo scope only (reads files only, no child process).
+      // Full checks (merged, clean, protection, turns, jobs, occupancy) run in run() and reclaim().
       const missing = list.filter((path) => !identify(path));
       if (missing.length) throw new HttpError(409, '这些不是可识别的 worktree：' + missing.join('、'));
       if (caller.member) {
         const place = places().find((one) => one.topic.id === caller.topicId);
         const outside = list.filter((path) => !place || !within(place.tmp, real(path)!) || real(path) === place.tmp
           || !place.repos.has(identify(path)!.repo));
-        // Approval callbacks are synchronous: everything above reads files only, starting no process.
         if (outside.length) throw new HttpError(403, '只能回收所在主题 tmp/ 下、来自本主题引用仓库的 worktree：' + outside.join('、'));
       }
     },
-    bind: ({ paths: list }) => keyOf(list),
-    approval: ({ paths: list }) => ({
-      title: '回收隔离 worktree',
-      target: list.join('\n'),
-      impact: '用 git worktree remove（不带 --force）删除这些目录；本地分支保留，回执里说明能否删除',
-    }),
     async run({ paths: list }, caller) {
-      // Every removal needs an approval card that froze these exact worktrees: no path-only calls (schedules, console).
-      const cards = ctx.when('cards');
-      if (!cards) throw new HttpError(409, '卡片服务不可用，无法核对审批');
-      const source = originalApproval(cards, caller);
-      if (!source || caller.approved !== OWNER_ID || !caller.grant) {
-        throw new HttpError(409, '回收须经过绑定了具体 worktree 的审批卡，请由成员用 worktree.sweep 提请');
-      }
-      const bound = JSON.parse(caller.grant) as Snapshot[];
-      if (bound.length !== list.length || bound.some((one, i) => one?.path !== list[i])) throw new HttpError(409, '审批卡绑定的 worktree 与这次参数不一致');
-      // Only the turn the card recorded may still be live; without one, every live turn counts.
-      const exempt = source.card.data?.turnId as string | undefined;
       const scope = caller.member ? caller.topicId : undefined;
+      if (caller.member && !scope) throw new ArgsError('请从主题里回收 worktree');
+      const card = caller.approvalCard ? ctx.when('cards')?.get(caller.approvalCard) : undefined;
+      const exempt = caller.approvalCard
+        ? (card?.topicId === caller.topicId
+            ? card?.parts.find((part) => part.type === 'card')?.data?.turnId as string | undefined
+            : undefined)
+        : roundOf(caller);
       const first = await inventory({ topicId: scope, only: list, exempt });
-      const at = (path: string) => first.find((one) => one.path === path)!;
-      const blocked = list.map(at).filter((one, i) => one.action === 'kept' || !same(snapshot(one), bound[i]));
+      const at = (path: string) => first.find((one) => one.path === path);
+      const blocked = list.flatMap((path) => {
+        const one = at(path);
+        if (!one) return [{ path, reasons: ['worktree 路径已变化或不可读'] }];
+        if (one.action === 'kept' || !snapshot(one)) {
+          return [{ path: one.path, reasons: one.reasons.length ? one.reasons : ['读不到 worktree 的 Git 目录'] }];
+        }
+        return [];
+      });
       if (blocked.length) {
-        throw new HttpError(409, '没有回收任何 worktree，这些不满足条件或已变化：\n'
-          + blocked.map((one) => `- ${one.path}：${one.reasons.join('；') || '和批准时不是同一个 worktree 或提交已变'}`).join('\n'));
+        throw new HttpError(409, '没有回收任何 worktree，这些不满足条件：\n'
+          + blocked.map((one) => `- ${one.path}：${one.reasons.join('；')}`).join('\n'));
       }
-      const { removed, failure } = await reclaim(list.map((path, i) => ({ path, bound: bound[i]! })), { scope, exempt });
+      const targets = list.map((path) => ({ path, bound: snapshot(at(path)!)! }));
+      const { removed, failure, stopped } = await reclaim(targets, { scope, exempt });
       const result = summary(removed);
-      record({ by: caller.member?.id ?? 'owner', card: source.id, origin: 'approval' }, result, failure);
-      if (removed.length) await deliver(result, caller, source.id, removed, failure);
+      const hints = new Map(await Promise.all(removed.map(async (one) =>
+        [one.path, one.branch ? await branchHint(one.repo, one.branch) : ''] as const)));
+      const withHints = {
+        removed: result.removed,
+        branches: removed.flatMap((one) => one.branch
+          ? [{ repo: one.repo, branch: one.branch, head: one.head, hint: hints.get(one.path) ?? '' }]
+          : []),
+      };
+      record({
+        by: caller.member?.id ?? 'owner',
+        ...(caller.approvalCard ? { card: caller.approvalCard, origin: 'approval' } : { origin: 'manual' }),
+      }, result, failure);
+      if (removed.length) {
+        if (caller.approvalCard) deliver(result, hints, caller, caller.approvalCard, removed, failure);
+        else sweepNotice(removed, hints, caller, failure, stopped?.topic);
+      }
       if (failure) throw new HttpError(409, `已回收 ${removed.length} 个：${result.removed.join('、') || '无'}；${failure}`);
-      return result;
+      return withHints;
     },
   }));
 
   /**
    * Remove these worktrees one by one, each right after its own last look. Stops at the first that does not pass and
-   * returns what was removed so far. `bound` is the instance that was checked or approved; a different one is kept.
+   * returns what was removed so far. `bound` is the instance checked during precheck; a different one is kept.
    */
   async function reclaim(list: { path: string; bound: Snapshot }[], { scope, exempt, minIdle }: { scope?: string; exempt?: string; minIdle?: number }) {
     const removed: Item[] = [];
@@ -611,16 +617,48 @@ export function worktreeOps(ctx: Ctx, { home, ext, roundOf, mergedReceipt }: Dep
   };
   const quote = (value: string) => /^[\w./@:+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 
-  /** The host's approval replay keeps only "done": hand the details back in the card's thread. */
-  const deliver = async (result: { removed: string[]; branches: { repo: string; branch: string }[] }, caller: Caller, card: string, removed: Item[], failure?: string) => {
+  /** Record a topic notice for a direct manual sweep, including branch cleanup hints and any partial failure. */
+  const sweepNotice = (removed: Item[], hints: Map<string, string>, caller: Caller, failure?: string, stoppedTopic?: string | null) => {
+    const byTopic = new Map<string, { items: Item[]; failed?: string }>();
+    const slot = (topic: string) => byTopic.get(topic) ?? byTopic.set(topic, { items: [] }).get(topic)!;
+    for (const one of removed) {
+      const topicId = one.topic ?? caller.topicId;
+      if (topicId) slot(topicId).items.push(one);
+    }
+    if (failure) {
+      const target = stoppedTopic ?? caller.topicId ?? removed[0]?.topic;
+      if (target) slot(target).failed = failure;
+    }
+    const notices = ctx.get('notices');
+    const who = caller.member ? `@${caller.member.handle}` : '机主';
+    for (const [topicId, { items, failed }] of byTopic) {
+      const title = topics.get(topicId)?.title ?? topicId;
+      const lines = [`「${title}」${who} 手动回收 worktree：`];
+      if (items.length) {
+        lines.push(`已回收 ${items.length} 个：`);
+        for (const one of items) {
+          const hint = hints.get(one.path);
+          lines.push(`- ${one.path}${hint ? `；${hint}` : ''}`);
+        }
+      }
+      if (failed) lines.push(`其余未回收：${failed}`);
+      notices.add({
+        from: { kind: 'system', id: '协作开发' },
+        key: `software-dev:worktrees:manual:${topicId}`,
+        open: address.topic(topicId),
+        text: lines.join('\n'),
+      });
+    }
+  };
+
+  /** When an owner override forces approval replay, the host keeps only "done": hand details back in the card's thread. */
+  const deliver = (result: { removed: string[]; branches: { repo: string; branch: string }[] }, hints: Map<string, string>, caller: Caller, card: string, removed: Item[], failure?: string) => {
     const topicId = caller.topicId ?? removed[0]?.topic;
     if (!topicId) return;
     const lines = [`已回收 ${result.removed.length} 个 worktree：`, ...result.removed.map((path) => `- ${path}`)];
     if (failure) lines.push('', `其余未回收：${failure}`);
-    if (result.branches.length) {
-      const hints = await Promise.all(result.branches.map(({ repo, branch }) => branchHint(repo, branch)));
-      lines.push('', '本地分支已保留：', ...hints.map((hint) => '- ' + hint));
-    }
+    const branchHints = removed.flatMap((one) => one.branch ? [hints.get(one.path) ?? ''] : []).filter(Boolean);
+    if (branchHints.length) lines.push('', '本地分支已保留：', ...branchHints.map((hint) => '- ' + hint));
     ctx.get('messages').publish({
       topicId, from: { kind: 'system', id: '协作开发' }, content: lines.join('\n'),
       ...(caller.member ? { to: [caller.member.id] } : {}), replyTo: card,
