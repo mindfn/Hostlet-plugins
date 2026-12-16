@@ -451,7 +451,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
       inbound('56', '带旧引用的新话', 'new-context', {
         item_list: [{ type: 1, text_item: { text: '带旧引用的新话' }, ref_msg: { svr_id: oldReceipt } }],
       }));
-    await until(() => sent(/^已切到「接入后的主题」，「接入前的主题」中未送达的 2 条回信已丢弃$/), 'switch cancels the in-flight and queued reply');
+    await until(() => sent(/^已切到「接入后的主题」。原主题「接入前的主题」中 2 条未送达的回信已丢弃。$/), 'switch cancels the in-flight and queued reply');
     assert.equal(sentWork(inFlight), false);
     assert.equal(sentWork(waiting), false);
     assert.equal(messages(before.id).some((message) => message.content === '带旧引用的新话'), false);
@@ -470,7 +470,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     const firstInNew = '新主题的首条来信\n!say 新主题默认成员回信';
     batch('route4', 'route5', inbound('58', '归档后的普通来信', 'new-context'), inbound('59', '/new 独立的新主题', 'new-context'),
       inbound('63', firstInNew, 'new-context'));
-    await until(() => sent(/^已切到「独立的新主题」/) && sent(/^【示例成员】\n新主题默认成员回信$/),
+    await until(() => sent(/^已切到「独立的新主题」$/) && sent(/^【示例成员】\n新主题默认成员回信$/),
       '/new switches after archival and a plain first message gets a reply');
     const created = topics().get(String((await status()).topicId))!;
     assert.equal(created.defaultMember, assistant.id);
@@ -479,8 +479,10 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.equal(messages(after.id).some((message) => message.content === '归档后的普通来信'), false);
     assert.equal(provider.sent.map(sentText).filter((text) => missingRoute.test(text)).length, 2);
     assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: restricted.id })).state, 'error');
+    const beforeSwitch = provider.sent.length;
     assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: before.id })).state, 'done');
-    await until(() => sent(/^已切到「接入前的主题」，「独立的新主题」中未送达的 0 条回信已丢弃$/), 'console selection announces its switch in WeChat');
+    await until(() => provider.sent.slice(beforeSwitch).some((m) => sentText(m) === '已切到「接入前的主题」'),
+      'console selection announces only the destination when no replies were dropped');
     assert.equal((await status()).topicId, before.id);
     assert.equal(sentWork(waiting), false);
     const disabling = nextReload(host, 'weixin');

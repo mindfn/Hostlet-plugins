@@ -107,6 +107,10 @@ export class ConversationRoute {
 const CHOICE_LIMIT = 10;
 const chooseInSettings = '请机主在插件设置的绑定表中切换当前主题。';
 
+export function discardedRepliesNotice(topic: string, count: number) {
+  return count > 0 ? `原主题「${topic}」中 ${count} 条未送达的回信已丢弃。` : '';
+}
+
 export class TopicRouter {
   private readonly host: RouteHost;
   private readonly memberId: string;
@@ -188,9 +192,10 @@ export class TopicRouter {
     const path = this.path(topicId);
     if (this.activeTopicId === topicId) return { ok: true, text: `当前主题是「${path}」` };
     return this.route.select(topicId, (previous) => {
-      const count = previous ? this.discard(previous) : 0;
-      const old = previous && (this.path(previous) || this.host.topics.get(previous)?.title || previous);
-      const text = `已切到「${path}」` + (old ? `，「${old}」中未送达的 ${count} 条回信已丢弃` : '');
+      const dropped = previous && discardedRepliesNotice(
+        this.path(previous) || this.host.topics.get(previous)?.title || previous, this.discard(previous),
+      );
+      const text = `已切到「${path}」` + (dropped ? '。' + dropped : '');
       notify?.(text);
       return { ok: true, text };
     });

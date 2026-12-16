@@ -1,5 +1,5 @@
 pluginId: weixin
-version: 0.1.0-alpha.4
+version: 0.1.0-alpha.5
 name: 微信个人号
 icon: icon.svg
 description: 扫码连接微信私聊，在当前 Hostlet 主题双向收发文本、图片与文件。

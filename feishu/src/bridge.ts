@@ -5,7 +5,7 @@ import {
   type Account, type Binding, type FeishuApi, type Inbound, type InboundMedia,
 } from './feishu.ts';
 import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
-import { TopicRouter } from '../../shared/im-routing.mts';
+import { discardedRepliesNotice, TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
@@ -90,8 +90,7 @@ export class Bridge {
           const result = router.select(topicId, (notice) => this.notify(route, notice));
           // The owner can configure a group before its member is admitted to the destination.
           if (!result.ok && state.activeTopicId !== topicId) state.select(topicId, (old) => {
-            const oldTitle = old && host.topics.get(old)?.title;
-            const dropped = old ? '「' + (oldTitle || old) + '」中未送达的 ' + discard(old) + ' 条回信已丢弃。' : '';
+            const dropped = old ? discardedRepliesNotice(host.topics.get(old)?.title || old, discard(old)) : '';
             this.notify(route, '设置的当前主题不可用。' + dropped);
           });
         });

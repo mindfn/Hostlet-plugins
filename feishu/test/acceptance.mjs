@@ -589,9 +589,9 @@ async function verifyDynamicRouting() {
   assert.equal(await active(dm), old);
   assert.ok(!timeline(old).some((message) => message.content === search));
   const selection = '/use 1';
-  await command('om_route_switch', selection, /原私聊」中未送达的 2 条回信已丢弃/);
+  const receipt = await command('om_route_switch', selection, /^已切到/);
+  assert.equal(receipt, '已切到「路由验收 › 切换目标」。原主题「路由验收 › 原私聊」中 2 条未送达的回信已丢弃。');
   assert.equal(await active(dm), next);
-  const notices = sent.filter((m) => m.text.includes('未送达的 2 条')).length;
   await incoming('om_route_switch', scanChat, selection);
   rejectWord = undefined;
   await host.stop(); host = undefined; await start();
@@ -604,7 +604,7 @@ async function verifyDynamicRouting() {
   await say(old, '旧主题后续公开发言');
   await say(next, '只回到新主题单聊', [], timeline(next).find((m) => m.content === '/未知命令').id);
   assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).parent, 'om_route_plain');
-  assert.equal(sent.filter((m) => m.text.includes('未送达的 2 条')).length, notices);
+  assert.equal(sent.filter((m) => m.chat === scanner && m.text === receipt).length, 1);
   assert.ok(!outbound('模拟旧主题投递失败') && !outbound('旧主题后续公开发言'));
   passed('搜索主题并按编号切换、命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
 
@@ -613,7 +613,7 @@ async function verifyDynamicRouting() {
   assert.match(unavailable, /最近活跃的主题/);
   assert.ok(!unavailable.includes(next) && !unavailable.includes(forbidden));
   assert.ok(!timeline(next).some((m) => m.content.includes('归档后拒收')));
-  await command('om_route_by_id', '/use ' + old, /已切到「路由验收 › 原私聊」/);
+  await command('om_route_by_id', '/use ' + old, /^已切到「路由验收 › 原私聊」$/);
   await incoming('om_route_archived', scanChat, '归档后拒收的来信');
   assert.ok(!timeline(old).some((m) => m.content.includes('归档后拒收')));
   const denied = await select(dm, forbidden);
@@ -630,9 +630,10 @@ async function verifyDynamicRouting() {
   assert.ok(!removed.includes(created));
   topics().remove(created);
   await command('om_route_deleted', '/where', /当前主题不可用/);
+  const beforeRestore = sent.length;
   const restored = await select(dm, old);
   assert.equal(restored.state, 'done');
-  await until(() => sent.some((m) => m.chat === scanner && m.text.includes('私聊创建的路由主题') && m.text.startsWith('已切到「路由验收 › 原私聊」')), '设置切换后的 IM 通知');
+  await until(() => sent.slice(beforeRestore).some((m) => m.chat === scanner && m.text === '已切到「路由验收 › 原私聊」'), '设置切换后只通知目标主题');
   const config = host.runtime.get('config');
   const previousDefault = config.get('settings', 'a2a.defaultMember');
   await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': echo.id } }, 'PUT');
@@ -734,6 +735,20 @@ async function verifyDynamicRouting() {
     assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new|help|members)\b|^当前主题不可用|^已切到/.test(m.content)));
   }
   passed('群内点名和绑定表权限、设置中按会话切换、IM 命令与答复均未进入主题');
+
+  // A binding table can name a destination before the member is admitted.
+  const groupMessage = timeline(groupTopic).find((m) => m.from.id === group && m.content.includes('群聊仍按表接入'));
+  rejectWord = '群聊切换前未送达的回信';
+  await say(groupTopic, rejectWord, [], groupMessage.id);
+  await until(() => attempts.some((m) => m.text.includes(rejectWord)), '群聊回信等待重试');
+  const beforeChange = sent.length;
+  await configure({ bindings: JSON.stringify(rows.map((row) => ({ ...row, topicId: forbidden }))) });
+  const notice = (chat) => sent.slice(beforeChange).find((m) => m.chat === chat && m.text.startsWith('设置的当前主题不可用。'));
+  assert.equal((await until(() => notice(rows[0].chatId), '手填单聊无待发回信')).text, '设置的当前主题不可用。');
+  assert.equal((await until(() => notice(rows[1].chatId), '手填群聊丢弃一条回信')).text,
+    '设置的当前主题不可用。原主题「原群聊」中 1 条未送达的回信已丢弃。');
+  rejectWord = undefined;
+  passed('绑定表目标不可用时，只有实际丢弃回信的会话报告原主题和条数');
 }
 
 async function verifyAttachments() {

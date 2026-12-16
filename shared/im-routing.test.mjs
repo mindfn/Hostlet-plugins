@@ -42,7 +42,7 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
   assert.doesNotMatch(command('list', '/topics'), /不可访问/);
   other.lastActiveAt = 6;
   const reply = command('use', '/use 1');
-  assert.match(reply, /最近主题.*先前主题.*2 条/);
+  assert.equal(reply, '已切到「最近主题」。原主题「先前主题」中 2 条未送达的回信已丢弃。');
   assert.deepEqual(discarded, [old.id]);
   router = start();
   assert.equal(router.current().id, recent.id);
@@ -91,6 +91,11 @@ test('searches all selectable topics by title and path and updates the numbered 
   assert.match(matches, /^匹配的主题\n1\. 连接器 › Feishu 联调（recent-match）\n2\. 连接器 › Feishu 文档（older-match）\n发送 \/use/);
   assert.equal(route.activeTopicId, null);
   assert.equal(command('use', '/use 2'), '已切到「连接器 › Feishu 文档」');
+  assert.match(command('latest', '/topics'), /^最近活跃的主题\n1\. 无关主题/);
+  assert.match(command('single', '/search 联调'), /^匹配的主题\n1\. 连接器 › Feishu 联调（recent-match）\n发送 \/use/);
+  assert.equal(command('switch', '/use 1'), '已切到「连接器 › Feishu 联调」');
+  assert.equal(route.activeTopicId, 'recent-match');
+  assert.equal(command('same', '/use recent-match'), '当前主题是「连接器 › Feishu 联调」');
   const many = command('many', '/search 无关');
   assert.equal(many.match(/^\d+\. /gm).length, 10);
   assert.match(command('none', '/search 找不到'), /^没有匹配的主题/);
