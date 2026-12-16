@@ -16,7 +16,7 @@ const localDay = (day, end = false) => new Date(day + (end ? 'T23:59:59.999' : '
 const shortDate = (at) => new Date(at).toLocaleDateString();
 const indexReady = (status) => status?.available && status.sync?.state === 'ready';
 const pageSize = 24;
-const graphWidth = 580, graphHeight = 380;
+const graphWidth = 720, graphHeight = 520;
 const initialCamera = () => ({ zoom: 1, x: 0, y: 0 });
 
 function layout({ nodes, edges, focus }) {
@@ -140,7 +140,7 @@ export default function (ui) {
     const ids = new Set(nodes.map(({ id }) => id));
     const width = graphWidth / camera.zoom, height = graphHeight / camera.zoom;
     return {
-      label: 'Atlas 知识图谱', nodes, view: [camera.x - width / 2, camera.y - height / 2, width, height],
+      label: 'Atlas 知识图谱', fill: true, nodes, view: [camera.x - width / 2, camera.y - height / 2, width, height],
       edges: graph.edges.filter(({ source, target, kind }) =>
         ids.has(source) && ids.has(target) && (!relations.size || relations.has(kind)))
         .map(({ source, target, kind }) => ({ from: source, to: target, dash: kind === 'about' })),
@@ -149,12 +149,15 @@ export default function (ui) {
     };
   }
 
-  function entityEvidence(data, withFocus = false) {
+  function entityEvidence(data, withFocus = false, withClose = false) {
     return {
       title: data.name, meta: [entityTypes[data.type], ...data.aliases].join(' · '), text: data.summary,
       listId: 'atlas-evidence-' + data.id,
-      controls: withFocus && data.state === 'active' && ready()
-        ? [control('在图谱中聚焦', 'focusEntity', { id: data.id }, 'jump')] : [],
+      controls: [
+        ...(withFocus && data.state === 'active' && ready()
+          ? [control('在图谱中聚焦', 'focusEntity', { id: data.id }, 'jump')] : []),
+        ...(withClose ? [control('收起详情', 'closeNode', {})] : []),
+      ],
       groups: [
         ...(data.canonical ? [{ title: '已合并到', items: [{ id: data.canonical.id, title: data.canonical.name }] }] : []),
         { title: '人物画像', items: data.profileItems.map((item, i) => evidenceRow(item, i)) },
@@ -167,13 +170,16 @@ export default function (ui) {
   function nodeEvidence() {
     const node = graph?.nodes.find(({ id }) => id === selected);
     if (!node) return;
-    if (detail?.id === node.id) return entityEvidence(detail);
+    if (detail?.id === node.id) return entityEvidence(detail, false, true);
     const address = node.source?.url;
     const linked = new Set(graph.edges.flatMap(({ source, target }) =>
       source === selected ? [target] : target === selected ? [source] : []));
     return {
       title: node.label, meta: nodeKinds[node.kind], text: node.text, listId: 'atlas-node-' + node.id,
-      controls: address ? [control('打开出处', 'openSource', { address }, 'jump')] : [],
+      controls: [
+        ...(address ? [control('打开出处', 'openSource', { address }, 'jump')] : []),
+        control('收起详情', 'closeNode', {}),
+      ],
       pending: node.kind === 'entity' && !detail,
       groups: [{ title: '关联节点', items: graph.nodes.filter(({ id }) => linked.has(id)).slice(0, 12).map((item) => ({
         ...evidenceRow({ id: item.id, title: item.label, source: item.source }), node: item.id,
@@ -183,24 +189,18 @@ export default function (ui) {
 
   function healthModel() {
     if (!overview) return {};
-    const corpus = Object.values(overview.counts || {}).reduce((total, n) => total + n, 0);
     return {
+      indexSize: overview.available ? (overview.indexBytes / 1024 ** 2).toFixed(1) + ' MiB' : '',
       metrics: [
-        ...(overview.available ? [
-          { label: '文档', value: overview.documents + ' / ' + corpus },
-          { label: '段落块', value: overview.passages },
-          ...(overview.embed ? [{
-            label: '向量覆盖',
-            value: overview.embed.state === 'running'
-              ? overview.embed.vectorized + ' / ' + overview.documents + ' · ' + overview.embed.model
-              : overview.embed.label + '（BM25 + 图谱检索）',
-          }] : []),
-          { label: '索引体积', value: (overview.indexBytes / 1024 ** 2).toFixed(1) + ' MiB' },
-        ] : []),
-        { label: '实体', value: overview.entities }, { label: '别名', value: overview.aliases },
-        { label: '画像', value: overview.profiles }, { label: '事件', value: overview.events },
+        ...(overview.available ? [{ key: 'm:passages', label: '段落块', value: String(overview.passages) }] : []),
+        { key: 'm:entities', label: '实体', value: String(overview.entities) },
+        { key: 'm:aliases', label: '别名', value: String(overview.aliases) },
+        { key: 'm:profiles', label: '人物画像', value: String(overview.profiles) },
+        { key: 'm:events', label: '认知事件', value: String(overview.events) },
       ],
-      relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({ label: edgeKinds[kind], value })) : null,
+      relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({
+        key: 'r:' + kind, label: edgeKinds[kind], value: String(value),
+      })) : null,
       healthGroups: [
         { title: '出处待核查 · ' + overview.missingSources.length, keep: true, items: overview.missingSources.slice(0, 12).map(evidenceRow) },
         ...(overview.available ? [{ title: '孤立实体 · ' + overview.orphans.length, keep: true,
@@ -244,10 +244,13 @@ export default function (ui) {
 
     const states = { syncing: t('syncSyncing'), ready: t('syncReady'), error: t('syncError') };
     const counts = m?.counts;
-    const countsText = counts && [
+    const corpusTotal = counts ? (counts.topic + counts.message + counts.note + counts.page + counts.file) : 0;
+    const indexedDiff = overview?.available && counts && overview.documents !== corpusTotal
+      ? t('cntIndexedDiff', overview.documents, corpusTotal) : '';
+    const countsText = counts && t('cntTotal', corpusTotal, [
       t('cntTopic', counts.topic), t('cntMessage', counts.message), t('cntNote', counts.note),
       t('cntPage', counts.page), t('cntFile', counts.file),
-    ].join(' · ');
+    ].join(' · ')) + indexedDiff;
 
     const hits = f?.hits.filter((x) => !ui.isMessageDeleted(x.id) && (!x.topicId || ui.topicRef(x.topicId))).map((x) => ({
       key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
@@ -271,6 +274,7 @@ export default function (ui) {
       tab === 'profiles' ? data.items[i].subjectName : shortDate(data.items[i].at))].map(([title, items]) => ({ title, items }))
       : [{ items: rows }];
     const g = showGraph && ready() && graph ? graphModel() : null;
+    const nodeDetail = g && nodeEvidence();
     const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
 
     return {
@@ -317,8 +321,8 @@ export default function (ui) {
       groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
       pages: data && data.total > pageSize ? (offset + 1) + '–' + Math.min(offset + pageSize, data.total) + ' / ' + data.total : '',
       firstPage: !offset, lastPage: data && offset + pageSize >= data.total,
-      graphSearch, depth, graph: g, graphVisible: !!g, hasNodes: !!g?.nodes.length,
-      graphLoading: showGraph && pending && !g, nodeDetail: g && nodeEvidence(), pickNode: g?.nodes.length && !selected,
+      graphSearch, depth, graph: g, graphVisible: !!g, graphSolo: !!g && !nodeDetail, graphSplit: !!g && !!nodeDetail, hasNodes: !!g?.nodes.length,
+      graphLoading: showGraph && pending && !g, nodeDetail, pickNode: g?.nodes.length && !selected,
       indexReady: ready(), overview,
       indexNotice: !overview ? (pending ? '正在读取索引状态' : '')
         : overview.sync?.state === 'error' ? overview.sync.error : !ready() ? 'Atlas 索引正在同步' : '',
@@ -640,6 +644,12 @@ export default function (ui) {
   };
   changes.depth = (event) => { depth = event.target.value; return refreshTab(); };
   actions.pickNode = ({ id }) => pickNode(id).catch(ui.fail);
+  actions.closeNode = () => {
+    detailSerial++;
+    selected = undefined;
+    detail = undefined;
+    ui.render();
+  };
   actions.pan = ({ x, y }) => {
     camera.x = x + graphWidth / camera.zoom / 2;
     camera.y = y + graphHeight / camera.zoom / 2;

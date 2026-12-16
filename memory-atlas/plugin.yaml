@@ -1,5 +1,5 @@
 pluginId: memory-atlas
-version: 0.1.0-alpha.5
+version: 0.1.0-alpha.6
 implements: [memory]
 console: console/
 name: 认知图谱记忆

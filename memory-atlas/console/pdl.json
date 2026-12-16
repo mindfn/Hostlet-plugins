@@ -71,6 +71,7 @@
                 { "label": "t:atlasPanel.corpus", "when": "$.countsText", "value": "$.countsText" },
                 { "label": "t:atlasPanel.lastSynced", "when": "$.loaded", "value": "$.syncedAt" },
                 { "label": "t:atlasPanel.lastRebuilt", "when": "$.loaded", "value": "$.rebuiltAt" },
+                { "label": "t:atlasPanel.indexSize", "when": "$.indexSize", "value": "$.indexSize" },
                 {
                   "label": "t:atlasPanel.model",
                   "when": "$.hasEmbed",
@@ -93,11 +94,11 @@
               "when": "$.showEmbedLog",
               "blocks": [{ "type": "pre", "text": "$.embedLogText" }]
             },
-            { "type": "notice", "tone": "danger", "text": "$.syncError", "when": "$.syncError" },
-            { "type": "kv", "from": "$.metrics", "when": "$.metrics" }
+            { "type": "notice", "tone": "danger", "text": "$.syncError", "when": "$.syncError" }
           ]
         },
-        { "type": "section", "title": "关系分布", "when": "$.relations", "blocks": [{ "type": "kv", "from": "$.relations" }] },
+        { "type": "section", "title": "t:atlasPanel.graphStatsSection", "when": "$.metrics", "blocks": [{ "type": "settings", "from": "$.metrics" }] },
+        { "type": "section", "title": "t:atlasPanel.relationsSection", "when": "$.relations", "blocks": [{ "type": "settings", "from": "$.relations" }] },
         { "type": "list", "id": "atlas-health", "groups": "$.healthGroups", "row": "atlas.evidenceRow", "when": "$.healthGroups" }
       ]
     },
@@ -129,6 +130,7 @@
               "type": "list",
               "id": "hl-mem-hits",
               "expand": "many",
+              "scroll": true,
               "when": "$.searched",
               "row": {
                 "layout": "two",
@@ -162,6 +164,7 @@
               "type": "list",
               "id": "hl-mem-notes",
               "expand": "many",
+              "scroll": true,
               "row": {
                 "layout": "two",
                 "key": "@key",
@@ -189,7 +192,7 @@
           { "type": "button", "label": "$.addLabel", "icon": "plus", "act": "plugin:memory-atlas/edit" }
         ] },
         { "type": "text", "variant": "meta", "text": "正在读取记录", "when": "$.loading" },
-        { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.record", "expand": "many",
+        { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.record", "expand": "many", "scroll": true,
           "empty": "当前筛选没有记录。", "when": "$.recordsLoaded" },
         { "type": "toolbar", "when": "$.pages", "items": [
           { "type": "text", "variant": "meta", "text": "$.pages" },
@@ -209,7 +212,15 @@
             "options": [["1", "一跳"], ["2", "两跳"]], "change": "plugin:memory-atlas/depth" }
         ] },
         { "type": "text", "variant": "meta", "text": "正在读取关系", "when": "$.graphLoading" },
-        { "type": "split", "variant": "aside", "when": "$.graphVisible",
+        { "type": "toolbar", "when": "$.graphSolo", "items": [
+          { "type": "button", "label": "缩小", "act": "plugin:memory-atlas/zoom", "args": { "v": "out" }, "when": "$.hasNodes" },
+          { "type": "button", "label": "放大", "act": "plugin:memory-atlas/zoom", "args": { "v": "in" }, "when": "$.hasNodes" },
+          { "type": "button", "label": "居中", "act": "plugin:memory-atlas/zoom", "args": { "v": "center" }, "when": "$.hasNodes" },
+          { "type": "grow" },
+          { "type": "text", "variant": "meta", "text": "点击节点查看关联证据", "when": "$.hasNodes" }
+        ] },
+        { "type": "component", "use": "graph", "props": "$.graph", "when": "$.graphSolo" },
+        { "type": "split", "variant": "aside", "scroll": true, "when": "$.graphSplit",
           "left": [
             { "type": "toolbar", "when": "$.hasNodes", "items": [
               { "type": "button", "label": "缩小", "act": "plugin:memory-atlas/zoom", "args": { "v": "out" } },
@@ -219,8 +230,7 @@
             { "type": "component", "use": "graph", "props": "$.graph" }
           ],
           "right": [
-            { "type": "view", "id": "atlas.evidence", "data": "$.nodeDetail", "when": "$.nodeDetail" },
-            { "type": "text", "variant": "meta", "text": "选择节点以查看关联证据。", "when": "$.pickNode" }
+            { "type": "view", "id": "atlas.evidence", "data": "$.nodeDetail" }
           ]
         }
       ]
@@ -267,12 +277,15 @@
       "tabSearch": "找一找",
       "tabNotes": "笔记",
       "indexSection": "索引与状态",
+      "graphStatsSection": "图谱与知识",
+      "relationsSection": "关系分布",
       "engineLabel": "记忆插件",
       "statusLabel": "状态",
       "rebuild": "重建索引",
-      "corpus": "语料",
+      "corpus": "语料条目",
       "lastSynced": "上次同步",
       "lastRebuilt": "上次重建",
+      "indexSize": "索引体积",
       "syncSyncing": "正在同步索引…",
       "syncReady": "索引已同步",
       "syncError": "同步失败",
@@ -282,6 +295,8 @@
       "cntNote": "{0} 条笔记",
       "cntPage": "{0} 个页面小节",
       "cntFile": "{0} 份文件",
+      "cntTotal": "共 {0} 条 · {1}",
+      "cntIndexedDiff": "（已索引 {0}/{1}）",
       "searchPlaceholder": "消息、文件、画像或笔记",
       "searchMode": "检索模式",
       "kindLabel": "类型",
@@ -348,12 +363,15 @@
       "tabSearch": "Search",
       "tabNotes": "Notes",
       "indexSection": "Index & status",
+      "graphStatsSection": "Graph & knowledge",
+      "relationsSection": "Relations",
       "engineLabel": "Memory plugin",
       "statusLabel": "Status",
       "rebuild": "Rebuild index",
-      "corpus": "Corpus",
+      "corpus": "Corpus items",
       "lastSynced": "Last synced",
       "lastRebuilt": "Last rebuilt",
+      "indexSize": "Index size",
       "syncSyncing": "Syncing index…",
       "syncReady": "Index synced",
       "syncError": "Sync failed",
@@ -363,6 +381,8 @@
       "cntNote": "{0} notes",
       "cntPage": "{0} page sections",
       "cntFile": "{0} files",
+      "cntTotal": "{0} total · {1}",
+      "cntIndexedDiff": " (indexed {0}/{1})",
       "searchPlaceholder": "Messages, files, profiles, or notes",
       "searchMode": "Search mode",
       "kindLabel": "Type",

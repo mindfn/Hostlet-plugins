@@ -296,7 +296,7 @@ export class AtlasIndex implements MemoryEngine {
       factsRevision: this.factsRevision,
       ...(embed ? { embed, log: topLog, error: embed.state === 'failed' ? embed.error : '' } : {}),
       rows: [
-        { label: '文档数', value: String(stats.documents) },
+        { label: '语料条目', value: String(stats.documents) },
         { label: '段落块数', value: String(stats.passages) },
         { label: '实体数', value: stats.entities + ' · 自动 ' + stats.automatic + ' · 登记 ' + curated },
         { label: '人物画像数', value: String(stats.profiles) },
