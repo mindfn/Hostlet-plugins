@@ -6426,3 +6426,263 @@ test('travel 0.1.0-alpha.9: full-height timeline CSS, unified topHeader, eye vis
     g.requestAnimationFrame = prev.requestAnimationFrame;
   }
 });
+
+test('travel 0.1.0-alpha.9 regressions: 50x Ctrl+wheel zero drift with async scroll, zoom button 50-260 parity, detail/float isolation & narrow header', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { default: registerTravelView } = await import(
+    new URL('../console/view.mjs', import.meta.url).href + '?v=alpha9-r2-test'
+  );
+  const css = readFileSync(new URL('../console/components.css', import.meta.url), 'utf8');
+  const g: any = globalThis;
+  const prev = {
+    S: g.S,
+    HL: g.HL,
+    VM: g.VM,
+    render: g.render,
+    window: g.window,
+    document: g.document,
+    PDL_COMPONENTS: g.PDL_COMPONENTS,
+    h: g.h,
+    requestAnimationFrame: g.requestAnimationFrame,
+  };
+  try {
+    g.PDL_COMPONENTS = {};
+    g.h = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    new Function(readFileSync(new URL('../console/components.js', import.meta.url), 'utf8'))();
+    const renderTl = g.PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+    // 1. HTML + CSS isolation: floating zoom pill sits inside .tr-tl-main-wrap (never overlaps .tr-tl-detail)
+    const days = [{ dayIndex: 1, date: '2027-10-01', title: 'D1' }];
+    const stops = [
+      { id: 's_morn', dayIndex: 1, kind: 'sight', name: '早段活动', startTime: '07:00', endTime: '11:00', status: 'planned' },
+      { id: 's_aft', dayIndex: 1, kind: 'sight', name: '午后活动', startTime: '13:00', endTime: '16:00', status: 'planned' },
+      { id: 's_eve', dayIndex: 1, kind: 'sight', name: '晚间活动', startTime: '19:00', endTime: '22:00', status: 'planned' },
+    ];
+    const trip = { id: 'trip_r2', title: '方案 A · 北疆 12 天摩旅环线', region: 'cn', defaultProvider: 'amap' };
+
+    const detailHtml = renderTl({
+      bundle: { trip, days, stops, legs: [], prepItems: [] },
+      visibleDays: days,
+      hourPx: 100,
+      selectedStopId: 's_morn',
+      detailStop: stops[0],
+      hideTopBar: true,
+    });
+    const wrapIdx = detailHtml.indexOf('class="tr-tl-main-wrap"');
+    const ctrlIdx = detailHtml.indexOf('class="tr-tl-float-ctrl"');
+    const asideIdx = detailHtml.indexOf('<aside class="tr-tl-detail"');
+    assert.ok(wrapIdx > 0 && ctrlIdx > wrapIdx && asideIdx > ctrlIdx, '.tr-tl-float-ctrl is wrapped inside .tr-tl-main-wrap before .tr-tl-detail');
+    assert.doesNotMatch(css, /\.tr-tl-layout\.with-detail\s+\.tr-tl-float-ctrl/, 'stale right:314px hack removed in favor of .tr-tl-main-wrap positioning');
+    assert.match(css, /grid-template-rows:\s*minmax\(140px,\s*1fr\)\s+minmax\(0,\s*min\(52%,\s*380px\)\)/, 'stacked narrow layout reserves timeline height and caps detail card');
+    assert.match(css, /@container\s*\(max-width:\s*520px\)[\s\S]*?\.tr-top-tabs\s*\{[\s\S]*?order:\s*1;/, 'narrow header wraps cleanly into 2 non-overlapping rows');
+
+    // 2. 50 consecutive small-delta Ctrl+wheel events (deltaY=-1) with programmatic scroll event after every scrollLeft write
+    g.S = { plug: { travel: { top_r2: { tab: 'schedule', tlHourPx: 100, tlCollapseEmpty: true } } } };
+    g.HL = { topic: { id: 'top_r2', title: '连续缩放回归' } };
+    g.VM = {
+      plugin: () => ({
+        board: {
+          hasTrip: true,
+          activeTripId: trip.id,
+          topicPlans: [{ id: trip.id, title: trip.title, isActive: true }],
+          trips: [],
+          mapConfig: {},
+          bundle: { trip, days, stops, legs: [], prepItems: [] },
+          mapData: { tripId: trip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+        },
+        load: false,
+        pending: false,
+      }),
+    };
+
+    const extractAxisMap = (hourPx: number) => {
+      const html = renderTl({
+        bundle: { trip, days, stops, legs: [], prepItems: [] },
+        visibleDays: days,
+        hourPx,
+        hideTopBar: true,
+      });
+      const m = /data-axis-map="([^"]+)"/.exec(html);
+      assert.ok(m);
+      return JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    };
+
+    let curMapObj = extractAxisMap(100);
+    const attrs = new Map<string, string>([
+      ['data-initial-scroll-px', '0'],
+      ['data-axis-map', JSON.stringify(curMapObj)],
+    ]);
+    const elListeners: Record<string, ((e: any) => void)[]> = {};
+    const pendingScrollCallbacks: (() => void)[] = [];
+    let rawScrollLeft = 0;
+    const containerLeft = 100;
+    const dayColWidth = 88;
+    const borderLeft = 1;
+    const mockTlEl: any = {
+      clientLeft: borderLeft,
+      get scrollLeft() { return rawScrollLeft; },
+      set scrollLeft(v: number) {
+        const next = Math.max(0, Math.round(v));
+        const changed = next !== rawScrollLeft;
+        rawScrollLeft = next;
+        if (changed) {
+          // Simulate browser firing async scroll event after programmatic scrollLeft assignment
+          pendingScrollCallbacks.push(() => {
+            (elListeners.scroll || []).forEach((fn) => fn({}));
+          });
+        }
+      },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      getBoundingClientRect: () => ({ left: containerLeft, top: 60 }),
+      querySelector: (sel: string) =>
+        sel === '.tr-tl-ruler'
+          ? {
+              clientWidth: curMapObj.trackPx - 10,
+              getBoundingClientRect: () => ({ left: containerLeft + borderLeft + dayColWidth - rawScrollLeft }),
+            }
+          : sel === '.tr-tl-day-corner'
+            ? {
+                offsetWidth: dayColWidth,
+                getBoundingClientRect: () => ({ right: containerLeft + borderLeft + dayColWidth }),
+              }
+            : null,
+      addEventListener: (ev: string, fn: (e: any) => void) => { (elListeners[ev] ||= []).push(fn); },
+    };
+
+    const flushAsyncScroll = () => {
+      while (pendingScrollCallbacks.length) {
+        const cb = pendingScrollCallbacks.shift()!;
+        cb();
+      }
+    };
+
+    g.document = {
+      addEventListener: () => {},
+      querySelector: (sel: string) => (sel === '.tr-tl-main' ? mockTlEl : null),
+      querySelectorAll: () => [],
+    };
+    g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+    g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+
+    let ctrl: any;
+    g.render = () => {
+      const hrPx = g.S.plug.travel.top_r2.tlHourPx;
+      curMapObj = extractAxisMap(hrPx);
+      attrs.set('data-axis-map', JSON.stringify(curMapObj));
+      ctrl.models.workbench();
+    };
+
+    ctrl = registerTravelView({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    ctrl.models.workbench();
+    flushAsyncScroll();
+
+    // Scroll manually to 350px and anchor cursor at exact 14:30 screen X
+    mockTlEl.scrollLeft = 350;
+    flushAsyncScroll();
+
+    const minuteScreenX = (minute: number, mapObj: any) => {
+      const domW = mapObj.trackPx - 10;
+      let axisPx = mapObj.trackPx;
+      for (const [sHr, eHr, x0, w] of mapObj.segments) {
+        if (minute <= eHr * 60 + 1e-6) {
+          axisPx = x0 + ((minute - sHr * 60) / ((eHr - sHr) * 60)) * w;
+          break;
+        }
+      }
+      return containerLeft + borderLeft + dayColWidth - rawScrollLeft + (axisPx / mapObj.trackPx) * domW;
+    };
+
+    const targetMin = 14 * 60 + 30;
+    const initialX = minuteScreenX(targetMin, curMapObj);
+    const fixedClientX = Math.round(initialX);
+
+    for (let i = 0; i < 50; i++) {
+      (elListeners.wheel || []).forEach((fn) =>
+        fn({ ctrlKey: true, metaKey: false, deltaMode: 0, deltaY: -1, clientX: fixedClientX, preventDefault: () => {} }),
+      );
+      flushAsyncScroll();
+    }
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 150, '50 steps of deltaY=-1 reaches 150px/h');
+    const finalX = minuteScreenX(targetMin, curMapObj);
+    assert.ok(
+      Math.abs(finalX - initialX) <= 1.0,
+      `50 consecutive Ctrl+wheel zooms must keep 14:30 within <=1px (initial=${initialX.toFixed(2)}, final=${finalX.toFixed(2)}, drift=${(finalX - initialX).toFixed(2)}px)`,
+    );
+
+    // Manual scroll after continuous zoom MUST update anchor cleanly
+    mockTlEl.scrollLeft = 120;
+    flushAsyncScroll();
+    assert.equal(g.S.plug.travel.top_r2._tlSavedScroll.left, 120);
+    assert.equal(g.S.plug.travel.top_r2._tlSavedScroll.anchorOffsetPx, 0);
+
+    // 3. Zoom button stepping & disabled parity across [50, 60, 100, 150, 240, 260]
+    const buttonState = (hourPx: number) => {
+      const html = renderTl({
+        bundle: { trip, days, stops, legs: [], prepItems: [] },
+        visibleDays: days,
+        hourPx,
+        hideTopBar: true,
+      });
+      return {
+        outDisabled: /data-act="plugin:travel\/zoomTimelineOut"[^>]*disabled/.test(html),
+        inDisabled: /data-act="plugin:travel\/zoomTimelineIn"[^>]*disabled/.test(html),
+      };
+    };
+
+    ctrl.actions.resetTimelineZoom();
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 100);
+    const upSeq: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const before = g.S.plug.travel.top_r2.tlHourPx;
+      const stBtn = buttonState(before);
+      if (!stBtn.inDisabled) {
+        ctrl.actions.zoomTimelineIn();
+        assert.ok(g.S.plug.travel.top_r2.tlHourPx > before, `enabled + button at ${before} must increase zoom`);
+      }
+      upSeq.push(g.S.plug.travel.top_r2.tlHourPx);
+    }
+    assert.deepEqual(upSeq, [150, 240, 260, 260]);
+    assert.equal(buttonState(240).inDisabled, false, '+ button enabled at 240px/h');
+    assert.equal(buttonState(260).inDisabled, true, '+ button disabled at 260px/h');
+
+    ctrl.actions.resetTimelineZoom();
+    const downSeq: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const before = g.S.plug.travel.top_r2.tlHourPx;
+      const stBtn = buttonState(before);
+      if (!stBtn.outDisabled) {
+        ctrl.actions.zoomTimelineOut();
+        assert.ok(g.S.plug.travel.top_r2.tlHourPx < before, `enabled - button at ${before} must decrease zoom`);
+      }
+      downSeq.push(g.S.plug.travel.top_r2.tlHourPx);
+    }
+    assert.deepEqual(downSeq, [60, 50, 50]);
+    assert.equal(buttonState(60).outDisabled, false, '- button enabled at 60px/h');
+    assert.equal(buttonState(50).outDisabled, true, '- button disabled at 50px/h');
+
+    // Arbitrary wheel-zoomed values step cleanly to adjacent preset levels
+    g.S.plug.travel.top_r2.tlHourPx = 55;
+    ctrl.actions.zoomTimelineOut();
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 50);
+    g.S.plug.travel.top_r2.tlHourPx = 55;
+    ctrl.actions.zoomTimelineIn();
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 60);
+    g.S.plug.travel.top_r2.tlHourPx = 248;
+    ctrl.actions.zoomTimelineIn();
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 260);
+    g.S.plug.travel.top_r2.tlHourPx = 248;
+    ctrl.actions.zoomTimelineOut();
+    assert.equal(g.S.plug.travel.top_r2.tlHourPx, 240);
+  } finally {
+    g.S = prev.S;
+    g.HL = prev.HL;
+    g.VM = prev.VM;
+    g.render = prev.render;
+    g.window = prev.window;
+    g.document = prev.document;
+    g.PDL_COMPONENTS = prev.PDL_COMPONENTS;
+    g.h = prev.h;
+    g.requestAnimationFrame = prev.requestAnimationFrame;
+  }
+});

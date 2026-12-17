@@ -1101,23 +1101,25 @@
       <div class="tr-tl-page">
         ${topBarHtml}
         <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
-          <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}" data-axis-map="${h(axisMapJson)}">
-            <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
-              <div class="tr-tl-ruler-row">
-                <div class="tr-tl-day-corner">Day</div>
-                <div class="tr-tl-ruler">${rulerHtml}</div>
-              </div>
-              <div class="tr-tl-body">
-                ${rowsParts.join('') || '<div class="tr-muted tr-pad">暂无日程活动，点「＋ 添加活动」开始排期。</div>'}
+          <div class="tr-tl-main-wrap">
+            <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}" data-axis-map="${h(axisMapJson)}">
+              <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
+                <div class="tr-tl-ruler-row">
+                  <div class="tr-tl-day-corner">Day</div>
+                  <div class="tr-tl-ruler">${rulerHtml}</div>
+                </div>
+                <div class="tr-tl-body">
+                  ${rowsParts.join('') || '<div class="tr-muted tr-pad">暂无日程活动，点「＋ 添加活动」开始排期。</div>'}
+                </div>
               </div>
             </div>
-          </div>
-          <div class="tr-tl-float-ctrl" role="group" aria-label="时间轴视图控制">
-            ${foldToggleHtml}
-            <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放（支持双指捏合 / Ctrl+滚轮）">
-              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度（支持双指捏合）" aria-label="缩小时间刻度" ${hourPx <= 50 ? 'disabled' : ''}>－</button>
-              <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复 1x 默认刻度">${h(zoomTag)}</button>
-              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineIn" title="放大时间刻度（支持双指捏合）" aria-label="放大时间刻度" ${hourPx >= 260 ? 'disabled' : ''}>＋</button>
+            <div class="tr-tl-float-ctrl" role="group" aria-label="时间轴视图控制">
+              ${foldToggleHtml}
+              <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放（支持双指捏合 / Ctrl+滚轮）">
+                <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度（支持双指捏合）" aria-label="缩小时间刻度" ${hourPx <= 50 ? 'disabled' : ''}>－</button>
+                <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复 1x 默认刻度">${h(zoomTag)}</button>
+                <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineIn" title="放大时间刻度（支持双指捏合）" aria-label="放大时间刻度" ${hourPx >= 260 ? 'disabled' : ''}>＋</button>
+              </div>
             </div>
           </div>
           ${detailHtml}

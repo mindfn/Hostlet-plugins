@@ -182,7 +182,7 @@ export default function (ui) {
     return 1440;
   }
 
-  function axisMinuteToPx(minute, map, domTrackPx) {
+  function axisMinuteToPxExact(minute, map, domTrackPx) {
     if (!map || !Number.isFinite(minute) || !Number.isFinite(domTrackPx) || domTrackPx <= 0) return null;
     const clamped = Math.max(0, Math.min(1440, minute));
     for (const seg of map.segments) {
@@ -192,38 +192,51 @@ export default function (ui) {
       if (clamped <= eMin + 1e-6) {
         const span = Math.max(1, eMin - sMin);
         const axisPx = xStart + ((clamped - sMin) / span) * widthPx;
-        return Math.max(0, Math.round((axisPx / map.trackPx) * domTrackPx));
+        return Math.max(0, (axisPx / map.trackPx) * domTrackPx);
       }
     }
-    return Math.max(0, Math.round(domTrackPx));
+    return Math.max(0, domTrackPx);
   }
+
+  function axisMinuteToPx(minute, map, domTrackPx) {
+    const exact = axisMinuteToPxExact(minute, map, domTrackPx);
+    return exact == null ? null : Math.max(0, Math.round(exact));
+  }
+
+  const TIMELINE_ZOOM_MIN = 50;
+  const TIMELINE_ZOOM_MAX = 260;
+  const TIMELINE_ZOOM_LEVELS = [50, 60, 100, 150, 240, 260];
 
   function clampTimelineHourPx(val) {
     const n = Math.round(Number(val));
     if (!Number.isFinite(n) || n <= 0) return 100;
-    return Math.max(50, Math.min(260, n));
+    return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, n));
   }
 
   function snapshotTimelineScrollBeforeChange(st, anchorOffsetPx = 0) {
     if (typeof document === 'undefined') return;
     const el = document.querySelector?.('.tr-tl-main');
     if (!el) return;
-    const offsetPx = Number.isFinite(anchorOffsetPx) ? Math.max(0, Math.round(anchorOffsetPx)) : 0;
+    const offsetPx = Number.isFinite(anchorOffsetPx) ? Math.max(0, anchorOffsetPx) : 0;
     const meta = el._trScrollMeta;
     if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
       const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
       const liveMap = parseAxisMap(el) || meta.axisMap;
       const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
       const prevOffset = Number.isFinite(st._tlSavedScroll?.anchorOffsetPx) ? st._tlSavedScroll.anchorOffsetPx : 0;
+      const expectedLeft =
+        liveMap && Number.isFinite(st._tlSavedScroll?.anchorMin)
+          ? Math.max(0, Math.round(axisMinuteToPxExact(st._tlSavedScroll.anchorMin, liveMap, liveDomTrackPx) - offsetPx))
+          : null;
       const canReuseAnchor =
         Boolean(liveMap) &&
         st._tlSavedScroll &&
         st._tlSavedScroll.key === meta.key &&
         st._tlSavedScroll.axisMapSig === liveAxisMapRaw &&
-        st._tlSavedScroll.left === el.scrollLeft &&
-        prevOffset === offsetPx &&
-        Number.isFinite(st._tlSavedScroll.anchorMin) &&
-        Math.max(0, axisMinuteToPx(st._tlSavedScroll.anchorMin, liveMap, liveDomTrackPx) - offsetPx) === Math.round(el.scrollLeft);
+        Math.abs((st._tlSavedScroll.left ?? -999) - el.scrollLeft) <= 0.5 &&
+        Math.abs(prevOffset - offsetPx) <= 0.5 &&
+        expectedLeft != null &&
+        Math.abs(expectedLeft - el.scrollLeft) <= 1;
       const anchorMin = canReuseAnchor
         ? st._tlSavedScroll.anchorMin
         : liveMap
@@ -238,7 +251,7 @@ export default function (ui) {
         left: el.scrollLeft,
         axisMapSig: liveAxisMapRaw,
         anchorMin,
-        anchorOffsetPx: offsetPx,
+        anchorOffsetPx: canReuseAnchor ? prevOffset : offsetPx,
       };
     }
     el._trScrollMeta = null;
@@ -1893,6 +1906,14 @@ export default function (ui) {
                   const meta = el._trScrollMeta;
                   if (meta && el.getAttribute('data-tr-applied-key') === meta.key) {
                     const liveAxisMapRaw = el.getAttribute?.('data-axis-map') || '';
+                    if (
+                      st._tlSavedScroll &&
+                      st._tlSavedScroll.key === meta.key &&
+                      st._tlSavedScroll.axisMapSig === liveAxisMapRaw &&
+                      Math.abs(el.scrollLeft - st._tlSavedScroll.left) <= 0.5
+                    ) {
+                      return;
+                    }
                     const liveMap = parseAxisMap(el) || meta.axisMap;
                     const liveDomTrackPx = liveMap ? effectiveDomTrackPx(el, liveMap) : meta.domTrackPx;
                     const anchorMin = liveMap ? pxToAxisMinute(el.scrollLeft, liveMap, liveDomTrackPx) : null;
@@ -1920,9 +1941,21 @@ export default function (ui) {
                   const curSt = stateFor(currentTopicId());
                   const raw = e.deltaMode === 1 ? e.deltaY * 18 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
                   if (!Number.isFinite(raw) || raw === 0) return;
-                  const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0 };
-                  const dayColW = el.querySelector?.('.tr-tl-day-corner')?.offsetWidth || 88;
-                  const cursorViewX = Number.isFinite(e.clientX) ? Math.max(0, Math.round(e.clientX - rect.left - dayColW)) : 0;
+                  const rulerEl = el.querySelector?.('.tr-tl-ruler');
+                  const dayCornerEl = el.querySelector?.('.tr-tl-day-corner');
+                  let cursorViewX = 0;
+                  if (Number.isFinite(e.clientX)) {
+                    if (rulerEl && typeof rulerEl.getBoundingClientRect === 'function') {
+                      const rulerRect = rulerEl.getBoundingClientRect();
+                      cursorViewX = Math.max(0, e.clientX - (rulerRect.left + el.scrollLeft));
+                    } else if (dayCornerEl && typeof dayCornerEl.getBoundingClientRect === 'function') {
+                      cursorViewX = Math.max(0, e.clientX - dayCornerEl.getBoundingClientRect().right);
+                    } else {
+                      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0 };
+                      const dayColW = dayCornerEl?.offsetWidth || 88;
+                      cursorViewX = Math.max(0, e.clientX - rect.left - (el.clientLeft || 0) - dayColW);
+                    }
+                  }
                   const curPx = clampTimelineHourPx(curSt.tlHourPx || 100);
                   const factor = Math.exp(-raw * (e.ctrlKey ? 0.0055 : 0.0025));
                   let nextPx = clampTimelineHourPx(curPx * factor);
@@ -1943,11 +1976,15 @@ export default function (ui) {
               const savedOffset = Number.isFinite(st._tlSavedScroll?.anchorOffsetPx) ? Math.max(0, st._tlSavedScroll.anchorOffsetPx) : 0;
               if (st._tlSavedScroll && st._tlSavedScroll.key === scrollKey && Number.isFinite(st._tlSavedScroll.left)) {
                 targetLeft = st._tlSavedScroll.left;
+                const expectedSavedLeft =
+                  curMap && Number.isFinite(st._tlSavedScroll.anchorMin)
+                    ? Math.max(0, Math.round(axisMinuteToPxExact(st._tlSavedScroll.anchorMin, curMap, curDomTrackPx) - savedOffset))
+                    : null;
                 preservedAnchorMin =
                   curMap &&
                   st._tlSavedScroll.axisMapSig === curAxisMapRaw &&
-                  Number.isFinite(st._tlSavedScroll.anchorMin) &&
-                  Math.max(0, axisMinuteToPx(st._tlSavedScroll.anchorMin, curMap, curDomTrackPx) - savedOffset) === Math.round(targetLeft)
+                  expectedSavedLeft != null &&
+                  Math.abs(expectedSavedLeft - targetLeft) <= 1
                     ? st._tlSavedScroll.anchorMin
                     : null;
               } else if (
@@ -1959,7 +1996,7 @@ export default function (ui) {
                 curMap
               ) {
                 preservedAnchorMin = st._tlSavedScroll.anchorMin;
-                targetLeft = Math.max(0, axisMinuteToPx(preservedAnchorMin, curMap, curDomTrackPx) - savedOffset);
+                targetLeft = Math.max(0, Math.round(axisMinuteToPxExact(preservedAnchorMin, curMap, curDomTrackPx) - savedOffset));
               } else if (
                 st._tlSavedScroll &&
                 st._tlSavedScroll.tripId === bundle.trip.id &&
@@ -1977,7 +2014,7 @@ export default function (ui) {
               }
               el.setAttribute('data-tr-applied-key', scrollKey);
               const appliedAnchorMin =
-                preservedAnchorMin != null && el.scrollLeft === targetLeft
+                preservedAnchorMin != null && Math.abs(el.scrollLeft - targetLeft) <= 1
                   ? preservedAnchorMin
                   : curMap
                     ? pxToAxisMinute(el.scrollLeft + savedOffset, curMap, curDomTrackPx)
@@ -2622,21 +2659,19 @@ export default function (ui) {
         render(true);
       },
       zoomTimelineIn() {
-        const levels = [60, 100, 150, 240];
         const st = stateFor(currentTopicId());
         const cur = clampTimelineHourPx(st.tlHourPx || 100);
-        const next = levels.find((lv) => lv > cur) ?? levels[levels.length - 1];
+        const next = TIMELINE_ZOOM_LEVELS.find((lv) => lv > cur) ?? TIMELINE_ZOOM_MAX;
         if (next <= cur) return;
         snapshotTimelineScrollBeforeChange(st, 0);
         st.tlHourPx = next;
         render(true);
       },
       zoomTimelineOut() {
-        const levels = [60, 100, 150, 240];
         const st = stateFor(currentTopicId());
         const cur = clampTimelineHourPx(st.tlHourPx || 100);
-        const lower = levels.filter((lv) => lv < cur);
-        const next = lower.length ? lower[lower.length - 1] : levels[0];
+        const lower = TIMELINE_ZOOM_LEVELS.filter((lv) => lv < cur);
+        const next = lower.length ? lower[lower.length - 1] : TIMELINE_ZOOM_MIN;
         if (next >= cur) return;
         snapshotTimelineScrollBeforeChange(st, 0);
         st.tlHourPx = next;
