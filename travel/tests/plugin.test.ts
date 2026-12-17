@@ -5786,6 +5786,12 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
   const pdl = JSON.parse(pdlRaw);
   assert.equal(pdl.views['travel.plan'].page, 'full', 'travel.plan declares PDL page: full for full-bleed map stage');
   assert.equal(pdl.requests.board.query.tripId, undefined, 'board request does not carry stale tripId');
+  const mapStageBoxes = pdl.views['travel.plan'].blocks.filter((b: any) => b.key === 'tr-map-stage');
+  assert.equal(mapStageBoxes.length, 2);
+  for (const box of mapStageBoxes) {
+    const frameBlock = box.blocks.find((b: any) => b.type === 'frame');
+    assert.equal(frameBlock.message, undefined, 'frame block must not bind dynamic data-frame-message so PDL data-island never replaces the live map iframe');
+  }
 
   const mapHtml = readFileSync(new URL('../web/map.html', import.meta.url), 'utf8');
   assert.match(mapHtml, /id="btn-dark"/, 'map.html exposes dark basemap toggle');
@@ -6064,6 +6070,51 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
       contentWindow: { closed: false, postMessage: (msg: any) => postedToIframe.push(msg) },
     };
     assert.equal(bindings.models.workbench().routePanelProps.focusMode, false, 'remounted iframe clears stale cruiseActive');
+
+    // 4a. Layer switch (std -> dark -> topo) syncs without echoing redundant travel-map-state on cruise/drawer toggle,
+    // and pushes full payload (with updated mapLayer) when a fresh iframe boots with init
+    const flushMicrotasks = () => new Promise<void>((r) => queueMicrotask(() => r()));
+    await flushMicrotasks();
+    postedToIframe = [];
+    await bindings.actions.mapMessage({ type: 'setMapLayer', layer: 'dark' }, activeMockIframe);
+    assert.equal(bindings.models.workbench().mapPayload.mapLayer, 'dark');
+    await flushMicrotasks();
+    assert.equal(
+      postedToIframe.filter((m) => m.type === 'travel-map-state').length,
+      0,
+      'setMapLayer from live iframe does not echo redundant travel-map-state back to same iframe',
+    );
+    bindings.actions.toggleRightHud();
+    bindings.models.workbench();
+    await flushMicrotasks();
+    assert.equal(
+      postedToIframe.filter((m) => m.type === 'travel-map-state').length,
+      0,
+      'collapsing right drawer after layer switch keeps iframe untouched with zero redundant state push',
+    );
+    bindings.actions.toggleRightHud();
+    bindings.actions.startRouteCruise();
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: true }, activeMockIframe);
+    bindings.models.workbench();
+    await flushMicrotasks();
+    assert.equal(
+      postedToIframe.filter((m) => m.type === 'travel-map-state').length,
+      0,
+      'starting cruise after layer switch sends only travel-cruise-start with zero state reset',
+    );
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: false }, activeMockIframe);
+
+    // Fresh iframe init receives full travel-map-state with mapLayer === 'dark'
+    const freshPosted: any[] = [];
+    const freshFrame = {
+      closest: () => null,
+      contentWindow: { closed: false, postMessage: (msg: any) => freshPosted.push(msg) },
+    };
+    activeMockIframe = freshFrame;
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: false, reason: 'init' }, freshFrame);
+    assert.equal(freshPosted.length, 1, 'fresh iframe init immediately receives travel-map-state push');
+    assert.equal(freshPosted[0].type, 'travel-map-state');
+    assert.equal(freshPosted[0].mapLayer, 'dark');
 
     // 4b. Out-of-order legs (reverse insertion / single-leg recompute) are strictly ordered by visible stop sequence
     const shuffledBoard = makeBoard(true);

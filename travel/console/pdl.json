@@ -175,8 +175,7 @@
               "key": "$.mapFrameKey",
               "src": "$.mapSrc",
               "title": "t:travel.mapTitle",
-              "tall": true,
-              "message": "$.emptyMapPayload"
+              "tall": true
             },
             {
               "type": "component",
@@ -200,8 +199,7 @@
               "key": "$.mapFrameKey",
               "src": "$.mapSrc",
               "title": "t:travel.mapTitle",
-              "tall": true,
-              "message": "$.mapPayload"
+              "tall": true
             },
             {
               "type": "component",

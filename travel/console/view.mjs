@@ -5,12 +5,67 @@ export default function (ui) {
   let busy = false;
   let lastError = '';
   let lastRenderedTopicId = '';
-  // Keep Window references outside S.plug.travel because PDL stateSnap JSON-serializes S!
+  // Keep Window references & iframe payload push cache outside S.plug.travel because PDL stateSnap JSON-serializes S!
   const cruiseFrameWins = new Map();
   const cruisePendingWins = new Map();
+  const latestMapPayloadByTopic = new Map();
+  const lastSentPayloadSigByWin = new WeakMap();
+
+  function livePayloadSig(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    // Exclude preservedView so a live iframe's own viewportChange never echoes back to itself;
+    // freshly mounted iframes still receive the full payload (including preservedView) on init via force: true.
+    const { preservedView: _ignored, ...rest } = payload;
+    try {
+      return JSON.stringify(rest);
+    } catch {
+      return '';
+    }
+  }
+
+  function syncIframeOwnPayloadPatch(topicId, frameEl, patch) {
+    const cached = latestMapPayloadByTopic.get(topicId);
+    if (!cached || !patch) return;
+    const next = { ...cached, ...patch };
+    latestMapPayloadByTopic.set(topicId, next);
+    if (frameEl?.contentWindow) {
+      const sig = livePayloadSig(next);
+      if (sig) lastSentPayloadSigByWin.set(frameEl.contentWindow, sig);
+    }
+  }
+
+  function pushMapPayloadToFrame(topicId, frameEl, { force = false } = {}) {
+    if (!topicId || !frameEl?.contentWindow) return false;
+    const payload = latestMapPayloadByTopic.get(topicId);
+    if (!payload) return false;
+    const win = frameEl.contentWindow;
+    const sig = livePayloadSig(payload);
+    if (!force && sig && lastSentPayloadSigByWin.get(win) === sig) return false;
+    try {
+      win.postMessage(payload, window.location.origin);
+      if (sig) lastSentPayloadSigByWin.set(win, sig);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleSyncMapPayload(topicId, payload) {
+    if (!topicId || !payload) return;
+    latestMapPayloadByTopic.set(topicId, payload);
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const run = () => {
+      if (ui?.signal?.aborted) return;
+      if (currentTopicId() !== topicId) return;
+      const frameEl = getActiveMapFrame();
+      if (frameEl) pushMapPayloadToFrame(topicId, frameEl, { force: false });
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(run);
+    else setTimeout(run, 0);
+  }
 
   function currentTopicId() {
-    return HL.topic?.id || '';
+    return typeof HL !== 'undefined' && HL ? (HL.topic?.id || '') : '';
   }
 
   function getActiveMapFrame() {
@@ -1086,29 +1141,51 @@ export default function (ui) {
       st.selectedStopId = msg.stopId;
       st.selectedDraftMarkerId = '';
       st.selectedDraftRouteId = '';
+      syncIframeOwnPayloadPatch(topicId, frameEl, {
+        selectedStopId: st.selectedStopId,
+        selectedDraftMarkerId: '',
+        selectedDraftRouteId: '',
+      });
       syncRouteSelectionDom(msg.stopId);
       syncDraftSelectionDom('', '');
     } else if (msg.type === 'selectDraftMarker' && typeof msg.markerId === 'string') {
       st.selectedDraftMarkerId = msg.markerId;
       st.selectedDraftRouteId = '';
       st.selectedStopId = '';
+      syncIframeOwnPayloadPatch(topicId, frameEl, {
+        selectedStopId: '',
+        selectedDraftMarkerId: st.selectedDraftMarkerId,
+        selectedDraftRouteId: '',
+      });
       syncRouteSelectionDom('');
       syncDraftSelectionDom(msg.markerId, '');
     } else if (msg.type === 'selectDraftRoute' && typeof msg.routeId === 'string') {
       st.selectedDraftRouteId = msg.routeId;
       st.selectedDraftMarkerId = '';
       st.selectedStopId = '';
+      syncIframeOwnPayloadPatch(topicId, frameEl, {
+        selectedStopId: '',
+        selectedDraftMarkerId: '',
+        selectedDraftRouteId: st.selectedDraftRouteId,
+      });
       syncRouteSelectionDom('');
       syncDraftSelectionDom('', msg.routeId);
     } else if (msg.type === 'toggleMapLayer') {
-      if (msg.key === 'routes') st.showMapRoutes = !!msg.value;
-      else if (msg.key === 'drafts') {
+      if (msg.key === 'routes') {
+        st.showMapRoutes = !!msg.value;
+        syncIframeOwnPayloadPatch(topicId, frameEl, { showRoutes: st.showMapRoutes });
+      } else if (msg.key === 'drafts') {
         st.showMapDrafts = !!msg.value;
         if (!st.showMapDrafts) {
           st.selectedDraftMarkerId = '';
           st.selectedDraftRouteId = '';
           syncDraftSelectionDom('', '');
         }
+        syncIframeOwnPayloadPatch(topicId, frameEl, {
+          showDrafts: st.showMapDrafts,
+          selectedDraftMarkerId: st.selectedDraftMarkerId || '',
+          selectedDraftRouteId: st.selectedDraftRouteId || '',
+        });
       }
     } else if (msg.type === 'openStopDetail' && typeof msg.stopId === 'string') {
       st.selectedStopId = msg.stopId;
@@ -1388,9 +1465,11 @@ export default function (ui) {
       st.focusMode = typeof msg.value === 'boolean' ? msg.value : !st.focusMode;
       clearCruiseState(topicId);
       if (st.focusMode) st.planMenuOpen = false;
+      syncIframeOwnPayloadPatch(topicId, frameEl, { focusMode: !!st.focusMode });
       render(true);
     } else if (msg.type === 'setMapLayer' && (msg.layer === 'std' || msg.layer === 'topo' || msg.layer === 'dark')) {
       st.mapLayer = msg.layer;
+      syncIframeOwnPayloadPatch(topicId, frameEl, { mapLayer: msg.layer });
     } else if (msg.type === 'toggleSkipStop' && typeof msg.stopId === 'string') {
       const tripId = visibleTripIdFor(topicId);
       if (!tripId) return;
@@ -1406,6 +1485,9 @@ export default function (ui) {
     } else if (msg.type === 'cruiseState') {
       const active = !!msg.active;
       const frameWin = frameEl?.contentWindow || null;
+      if (msg.reason === 'init' && frameEl) {
+        pushMapPayloadToFrame(topicId, frameEl, { force: true });
+      }
       if (active) {
         st.cruiseActive = true;
         if (frameWin) cruiseFrameWins.set(topicId, frameWin);
@@ -1585,7 +1667,7 @@ export default function (ui) {
       workbench() {
         const topicId = currentTopicId();
         if (lastRenderedTopicId && lastRenderedTopicId !== topicId) {
-          clearCruiseState(lastRenderedTopicId);
+          clearCruiseState(lastRenderedTopicId, { notifyFrame: true });
           clearCruiseState(topicId);
         }
         lastRenderedTopicId = topicId;
@@ -1633,6 +1715,26 @@ export default function (ui) {
 
         if (!board.hasTrip) {
           syncCruiseStateForActiveFrame(topicId, st, false);
+          const emptyMapPayload = {
+            type: 'travel-map-state',
+            topicId,
+            dayFilter: 'all',
+            selectedStopId: '',
+            mapLayer: st.mapLayer || 'std',
+            focusMode: !!st.focusMode,
+            mapConfig: board.mapConfig || {},
+            mapData: {
+              tripId: '',
+              tripTitle: HL.topic?.title || '预览地图',
+              region: 'cn',
+              defaultProvider: 'amap',
+              origin: null,
+              returnPoint: null,
+              stops: [],
+              legs: [],
+            },
+          };
+          if (scope === 'current') scheduleSyncMapPayload(topicId, emptyMapPayload);
           return {
             load,
             pending,
@@ -1654,25 +1756,7 @@ export default function (ui) {
             error: lastError,
             mapFrameKey: `travel-map-${topicId}`,
             mapSrc: '/travel-ui/map.html',
-            emptyMapPayload: {
-              type: 'travel-map-state',
-              topicId,
-              dayFilter: 'all',
-              selectedStopId: '',
-              mapLayer: st.mapLayer || 'std',
-              focusMode: !!st.focusMode,
-              mapConfig: board.mapConfig || {},
-              mapData: {
-                tripId: '',
-                tripTitle: HL.topic?.title || '预览地图',
-                region: 'cn',
-                defaultProvider: 'amap',
-                origin: null,
-                returnPoint: null,
-                stops: [],
-                legs: [],
-              },
-            },
+            emptyMapPayload,
             emptyHudProps: {
               hasTrip: false,
               scope,
@@ -1966,6 +2050,29 @@ export default function (ui) {
             ? { center: { lat: sv.center.lat, lng: sv.center.lng }, zoom: sv.zoom }
             : null;
 
+        const mapPayload = {
+          type: 'travel-map-state',
+          topicId,
+          dayFilter: 'all',
+          defaultDayIndex,
+          viewportKey,
+          hasRangeFilter,
+          preservedView,
+          showRoutes: showMapRoutes,
+          showDrafts: showMapDrafts,
+          mapLayer: st.mapLayer || 'std',
+          focusMode: !!st.focusMode,
+          leftHudOpen: st.leftHudOpen !== false,
+          highlightDayIndex,
+          mapScope: effectiveMapScope,
+          selectedStopId,
+          selectedDraftMarkerId,
+          selectedDraftRouteId,
+          mapConfig: board.mapConfig,
+          mapData: filteredMapData,
+        };
+        if (showMapTab) scheduleSyncMapPayload(topicId, mapPayload);
+
         return {
           load,
           pending,
@@ -2005,27 +2112,7 @@ export default function (ui) {
             hasLongHaul: longHaulInfo.hasLongHaul,
             busy: busy || !!pending,
           },
-          mapPayload: {
-            type: 'travel-map-state',
-            topicId,
-            dayFilter: 'all',
-            defaultDayIndex,
-            viewportKey,
-            hasRangeFilter,
-            preservedView,
-            showRoutes: showMapRoutes,
-            showDrafts: showMapDrafts,
-            mapLayer: st.mapLayer || 'std',
-            focusMode: !!st.focusMode,
-            leftHudOpen: st.leftHudOpen !== false,
-            highlightDayIndex,
-            mapScope: effectiveMapScope,
-            selectedStopId,
-            selectedDraftMarkerId,
-            selectedDraftRouteId,
-            mapConfig: board.mapConfig,
-            mapData: filteredMapData,
-          },
+          mapPayload,
           routePanelProps: {
             topicId,
             bundle,
