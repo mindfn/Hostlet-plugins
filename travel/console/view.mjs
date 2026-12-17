@@ -4,9 +4,85 @@ export default function (ui) {
 
   let busy = false;
   let lastError = '';
+  let lastRenderedTopicId = '';
+  // Keep Window references outside S.plug.travel because PDL stateSnap JSON-serializes S!
+  const cruiseFrameWins = new Map();
+  const cruisePendingWins = new Map();
 
   function currentTopicId() {
     return HL.topic?.id || '';
+  }
+
+  function getActiveMapFrame() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
+    return (
+      Array.from(document.querySelectorAll('iframe[src*="/travel-ui/map.html"]')).find(
+        (f) => f.contentWindow && !f.closest('[inert]'),
+      ) || null
+    );
+  }
+
+  function clearCruiseState(topicId, { notifyFrame = false } = {}) {
+    if (!topicId) return false;
+    const st = stateFor(topicId);
+    const ownerWin = cruiseFrameWins.get(topicId) || null;
+    const pendingWin = cruisePendingWins.get(topicId) || null;
+    const had = Boolean(st.cruiseActive || pendingWin);
+    if (notifyFrame && had) {
+      const targetWin =
+        (ownerWin && !ownerWin.closed ? ownerWin : null) ||
+        (pendingWin && !pendingWin.closed ? pendingWin : null) ||
+        getActiveMapFrame()?.contentWindow ||
+        null;
+      try {
+        targetWin?.postMessage({ type: 'travel-cruise-stop' }, window.location.origin);
+      } catch {}
+    }
+    st.cruiseActive = false;
+    cruiseFrameWins.delete(topicId);
+    cruisePendingWins.delete(topicId);
+    return had;
+  }
+
+  function syncCruiseStateForActiveFrame(topicId, st, isMapTabVisible) {
+    if (!topicId || !st) return;
+    if (!isMapTabVisible) {
+      clearCruiseState(topicId, { notifyFrame: true });
+      return;
+    }
+    const owner = cruiseFrameWins.get(topicId) || cruisePendingWins.get(topicId) || null;
+    if (!st.cruiseActive && !owner) return;
+    const hasDom = typeof document !== 'undefined' && typeof document.querySelectorAll === 'function';
+    if (owner && owner.closed) {
+      clearCruiseState(topicId);
+      return;
+    }
+    if (hasDom) {
+      const activeFrame = getActiveMapFrame();
+      if (!activeFrame || !activeFrame.contentWindow || (owner && activeFrame.contentWindow !== owner)) {
+        clearCruiseState(topicId);
+      }
+    }
+  }
+
+  function stopRouteCruise(topicId = currentTopicId()) {
+    if (!topicId) return;
+    const activeFrame = getActiveMapFrame();
+    const owner = cruiseFrameWins.get(topicId) || cruisePendingWins.get(topicId) || null;
+    const targetWin =
+      activeFrame?.contentWindow && (!owner || activeFrame.contentWindow === owner)
+        ? activeFrame.contentWindow
+        : owner && !owner.closed
+          ? owner
+          : null;
+    cruisePendingWins.delete(topicId);
+    if (targetWin && typeof targetWin.postMessage === 'function') {
+      try {
+        targetWin.postMessage({ type: 'travel-cruise-stop' }, window.location.origin);
+        return;
+      } catch {}
+    }
+    if (clearCruiseState(topicId)) render(true);
   }
 
   function visibleTripIdFor(topicId) {
@@ -173,16 +249,18 @@ export default function (ui) {
   }
 
   function buildEffectiveRoute(orderedStops, legs, tempSkippedSet) {
-    if (!tempSkippedSet || tempSkippedSet.size === 0) {
-      return { activeStops: orderedStops, legs, bypassByFromId: {} };
-    }
+    const skipped = tempSkippedSet && tempSkippedSet.size > 0 ? tempSkippedSet : null;
     const indexById = new Map();
     orderedStops.forEach((s, i) => indexById.set(s.id, i));
     const legByPair = new Map();
-    for (const l of legs || []) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
+    for (const l of legs || []) {
+      const key = `${l.fromStopId}->${l.toStopId}`;
+      if (!legByPair.has(key)) legByPair.set(key, l);
+    }
 
-    const activeStops = orderedStops.filter((s) => !tempSkippedSet.has(s.id));
+    const activeStops = skipped ? orderedStops.filter((s) => !skipped.has(s.id)) : orderedStops;
     const outLegs = [];
+    const usedLegIds = new Set();
     const bypassByFromId = {};
     for (let i = 0; i < activeStops.length - 1; i++) {
       const a = activeStops[i];
@@ -191,7 +269,10 @@ export default function (ui) {
       const idxC = indexById.get(c.id);
       if (idxC === idxA + 1) {
         const existing = legByPair.get(`${a.id}->${c.id}`);
-        if (existing) outLegs.push(existing);
+        if (existing) {
+          outLegs.push(existing);
+          usedLegIds.add(existing.id);
+        }
       } else {
         // One or more stops between A and C were temporarily skipped:
         // drop stale A->B & B->C legs completely and draw an explicit unrouted dashed bypass A -> C.
@@ -213,6 +294,17 @@ export default function (ui) {
         };
         outLegs.push(bypassLeg);
         bypassByFromId[a.id] = { fromId: a.id, fromName: a.name, toId: c.id, toName: c.name };
+      }
+    }
+    if (!skipped) {
+      const leftovers = (legs || []).filter((l) => !usedLegIds.has(l.id));
+      if (leftovers.length) {
+        leftovers.sort(
+          (a, b) =>
+            (indexById.get(a.fromStopId) ?? 9999) - (indexById.get(b.fromStopId) ?? 9999) ||
+            (indexById.get(a.toStopId) ?? 9999) - (indexById.get(b.toStopId) ?? 9999),
+        );
+        outLegs.push(...leftovers);
       }
     }
     return { activeStops, legs: outLegs, bypassByFromId };
@@ -973,10 +1065,7 @@ export default function (ui) {
   }
 
   function postToActiveMapFrame(payload) {
-    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
-    const frameEl = Array.from(document.querySelectorAll('iframe[src*="/travel-ui/map.html"]')).find(
-      (f) => f.contentWindow && !f.closest('[inert]'),
-    );
+    const frameEl = getActiveMapFrame();
     if (!frameEl?.contentWindow) return false;
     frameEl.contentWindow.postMessage(payload, window.location.origin);
     return true;
@@ -1296,7 +1385,8 @@ export default function (ui) {
       if (st.selectedDraftRouteId === msg.routeId) st.selectedDraftRouteId = '';
       if (typeof toast === 'function') toast('已移除候选路线');
     } else if (msg.type === 'toggleFocusMode') {
-      st.focusMode = !st.focusMode;
+      st.focusMode = typeof msg.value === 'boolean' ? msg.value : !st.focusMode;
+      clearCruiseState(topicId);
       if (st.focusMode) st.planMenuOpen = false;
       render(true);
     } else if (msg.type === 'setMapLayer' && (msg.layer === 'std' || msg.layer === 'topo' || msg.layer === 'dark')) {
@@ -1304,6 +1394,7 @@ export default function (ui) {
     } else if (msg.type === 'toggleSkipStop' && typeof msg.stopId === 'string') {
       const tripId = visibleTripIdFor(topicId);
       if (!tripId) return;
+      clearCruiseState(topicId, { notifyFrame: true });
       st.tempSkippedByTrip ||= Object.create(null);
       const cur = Array.isArray(st.tempSkippedByTrip[tripId]) ? [...st.tempSkippedByTrip[tripId]] : [];
       const idx = cur.indexOf(msg.stopId);
@@ -1313,8 +1404,32 @@ export default function (ui) {
       if (idx < 0 && st.selectedStopId === msg.stopId) st.selectedStopId = '';
       render(true);
     } else if (msg.type === 'cruiseState') {
-      st.cruiseActive = !!msg.active;
-      render(true);
+      const active = !!msg.active;
+      const frameWin = frameEl?.contentWindow || null;
+      if (active) {
+        st.cruiseActive = true;
+        if (frameWin) cruiseFrameWins.set(topicId, frameWin);
+        cruisePendingWins.delete(topicId);
+        st.planMenuOpen = false;
+        st.rangeOpen = false;
+        render(true);
+      } else {
+        const ownerWin = cruiseFrameWins.get(topicId) || null;
+        const pendingWin = cruisePendingWins.get(topicId) || null;
+        const shouldClear =
+          msg.reason === 'init' ||
+          !frameWin ||
+          !ownerWin ||
+          ownerWin === frameWin ||
+          pendingWin === frameWin;
+        if (shouldClear) {
+          const changed = Boolean(st.cruiseActive || pendingWin);
+          st.cruiseActive = false;
+          cruiseFrameWins.delete(topicId);
+          cruisePendingWins.delete(topicId);
+          if (changed) render(true);
+        }
+      }
     }
   }
 
@@ -1389,6 +1504,11 @@ export default function (ui) {
         } else if (e.key === 'Escape') {
           const topicId = currentTopicId();
           const st = stateFor(topicId);
+          if (st.cruiseActive || cruisePendingWins.has(topicId)) {
+            e.preventDefault();
+            stopRouteCruise(topicId);
+            return;
+          }
           if (st.syncModalOpen || st.rangeOpen || st.planMenuOpen || st.focusMode) {
             st.syncModalOpen = false;
             st.rangeOpen = false;
@@ -1452,15 +1572,29 @@ export default function (ui) {
     );
   }
 
+  if (ui?.signal && typeof ui.signal.addEventListener === 'function') {
+    ui.signal.addEventListener('abort', () => {
+      const bag = S?.plug?.travel;
+      if (!bag) return;
+      for (const key of Object.keys(bag)) clearCruiseState(key);
+    });
+  }
+
   return {
     models: {
       workbench() {
         const topicId = currentTopicId();
+        if (lastRenderedTopicId && lastRenderedTopicId !== topicId) {
+          clearCruiseState(lastRenderedTopicId);
+          clearCruiseState(topicId);
+        }
+        lastRenderedTopicId = topicId;
         const st = stateFor(topicId);
         const { board, load, pending } = VM.plugin('travel', { board: 'board' });
         st._board = board || null;
 
         if (!board) {
+          syncCruiseStateForActiveFrame(topicId, st, false);
           return {
             load,
             pending,
@@ -1498,6 +1632,7 @@ export default function (ui) {
         };
 
         if (!board.hasTrip) {
+          syncCruiseStateForActiveFrame(topicId, st, false);
           return {
             load,
             pending,
@@ -1795,8 +1930,9 @@ export default function (ui) {
             : selectedStopObj && selectedStopObj.dayIndex >= 1
               ? selectedStopObj.dayIndex
               : 0;
-        const hudHidden = Boolean(st.focusMode || st.cruiseActive);
         const showMapTab = showCurrentTrip && tab === 'map';
+        syncCruiseStateForActiveFrame(topicId, st, showMapTab);
+        const hudHidden = Boolean(st.focusMode || st.cruiseActive);
         const showTopChrome = scope === 'all' || (showCurrentTrip && tab !== 'map');
         const activeDayIndexInAll =
           activeFormalDays.length === 1
@@ -1902,7 +2038,9 @@ export default function (ui) {
             tempSkippedIds: [...tempSkippedSet],
             bypassByFromId: effectiveRoute.bypassByFromId,
             activeDayStepper,
-            canCruise: effectiveRoute.activeStops.length >= 2,
+            canCruise:
+              effectiveRoute.legs.some((l) => !l.isTempBypass && Array.isArray(l.wgs84) && l.wgs84.length >= 2) ||
+              (effectiveRoute.legs.length === 0 && effectiveRoute.activeStops.length >= 2),
             visibleDays: hasRangeFilter ? visibleDays : bundle.days || [],
             visibleDraftMarkers: visiblePanelDraftMarkers,
             visibleDraftRoutes: visiblePanelDraftRoutes,
@@ -2013,6 +2151,7 @@ export default function (ui) {
         }
         st.dayFilter = 'all';
         st.savedMapView = null;
+        clearCruiseState(topicId, { notifyFrame: true });
         render(true);
       },
       clearDateRange() {
@@ -2024,6 +2163,7 @@ export default function (ui) {
         st.dayFilter = 'all';
         st.rangeOpen = false;
         st.savedMapView = null;
+        clearCruiseState(topicId, { notifyFrame: true });
         render(true);
       },
       confirmDeleteCurrentPlan() {
@@ -2060,6 +2200,7 @@ export default function (ui) {
             cur.rangeEnd = '';
             cur.dayFilter = 'all';
             cur.savedMapView = null;
+            clearCruiseState(targetTopicId, { notifyFrame: true });
             cur.boardRev = (cur.boardRev || 0) + 1;
             render(true);
             if (typeof toast === 'function') toast(`已删除方案「${targetTitle}」`);
@@ -2129,21 +2270,27 @@ export default function (ui) {
         render(true);
       },
       toggleFocusMode() {
-        const st = stateFor(currentTopicId());
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        if (st.cruiseActive || cruisePendingWins.has(topicId)) clearCruiseState(topicId, { notifyFrame: true });
         st.focusMode = !st.focusMode;
         if (st.focusMode) st.planMenuOpen = false;
         render(true);
       },
       switchViewTab({ tab }) {
         if (!tab) return;
-        const st = stateFor(currentTopicId());
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        if (tab !== 'map') clearCruiseState(topicId, { notifyFrame: true });
         st.scope = 'current';
         st.tab = tab;
         st.planMenuOpen = false;
         render(true);
       },
       switchViewScope({ scope }) {
-        const st = stateFor(currentTopicId());
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        if (scope === 'all') clearCruiseState(topicId, { notifyFrame: true });
         st.scope = scope === 'all' ? 'all' : 'current';
         st.planMenuOpen = false;
         render(true);
@@ -2152,6 +2299,7 @@ export default function (ui) {
         const topicId = currentTopicId();
         const st = stateFor(topicId);
         const tripId = visibleTripIdFor(topicId);
+        clearCruiseState(topicId, { notifyFrame: true });
         st.mapScopeTripId = tripId;
         st.savedMapView = null;
         st.rangeOpen = false;
@@ -2194,6 +2342,7 @@ export default function (ui) {
         const nextDay = formalDays[nextIdx];
         if (!nextDay) return;
         st.savedMapView = null;
+        clearCruiseState(topicId, { notifyFrame: true });
         if (nextDay.date) {
           st.rangeStart = nextDay.date;
           st.rangeEnd = nextDay.date;
@@ -2211,6 +2360,7 @@ export default function (ui) {
         const st = stateFor(topicId);
         const tripId = visibleTripIdFor(topicId);
         if (!tripId) return;
+        clearCruiseState(topicId, { notifyFrame: true });
         st.tempSkippedByTrip ||= Object.create(null);
         const cur = Array.isArray(st.tempSkippedByTrip[tripId]) ? [...st.tempSkippedByTrip[tripId]] : [];
         const idx = cur.indexOf(stopId);
@@ -2225,6 +2375,7 @@ export default function (ui) {
         const st = stateFor(topicId);
         const tripId = visibleTripIdFor(topicId);
         if (!tripId || !st.tempSkippedByTrip) return;
+        clearCruiseState(topicId, { notifyFrame: true });
         st.tempSkippedByTrip[tripId] = [];
         render(true);
       },
@@ -2232,9 +2383,18 @@ export default function (ui) {
         const topicId = currentTopicId();
         const st = stateFor(topicId);
         st.planMenuOpen = false;
-        st.cruiseActive = true;
-        postToActiveMapFrame({ type: 'travel-cruise-start' });
-        render(true);
+        st.rangeOpen = false;
+        const frameEl = getActiveMapFrame();
+        if (!frameEl?.contentWindow) {
+          clearCruiseState(topicId);
+          render(true);
+          return;
+        }
+        cruisePendingWins.set(topicId, frameEl.contentWindow);
+        frameEl.contentWindow.postMessage({ type: 'travel-cruise-start' }, window.location.origin);
+      },
+      stopRouteCruise() {
+        stopRouteCruise(currentTopicId());
       },
       focusDraftMarker({ markerId }) {
         const topicId = currentTopicId();
@@ -2487,7 +2647,7 @@ export default function (ui) {
         const st = stateFor(topicId);
         st.tripId = nextTripId;
         st.planMenuOpen = false;
-        st.cruiseActive = false;
+        clearCruiseState(topicId, { notifyFrame: true });
         st.selectedStopId = '';
         st.selectedDraftMarkerId = '';
         st.selectedDraftRouteId = '';
@@ -2510,6 +2670,7 @@ export default function (ui) {
         st.rangeStart = '';
         st.rangeEnd = '';
         st.savedMapView = null;
+        clearCruiseState(topicId, { notifyFrame: true });
         render(true);
       },
     },

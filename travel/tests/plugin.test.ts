@@ -5795,6 +5795,10 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
   assert.match(mapHtml, /data-bypass-leg-id/, 'OSM engine renders explicit dashed temp-bypass legs');
   assert.match(mapHtml, /待算路/, 'map.html labels temp bypasses as 待算路');
   assert.match(mapHtml, /travel-cruise-start/, 'map.html supports 沿线预演 cruise trigger');
+  assert.match(mapHtml, /travel-cruise-stop/, 'map.html handles parent travel-cruise-stop');
+  assert.match(mapHtml, /updateNativeCruiseBeacon/, 'map.html draws cruise beacon for Amap & Google native engines');
+  assert.match(mapHtml, /gm-bypass-badge/, 'Google Maps engine renders 待算路 midpoint badge on temp bypass');
+  assert.match(mapHtml, /window\.addEventListener\('pagehide'/, 'map.html notifies parent if unloaded during cruise');
   assert.match(mapHtml, /data-popup-act', 'skip'/, 'stop popup offers 跳过 action');
 
   const { default: registerTravelView } = await import(
@@ -5812,24 +5816,26 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
     h: g.h,
     requestAnimationFrame: g.requestAnimationFrame,
   };
-  const postedToIframe: any[] = [];
+  let postedToIframe: any[] = [];
   let renderCount = 0;
+  const docListeners: Record<string, ((e: any) => void)[]> = {};
+  const winListeners: Record<string, ((e: any) => void)[]> = {};
   g.S = { cur: 'top_alpha8', plug: { travel: {} } };
-  g.HL = { currentTopic: { id: 'top_alpha8', title: '北疆摩旅' } };
+  g.HL = { topic: { id: 'top_alpha8', title: '北疆摩旅' }, currentTopic: { id: 'top_alpha8', title: '北疆摩旅' } };
   g.render = () => { renderCount += 1; };
   g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
   g.window = {
     location: { origin: 'http://127.0.0.1:4170' },
-    addEventListener: () => {},
+    addEventListener: (ev: string, fn: (e: any) => void) => { (winListeners[ev] ||= []).push(fn); },
   };
-  const mockIframe = {
+  let activeMockIframe: any = {
     closest: () => null,
-    contentWindow: { postMessage: (msg: any) => postedToIframe.push(msg) },
+    contentWindow: { closed: false, postMessage: (msg: any) => postedToIframe.push(msg) },
   };
   g.document = {
-    addEventListener: () => {},
-    querySelector: (sel: string) => (sel.includes('iframe') ? mockIframe : null),
-    querySelectorAll: (sel: string) => (sel.includes('iframe') ? [mockIframe] : []),
+    addEventListener: (ev: string, fn: (e: any) => void) => { (docListeners[ev] ||= []).push(fn); },
+    querySelector: (sel: string) => (sel.includes('iframe') ? activeMockIframe : null),
+    querySelectorAll: (sel: string) => (sel.includes('iframe') && activeMockIframe ? [activeMockIframe] : []),
   };
 
   try {
@@ -6003,6 +6009,72 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
 
     bindings.actions.startRouteCruise();
     assert.ok(postedToIframe.some((m) => m.type === 'travel-cruise-start'), 'startRouteCruise posts travel-cruise-start to map iframe');
+    // HUD must NOT hide before iframe confirms cruiseState: { active: true }
+    assert.equal(bindings.models.workbench().mapHudLeftProps.focusMode, false, 'HUD stays visible until iframe acknowledges cruise start');
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, false);
+
+    // Failed / empty start keeps HUD visible
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: false, reason: 'empty' }, activeMockIframe);
+    assert.equal(bindings.models.workbench().mapHudLeftProps.focusMode, false, 'empty cruise start keeps HUD visible');
+
+    // Confirmed cruise start hides both HUDs and keeps S.plug.travel strictly JSON-serializable for PDL stateSnap!
+    bindings.actions.startRouteCruise();
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: true }, activeMockIframe);
+    assert.equal(bindings.models.workbench().mapHudLeftProps.focusMode, true, 'confirmed cruise hides left HUD');
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, true, 'confirmed cruise hides right HUD');
+    assert.doesNotThrow(() => JSON.stringify(g.S.plug.travel), 'S.plug.travel stays strictly JSON-serializable during cruise');
+
+    // Pressing Escape on parent document sends travel-cruise-stop to iframe & restores HUD upon ack
+    postedToIframe = [];
+    let escPrevented = false;
+    for (const fn of docListeners.keydown || []) {
+      fn({ key: 'Escape', preventDefault: () => { escPrevented = true; } });
+    }
+    assert.equal(escPrevented, true, 'parent Escape intercepts active cruise');
+    assert.ok(postedToIframe.some((m) => m.type === 'travel-cruise-stop'), 'parent Escape posts travel-cruise-stop to map iframe');
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: false }, activeMockIframe);
+    assert.equal(bindings.models.workbench().mapHudLeftProps.focusMode, false, 'cruise stop ack restores left HUD');
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, false, 'cruise stop ack restores right HUD');
+
+    // Topic switch while cruising (even if old iframe unmounts without sending stop) MUST restore HUD on return!
+    bindings.actions.startRouteCruise();
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: true }, activeMockIframe);
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, true);
+    // Simulate leaving to another topic where travel view is unmounted, then returning with a brand-new iframe
+    const oldFrame = activeMockIframe;
+    activeMockIframe = null;
+    g.HL.topic = { id: 'top_other', title: '其他主题' };
+    bindings.models.workbench();
+    g.HL.topic = { id: 'top_alpha8', title: '北疆摩旅' };
+    activeMockIframe = {
+      closest: () => null,
+      contentWindow: { closed: false, postMessage: (msg: any) => postedToIframe.push(msg) },
+    };
+    const vmAfterReturn = bindings.models.workbench();
+    assert.equal(vmAfterReturn.mapHudLeftProps.focusMode, false, 'returning from another topic restores left HUD');
+    assert.equal(vmAfterReturn.routePanelProps.focusMode, false, 'returning from another topic restores right HUD');
+    assert.notEqual(activeMockIframe, oldFrame);
+
+    // Same-topic iframe replacement (without switching topic) also clears stale cruiseActive
+    bindings.actions.startRouteCruise();
+    await bindings.actions.mapMessage({ type: 'cruiseState', active: true }, activeMockIframe);
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, true);
+    activeMockIframe = {
+      closest: () => null,
+      contentWindow: { closed: false, postMessage: (msg: any) => postedToIframe.push(msg) },
+    };
+    assert.equal(bindings.models.workbench().routePanelProps.focusMode, false, 'remounted iframe clears stale cruiseActive');
+
+    // 4b. Out-of-order legs (reverse insertion / single-leg recompute) are strictly ordered by visible stop sequence
+    const shuffledBoard = makeBoard(true);
+    shuffledBoard.mapData.legs = [...shuffledBoard.mapData.legs].reverse();
+    currentBoard = shuffledBoard;
+    bindings.actions.setMapScope({ scope: 'main' });
+    assert.deepEqual(
+      bindings.models.workbench().mapPayload.mapData.legs.map((l: any) => `${l.fromStopId}->${l.toStopId}`),
+      ['st_urq->st_brq', 'st_brq->st_kns'],
+      'view.mjs orders legs by visible stop sequence even when backend legs arrive out of order',
+    );
 
     // 5. Local trip without long-haul flight omits 主段 button and stays full
     currentBoard = makeBoard(false);
@@ -6029,4 +6101,104 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
     g.h = prev.h;
     g.requestAnimationFrame = prev.requestAnimationFrame;
   }
+
+  // 7. Regression for segmented cruise ordering in map.html (reverse insertion, single-leg recompute, cross-day, gap, skip & restore)
+  const haversineMatch = mapHtml.match(/const haversineMeters = \([\s\S]*?\n      \};/);
+  const buildSegMatch = mapHtml.match(/function buildCruiseSegments\(\) \{[\s\S]*?\n      \}/);
+  const sampleMatch = mapHtml.match(/function sampleCruiseAt\(segments, progress\) \{[\s\S]*?\n      \}/);
+  assert.ok(haversineMatch && buildSegMatch && sampleMatch, 'map.html defines haversineMeters, buildCruiseSegments, and sampleCruiseAt');
+
+  const createCruiseHarness = (stops: any[], legs: any[], showRoutes = true) => {
+    const state = { showRoutes, dayFilter: 'all', mapData: { stops, legs } };
+    const fn = new Function(
+      'state',
+      'filteredStops',
+      'filteredLegs',
+      `${haversineMatch![0]}\n${buildSegMatch![0]}\n${sampleMatch![0]}\nreturn { buildCruiseSegments, sampleCruiseAt };`,
+    );
+    return fn(
+      state,
+      () => state.mapData.stops.filter((s: any) => state.dayFilter === 'all' || String(s.dayIndex) === String(state.dayFilter)),
+      () => (state.showRoutes ? state.mapData.legs.filter((l: any) => state.dayFilter === 'all' || String(l.dayIndex) === String(state.dayFilter)) : []),
+    );
+  };
+
+  const xjStops = [
+    { id: 'u', dayIndex: 1, name: '乌鲁木齐', wgs84: { lat: 43.82, lng: 87.62 } },
+    { id: 'f', dayIndex: 1, name: '富蕴', wgs84: { lat: 46.99, lng: 89.53 } },
+    { id: 'k', dayIndex: 1, name: '可可托海', wgs84: { lat: 47.21, lng: 89.81 } },
+    { id: 'b', dayIndex: 1, name: '布尔津', wgs84: { lat: 47.70, lng: 86.86 } },
+    { id: 'h', dayIndex: 2, name: '禾木', wgs84: { lat: 48.57, lng: 87.44 } },
+    { id: 'kl', dayIndex: 2, name: '克拉玛依', wgs84: { lat: 45.58, lng: 84.89 } },
+    { id: 'ds', dayIndex: 2, name: '独山子', wgs84: { lat: 44.33, lng: 84.88 } },
+    { id: 'ur', dayIndex: 2, name: '乌市返程', wgs84: { lat: 43.82, lng: 87.62 } },
+  ];
+  const mkLeg = (from: any, to: any, dayIndex: number) => ({
+    id: `leg_${from.id}_${to.id}`,
+    dayIndex,
+    fromStopId: from.id,
+    toStopId: to.id,
+    wgs84: [
+      [from.wgs84.lat, from.wgs84.lng],
+      [(from.wgs84.lat + to.wgs84.lat) / 2, (from.wgs84.lng + to.wgs84.lng) / 2],
+      [to.wgs84.lat, to.wgs84.lng],
+    ],
+  });
+  // Exact Dex reproduction: legs inserted in scrambled same-day + cross-day order!
+  const scrambledLegs = [
+    mkLeg(xjStops[1], xjStops[2], 1), // 富蕴 -> 可可托海
+    mkLeg(xjStops[2], xjStops[3], 1), // 可可托海 -> 布尔津
+    mkLeg(xjStops[0], xjStops[1], 1), // 乌鲁木齐 -> 富蕴 (recomputed late!)
+    mkLeg(xjStops[5], xjStops[6], 2), // 克拉玛依 -> 独山子
+    mkLeg(xjStops[4], xjStops[5], 2), // 禾木 -> 克拉玛依
+    mkLeg(xjStops[3], xjStops[4], 2), // 布尔津 -> 禾木 (cross-day!)
+    mkLeg(xjStops[6], xjStops[7], 2), // 独山子 -> 乌市返程
+  ];
+
+  const hOrdered = createCruiseHarness(xjStops, scrambledLegs);
+  const segs = hOrdered.buildCruiseSegments();
+  assert.deepEqual(
+    segs.map((s: any) => s.label),
+    [
+      'D1 · 前往 富蕴',
+      'D1 · 前往 可可托海',
+      'D1 · 前往 布尔津',
+      'D2 · 前往 禾木',
+      'D2 · 前往 克拉玛依',
+      'D2 · 前往 独山子',
+      'D2 · 前往 乌市返程',
+    ],
+    'scrambled & cross-day legs cruise strictly in visible stop order',
+  );
+
+  // Skip 可可托海 (temp bypass A->C): segment breaks cleanly without interpolating across bypass gap; restore recovers full order
+  const stopsSkippedK = xjStops.filter((s) => s.id !== 'k');
+  const fStop = xjStops[1]!;
+  const bStop = xjStops[3]!;
+  const legsSkippedK = [
+    mkLeg(xjStops[0], fStop, 1),
+    {
+      id: 'temp-bypass:f->b',
+      dayIndex: 1,
+      fromStopId: 'f',
+      toStopId: 'b',
+      isTempBypass: true,
+      wgs84: [[fStop.wgs84.lat, fStop.wgs84.lng], [bStop.wgs84.lat, bStop.wgs84.lng]],
+    },
+    mkLeg(bStop, xjStops[4], 2),
+    mkLeg(xjStops[4], xjStops[5], 2),
+  ];
+  const hSkipped = createCruiseHarness(stopsSkippedK, legsSkippedK);
+  const segsSkipped = hSkipped.buildCruiseSegments();
+  assert.deepEqual(
+    segsSkipped.map((s: any) => s.label),
+    ['D1 · 前往 富蕴', 'D2 · 前往 禾木', 'D2 · 前往 克拉玛依'],
+    'skipped stop bypass leaves clean segment break without fake travel across A->C dashed gap',
+  );
+  // Check sampling across the boundary between seg 0 (ends at 富蕴 89.53) and seg 1 (starts at 布尔津 86.86) never interpolates inside (87.0, 89.4) at lat ~47.3
+  const boundaryT = segsSkipped[0].endT;
+  const justBefore = hSkipped.sampleCruiseAt(segsSkipped, boundaryT - 1e-6);
+  const justAfter = hSkipped.sampleCruiseAt(segsSkipped, boundaryT + 1e-6);
+  assert.ok(Math.abs(justBefore.lng - fStop.wgs84.lng) < 0.05, 'just before gap stays at 富蕴');
+  assert.ok(Math.abs(justAfter.lng - bStop.wgs84.lng) < 0.05, 'just after gap jumps cleanly to 布尔津 without cross-gap interpolation');
 });

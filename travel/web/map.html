@@ -323,6 +323,17 @@
       pointer-events: none;
       z-index: 28;
     }
+    .gm-bypass-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1.5px dashed #fbbf24;
+      background: rgba(15, 23, 42, 0.88);
+      color: #fde68a;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    }
     .popup-badge {
       display: inline-block;
       font-size: 10px;
@@ -607,8 +618,10 @@
         lastSearchQuery: '',
         amapInstance: null,
         amapOverlays: [],
+        amapCruiseMarker: null,
         googleInstance: null,
         googleOverlays: [],
+        googleCruiseMarker: null,
       };
       let inspectSeq = 0;
       let uploadSeq = 0;
@@ -2672,6 +2685,12 @@
             }
             state.amapInstance.on('moveend', notifyViewportChanged);
             state.amapInstance.on('zoomend', notifyViewportChanged);
+            state.amapInstance.on('dragstart', () => {
+              if (state.cruiseActive) stopCruise();
+            });
+            state.amapInstance.on('zoomstart', () => {
+              if (state.cruiseActive) stopCruise();
+            });
             state.amapInstance.on('hotspotclick', (ev) => {
               if (!ev?.lnglat) return;
               clearPinGestureState();
@@ -2876,6 +2895,7 @@
             }
           }
           applyMapChromeState();
+          updateNativeCruiseBeacon(state.cruiseActive ? state.cruiseCoord : null);
           renderPopup();
         } catch {
           state.engine = 'slippy';
@@ -2920,6 +2940,9 @@
               state.fittedOnce = true;
             }
             state.googleInstance.addListener('idle', notifyViewportChanged);
+            state.googleInstance.addListener('dragstart', () => {
+              if (state.cruiseActive) stopCruise();
+            });
             state.googleInstance.addListener('dblclick', () => {
               cancelOrRollbackPinModeClick();
             });
@@ -2973,8 +2996,19 @@
                 icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.95, strokeColor: '#f59e0b', scale: 3.5 }, offset: '0', repeat: '14px' }],
                 map: state.googleInstance,
               });
+              const mid = {
+                lat: (path[0].lat + path[path.length - 1].lat) / 2,
+                lng: (path[0].lng + path[path.length - 1].lng) / 2,
+              };
+              const badge = new gmaps.Marker({
+                position: mid,
+                map: state.googleInstance,
+                clickable: false,
+                icon: { path: gmaps.SymbolPath.CIRCLE, scale: 0, fillOpacity: 0, strokeOpacity: 0 },
+                label: { text: '待算路', color: '#fde68a', fontSize: '11px', fontWeight: '600', className: 'gm-bypass-badge' },
+              });
               path.forEach((p) => bounds.extend(p));
-              state.googleOverlays.push(poly);
+              state.googleOverlays.push(poly, badge);
               continue;
             }
             const hasFocusDay = state.highlightDayIndex != null;
@@ -3082,6 +3116,7 @@
             state.fittedOnce = true;
           }
           applyMapChromeState();
+          updateNativeCruiseBeacon(state.cruiseActive ? state.cruiseCoord : null);
           renderPopup();
         } catch {
           state.engine = 'slippy';
@@ -3240,39 +3275,188 @@
       });
       btnPick.addEventListener('click', () => setPickMode(!state.pickMode));
       btnPickCancel.addEventListener('click', () => setPickMode(false));
-      // Route Cruise ("沿线预演"): glide a glowing beacon along visible polylines with auto-hidden HUD
+      // Route Cruise ("沿线预演"): glide a glowing beacon along visible routed legs in stop order (segmented across gaps)
       let cruiseRaf = 0;
-      let cruiseSamples = [];
+      let cruiseSegments = [];
       let cruiseProgress = 0;
       let cruiseLastTs = 0;
       let cruiseDurationMs = 12000;
 
-      function buildCruiseSamples() {
-        const out = [];
-        const stopsById = new Map((state.mapData?.stops || []).map((s) => [s.id, s]));
-        const legs = filteredLegs().filter((l) => Array.isArray(l.wgs84) && l.wgs84.length >= 2);
-        if (legs.length) {
-          for (const l of legs) {
-            const toStop = stopsById.get(l.toStopId);
-            const fromStop = stopsById.get(l.fromStopId);
-            const label = toStop ? `D${l.dayIndex} · 前往 ${toStop.name}` : fromStop ? `D${l.dayIndex} · ${fromStop.name}` : `Day ${l.dayIndex}`;
-            const pts = l.wgs84;
-            const step = Math.max(1, Math.floor(pts.length / 40));
-            for (let i = 0; i < pts.length; i += step) {
-              out.push({ lat: pts[i][0], lng: pts[i][1], label });
+      function updateNativeCruiseBeacon(coord) {
+        const active = Boolean(state.cruiseActive && coord);
+        if (state.amapInstance && window.AMap) {
+          if (active && state.engine === 'amap') {
+            const gPt = toGcj(coord, 'wgs84');
+            if (gPt) {
+              if (!state.amapCruiseMarker) {
+                state.amapCruiseMarker = new window.AMap.Marker({
+                  position: [gPt.lng, gPt.lat],
+                  content: '<div class="cruise-beacon" style="position:relative;left:0;top:0;transform:none"></div>',
+                  offset: new window.AMap.Pixel(-9, -9),
+                  zIndex: 200,
+                  bubble: true,
+                });
+                state.amapInstance.add(state.amapCruiseMarker);
+              } else {
+                state.amapCruiseMarker.setPosition([gPt.lng, gPt.lat]);
+              }
             }
-            const last = pts[pts.length - 1];
-            out.push({ lat: last[0], lng: last[1], label });
-          }
-        } else {
-          for (const s of filteredStops()) {
-            if (s.wgs84) out.push({ lat: s.wgs84.lat, lng: s.wgs84.lng, label: `D${s.dayIndex} · ${s.name}` });
+          } else if (state.amapCruiseMarker) {
+            try { state.amapInstance.remove(state.amapCruiseMarker); } catch {}
+            state.amapCruiseMarker = null;
           }
         }
-        return out;
+        if (state.googleInstance && window.google?.maps) {
+          if (active && state.engine === 'google') {
+            const pos = { lat: coord.lat, lng: coord.lng };
+            if (!state.googleCruiseMarker) {
+              state.googleCruiseMarker = new window.google.maps.Marker({
+                position: pos,
+                map: state.googleInstance,
+                zIndex: 200,
+                clickable: false,
+                icon: {
+                  path: window.google.maps.SymbolPath.CIRCLE,
+                  scale: 8,
+                  fillColor: '#fb923c',
+                  fillOpacity: 1,
+                  strokeColor: '#ffffff',
+                  strokeWeight: 2.5,
+                },
+              });
+            } else {
+              state.googleCruiseMarker.setPosition(pos);
+            }
+          } else if (state.googleCruiseMarker) {
+            try { state.googleCruiseMarker.setMap(null); } catch {}
+            state.googleCruiseMarker = null;
+          }
+        }
       }
 
-      function stopCruise(silent = false) {
+      function buildCruiseSegments() {
+        const stops = filteredStops();
+        const legs = filteredLegs().filter((l) => Array.isArray(l.wgs84) && l.wgs84.length >= 2);
+        const legByPair = new Map();
+        for (const l of legs) {
+          if (l.fromStopId && l.toStopId) {
+            const key = `${l.fromStopId}->${l.toStopId}`;
+            if (!legByPair.has(key)) legByPair.set(key, l);
+          }
+        }
+
+        const rawSegments = [];
+        for (let i = 0; i < stops.length - 1; i++) {
+          const fromStop = stops[i];
+          const toStop = stops[i + 1];
+          const leg = legByPair.get(`${fromStop.id}->${toStop.id}`);
+          // Missing leg or unrouted temp-bypass (A -> C 待算路): leave a clean segment break,
+          // never interpolate fake travel across disconnected gaps!
+          if (!leg || leg.isTempBypass) continue;
+          const rawPts = leg.wgs84;
+          const step = Math.max(1, Math.floor(rawPts.length / 40));
+          const pts = [];
+          for (let j = 0; j < rawPts.length; j += step) {
+            pts.push({ lat: rawPts[j][0], lng: rawPts[j][1] });
+          }
+          const lastRaw = rawPts[rawPts.length - 1];
+          const prevPt = pts[pts.length - 1];
+          if (!prevPt || prevPt.lat !== lastRaw[0] || prevPt.lng !== lastRaw[1]) {
+            pts.push({ lat: lastRaw[0], lng: lastRaw[1] });
+          }
+          if (pts.length < 2) continue;
+          const cumDist = [0];
+          let totalDist = 0;
+          for (let j = 1; j < pts.length; j++) {
+            totalDist += haversineMeters(pts[j - 1], pts[j]);
+            cumDist.push(totalDist);
+          }
+          rawSegments.push({
+            fromStopId: fromStop.id,
+            toStopId: toStop.id,
+            dayIndex: leg.dayIndex,
+            label: `D${leg.dayIndex} · 前往 ${toStop.name}`,
+            pts,
+            cumDist,
+            totalDist,
+          });
+        }
+
+        // Only fall back to stop-to-stop preview when the trip truly has no legs at all (not when routes are hidden or skipped)
+        if (rawSegments.length === 0 && state.showRoutes && (state.mapData?.legs || []).length === 0 && stops.length >= 2) {
+          for (let i = 0; i < stops.length - 1; i++) {
+            const a = stops[i];
+            const b = stops[i + 1];
+            if (!a.wgs84 || !b.wgs84) continue;
+            const pts = [
+              { lat: a.wgs84.lat, lng: a.wgs84.lng },
+              { lat: b.wgs84.lat, lng: b.wgs84.lng },
+            ];
+            const dist = haversineMeters(pts[0], pts[1]);
+            rawSegments.push({
+              fromStopId: a.id,
+              toStopId: b.id,
+              dayIndex: b.dayIndex,
+              label: `D${b.dayIndex} · 前往 ${b.name}`,
+              pts,
+              cumDist: [0, dist],
+              totalDist: dist,
+            });
+          }
+        }
+
+        if (!rawSegments.length) return [];
+        const weights = rawSegments.map((seg) =>
+          Math.max(0.6, Math.min(2.4, seg.totalDist > 0 ? Math.sqrt(seg.totalDist / 30000) : 1)),
+        );
+        const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+        let acc = 0;
+        return rawSegments.map((seg, idx) => {
+          const startT = acc / totalWeight;
+          acc += weights[idx];
+          const endT = idx === rawSegments.length - 1 ? 1 : acc / totalWeight;
+          return { ...seg, startT, endT };
+        });
+      }
+
+      function sampleCruiseAt(segments, progress) {
+        if (!segments.length) return null;
+        const p = Math.max(0, Math.min(1, progress));
+        let seg = segments[segments.length - 1];
+        for (let i = 0; i < segments.length; i++) {
+          if (p < segments[i].endT || i === segments.length - 1) {
+            seg = segments[i];
+            break;
+          }
+        }
+        const span = seg.endT - seg.startT;
+        const localT = span > 0 ? Math.max(0, Math.min(1, (p - seg.startT) / span)) : 1;
+        const pts = seg.pts;
+        if (pts.length === 1 || seg.totalDist <= 0) {
+          return { lat: pts[0].lat, lng: pts[0].lng, label: seg.label, segment: seg };
+        }
+        const target = localT * seg.totalDist;
+        let lo = 0;
+        let hi = seg.cumDist.length - 2;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (seg.cumDist[mid] <= target) lo = mid;
+          else hi = mid - 1;
+        }
+        const d0 = seg.cumDist[lo];
+        const d1 = seg.cumDist[lo + 1];
+        const frac = d1 > d0 ? (target - d0) / (d1 - d0) : 0;
+        const a = pts[lo];
+        const b = pts[lo + 1];
+        return {
+          lat: a.lat + (b.lat - a.lat) * frac,
+          lng: a.lng + (b.lng - a.lng) * frac,
+          label: seg.label,
+          segment: seg,
+        };
+      }
+
+      function stopCruise(silent = false, forceEmit = false) {
         if (cruiseRaf) {
           cancelAnimationFrame(cruiseRaf);
           cruiseRaf = 0;
@@ -3281,16 +3465,17 @@
         state.cruiseActive = false;
         state.cruisePaused = false;
         state.cruiseCoord = null;
-        cruiseSamples = [];
+        cruiseSegments = [];
+        updateNativeCruiseBeacon(null);
         applyMapChromeState();
         if (state.engine === 'slippy') scheduleSlippyRender();
-        if (wasActive && !silent) {
+        if ((wasActive || forceEmit) && !silent) {
           emitParent({ type: 'cruiseState', active: false });
         }
       }
 
       function stepCruiseFrame(ts) {
-        if (!state.cruiseActive || cruiseSamples.length < 2) {
+        if (!state.cruiseActive || !cruiseSegments.length) {
           stopCruise();
           return;
         }
@@ -3299,15 +3484,14 @@
         cruiseLastTs = ts;
         if (!state.cruisePaused) {
           cruiseProgress = Math.min(1, cruiseProgress + dt / cruiseDurationMs);
-          const pos = cruiseProgress * (cruiseSamples.length - 1);
-          const idx = Math.min(cruiseSamples.length - 2, Math.floor(pos));
-          const frac = pos - idx;
-          const a = cruiseSamples[idx];
-          const b = cruiseSamples[idx + 1];
-          const lat = a.lat + (b.lat - a.lat) * frac;
-          const lng = a.lng + (b.lng - a.lng) * frac;
+          const sample = sampleCruiseAt(cruiseSegments, cruiseProgress);
+          if (!sample) {
+            stopCruise();
+            return;
+          }
+          const { lat, lng, label } = sample;
           state.cruiseCoord = { lat, lng };
-          cruiseLabelEl.textContent = b.label || a.label || '沿线预演中';
+          cruiseLabelEl.textContent = label || '沿线预演中';
           cruiseProgEl.textContent = `${Math.round(cruiseProgress * 100)}%`;
           if (state.engine === 'slippy') {
             state.centerLat = lat;
@@ -3316,8 +3500,10 @@
           } else if (state.engine === 'amap' && state.amapInstance) {
             const gPt = toGcj({ lat, lng }, 'wgs84');
             if (gPt) state.amapInstance.setCenter([gPt.lng, gPt.lat]);
+            updateNativeCruiseBeacon(state.cruiseCoord);
           } else if (state.engine === 'google' && state.googleInstance) {
             state.googleInstance.panTo({ lat, lng });
+            updateNativeCruiseBeacon(state.cruiseCoord);
           }
           if (cruiseProgress >= 1) {
             state.cruisePaused = true;
@@ -3328,20 +3514,38 @@
       }
 
       function startCruise() {
-        const samples = buildCruiseSamples();
-        if (samples.length < 2) return;
+        const segments = buildCruiseSegments();
+        if (!segments.length) {
+          stopCruise(false, true);
+          return;
+        }
         stopCruise(true);
-        cruiseSamples = samples;
+        cruiseSegments = segments;
         cruiseProgress = 0;
         cruiseLastTs = 0;
-        cruiseDurationMs = Math.max(8000, Math.min(20000, samples.length * 110));
+        cruiseDurationMs = Math.max(7000, Math.min(20000, segments.length * 1800));
+        const initSample = sampleCruiseAt(segments, 0);
+        if (!initSample) {
+          stopCruise(false, true);
+          return;
+        }
         state.cruiseActive = true;
         state.cruisePaused = false;
-        state.cruiseCoord = { lat: samples[0].lat, lng: samples[0].lng };
+        state.cruiseCoord = { lat: initSample.lat, lng: initSample.lng };
+        cruiseLabelEl.textContent = initSample.label || '沿线预演中';
+        cruiseProgEl.textContent = '0%';
         if (state.engine === 'slippy') {
           state.zoom = Math.max(state.zoom, 7.2);
-          state.centerLat = samples[0].lat;
-          state.centerLng = samples[0].lng;
+          state.centerLat = initSample.lat;
+          state.centerLng = initSample.lng;
+          renderSlippy();
+        } else if (state.engine === 'amap' && state.amapInstance) {
+          const gPt = toGcj(initSample, 'wgs84');
+          if (gPt) state.amapInstance.setCenter([gPt.lng, gPt.lat]);
+          updateNativeCruiseBeacon(state.cruiseCoord);
+        } else if (state.engine === 'google' && state.googleInstance) {
+          state.googleInstance.panTo({ lat: initSample.lat, lng: initSample.lng });
+          updateNativeCruiseBeacon(state.cruiseCoord);
         }
         applyMapChromeState();
         emitParent({ type: 'cruiseState', active: true });
@@ -3359,12 +3563,30 @@
 
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-          if (state.cruiseActive) stopCruise();
-          else if (state.pickInspect) dismissPickInspect();
+          if (state.cruiseActive) {
+            e.preventDefault();
+            stopCruise();
+          } else if (state.pickInspect) dismissPickInspect();
           else if (state.pickMode) setPickMode(false);
           else if (state.searchResults.length) clearSearch();
+          else if (state.focusMode) {
+            state.focusMode = false;
+            applyMapChromeState();
+            emitParent({ type: 'toggleFocusMode', value: false });
+          }
         }
       });
+
+      window.addEventListener('pagehide', () => {
+        if (state.cruiseActive) stopCruise(false, true);
+      });
+
+      nativeEl.addEventListener('pointerdown', () => {
+        if (state.cruiseActive) stopCruise();
+      });
+      nativeEl.addEventListener('wheel', () => {
+        if (state.cruiseActive) stopCruise();
+      }, { passive: true });
 
       // Smooth pointer pan + click/double-click separation via native MouseEvent.detail (blank map click never hijacks browsing; pushpin mode handles coordinate picking)
       let drag = null;
@@ -3784,6 +4006,11 @@
           return;
         }
 
+        if (msg.type === 'travel-cruise-stop') {
+          stopCruise(false, true);
+          return;
+        }
+
         if (msg.type !== 'travel-map-state') return;
         const nextDay = typeof msg.dayFilter === 'string' ? msg.dayFilter : 'all';
         const nextViewportKey = typeof msg.viewportKey === 'string' ? msg.viewportKey : nextDay;
@@ -3829,7 +4056,7 @@
         state.selectedStopId = nextSelected;
         state.selectedDraftMarkerId = nextSelectedDraftMarker;
         state.selectedDraftRouteId = nextSelectedDraftRoute;
-        if (pv && (isInitialMount || (!dayChanged && !viewportKeyChanged && !tripChanged))) {
+        if (!state.cruiseActive && pv && (isInitialMount || (!dayChanged && !viewportKeyChanged && !tripChanged))) {
           state.centerLat = pv.center.lat;
           state.centerLng = pv.center.lng;
           state.zoom = pv.zoom;
@@ -3840,7 +4067,7 @@
           state.fittedOnce = false;
         }
         if (dayChanged || viewportKeyChanged || tripChanged) {
-          if (state.cruiseActive) stopCruise(true);
+          if (state.cruiseActive) stopCruise(false);
           state.draftCoord = null;
           state.pickInspect = null;
         }
@@ -3877,6 +4104,7 @@
       });
 
       parent.postMessage({ type: 'pdl-frame-ready' }, window.location.origin);
+      emitParent({ type: 'cruiseState', active: false, reason: 'init' });
     })();
   </script>
 </body>
