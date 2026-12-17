@@ -6474,7 +6474,8 @@ test('travel 0.1.0-alpha.9 regressions: 50x Ctrl+wheel zero drift with async scr
     assert.ok(wrapIdx > 0 && ctrlIdx > wrapIdx && asideIdx > ctrlIdx, '.tr-tl-float-ctrl is wrapped inside .tr-tl-main-wrap before .tr-tl-detail');
     assert.doesNotMatch(css, /\.tr-tl-layout\.with-detail\s+\.tr-tl-float-ctrl/, 'stale right:314px hack removed in favor of .tr-tl-main-wrap positioning');
     assert.match(css, /grid-template-rows:\s*minmax\(140px,\s*1fr\)\s+minmax\(0,\s*min\(52%,\s*380px\)\)/, 'stacked narrow layout reserves timeline height and caps detail card');
-    assert.match(css, /@container\s*\(max-width:\s*520px\)[\s\S]*?\.tr-top-tabs\s*\{[\s\S]*?order:\s*1;/, 'narrow header wraps cleanly into 2 non-overlapping rows');
+    assert.match(css, /\.tr-top-left\s*\{[\s\S]*?flex:\s*1\s+1\s+320px;/, 'top-left flex-basis reserves space for tabs + plan selector without overflowing into date picker');
+    assert.match(css, /@container\s*\(max-width:\s*580px\)[\s\S]*?\.tr-top-tabs\s*\{[\s\S]*?order:\s*1;/, 'narrow/medium header (<=580px, covering active date range) wraps cleanly into 2 non-overlapping rows');
 
     // 2. 50 consecutive small-delta Ctrl+wheel events (deltaY=-1) with programmatic scroll event after every scrollLeft write
     g.S = { plug: { travel: { top_r2: { tab: 'schedule', tlHourPx: 100, tlCollapseEmpty: true } } } };

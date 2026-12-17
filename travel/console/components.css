@@ -46,7 +46,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 280px;
+  flex: 1 1 320px;
 }
 
 .tr-top-right {
@@ -1994,7 +1994,7 @@
   }
 }
 
-@container (max-width: 520px) {
+@container (max-width: 580px) {
   .tr-top-header {
     padding: 8px 10px;
     gap: 6px 8px;
