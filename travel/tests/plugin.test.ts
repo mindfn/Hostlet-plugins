@@ -3597,10 +3597,16 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
     g.VM = {
       plugin: () => ({ board, load: false, pending: false }),
     };
+    const mAuto = bindings.models.workbench();
+    assert.equal(mAuto.mapPayload.viewportKey, 'main', 'long-haul trip auto-focuses destination main loop');
+    assert.equal(mAuto.mapPayload.mapData.legs.length, 1, 'main loop view excludes distant origin flight/cross-province leg');
+    assert.equal(mAuto.scheduleProps.hourPx, 100);
+
+    // Explicitly switch to full scope: viewportKey becomes 'all' and keeps cross-day leg
+    bindings.actions.setMapScope({ scope: 'full' });
     const mAll = bindings.models.workbench();
     assert.equal(mAll.mapPayload.viewportKey, 'all');
-    assert.equal(mAll.mapPayload.mapData.legs.length, 2, 'all-days view keeps cross-day leg');
-    assert.equal(mAll.scheduleProps.hourPx, 100);
+    assert.equal(mAll.mapPayload.mapData.legs.length, 2, 'full scope keeps cross-day leg');
 
     // Filter to 2027-01-02 only: viewportKey updates & cross-city leg from unselected Day 1 is excluded!
     g.S.plug.travel.top_031_ui.rangeStart = '2027-01-02';
@@ -5772,5 +5778,255 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
     g.render = prev.render;
     g.window = prev.window;
     g.document = prev.document;
+  }
+});
+
+test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destructive temp stop skip A->C, dark layer & cruise', async () => {
+  const pdlRaw = readFileSync(new URL('../console/pdl.json', import.meta.url), 'utf8');
+  const pdl = JSON.parse(pdlRaw);
+  assert.equal(pdl.views['travel.plan'].page, 'full', 'travel.plan declares PDL page: full for full-bleed map stage');
+  assert.equal(pdl.requests.board.query.tripId, undefined, 'board request does not carry stale tripId');
+
+  const mapHtml = readFileSync(new URL('../web/map.html', import.meta.url), 'utf8');
+  assert.match(mapHtml, /id="btn-dark"/, 'map.html exposes dark basemap toggle');
+  assert.match(mapHtml, /id="btn-focus"/, 'map.html exposes focus mode toggle');
+  assert.match(mapHtml, /amap:\/\/styles\/darkblue/, 'Amap engine supports darkblue style');
+  assert.match(mapHtml, /GOOGLE_DARK_STYLES/, 'Google Maps engine supports dark style');
+  assert.match(mapHtml, /data-bypass-leg-id/, 'OSM engine renders explicit dashed temp-bypass legs');
+  assert.match(mapHtml, /待算路/, 'map.html labels temp bypasses as 待算路');
+  assert.match(mapHtml, /travel-cruise-start/, 'map.html supports 沿线预演 cruise trigger');
+  assert.match(mapHtml, /data-popup-act', 'skip'/, 'stop popup offers 跳过 action');
+
+  const { default: registerTravelView } = await import(
+    new URL('../console/view.mjs', import.meta.url).href + '?v=alpha8-test'
+  );
+  const g = globalThis as any;
+  const prev = {
+    S: g.S,
+    HL: g.HL,
+    VM: g.VM,
+    render: g.render,
+    window: g.window,
+    document: g.document,
+    PDL_COMPONENTS: g.PDL_COMPONENTS,
+    h: g.h,
+    requestAnimationFrame: g.requestAnimationFrame,
+  };
+  const postedToIframe: any[] = [];
+  let renderCount = 0;
+  g.S = { cur: 'top_alpha8', plug: { travel: {} } };
+  g.HL = { currentTopic: { id: 'top_alpha8', title: '北疆摩旅' } };
+  g.render = () => { renderCount += 1; };
+  g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+  g.window = {
+    location: { origin: 'http://127.0.0.1:4170' },
+    addEventListener: () => {},
+  };
+  const mockIframe = {
+    closest: () => null,
+    contentWindow: { postMessage: (msg: any) => postedToIframe.push(msg) },
+  };
+  g.document = {
+    addEventListener: () => {},
+    querySelector: (sel: string) => (sel.includes('iframe') ? mockIframe : null),
+    querySelectorAll: (sel: string) => (sel.includes('iframe') ? [mockIframe] : []),
+  };
+
+  try {
+    const bindings = registerTravelView({
+      toast() {},
+      confirm: async () => true,
+      request: async () => ({}),
+    });
+    assert.ok(bindings, 'view.mjs registered');
+
+    g.PDL_COMPONENTS = {};
+    g.h = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const compCode = readFileSync(new URL('../console/components.js', import.meta.url), 'utf8');
+    new Function(compCode)();
+
+    const makeBoard = (longHaul: boolean) => ({
+      topicId: 'top_alpha8',
+      hasTrip: true,
+      activeTripId: longHaul ? 'trip_xj' : 'trip_local',
+      topicPlans: [
+        { id: longHaul ? 'trip_xj' : 'trip_local', title: longHaul ? '北疆环线' : '周边短途', isActive: true },
+        { id: 'trip_alt', title: '318 备选', isActive: false },
+      ],
+      trips: [],
+      mapConfig: {},
+      bundle: {
+        trip: { id: longHaul ? 'trip_xj' : 'trip_local', title: longHaul ? '北疆环线' : '周边短途', region: 'cn', defaultProvider: 'amap' },
+        days: longHaul
+          ? [
+              { dayIndex: 1, date: '2026-09-29', title: '飞乌鲁木齐' },
+              { dayIndex: 2, date: '2026-09-30', title: '进北疆' },
+              { dayIndex: 3, date: '2026-10-01', title: '喀纳斯环线' },
+            ]
+          : [
+              { dayIndex: 1, date: '2026-10-01', title: '市区漫游' },
+            ],
+        stops: longHaul
+          ? [
+              { id: 'st_sz', dayIndex: 1, orderIndex: 0, kind: 'origin', name: '深圳宝安机场', status: 'planned' },
+              { id: 'st_urq', dayIndex: 2, orderIndex: 0, kind: 'transit_hub', name: '乌鲁木齐', status: 'planned' },
+              { id: 'st_brq', dayIndex: 2, orderIndex: 1, kind: 'sight', name: '布尔津', status: 'planned' },
+              { id: 'st_kns', dayIndex: 3, orderIndex: 0, kind: 'sight', name: '喀纳斯', status: 'planned' },
+              { id: 'st_ret', dayIndex: 3, orderIndex: 1, kind: 'return', name: '深圳返程', status: 'planned' },
+            ]
+          : [
+              { id: 'st_a', dayIndex: 1, orderIndex: 0, kind: 'sight', name: '夫子庙', status: 'planned' },
+              { id: 'st_b', dayIndex: 1, orderIndex: 1, kind: 'sight', name: '新街口', status: 'planned' },
+              { id: 'st_c', dayIndex: 1, orderIndex: 2, kind: 'sight', name: '玄武湖', status: 'planned' },
+            ],
+        legs: longHaul
+          ? [
+              { id: 'leg_fly_in', dayIndex: 2, fromStopId: 'st_sz', toStopId: 'st_urq', mode: 'flight', distanceMeters: 3400000, durationSeconds: 18000 },
+              { id: 'leg_ab', dayIndex: 2, fromStopId: 'st_urq', toStopId: 'st_brq', mode: 'motorcycle', distanceMeters: 620000, durationSeconds: 27000 },
+              { id: 'leg_bc', dayIndex: 3, fromStopId: 'st_brq', toStopId: 'st_kns', mode: 'motorcycle', distanceMeters: 150000, durationSeconds: 10800 },
+              { id: 'leg_fly_out', dayIndex: 3, fromStopId: 'st_kns', toStopId: 'st_ret', mode: 'flight', distanceMeters: 3800000, durationSeconds: 19800 },
+            ]
+          : [
+              { id: 'leg_1', dayIndex: 1, fromStopId: 'st_a', toStopId: 'st_b', mode: 'walk', distanceMeters: 3200, durationSeconds: 2400 },
+              { id: 'leg_2', dayIndex: 1, fromStopId: 'st_b', toStopId: 'st_c', mode: 'walk', distanceMeters: 4100, durationSeconds: 3000 },
+            ],
+        prepItems: [],
+      },
+      mapData: {
+        tripId: longHaul ? 'trip_xj' : 'trip_local',
+        region: 'cn',
+        stops: longHaul
+          ? [
+              { id: 'st_sz', dayIndex: 1, kind: 'origin', name: '深圳宝安机场', wgs84: { lat: 22.639, lng: 113.811 }, gcj02: { lat: 22.636, lng: 113.816 } },
+              { id: 'st_urq', dayIndex: 2, kind: 'transit_hub', name: '乌鲁木齐', wgs84: { lat: 43.825, lng: 87.617 }, gcj02: { lat: 43.822, lng: 87.621 } },
+              { id: 'st_brq', dayIndex: 2, kind: 'sight', name: '布尔津', wgs84: { lat: 47.705, lng: 86.861 }, gcj02: { lat: 47.702, lng: 86.866 } },
+              { id: 'st_kns', dayIndex: 3, kind: 'sight', name: '喀纳斯', wgs84: { lat: 48.709, lng: 87.015 }, gcj02: { lat: 48.706, lng: 87.02 } },
+              { id: 'st_ret', dayIndex: 3, kind: 'return', name: '深圳返程', wgs84: { lat: 22.639, lng: 113.811 }, gcj02: { lat: 22.636, lng: 113.816 } },
+            ]
+          : [
+              { id: 'st_a', dayIndex: 1, kind: 'sight', name: '夫子庙', wgs84: { lat: 32.021, lng: 118.789 }, gcj02: { lat: 32.019, lng: 118.794 } },
+              { id: 'st_b', dayIndex: 1, kind: 'sight', name: '新街口', wgs84: { lat: 32.041, lng: 118.784 }, gcj02: { lat: 32.039, lng: 118.789 } },
+              { id: 'st_c', dayIndex: 1, kind: 'sight', name: '玄武湖', wgs84: { lat: 32.071, lng: 118.796 }, gcj02: { lat: 32.069, lng: 118.801 } },
+            ],
+        legs: longHaul
+          ? [
+              { id: 'leg_fly_in', dayIndex: 2, fromStopId: 'st_sz', toStopId: 'st_urq', mode: 'flight', wgs84: [[22.639, 113.811], [43.825, 87.617]], gcj02: [[22.636, 113.816], [43.822, 87.621]] },
+              { id: 'leg_ab', dayIndex: 2, fromStopId: 'st_urq', toStopId: 'st_brq', mode: 'motorcycle', wgs84: [[43.825, 87.617], [47.705, 86.861]], gcj02: [[43.822, 87.621], [47.702, 86.866]] },
+              { id: 'leg_bc', dayIndex: 3, fromStopId: 'st_brq', toStopId: 'st_kns', mode: 'motorcycle', wgs84: [[47.705, 86.861], [48.709, 87.015]], gcj02: [[47.702, 86.866], [48.706, 87.02]] },
+              { id: 'leg_fly_out', dayIndex: 3, fromStopId: 'st_kns', toStopId: 'st_ret', mode: 'flight', wgs84: [[48.709, 87.015], [22.639, 113.811]], gcj02: [[48.706, 87.02], [22.636, 113.816]] },
+            ]
+          : [
+              { id: 'leg_1', dayIndex: 1, fromStopId: 'st_a', toStopId: 'st_b', mode: 'walk', wgs84: [[32.021, 118.789], [32.041, 118.784]], gcj02: [[32.019, 118.794], [32.039, 118.789]] },
+              { id: 'leg_2', dayIndex: 1, fromStopId: 'st_b', toStopId: 'st_c', mode: 'walk', wgs84: [[32.041, 118.784], [32.071, 118.796]], gcj02: [[32.039, 118.789], [32.069, 118.801]] },
+            ],
+      },
+    });
+
+    // 1. Long-haul Northern Xinjiang trip defaults to main-loop focus & hides top chrome on map tab
+    let currentBoard = makeBoard(true);
+    g.VM = { plugin: () => ({ board: currentBoard, load: false, pending: false }) };
+    const vmMain = bindings.models.workbench();
+    assert.equal(vmMain.showTopChrome, false, 'map tab hides traditional top chrome for full-bleed HUD');
+    assert.equal(vmMain.mapHudLeftProps.hasLongHaul, true);
+    assert.equal(vmMain.mapHudLeftProps.mapScope, 'main');
+    assert.deepEqual(
+      vmMain.mapPayload.mapData.stops.map((s: any) => s.id),
+      ['st_urq', 'st_brq', 'st_kns'],
+      'main scope excludes Shenzhen flight origin & return so destination loop opens full-scale',
+    );
+    assert.deepEqual(
+      vmMain.mapPayload.mapData.legs.map((l: any) => l.id),
+      ['leg_ab', 'leg_bc'],
+      'main scope hides flight legs',
+    );
+    const hudHtml = g.PDL_COMPONENTS['plugin:travel/mapHudLeft'](vmMain.mapHudLeftProps);
+    assert.match(hudHtml, /全程/, 'scope pill renders 全程');
+    assert.match(hudHtml, /主段/, 'scope pill renders 主段 for long-haul trip');
+    assert.match(hudHtml, /单日/, 'scope pill renders 单日');
+    assert.match(hudHtml, /tr-hud-rail/, 'vertical floating tab rail renders when leftHudOpen');
+
+    // 2. Temporary skip middle stop 布尔津 (st_brq): drops BOTH stale old legs & draws explicit bypass 乌鲁木齐 -> 喀纳斯
+    bindings.actions.toggleSkipStop({ stopId: 'st_brq' });
+    const vmSkip = bindings.models.workbench();
+    assert.deepEqual(
+      vmSkip.mapPayload.mapData.stops.map((s: any) => s.id),
+      ['st_urq', 'st_kns'],
+      'skipped stop is hidden from map markers',
+    );
+    assert.equal(vmSkip.mapPayload.mapData.legs.length, 1, 'old A->B and B->C legs are both dropped');
+    assert.equal(vmSkip.mapPayload.mapData.legs[0].isTempBypass, true, 'synthesized A->C leg marked isTempBypass');
+    assert.equal(vmSkip.mapPayload.mapData.legs[0].fromStopId, 'st_urq');
+    assert.equal(vmSkip.mapPayload.mapData.legs[0].toStopId, 'st_kns');
+    assert.equal(currentBoard.bundle.stops.length, 5, 'backend bundle stops remain completely untouched');
+    assert.equal(currentBoard.bundle.legs.length, 4, 'backend bundle legs remain completely untouched');
+
+    const drawerSkipHtml = g.PDL_COMPONENTS['plugin:travel/routePanel'](vmSkip.routePanelProps);
+    assert.match(drawerSkipHtml, /temp-skipped/, 'skipped stop stays visible as dimmed row with restore action');
+    assert.match(drawerSkipHtml, /恢复/, 'skipped stop offers restore button');
+    assert.match(drawerSkipHtml, /直连「喀纳斯」· 待算路/, 'drawer shows explicit A->C bypass cue');
+    assert.doesNotMatch(drawerSkipHtml, /620\.0 km/, 'stale A->B distance MUST be removed when B is skipped');
+    assert.doesNotMatch(drawerSkipHtml, /150\.0 km/, 'stale B->C distance MUST be removed when B is skipped');
+    assert.match(drawerSkipHtml, /试排中（已跳过 1 站）/, 'drawer renders temporary skip banner with clear-all button');
+
+    // Restore all skipped stops
+    bindings.actions.clearTempSkipped();
+    const vmRestored = bindings.models.workbench();
+    assert.deepEqual(
+      vmRestored.mapPayload.mapData.legs.map((l: any) => l.id),
+      ['leg_ab', 'leg_bc'],
+      'clearing temp skip restores both original legs cleanly',
+    );
+
+    // 3. Switch to full scope -> restores flight legs; switch to day scope -> enables day stepper
+    bindings.actions.setMapScope({ scope: 'full' });
+    assert.equal(bindings.models.workbench().mapPayload.mapData.stops.length, 5);
+    assert.equal(bindings.models.workbench().mapPayload.mapData.legs.length, 4);
+
+    bindings.actions.setMapScope({ scope: 'day' });
+    const vmDay = bindings.models.workbench();
+    assert.equal(vmDay.routePanelProps.activeDayStepper.dayIndex, 1);
+    bindings.actions.stepFocusDay({ delta: 1 });
+    const vmDay2 = bindings.models.workbench();
+    assert.equal(vmDay2.routePanelProps.activeDayStepper.dayIndex, 2);
+    assert.equal(vmDay2.mapPayload.highlightDayIndex, 2);
+
+    // 4. Collapsible HUDs, Focus Mode, Dark Layer, and Cruise message dispatch
+    bindings.actions.toggleRightHud();
+    const collapsedHtml = g.PDL_COMPONENTS['plugin:travel/routePanel'](bindings.models.workbench().routePanelProps);
+    assert.match(collapsedHtml, /tr-route-collapsed-pill/, 'collapsed right drawer renders compact top-right pill');
+    bindings.actions.toggleRightHud();
+
+    bindings.actions.toggleFocusMode();
+    assert.equal(g.PDL_COMPONENTS['plugin:travel/mapHudLeft'](bindings.models.workbench().mapHudLeftProps), '', 'focus mode hides left HUD');
+    assert.equal(g.PDL_COMPONENTS['plugin:travel/routePanel'](bindings.models.workbench().routePanelProps), '', 'focus mode hides right drawer');
+    bindings.actions.toggleFocusMode();
+
+    bindings.actions.startRouteCruise();
+    assert.ok(postedToIframe.some((m) => m.type === 'travel-cruise-start'), 'startRouteCruise posts travel-cruise-start to map iframe');
+
+    // 5. Local trip without long-haul flight omits 主段 button and stays full
+    currentBoard = makeBoard(false);
+    bindings.actions.clearDateRange();
+    bindings.actions.setMapScope({ scope: 'full' });
+    const vmLocal = bindings.models.workbench();
+    assert.equal(vmLocal.mapHudLeftProps.hasLongHaul, false);
+    assert.equal(vmLocal.mapHudLeftProps.mapScope, 'full');
+    const localHudHtml = g.PDL_COMPONENTS['plugin:travel/mapHudLeft'](vmLocal.mapHudLeftProps);
+    assert.doesNotMatch(localHudHtml, /主段/, 'local trip omits 主段 button');
+
+    // 6. Switching to schedule tab restores top chrome cleanly
+    bindings.actions.switchViewTab({ tab: 'schedule' });
+    assert.equal(bindings.models.workbench().showTopChrome, true, 'non-map tab shows compact top toolbar');
+    assert.ok(renderCount > 0);
+  } finally {
+    g.S = prev.S;
+    g.HL = prev.HL;
+    g.VM = prev.VM;
+    g.render = prev.render;
+    g.window = prev.window;
+    g.document = prev.document;
+    g.PDL_COMPONENTS = prev.PDL_COMPONENTS;
+    g.h = prev.h;
+    g.requestAnimationFrame = prev.requestAnimationFrame;
   }
 });

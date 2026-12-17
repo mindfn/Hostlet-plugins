@@ -56,6 +56,7 @@
   "views": {
     "travel.plan": {
       "vm": "plugin:travel/workbench",
+      "page": "full",
       "blocks": [
         {
           "type": "notice",
@@ -71,7 +72,7 @@
         },
         {
           "type": "toolbar",
-          "when": "$.ready",
+          "when": "$.showTopChrome",
           "items": [
             {
               "type": "seg",
@@ -81,6 +82,18 @@
               "options": [
                 { "v": "current", "label": "t:travel.scopeCurrent" },
                 { "v": "all", "label": "t:travel.scopeAll" }
+              ]
+            },
+            {
+              "type": "seg",
+              "value": "$.tab",
+              "act": "plugSet",
+              "args": { "k": "tab" },
+              "when": "$.showCurrentTrip",
+              "options": [
+                { "v": "map", "label": "t:travel.tabMap" },
+                { "v": "schedule", "label": "t:travel.tabSchedule" },
+                { "v": "checklist", "label": "t:travel.tabChecklist" }
               ]
             },
             {
@@ -118,14 +131,6 @@
               "disabled": "$.busy"
             },
             {
-              "type": "button",
-              "icon": "plus",
-              "label": "t:travel.createTrip",
-              "act": "plugin:travel/openTripDialog",
-              "primary": true,
-              "when": "$.showCurrentEmpty"
-            },
-            {
               "type": "grow"
             },
             {
@@ -149,16 +154,22 @@
           ]
         },
         {
-          "type": "component",
-          "use": "plugin:travel/tripList",
-          "props": "$.tripListProps",
-          "when": "$.showAllTrips"
+          "type": "box",
+          "key": "tr-nonmap-shell",
+          "when": "$.showAllTrips",
+          "blocks": [
+            {
+              "type": "component",
+              "use": "plugin:travel/tripList",
+              "props": "$.tripListProps"
+            }
+          ]
         },
         {
-          "type": "split",
-          "variant": "aside",
+          "type": "box",
+          "key": "tr-map-stage",
           "when": "$.showCurrentEmpty",
-          "left": [
+          "blocks": [
             {
               "type": "frame",
               "key": "$.mapFrameKey",
@@ -166,9 +177,12 @@
               "title": "t:travel.mapTitle",
               "tall": true,
               "message": "$.emptyMapPayload"
-            }
-          ],
-          "right": [
+            },
+            {
+              "type": "component",
+              "use": "plugin:travel/mapHudLeft",
+              "props": "$.emptyHudProps"
+            },
             {
               "type": "component",
               "use": "plugin:travel/tripIndex",
@@ -178,65 +192,58 @@
         },
         {
           "type": "box",
-          "when": "$.showCurrentTrip",
+          "key": "tr-map-stage",
+          "when": "$.showMapTab",
           "blocks": [
             {
-              "type": "toolbar",
-              "items": [
-                {
-                  "type": "seg",
-                  "value": "$.tab",
-                  "act": "plugSet",
-                  "args": { "k": "tab" },
-                  "options": [
-                    { "v": "map", "label": "t:travel.tabMap" },
-                    { "v": "schedule", "label": "t:travel.tabSchedule" },
-                    { "v": "checklist", "label": "t:travel.tabChecklist" }
-                  ]
-                }
-              ]
+              "type": "frame",
+              "key": "$.mapFrameKey",
+              "src": "$.mapSrc",
+              "title": "t:travel.mapTitle",
+              "tall": true,
+              "message": "$.mapPayload"
             },
             {
-              "type": "split",
-              "variant": "aside",
-              "when": "$.showMapTab",
-              "left": [
-                {
-                  "type": "frame",
-                  "key": "$.mapFrameKey",
-                  "src": "$.mapSrc",
-                  "title": "t:travel.mapTitle",
-                  "tall": true,
-                  "message": "$.mapPayload"
-                }
-              ],
-              "right": [
-                {
-                  "type": "component",
-                  "use": "plugin:travel/routePanel",
-                  "props": "$.routePanelProps"
-                }
-              ]
+              "type": "component",
+              "use": "plugin:travel/mapHudLeft",
+              "props": "$.mapHudLeftProps"
             },
+            {
+              "type": "component",
+              "use": "plugin:travel/routePanel",
+              "props": "$.routePanelProps"
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "key": "tr-nonmap-shell",
+          "when": "$.showScheduleTab",
+          "blocks": [
             {
               "type": "component",
               "use": "plugin:travel/scheduleTimeline",
-              "props": "$.scheduleProps",
-              "when": "$.showScheduleTab"
-            },
+              "props": "$.scheduleProps"
+            }
+          ]
+        },
+        {
+          "type": "box",
+          "key": "tr-nonmap-shell",
+          "when": "$.showChecklistTab",
+          "blocks": [
             {
               "type": "component",
               "use": "plugin:travel/prepWorkspace",
-              "props": "$.checklistProps",
-              "when": "$.showChecklistTab"
-            },
-            {
-              "type": "component",
-              "use": "plugin:travel/syncModal",
-              "props": "$.syncModalProps",
-              "when": "$.showSyncModal"
+              "props": "$.checklistProps"
             }
           ]
+        },
+        {
+          "type": "component",
+          "use": "plugin:travel/syncModal",
+          "props": "$.syncModalProps",
+          "when": "$.showSyncModal"
         }
       ]
     }

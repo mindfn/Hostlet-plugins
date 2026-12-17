@@ -103,6 +103,121 @@ export default function (ui) {
     el._trScrollMeta = null;
   }
 
+  function haversineKm(a, b) {
+    if (!a || !b || !Number.isFinite(a.lat) || !Number.isFinite(a.lng) || !Number.isFinite(b.lat) || !Number.isFinite(b.lng)) return 0;
+    const R = 6371;
+    const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+    const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+    const la1 = (a.lat * Math.PI) / 180;
+    const la2 = (b.lat * Math.PI) / 180;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+
+  function stopWgsPoint(s) {
+    if (!s) return null;
+    if (s.wgs84 && Number.isFinite(s.wgs84.lat) && Number.isFinite(s.wgs84.lng)) return s.wgs84;
+    if (s.coord && Number.isFinite(s.coord.lat) && Number.isFinite(s.coord.lng)) return s.coord;
+    return null;
+  }
+
+  function detectLongHaul(orderedStops, legs) {
+    const LONG_HAUL_KM = 350;
+    const stopById = new Map(orderedStops.map((s) => [s.id, s]));
+    const legByPair = new Map();
+    for (const l of legs || []) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
+    const isLongHaulPair = (a, b) => {
+      if (!a || !b) return false;
+      const leg = legByPair.get(`${a.id}->${b.id}`);
+      const distKm = leg && Number.isFinite(leg.distanceMeters) && leg.distanceMeters > 0
+        ? leg.distanceMeters / 1000
+        : haversineKm(stopWgsPoint(a), stopWgsPoint(b));
+      if (leg?.mode === 'flight') return true;
+      if (leg?.mode === 'transit' && distKm >= LONG_HAUL_KM) return true;
+      if ((a.kind === 'origin' || b.kind === 'return') && distKm >= LONG_HAUL_KM) return true;
+      return false;
+    };
+
+    const excludedStopIds = new Set();
+    const longHaulLegIds = new Set();
+    for (const l of legs || []) {
+      const a = stopById.get(l.fromStopId);
+      const b = stopById.get(l.toStopId);
+      if (isLongHaulPair(a, b)) longHaulLegIds.add(l.id);
+    }
+
+    if (orderedStops.length >= 3) {
+      const first = orderedStops[0];
+      const second = orderedStops[1];
+      if (first.kind === 'origin' && isLongHaulPair(first, second)) {
+        excludedStopIds.add(first.id);
+      }
+      const last = orderedStops[orderedStops.length - 1];
+      const prev = orderedStops[orderedStops.length - 2];
+      if (last.kind === 'return' && last.id !== first.id && isLongHaulPair(prev, last)) {
+        if (orderedStops.length - excludedStopIds.size - 1 >= 2) {
+          excludedStopIds.add(last.id);
+        }
+      }
+    }
+    return {
+      hasLongHaul: excludedStopIds.size > 0 || longHaulLegIds.size > 0,
+      excludedStopIds,
+      longHaulLegIds,
+    };
+  }
+
+  function getTempSkippedSet(st, tripId) {
+    if (!tripId || !st.tempSkippedByTrip || !Array.isArray(st.tempSkippedByTrip[tripId])) return new Set();
+    return new Set(st.tempSkippedByTrip[tripId]);
+  }
+
+  function buildEffectiveRoute(orderedStops, legs, tempSkippedSet) {
+    if (!tempSkippedSet || tempSkippedSet.size === 0) {
+      return { activeStops: orderedStops, legs, bypassByFromId: {} };
+    }
+    const indexById = new Map();
+    orderedStops.forEach((s, i) => indexById.set(s.id, i));
+    const legByPair = new Map();
+    for (const l of legs || []) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
+
+    const activeStops = orderedStops.filter((s) => !tempSkippedSet.has(s.id));
+    const outLegs = [];
+    const bypassByFromId = {};
+    for (let i = 0; i < activeStops.length - 1; i++) {
+      const a = activeStops[i];
+      const c = activeStops[i + 1];
+      const idxA = indexById.get(a.id);
+      const idxC = indexById.get(c.id);
+      if (idxC === idxA + 1) {
+        const existing = legByPair.get(`${a.id}->${c.id}`);
+        if (existing) outLegs.push(existing);
+      } else {
+        // One or more stops between A and C were temporarily skipped:
+        // drop stale A->B & B->C legs completely and draw an explicit unrouted dashed bypass A -> C.
+        const aWgs = a.wgs84 || (a.coord ? a.coord : null);
+        const cWgs = c.wgs84 || (c.coord ? c.coord : null);
+        const aGcj = a.gcj02 || null;
+        const cGcj = c.gcj02 || null;
+        const bypassLeg = {
+          id: `temp-bypass:${a.id}->${c.id}`,
+          dayIndex: c.dayIndex,
+          fromStopId: a.id,
+          toStopId: c.id,
+          mode: 'bypass',
+          isTempBypass: true,
+          distanceMeters: null,
+          durationSeconds: null,
+          wgs84: aWgs && cWgs ? [[aWgs.lat, aWgs.lng], [cWgs.lat, cWgs.lng]] : [],
+          gcj02: aGcj && cGcj ? [[aGcj.lat, aGcj.lng], [cGcj.lat, cGcj.lng]] : [],
+        };
+        outLegs.push(bypassLeg);
+        bypassByFromId[a.id] = { fromId: a.id, fromName: a.name, toId: c.id, toName: c.name };
+      }
+    }
+    return { activeStops, legs: outLegs, bypassByFromId };
+  }
+
   async function postJson(path, body) {
     busy = true;
     lastError = '';
@@ -1180,6 +1295,26 @@ export default function (ui) {
       await postJson('draft-route-remove', { topicId, tripId, routeId: msg.routeId });
       if (st.selectedDraftRouteId === msg.routeId) st.selectedDraftRouteId = '';
       if (typeof toast === 'function') toast('已移除候选路线');
+    } else if (msg.type === 'toggleFocusMode') {
+      st.focusMode = !st.focusMode;
+      if (st.focusMode) st.planMenuOpen = false;
+      render(true);
+    } else if (msg.type === 'setMapLayer' && (msg.layer === 'std' || msg.layer === 'topo' || msg.layer === 'dark')) {
+      st.mapLayer = msg.layer;
+    } else if (msg.type === 'toggleSkipStop' && typeof msg.stopId === 'string') {
+      const tripId = visibleTripIdFor(topicId);
+      if (!tripId) return;
+      st.tempSkippedByTrip ||= Object.create(null);
+      const cur = Array.isArray(st.tempSkippedByTrip[tripId]) ? [...st.tempSkippedByTrip[tripId]] : [];
+      const idx = cur.indexOf(msg.stopId);
+      if (idx >= 0) cur.splice(idx, 1);
+      else cur.push(msg.stopId);
+      st.tempSkippedByTrip[tripId] = cur;
+      if (idx < 0 && st.selectedStopId === msg.stopId) st.selectedStopId = '';
+      render(true);
+    } else if (msg.type === 'cruiseState') {
+      st.cruiseActive = !!msg.active;
+      render(true);
     }
   }
 
@@ -1254,9 +1389,11 @@ export default function (ui) {
         } else if (e.key === 'Escape') {
           const topicId = currentTopicId();
           const st = stateFor(topicId);
-          if (st.syncModalOpen || st.rangeOpen) {
+          if (st.syncModalOpen || st.rangeOpen || st.planMenuOpen || st.focusMode) {
             st.syncModalOpen = false;
             st.rangeOpen = false;
+            st.planMenuOpen = false;
+            st.focusMode = false;
             render(true);
           }
         }
@@ -1330,6 +1467,7 @@ export default function (ui) {
             loading: true,
             ready: false,
             hasTrip: false,
+            showTopChrome: false,
             showPlanSelect: false,
             showCurrentEmpty: false,
             showCurrentTrip: false,
@@ -1369,6 +1507,7 @@ export default function (ui) {
             hasTrip: false,
             activeTripId: '',
             planOptions: [],
+            showTopChrome: scope === 'all',
             showPlanSelect: false,
             showCurrentEmpty: scope === 'current',
             showCurrentTrip: false,
@@ -1385,6 +1524,8 @@ export default function (ui) {
               topicId,
               dayFilter: 'all',
               selectedStopId: '',
+              mapLayer: st.mapLayer || 'std',
+              focusMode: !!st.focusMode,
               mapConfig: board.mapConfig || {},
               mapData: {
                 tripId: '',
@@ -1396,6 +1537,15 @@ export default function (ui) {
                 stops: [],
                 legs: [],
               },
+            },
+            emptyHudProps: {
+              hasTrip: false,
+              scope,
+              tab: 'map',
+              title: HL.topic?.title || '行程规划',
+              leftHudOpen: st.leftHudOpen !== false,
+              planMenuOpen: !!st.planMenuOpen,
+              focusMode: !!st.focusMode,
             },
             tripIndexProps: {
               topicId,
@@ -1415,14 +1565,38 @@ export default function (ui) {
         const visibleDaySet = new Set(visibleDays.map((d) => d.dayIndex));
         const hasRangeFilter = Boolean((st.rangeStart && st.rangeEnd) || (st.dayFilter && st.dayFilter !== 'all'));
 
-        // Filter mapData cleanly by selected date range (skip non-spatial pre-trip prep activities)
-        // When filtering by date/range, keep only legs whose BOTH endpoints fall within the visible stops
-        // so inter-day legs from distant unselected days never pull the map viewport out of the selected day!
         const baseMapData = board.mapData || { tripId: bundle.trip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] };
-        const visibleMapStops = (baseMapData.stops || []).filter(
-          (s) => s.kind !== 'prep' && s.dayIndex >= 1 && (!hasRangeFilter || visibleDaySet.has(s.dayIndex)),
-        );
-        const visibleMapStopIds = new Set(visibleMapStops.map((s) => s.id));
+        const allFormalMapStops = (baseMapData.stops || []).filter((s) => s.kind !== 'prep' && s.dayIndex >= 1);
+        const allFormalMapLegs = (baseMapData.legs || []).filter((l) => l.dayIndex >= 1);
+        const longHaulInfo = detectLongHaul(allFormalMapStops, allFormalMapLegs);
+
+        const explicitMapScope =
+          st.mapScopeTripId === activeTripId && (st.mapScope === 'main' || st.mapScope === 'full')
+            ? st.mapScope
+            : null;
+        const effectiveMapScope = hasRangeFilter
+          ? 'day'
+          : explicitMapScope || (longHaulInfo.hasLongHaul ? 'main' : 'full');
+
+        const tempSkippedSet = getTempSkippedSet(st, activeTripId);
+
+        let scopeStops = allFormalMapStops;
+        let scopeLegs = allFormalMapLegs;
+        if (hasRangeFilter) {
+          scopeStops = allFormalMapStops.filter((s) => visibleDaySet.has(s.dayIndex));
+          const rangeStopIds = new Set(scopeStops.map((s) => s.id));
+          scopeLegs = allFormalMapLegs.filter(
+            (l) => visibleDaySet.has(l.dayIndex) && rangeStopIds.has(l.fromStopId) && rangeStopIds.has(l.toStopId),
+          );
+        } else if (effectiveMapScope === 'main' && longHaulInfo.hasLongHaul) {
+          scopeStops = allFormalMapStops.filter((s) => !longHaulInfo.excludedStopIds.has(s.id));
+          const mainStopIds = new Set(scopeStops.map((s) => s.id));
+          scopeLegs = allFormalMapLegs.filter(
+            (l) => !longHaulInfo.longHaulLegIds.has(l.id) && mainStopIds.has(l.fromStopId) && mainStopIds.has(l.toStopId),
+          );
+        }
+
+        const effectiveRoute = buildEffectiveRoute(scopeStops, scopeLegs, tempSkippedSet);
         const draftMatchesRange = (item) => !hasRangeFilter || item?.suggestedDay == null || visibleDaySet.has(item.suggestedDay);
         const visibleMapDraftMarkers = (baseMapData.draftMarkers || []).filter(draftMatchesRange);
         const visibleMapDraftRoutes = (baseMapData.draftRoutes || []).filter(draftMatchesRange);
@@ -1430,15 +1604,8 @@ export default function (ui) {
         const visiblePanelDraftRoutes = (bundle.draftRoutes || []).filter(draftMatchesRange);
         const filteredMapData = {
           ...baseMapData,
-          stops: visibleMapStops,
-          legs: (baseMapData.legs || []).filter(
-            (l) =>
-              l.dayIndex >= 1 &&
-              (!hasRangeFilter ||
-                (visibleDaySet.has(l.dayIndex) &&
-                  visibleMapStopIds.has(l.fromStopId) &&
-                  visibleMapStopIds.has(l.toStopId))),
-          ),
+          stops: effectiveRoute.activeStops,
+          legs: effectiveRoute.legs,
           draftMarkers: visibleMapDraftMarkers,
           draftRoutes: visibleMapDraftRoutes,
         };
@@ -1446,7 +1613,9 @@ export default function (ui) {
           ? st.rangeStart && st.rangeEnd
             ? `${st.rangeStart}~${st.rangeEnd}`
             : `day:${st.dayFilter}`
-          : 'all';
+          : effectiveMapScope === 'main' && longHaulInfo.hasLongHaul
+            ? 'main'
+            : 'all';
 
         const TL_ZOOM_LEVELS = [60, 100, 150, 240];
         const tlHourPx = TL_ZOOM_LEVELS.includes(Number(st.tlHourPx)) ? Number(st.tlHourPx) : 100;
@@ -1611,6 +1780,7 @@ export default function (ui) {
         const activeMapProvider = st.syncMapProvider || defaultMapProvider;
         const showCurrentTrip = scope === 'current';
 
+        const formalDaysAll = (bundle.days || []).filter((d) => d.dayIndex >= 1);
         const activeFormalDays = (hasRangeFilter ? visibleDays : bundle.days || []).filter((d) => d.dayIndex >= 1);
         const defaultDayIndex =
           st.dayFilter && st.dayFilter !== 'all' && Number(st.dayFilter) >= 1
@@ -1618,6 +1788,35 @@ export default function (ui) {
             : hasRangeFilter && activeFormalDays.length > 0
               ? activeFormalDays[0].dayIndex
               : 1;
+        const selectedStopObj = selectedStopId ? stops.find((s) => s.id === selectedStopId) : null;
+        const highlightDayIndex =
+          activeFormalDays.length === 1
+            ? activeFormalDays[0].dayIndex
+            : selectedStopObj && selectedStopObj.dayIndex >= 1
+              ? selectedStopObj.dayIndex
+              : 0;
+        const hudHidden = Boolean(st.focusMode || st.cruiseActive);
+        const showMapTab = showCurrentTrip && tab === 'map';
+        const showTopChrome = scope === 'all' || (showCurrentTrip && tab !== 'map');
+        const activeDayIndexInAll =
+          activeFormalDays.length === 1
+            ? formalDaysAll.findIndex((d) => d.dayIndex === activeFormalDays[0].dayIndex)
+            : -1;
+        const activeDayStepper =
+          effectiveMapScope === 'day' && activeFormalDays.length === 1 && formalDaysAll.length > 1
+            ? {
+                dayIndex: activeFormalDays[0].dayIndex,
+                label: activeFormalDays[0].date
+                  ? `D${activeFormalDays[0].dayIndex} · ${activeFormalDays[0].date.slice(5)}`
+                  : `Day ${activeFormalDays[0].dayIndex}`,
+                hasPrev: activeDayIndexInAll > 0,
+                hasNext: activeDayIndexInAll >= 0 && activeDayIndexInAll < formalDaysAll.length - 1,
+              }
+            : null;
+        const tripDateSpan =
+          bundle.trip.startDate && bundle.trip.endDate
+            ? `${bundle.trip.startDate.slice(5)} – ${bundle.trip.endDate.slice(5)}`
+            : bundle.trip.startDate || '';
 
         const sv = st.savedMapView;
         const preservedView =
@@ -1640,11 +1839,12 @@ export default function (ui) {
           hasTrip: true,
           activeTripId,
           planOptions,
+          showTopChrome,
           showPlanSelect: showCurrentTrip && planOptions.length > 0,
           showCurrentEmpty: false,
           showCurrentTrip,
           showAllTrips: scope === 'all',
-          showMapTab: showCurrentTrip && tab === 'map',
+          showMapTab,
           showScheduleTab: showCurrentTrip && tab === 'schedule',
           showChecklistTab: showCurrentTrip && tab === 'checklist',
           showSyncModal: showCurrentTrip && !!st.syncModalOpen,
@@ -1654,6 +1854,21 @@ export default function (ui) {
           tripListProps,
           mapFrameKey: `travel-map-${topicId}`,
           mapSrc: '/travel-ui/map.html',
+          mapHudLeftProps: {
+            hasTrip: true,
+            scope,
+            tab,
+            title: bundle.trip.title || '行程规划',
+            subtitle: tripDateSpan,
+            activeTripId,
+            planOptions,
+            leftHudOpen: st.leftHudOpen !== false,
+            planMenuOpen: !!st.planMenuOpen,
+            focusMode: hudHidden,
+            mapScope: effectiveMapScope,
+            hasLongHaul: longHaulInfo.hasLongHaul,
+            busy: busy || !!pending,
+          },
           mapPayload: {
             type: 'travel-map-state',
             topicId,
@@ -1664,6 +1879,11 @@ export default function (ui) {
             preservedView,
             showRoutes: showMapRoutes,
             showDrafts: showMapDrafts,
+            mapLayer: st.mapLayer || 'std',
+            focusMode: !!st.focusMode,
+            leftHudOpen: st.leftHudOpen !== false,
+            highlightDayIndex,
+            mapScope: effectiveMapScope,
             selectedStopId,
             selectedDraftMarkerId,
             selectedDraftRouteId,
@@ -1673,6 +1893,16 @@ export default function (ui) {
           routePanelProps: {
             topicId,
             bundle,
+            floating: true,
+            open: st.rightHudOpen !== false,
+            focusMode: hudHidden,
+            mapScope: effectiveMapScope,
+            hasLongHaul: longHaulInfo.hasLongHaul,
+            longHaulExcludedIds: effectiveMapScope === 'main' ? [...longHaulInfo.excludedStopIds] : [],
+            tempSkippedIds: [...tempSkippedSet],
+            bypassByFromId: effectiveRoute.bypassByFromId,
+            activeDayStepper,
+            canCruise: effectiveRoute.activeStops.length >= 2,
             visibleDays: hasRangeFilter ? visibleDays : bundle.days || [],
             visibleDraftMarkers: visiblePanelDraftMarkers,
             visibleDraftRoutes: visiblePanelDraftRoutes,
@@ -1881,6 +2111,130 @@ export default function (ui) {
         if (!postToActiveMapFrame({ type: 'travel-focus-stop', stopId: st.selectedStopId })) {
           render(true);
         }
+      },
+      toggleLeftHud() {
+        const st = stateFor(currentTopicId());
+        st.leftHudOpen = st.leftHudOpen === false;
+        if (!st.leftHudOpen) st.planMenuOpen = false;
+        render(true);
+      },
+      togglePlanMenu() {
+        const st = stateFor(currentTopicId());
+        st.planMenuOpen = !st.planMenuOpen;
+        render(true);
+      },
+      toggleRightHud() {
+        const st = stateFor(currentTopicId());
+        st.rightHudOpen = st.rightHudOpen === false;
+        render(true);
+      },
+      toggleFocusMode() {
+        const st = stateFor(currentTopicId());
+        st.focusMode = !st.focusMode;
+        if (st.focusMode) st.planMenuOpen = false;
+        render(true);
+      },
+      switchViewTab({ tab }) {
+        if (!tab) return;
+        const st = stateFor(currentTopicId());
+        st.scope = 'current';
+        st.tab = tab;
+        st.planMenuOpen = false;
+        render(true);
+      },
+      switchViewScope({ scope }) {
+        const st = stateFor(currentTopicId());
+        st.scope = scope === 'all' ? 'all' : 'current';
+        st.planMenuOpen = false;
+        render(true);
+      },
+      setMapScope({ scope }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        st.mapScopeTripId = tripId;
+        st.savedMapView = null;
+        st.rangeOpen = false;
+        if (scope === 'day') {
+          const formalDays = (st._board?.bundle?.days || []).filter((d) => d.dayIndex >= 1);
+          const selStop = st.selectedStopId
+            ? (st._board?.bundle?.stops || []).find((s) => s.id === st.selectedStopId)
+            : null;
+          const targetDay =
+            (selStop && selStop.dayIndex >= 1 && formalDays.find((d) => d.dayIndex === selStop.dayIndex)) ||
+            formalDays[0] ||
+            null;
+          if (targetDay?.date) {
+            st.rangeStart = targetDay.date;
+            st.rangeEnd = targetDay.date;
+            st.dayFilter = 'all';
+          } else if (targetDay) {
+            st.rangeStart = '';
+            st.rangeEnd = '';
+            st.dayFilter = String(targetDay.dayIndex);
+          }
+          st.mapScope = 'day';
+        } else {
+          st.rangeStart = '';
+          st.rangeEnd = '';
+          st.rangePending = '';
+          st.dayFilter = 'all';
+          st.mapScope = scope === 'full' ? 'full' : 'main';
+        }
+        render(true);
+      },
+      stepFocusDay({ delta }) {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const formalDays = (st._board?.bundle?.days || []).filter((d) => d.dayIndex >= 1);
+        if (!formalDays.length) return;
+        const visible = filterDaysByRange(formalDays, st);
+        const curIdx = visible.length ? formalDays.findIndex((d) => d.dayIndex === visible[0].dayIndex) : 0;
+        const nextIdx = Math.max(0, Math.min(formalDays.length - 1, (curIdx < 0 ? 0 : curIdx) + (Number(delta) || 0)));
+        const nextDay = formalDays[nextIdx];
+        if (!nextDay) return;
+        st.savedMapView = null;
+        if (nextDay.date) {
+          st.rangeStart = nextDay.date;
+          st.rangeEnd = nextDay.date;
+          st.dayFilter = 'all';
+        } else {
+          st.rangeStart = '';
+          st.rangeEnd = '';
+          st.dayFilter = String(nextDay.dayIndex);
+        }
+        render(true);
+      },
+      toggleSkipStop({ stopId }) {
+        if (!stopId) return;
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId) return;
+        st.tempSkippedByTrip ||= Object.create(null);
+        const cur = Array.isArray(st.tempSkippedByTrip[tripId]) ? [...st.tempSkippedByTrip[tripId]] : [];
+        const idx = cur.indexOf(stopId);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(stopId);
+        st.tempSkippedByTrip[tripId] = cur;
+        if (idx < 0 && st.selectedStopId === stopId) st.selectedStopId = '';
+        render(true);
+      },
+      clearTempSkipped() {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        const tripId = visibleTripIdFor(topicId);
+        if (!tripId || !st.tempSkippedByTrip) return;
+        st.tempSkippedByTrip[tripId] = [];
+        render(true);
+      },
+      startRouteCruise() {
+        const topicId = currentTopicId();
+        const st = stateFor(topicId);
+        st.planMenuOpen = false;
+        st.cruiseActive = true;
+        postToActiveMapFrame({ type: 'travel-cruise-start' });
+        render(true);
       },
       focusDraftMarker({ markerId }) {
         const topicId = currentTopicId();
@@ -2132,6 +2486,8 @@ export default function (ui) {
         await postJson('trip-activate', { topicId, tripId: nextTripId });
         const st = stateFor(topicId);
         st.tripId = nextTripId;
+        st.planMenuOpen = false;
+        st.cruiseActive = false;
         st.selectedStopId = '';
         st.selectedDraftMarkerId = '';
         st.selectedDraftRouteId = '';

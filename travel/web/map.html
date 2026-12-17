@@ -23,18 +23,36 @@
       will-change: left, top, width, height;
     }
 
-    /* Top floating search & pin toolbar — compact, never overlaps bottom-right zoom controls */
+    /* Bottom-left/center compact search & pin toolbar — opens upward, never overlaps right map-controls or top HUDs */
     .map-top-bar {
-      position: absolute; top: 10px; left: 10px; right: 10px; z-index: 30;
-      display: flex; flex-direction: column; gap: 6px; pointer-events: none;
-      max-width: 440px;
+      position: absolute; bottom: 14px; left: 12px; z-index: 30;
+      display: flex; flex-direction: column-reverse; gap: 6px; pointer-events: none;
+      width: min(360px, calc(100% - 228px)); max-width: 360px;
     }
+    @media (min-width: 900px) {
+      .map-top-bar {
+        left: 50%; transform: translateX(-50%);
+        width: min(400px, calc(100% - 460px)); max-width: 400px;
+      }
+    }
+    @media (max-width: 520px) {
+      .map-top-bar {
+        left: 10px; bottom: 10px;
+        width: calc(100% - 20px); max-width: none;
+      }
+    }
+    #app.focus-mode .map-top-bar,
+    #app.cruise-active .map-top-bar { display: none; }
+    #app.focus-mode #route-vis-ctrl,
+    #app.focus-mode #layer-ctrl,
+    #app.cruise-active #route-vis-ctrl,
+    #app.cruise-active #layer-ctrl { display: none !important; }
     .map-search-row {
       display: flex; align-items: center; gap: 4px; pointer-events: auto;
       background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(10px);
-      padding: 4px 6px; border-radius: 10px;
+      padding: 4px 6px; border-radius: 12px;
       border: 1px solid rgba(148, 163, 184, 0.42);
-      box-shadow: 0 3px 14px rgba(15, 23, 42, 0.14);
+      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.16);
     }
     .map-search-input {
       flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: transparent;
@@ -124,15 +142,15 @@
     .search-item-name { font-weight: 600; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .search-item-addr { font-size: 11px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px; }
 
-    /* Bottom-right compact zoom & layer controls */
+    /* Bottom-right compact horizontal zoom & layer controls (total height <= 116px so right drawer never collides) */
     .map-controls {
-      position: absolute; right: 10px; bottom: 26px; z-index: 25;
-      display: flex; flex-direction: column; align-items: flex-end; gap: 6px; pointer-events: none;
+      position: absolute; right: 10px; bottom: 24px; z-index: 25;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 5px; pointer-events: none;
     }
     .ctrl-group {
-      display: inline-flex; flex-direction: column; gap: 3px; pointer-events: auto;
+      display: inline-flex; flex-direction: row; align-items: center; gap: 3px; pointer-events: auto;
       background: rgba(255, 255, 255, 0.92); backdrop-filter: blur(8px);
-      padding: 4px; border-radius: 9px; border: 1px solid rgba(148, 163, 184, 0.38);
+      padding: 3px 4px; border-radius: 9px; border: 1px solid rgba(148, 163, 184, 0.38);
       box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
     }
     .ctrl-row {
@@ -243,6 +261,68 @@
     }
     .draft-route-pill:hover { transform: translate(-50%, -50%) scale(1.06); z-index: 21; }
     .draft-route-pill.sel { border-color: #fef08a; box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.45), 0 3px 10px rgba(15, 23, 42, 0.32); z-index: 22; }
+    .bypass-pill {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1.5px dashed #fbbf24;
+      background: rgba(15, 23, 42, 0.88);
+      color: #fde68a;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      pointer-events: none;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+      z-index: 16;
+    }
+    .cruise-bar {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 34;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.92);
+      color: #f8fafc;
+      border: 1px solid rgba(251, 146, 60, 0.55);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.36);
+      backdrop-filter: blur(12px);
+      font-size: 12px;
+      max-width: calc(100% - 32px);
+    }
+    .cruise-bar.show { display: inline-flex; }
+    .cruise-label {
+      font-weight: 600;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cruise-prog {
+      font-size: 11px;
+      color: #fdba74;
+      font-variant-numeric: tabular-nums;
+    }
+    .cruise-beacon {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fb923c;
+      border: 2.5px solid #fff;
+      box-shadow: 0 0 0 6px rgba(251, 146, 60, 0.36), 0 0 20px rgba(249, 115, 22, 0.9);
+      pointer-events: none;
+      z-index: 28;
+    }
     .popup-badge {
       display: inline-block;
       font-size: 10px;
@@ -264,11 +344,19 @@
     .pin-dot:hover .pin-float-tip, .pin-dot.sel .pin-float-tip { opacity: 1; }
 
     .popup {
-      position: absolute; bottom: 12px; left: 10px; z-index: 28;
-      width: min(340px, calc(100% - 86px)); max-height: calc(100% - 76px); overflow-y: auto;
+      position: absolute; bottom: 62px; left: 12px; z-index: 28;
+      width: min(326px, calc(100% - 104px)); max-height: calc(100% - 124px); overflow-y: auto;
       background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(10px);
-      border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 10px; padding: 10px 12px;
+      border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 12px; padding: 10px 12px;
       box-shadow: 0 6px 22px rgba(15, 23, 42, 0.2); font-size: 12px;
+      transition: left 140ms ease;
+    }
+    #app.left-hud-open:not(.focus-mode):not(.cruise-active) .popup {
+      left: 74px;
+    }
+    @media (max-width: 680px) {
+      #app.left-hud-open:not(.focus-mode):not(.cruise-active) .popup,
+      .popup { left: 10px; bottom: 62px; width: calc(100% - 20px); }
     }
     .popup-md {
       display: flex; flex-direction: column; gap: 3px;
@@ -316,7 +404,7 @@
     .popup-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 
     .empty-msg {
-      position: absolute; bottom: 32px; left: 50%; transform: translateX(-50%); z-index: 18;
+      position: absolute; bottom: 62px; left: 50%; transform: translateX(-50%); z-index: 18;
       max-width: calc(100% - 96px); pointer-events: none;
       font-size: 11px; color: #334155; text-align: center; padding: 6px 12px;
       border-radius: 999px; background: rgba(255, 255, 255, 0.92); backdrop-filter: blur(8px);
@@ -326,6 +414,48 @@
       position: absolute; bottom: 5px; right: 10px; z-index: 15;
       font-size: 10px; background: rgba(255, 255, 255, 0.82); padding: 2px 6px; border-radius: 4px; color: #475569;
     }
+
+    /* Explicit dark basemap HUD styling (active whenever 暗夜 layer is chosen) */
+    #app.map-dark #slippy-wrap { background: #0b1220; }
+    #app.map-dark #tile-layer {
+      filter: invert(100%) hue-rotate(180deg) brightness(0.78) contrast(1.12) saturate(0.72);
+    }
+    #app.map-dark .map-search-row,
+    #app.map-dark .search-results,
+    #app.map-dark .ctrl-group,
+    #app.map-dark .ctrl-row,
+    #app.map-dark .popup {
+      background: rgba(15, 23, 42, 0.88);
+      border-color: rgba(148, 163, 184, 0.28);
+      color: #e2e8f0;
+    }
+    #app.map-dark .map-search-input { color: #f8fafc; }
+    #app.map-dark .map-search-input::placeholder { color: #94a3b8; }
+    #app.map-dark .hud-btn {
+      background: rgba(30, 41, 59, 0.88);
+      border-color: rgba(148, 163, 184, 0.3);
+      color: #e2e8f0;
+    }
+    #app.map-dark .hud-btn.on { background: #f97316; border-color: #f97316; color: #fff; }
+    #app.map-dark .hud-btn.draft-on { background: #7c3aed; border-color: #7c3aed; color: #fff; }
+    #app.map-dark .pick-name-input,
+    #app.map-dark .pick-day-sel,
+    #app.map-dark .popup-edit-ta {
+      background: rgba(30, 41, 59, 0.92);
+      border-color: rgba(148, 163, 184, 0.35);
+      color: #f8fafc;
+    }
+    #app.map-dark .popup-md { color: #e2e8f0; }
+    #app.map-dark .popup-md .md-link { color: #60a5fa; }
+    #app.map-dark .search-head,
+    #app.map-dark .search-item-addr,
+    #app.map-dark .popup .sub,
+    #app.map-dark .engine-tag { color: #94a3b8; }
+    #app.map-dark .search-item-name { color: #f8fafc; }
+    #app.map-dark .empty-msg { background: rgba(15, 23, 42, 0.88); border-color: rgba(148, 163, 184, 0.3); color: #e2e8f0; }
+    #app.map-dark .credit { background: rgba(15, 23, 42, 0.82); color: #94a3b8; }
+    #app.map-dark .pin-dot { border-color: rgba(255, 255, 255, 0.92); box-shadow: 0 0 12px rgba(56, 189, 248, 0.45), 0 2px 8px rgba(0, 0, 0, 0.6); }
+    #app.map-dark .pin-dot.sel { box-shadow: 0 0 0 3px rgba(251, 146, 60, 0.55), 0 0 18px rgba(249, 115, 22, 0.75); }
 
     @media (prefers-color-scheme: dark) {
       html, body { background: #161b22; color: #e2e8f0; }
@@ -361,7 +491,7 @@
       <div id="tile-layer"></div>
       <svg id="vector-layer" width="100%" height="100%"></svg>
       <div id="marker-layer"></div>
-      <div class="empty-msg" id="empty-msg">在上方搜索当前视野内地点、点击底图可点地标，或点「📍 标点」拖动图钉按坐标标点</div>
+      <div class="empty-msg" id="empty-msg">在下方搜索当前视野内地点、点击底图可点地标，或点「📍 标点」拖动图钉按坐标标点</div>
     </div>
 
     <div class="map-top-bar">
@@ -377,11 +507,19 @@
       <div class="search-results" id="search-results"></div>
     </div>
 
+    <div class="cruise-bar" id="cruise-bar" role="status" aria-live="polite">
+      <button class="hud-btn on" id="btn-cruise-pause" type="button" title="暂停或继续预演">⏸</button>
+      <span class="cruise-label" id="cruise-label">沿线预演中</span>
+      <span class="cruise-prog" id="cruise-prog">0%</span>
+      <button class="hud-btn" id="btn-cruise-stop" type="button" title="退出沿线预演">× 退出</button>
+    </div>
+
     <div class="map-controls">
       <div class="ctrl-group">
         <button class="hud-btn icon-only" id="btn-zoom-in" type="button" title="放大">＋</button>
         <button class="hud-btn icon-only" id="btn-zoom-out" type="button" title="缩小">－</button>
-        <button class="hud-btn" id="btn-fit" type="button" title="适配全部点位">全览</button>
+        <button class="hud-btn" id="btn-fit" type="button" title="适配当前范围点位">全览</button>
+        <button class="hud-btn" id="btn-focus" type="button" title="隐藏浮窗专注看图">专注</button>
       </div>
       <div class="ctrl-row" id="route-vis-ctrl">
         <button class="hud-btn on" id="btn-toggle-routes" type="button" title="显示或隐藏地图上的正式路线连线">路线</button>
@@ -391,6 +529,7 @@
         <span class="engine-tag" id="engine-badge">OSM</span>
         <button class="hud-btn on" id="btn-std" type="button">标准</button>
         <button class="hud-btn" id="btn-topo" type="button">地形</button>
+        <button class="hud-btn" id="btn-dark" type="button" title="暗夜深色底图与高亮路线">暗夜</button>
       </div>
     </div>
 
@@ -402,6 +541,15 @@
     (() => {
       const DAY_COLORS = ['#2563eb', '#059669', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#be185d'];
       const DRAFT_DEFAULT_COLOR = '#7c3aed';
+      const GOOGLE_DARK_STYLES = [
+        { elementType: 'geometry', stylers: [{ color: '#0f172a' }] },
+        { elementType: 'labels.text.stroke', stylers: [{ color: '#0f172a' }] },
+        { elementType: 'labels.text.fill', stylers: [{ color: '#94a3b8' }] },
+        { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1e293b' }] },
+        { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#334155' }] },
+        { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#081426' }] },
+        { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#132620' }] },
+      ];
       const MODE_LABEL = {
         motorcycle: '摩旅', drive: '自驾', transit: '高铁/公交', flight: '航班',
         walk: '步行', bike: '骑行', ferry: '轮渡', cablecar: '索道', other: '交通',
@@ -416,6 +564,13 @@
         layer: 'std',
         showRoutes: true,
         showDrafts: true,
+        focusMode: false,
+        leftHudOpen: true,
+        highlightDayIndex: null,
+        mapScope: 'full',
+        cruiseActive: false,
+        cruisePaused: false,
+        cruiseCoord: null,
         hasRangeFilter: false,
         mapConfig: {},
         mapData: null,
@@ -459,6 +614,7 @@
       let uploadSeq = 0;
       const pendingUploads = new Map();
 
+      const appEl = document.getElementById('app');
       const nativeEl = document.getElementById('native-map');
       const slippyWrap = document.getElementById('slippy-wrap');
       const tileLayer = document.getElementById('tile-layer');
@@ -470,6 +626,8 @@
       const creditEl = document.getElementById('credit');
       const btnStd = document.getElementById('btn-std');
       const btnTopo = document.getElementById('btn-topo');
+      const btnDark = document.getElementById('btn-dark');
+      const btnFocus = document.getElementById('btn-focus');
       const btnToggleRoutes = document.getElementById('btn-toggle-routes');
       const btnToggleDrafts = document.getElementById('btn-toggle-drafts');
       const searchInput = document.getElementById('map-search-input');
@@ -478,6 +636,11 @@
       const pickBanner = document.getElementById('pick-banner');
       const btnPickCancel = document.getElementById('btn-pick-cancel');
       const searchResultsEl = document.getElementById('search-results');
+      const cruiseBarEl = document.getElementById('cruise-bar');
+      const btnCruisePause = document.getElementById('btn-cruise-pause');
+      const cruiseLabelEl = document.getElementById('cruise-label');
+      const cruiseProgEl = document.getElementById('cruise-prog');
+      const btnCruiseStop = document.getElementById('btn-cruise-stop');
 
       const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       const VIEWPORT_CARRY_TYPES = new Set([
@@ -496,6 +659,9 @@
         'selectDraftMarker',
         'selectDraftRoute',
         'toggleMapLayer',
+        'toggleSkipStop',
+        'toggleFocusMode',
+        'setMapLayer',
       ]);
       let viewportSyncTimer = null;
       const sanitizePreservedView = (raw) => {
@@ -812,6 +978,9 @@
                 id: l.id,
                 dayIndex: Math.max(1, Math.floor(Number(l.dayIndex) || 1)),
                 mode: safeStr(l.mode),
+                fromStopId: safeStr(l.fromStopId),
+                toStopId: safeStr(l.toStopId),
+                isTempBypass: !!l.isTempBypass,
                 wgs84: safePath(l.wgs84),
                 gcj02: safePath(l.gcj02),
               }))
@@ -892,6 +1061,23 @@
         if (!state.showDrafts) return [];
         return state.mapData?.draftRoutes || [];
       }
+      function applyMapChromeState() {
+        appEl.classList.toggle('map-dark', state.layer === 'dark');
+        appEl.classList.toggle('focus-mode', state.focusMode);
+        appEl.classList.toggle('left-hud-open', state.leftHudOpen);
+        appEl.classList.toggle('cruise-active', state.cruiseActive);
+        btnFocus.classList.toggle('on', state.focusMode);
+        btnFocus.setAttribute('aria-pressed', String(state.focusMode));
+        btnFocus.textContent = state.focusMode ? '退出专注' : '专注';
+        btnFocus.title = state.focusMode ? '恢复两侧浮窗与搜索栏' : '隐藏浮窗专注看图';
+        const effectiveLayer = state.engine !== 'slippy' && state.layer === 'topo' ? 'std' : state.layer;
+        btnStd.classList.toggle('on', effectiveLayer === 'std');
+        btnTopo.classList.toggle('on', effectiveLayer === 'topo');
+        btnDark.classList.toggle('on', effectiveLayer === 'dark');
+        btnTopo.style.display = state.engine === 'slippy' ? 'inline-block' : 'none';
+        cruiseBarEl.classList.toggle('show', state.cruiseActive);
+        btnCruisePause.textContent = state.cruisePaused ? '▶' : '⏸';
+      }
       function syncVisControls() {
         btnToggleRoutes.classList.toggle('on', state.showRoutes);
         btnToggleRoutes.setAttribute('aria-pressed', String(state.showRoutes));
@@ -901,6 +1087,7 @@
         btnToggleDrafts.classList.toggle('draft-on', state.showDrafts);
         btnToggleDrafts.setAttribute('aria-pressed', String(state.showDrafts));
         btnToggleDrafts.textContent = draftCount > 0 ? `预标记 (${draftCount})` : '预标记';
+        applyMapChromeState();
       }
 
       // Continuous Mercator projection supporting smooth fractional zoom
@@ -1970,6 +2157,19 @@
         });
         acts.appendChild(editBtn);
 
+        const skipBtn = document.createElement('button');
+        skipBtn.type = 'button';
+        skipBtn.className = 'hud-btn';
+        skipBtn.setAttribute('data-popup-act', 'skip');
+        skipBtn.title = '临时跳过此点位（仅在当前视图隐藏并示意直连，不改日程与同步）';
+        skipBtn.textContent = '跳过';
+        skipBtn.addEventListener('click', () => {
+          state.selectedStopId = '';
+          renderPopup();
+          emitParent({ type: 'toggleSkipStop', stopId: s.id });
+        });
+        acts.appendChild(skipBtn);
+
         if (s.kind !== 'origin' && s.kind !== 'return') {
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
@@ -2020,10 +2220,11 @@
 
         const activeKeys = new Set();
         const sizeCeil = Math.ceil(tilePx + 0.75);
+        const tileSet = state.layer === 'topo' ? 'topo' : 'osm';
         for (let tx = startX; tx <= endX; tx++) {
           const wrappedX = ((tx % maxTile) + maxTile) % maxTile;
           for (let ty = startY; ty <= endY; ty++) {
-            const key = `${state.layer}:${tileZ}:${wrappedX}:${ty}:${tx}`;
+            const key = `${tileSet}:${tileZ}:${wrappedX}:${ty}:${tx}`;
             activeKeys.add(key);
             let img = tilePool.get(key);
             if (!img) {
@@ -2031,7 +2232,7 @@
               img.className = 'tile-img';
               img.alt = '';
               img.decoding = 'async';
-              img.src = state.layer === 'topo'
+              img.src = tileSet === 'topo'
                 ? `https://a.tile.opentopomap.org/${tileZ}/${wrappedX}/${ty}.png`
                 : `https://tile.openstreetmap.org/${tileZ}/${wrappedX}/${ty}.png`;
               tilePool.set(key, img);
@@ -2050,27 +2251,105 @@
           }
         }
 
-        // 2. Vector polylines (formal routes + candidate dashed routes)
+        // 2. Vector polylines (formal glowing routes + temp bypass A->C dashed lines + candidate dashed routes)
         const svgNS = 'http://www.w3.org/2000/svg';
         vectorLayer.innerHTML = '';
         vectorLayer.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        const isDark = state.layer === 'dark';
         const legs = filteredLegs();
+        const bypassPills = [];
         for (const l of legs) {
           const pts = l.wgs84 || [];
           if (pts.length < 2) continue;
-          const d = pts
-            .map(([lat, lng], idx) => `${idx === 0 ? 'M' : 'L'}${(lngToX(lng, z) - topLeftX).toFixed(1)},${(latToY(lat, z) - topLeftY).toFixed(1)}`)
-            .join(' ');
+          const screenPts = pts.map(([lat, lng]) => [lngToX(lng, z) - topLeftX, latToY(lat, z) - topLeftY]);
+          const d = screenPts.map(([px, py], idx) => `${idx === 0 ? 'M' : 'L'}${px.toFixed(1)},${py.toFixed(1)}`).join(' ');
+          if (l.isTempBypass) {
+            if (isDark) {
+              const halo = document.createElementNS(svgNS, 'path');
+              halo.setAttribute('d', d);
+              halo.setAttribute('fill', 'none');
+              halo.setAttribute('stroke', '#f59e0b');
+              halo.setAttribute('stroke-width', '8');
+              halo.setAttribute('stroke-opacity', '0.22');
+              halo.setAttribute('stroke-linecap', 'round');
+              vectorLayer.appendChild(halo);
+            }
+            const path = document.createElementNS(svgNS, 'path');
+            path.setAttribute('d', d);
+            path.setAttribute('fill', 'none');
+            path.setAttribute('stroke', '#f59e0b');
+            path.setAttribute('stroke-width', '3.2');
+            path.setAttribute('stroke-dasharray', '8 6');
+            path.setAttribute('stroke-linecap', 'round');
+            path.setAttribute('data-formal-leg-id', l.id);
+            path.setAttribute('data-bypass-leg-id', l.id);
+            vectorLayer.appendChild(path);
+            const mid = [(screenPts[0][0] + screenPts[screenPts.length - 1][0]) / 2, (screenPts[0][1] + screenPts[screenPts.length - 1][1]) / 2];
+            bypassPills.push({ id: l.id, x: mid[0], y: mid[1] });
+            continue;
+          }
+
+          const hasFocusDay = state.highlightDayIndex != null;
+          const isHighlighted = hasFocusDay ? l.dayIndex === state.highlightDayIndex : state.dayFilter !== 'all';
+          const strokeColor = isDark
+            ? isHighlighted
+              ? '#fb923c'
+              : hasFocusDay
+                ? '#38bdf8'
+                : dayColor(l.dayIndex)
+            : dayColor(l.dayIndex);
+          const strokeOpacity = hasFocusDay && !isHighlighted ? (isDark ? '0.45' : '0.38') : '0.95';
+          const strokeWidth = isHighlighted ? '4.0' : '3.2';
+
+          if (isDark) {
+            const halo = document.createElementNS(svgNS, 'path');
+            halo.setAttribute('d', d);
+            halo.setAttribute('fill', 'none');
+            halo.setAttribute('stroke', isHighlighted ? '#f97316' : strokeColor);
+            halo.setAttribute('stroke-width', isHighlighted ? '10.5' : '7.5');
+            halo.setAttribute('stroke-opacity', isHighlighted ? '0.28' : '0.16');
+            halo.setAttribute('stroke-linecap', 'round');
+            halo.setAttribute('stroke-linejoin', 'round');
+            vectorLayer.appendChild(halo);
+          }
+
           const path = document.createElementNS(svgNS, 'path');
           path.setAttribute('d', d);
           path.setAttribute('fill', 'none');
-          path.setAttribute('stroke', dayColor(l.dayIndex));
-          path.setAttribute('stroke-width', '3.5');
+          path.setAttribute('stroke', strokeColor);
+          path.setAttribute('stroke-width', strokeWidth);
+          path.setAttribute('stroke-opacity', strokeOpacity);
           path.setAttribute('stroke-linecap', 'round');
           path.setAttribute('stroke-linejoin', 'round');
           path.setAttribute('data-formal-leg-id', l.id);
           if (l.mode === 'transit' || l.mode === 'flight') path.setAttribute('stroke-dasharray', '7 5');
           vectorLayer.appendChild(path);
+
+          // Subtle directional chevron midpoint on highlighted or dark-mode legs with enough screen length
+          if ((isDark || isHighlighted) && screenPts.length >= 2) {
+            const midIdx = Math.max(0, Math.floor(screenPts.length / 2) - 1);
+            const p0 = screenPts[midIdx];
+            const p1 = screenPts[Math.min(screenPts.length - 1, midIdx + 1)];
+            const segLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+            const endDist = Math.hypot(
+              screenPts[screenPts.length - 1][0] - screenPts[0][0],
+              screenPts[screenPts.length - 1][1] - screenPts[0][1],
+            );
+            if (segLen > 1 && endDist >= 48) {
+              const mx = (p0[0] + p1[0]) / 2;
+              const my = (p0[1] + p1[1]) / 2;
+              const ang = (Math.atan2(p1[1] - p0[1], p1[0] - p0[0]) * 180) / Math.PI;
+              const chev = document.createElementNS(svgNS, 'path');
+              chev.setAttribute('d', 'M-5,-4 L3,0 L-5,4');
+              chev.setAttribute('fill', 'none');
+              chev.setAttribute('stroke', isHighlighted ? '#fff7ed' : '#e0f2fe');
+              chev.setAttribute('stroke-width', '1.8');
+              chev.setAttribute('stroke-linecap', 'round');
+              chev.setAttribute('stroke-linejoin', 'round');
+              chev.setAttribute('transform', `translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})`);
+              vectorLayer.appendChild(chev);
+            }
+          }
         }
         const draftRoutes = visibleDraftRoutes();
         for (const r of draftRoutes) {
@@ -2135,6 +2414,18 @@
           });
           markerLayer.appendChild(btn);
         });
+
+        // 3a. Temporary bypass midpoint badges ("待算路")
+        for (const bp of bypassPills) {
+          if (bp.x < -80 || bp.x > w + 80 || bp.y < -40 || bp.y > h + 40) continue;
+          const pill = document.createElement('div');
+          pill.className = 'bypass-pill';
+          pill.setAttribute('data-bypass-pill', bp.id);
+          pill.style.left = `${bp.x.toFixed(1)}px`;
+          pill.style.top = `${bp.y.toFixed(1)}px`;
+          pill.textContent = '待算路';
+          markerLayer.appendChild(pill);
+        }
 
         // 3b. Candidate temporary route clickable midpoint pills
         draftRoutes.forEach((r) => {
@@ -2319,8 +2610,22 @@
           markerLayer.appendChild(pinWrap);
         }
 
-        engineBadge.textContent = state.layer === 'topo' ? '地形' : 'OSM';
+        // 6. Active route cruise glowing beacon
+        if (state.cruiseActive && state.cruiseCoord) {
+          const bx = lngToX(state.cruiseCoord.lng, z) - topLeftX;
+          const by = latToY(state.cruiseCoord.lat, z) - topLeftY;
+          if (bx >= -30 && bx <= w + 30 && by >= -30 && by <= h + 30) {
+            const beacon = document.createElement('div');
+            beacon.className = 'cruise-beacon';
+            beacon.style.left = `${bx.toFixed(1)}px`;
+            beacon.style.top = `${by.toFixed(1)}px`;
+            markerLayer.appendChild(beacon);
+          }
+        }
+
+        engineBadge.textContent = state.layer === 'dark' ? '暗夜' : state.layer === 'topo' ? '地形' : 'OSM';
         creditEl.textContent = state.layer === 'topo' ? '© OpenTopoMap' : '© OpenStreetMap';
+        applyMapChromeState();
         renderPopup();
       }
 
@@ -2349,7 +2654,8 @@
           const AMap = await loadAmapSdk(state.mapConfig.amapJsKey, state.mapConfig.hasAmapProxy);
           slippyWrap.style.display = 'none';
           nativeEl.style.display = 'block';
-          document.getElementById('layer-ctrl').style.display = 'none';
+          document.getElementById('layer-ctrl').style.display = 'inline-flex';
+          engineBadge.textContent = '高德';
           creditEl.textContent = '© 高德地图 Amap';
           if (!state.amapInstance) {
             const pvA = state.pendingPreservedView;
@@ -2358,6 +2664,7 @@
               zoom: pvA ? pvA.zoom : 6,
               center: initGcj ? [initGcj.lng, initGcj.lat] : [109.0, 34.5],
               viewMode: '2D',
+              mapStyle: state.layer === 'dark' ? 'amap://styles/darkblue' : 'amap://styles/normal',
             });
             if (pvA) {
               state.pendingPreservedView = null;
@@ -2402,16 +2709,48 @@
             state.pendingPreservedView = null;
             state.fittedOnce = true;
           }
+          state.amapInstance.setMapStyle?.(state.layer === 'dark' ? 'amap://styles/darkblue' : 'amap://styles/normal');
           state.amapInstance.remove(state.amapOverlays);
           state.amapOverlays = [];
+          const isDarkA = state.layer === 'dark';
 
           for (const l of filteredLegs()) {
             const path = (l.gcj02 || []).map(([lat, lng]) => [lng, lat]);
             if (path.length < 2) continue;
+            if (l.isTempBypass) {
+              state.amapOverlays.push(new AMap.Polyline({
+                path,
+                strokeColor: '#f59e0b',
+                strokeWeight: 3.5,
+                strokeStyle: 'dashed',
+                strokeDasharray: [10, 6],
+              }));
+              const mid = [(path[0][0] + path[path.length - 1][0]) / 2, (path[0][1] + path[path.length - 1][1]) / 2];
+              state.amapOverlays.push(new AMap.Marker({
+                position: mid,
+                content: '<div style="padding:2px 8px;border-radius:999px;border:1.5px dashed #fbbf24;background:rgba(15,23,42,.88);color:#fde68a;font-size:11px;font-weight:600;white-space:nowrap">待算路</div>',
+                offset: new AMap.Pixel(-24, -10),
+              }));
+              continue;
+            }
+            const hasFocusDay = state.highlightDayIndex != null;
+            const isHighlighted = hasFocusDay ? l.dayIndex === state.highlightDayIndex : state.dayFilter !== 'all';
+            const color = isDarkA
+              ? isHighlighted ? '#fb923c' : hasFocusDay ? '#38bdf8' : dayColor(l.dayIndex)
+              : dayColor(l.dayIndex);
+            if (isDarkA) {
+              state.amapOverlays.push(new AMap.Polyline({
+                path,
+                strokeColor: isHighlighted ? '#f97316' : color,
+                strokeWeight: isHighlighted ? 10 : 7,
+                strokeOpacity: isHighlighted ? 0.28 : 0.16,
+              }));
+            }
             state.amapOverlays.push(new AMap.Polyline({
               path,
-              strokeColor: dayColor(l.dayIndex),
-              strokeWeight: 4,
+              strokeColor: color,
+              strokeWeight: isHighlighted ? 4.5 : 3.5,
+              strokeOpacity: hasFocusDay && !isHighlighted ? 0.42 : 0.95,
               strokeStyle: (l.mode === 'transit' || l.mode === 'flight') ? 'dashed' : 'solid',
             }));
           }
@@ -2536,6 +2875,7 @@
               state.fittedOnce = true;
             }
           }
+          applyMapChromeState();
           renderPopup();
         } catch {
           state.engine = 'slippy';
@@ -2563,7 +2903,8 @@
           const gmaps = await loadGoogleSdk(state.mapConfig.googleMapsJsKey);
           slippyWrap.style.display = 'none';
           nativeEl.style.display = 'block';
-          document.getElementById('layer-ctrl').style.display = 'none';
+          document.getElementById('layer-ctrl').style.display = 'inline-flex';
+          engineBadge.textContent = 'Google';
           creditEl.textContent = '© Google Maps';
           if (!state.googleInstance) {
             const pvG = state.pendingPreservedView;
@@ -2572,6 +2913,7 @@
               center: pvG ? { lat: pvG.center.lat, lng: pvG.center.lng } : { lat: 35.68, lng: 139.76 },
               gestureHandling: 'greedy',
               disableDefaultUI: true,
+              styles: state.layer === 'dark' ? GOOGLE_DARK_STYLES : null,
             });
             if (pvG) {
               state.pendingPreservedView = null;
@@ -2614,14 +2956,39 @@
             state.pendingPreservedView = null;
             state.fittedOnce = true;
           }
+          state.googleInstance.setOptions?.({ styles: state.layer === 'dark' ? GOOGLE_DARK_STYLES : null });
           for (const ov of state.googleOverlays) ov.setMap(null);
           state.googleOverlays = [];
           const bounds = new gmaps.LatLngBounds();
+          const isDarkG = state.layer === 'dark';
 
           for (const l of filteredLegs()) {
             const path = (l.wgs84 || []).map(([lat, lng]) => ({ lat, lng }));
             if (path.length < 2) continue;
-            const poly = new gmaps.Polyline({ path, strokeColor: dayColor(l.dayIndex), strokeOpacity: 0.9, strokeWeight: 4, map: state.googleInstance });
+            if (l.isTempBypass) {
+              const poly = new gmaps.Polyline({
+                path,
+                strokeOpacity: 0,
+                strokeColor: '#f59e0b',
+                icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.95, strokeColor: '#f59e0b', scale: 3.5 }, offset: '0', repeat: '14px' }],
+                map: state.googleInstance,
+              });
+              path.forEach((p) => bounds.extend(p));
+              state.googleOverlays.push(poly);
+              continue;
+            }
+            const hasFocusDay = state.highlightDayIndex != null;
+            const isHighlighted = hasFocusDay ? l.dayIndex === state.highlightDayIndex : state.dayFilter !== 'all';
+            const color = isDarkG
+              ? isHighlighted ? '#fb923c' : hasFocusDay ? '#38bdf8' : dayColor(l.dayIndex)
+              : dayColor(l.dayIndex);
+            const poly = new gmaps.Polyline({
+              path,
+              strokeColor: color,
+              strokeOpacity: hasFocusDay && !isHighlighted ? 0.42 : 0.94,
+              strokeWeight: isHighlighted ? 4.5 : 3.5,
+              map: state.googleInstance,
+            });
             path.forEach((p) => bounds.extend(p));
             state.googleOverlays.push(poly);
           }
@@ -2714,6 +3081,7 @@
             state.googleInstance.fitBounds(bounds);
             state.fittedOnce = true;
           }
+          applyMapChromeState();
           renderPopup();
         } catch {
           state.engine = 'slippy';
@@ -2872,9 +3240,127 @@
       });
       btnPick.addEventListener('click', () => setPickMode(!state.pickMode));
       btnPickCancel.addEventListener('click', () => setPickMode(false));
+      // Route Cruise ("沿线预演"): glide a glowing beacon along visible polylines with auto-hidden HUD
+      let cruiseRaf = 0;
+      let cruiseSamples = [];
+      let cruiseProgress = 0;
+      let cruiseLastTs = 0;
+      let cruiseDurationMs = 12000;
+
+      function buildCruiseSamples() {
+        const out = [];
+        const stopsById = new Map((state.mapData?.stops || []).map((s) => [s.id, s]));
+        const legs = filteredLegs().filter((l) => Array.isArray(l.wgs84) && l.wgs84.length >= 2);
+        if (legs.length) {
+          for (const l of legs) {
+            const toStop = stopsById.get(l.toStopId);
+            const fromStop = stopsById.get(l.fromStopId);
+            const label = toStop ? `D${l.dayIndex} · 前往 ${toStop.name}` : fromStop ? `D${l.dayIndex} · ${fromStop.name}` : `Day ${l.dayIndex}`;
+            const pts = l.wgs84;
+            const step = Math.max(1, Math.floor(pts.length / 40));
+            for (let i = 0; i < pts.length; i += step) {
+              out.push({ lat: pts[i][0], lng: pts[i][1], label });
+            }
+            const last = pts[pts.length - 1];
+            out.push({ lat: last[0], lng: last[1], label });
+          }
+        } else {
+          for (const s of filteredStops()) {
+            if (s.wgs84) out.push({ lat: s.wgs84.lat, lng: s.wgs84.lng, label: `D${s.dayIndex} · ${s.name}` });
+          }
+        }
+        return out;
+      }
+
+      function stopCruise(silent = false) {
+        if (cruiseRaf) {
+          cancelAnimationFrame(cruiseRaf);
+          cruiseRaf = 0;
+        }
+        const wasActive = state.cruiseActive;
+        state.cruiseActive = false;
+        state.cruisePaused = false;
+        state.cruiseCoord = null;
+        cruiseSamples = [];
+        applyMapChromeState();
+        if (state.engine === 'slippy') scheduleSlippyRender();
+        if (wasActive && !silent) {
+          emitParent({ type: 'cruiseState', active: false });
+        }
+      }
+
+      function stepCruiseFrame(ts) {
+        if (!state.cruiseActive || cruiseSamples.length < 2) {
+          stopCruise();
+          return;
+        }
+        if (!cruiseLastTs) cruiseLastTs = ts;
+        const dt = Math.min(80, Math.max(0, ts - cruiseLastTs));
+        cruiseLastTs = ts;
+        if (!state.cruisePaused) {
+          cruiseProgress = Math.min(1, cruiseProgress + dt / cruiseDurationMs);
+          const pos = cruiseProgress * (cruiseSamples.length - 1);
+          const idx = Math.min(cruiseSamples.length - 2, Math.floor(pos));
+          const frac = pos - idx;
+          const a = cruiseSamples[idx];
+          const b = cruiseSamples[idx + 1];
+          const lat = a.lat + (b.lat - a.lat) * frac;
+          const lng = a.lng + (b.lng - a.lng) * frac;
+          state.cruiseCoord = { lat, lng };
+          cruiseLabelEl.textContent = b.label || a.label || '沿线预演中';
+          cruiseProgEl.textContent = `${Math.round(cruiseProgress * 100)}%`;
+          if (state.engine === 'slippy') {
+            state.centerLat = lat;
+            state.centerLng = lng;
+            renderSlippy();
+          } else if (state.engine === 'amap' && state.amapInstance) {
+            const gPt = toGcj({ lat, lng }, 'wgs84');
+            if (gPt) state.amapInstance.setCenter([gPt.lng, gPt.lat]);
+          } else if (state.engine === 'google' && state.googleInstance) {
+            state.googleInstance.panTo({ lat, lng });
+          }
+          if (cruiseProgress >= 1) {
+            state.cruisePaused = true;
+            btnCruisePause.textContent = '▶';
+          }
+        }
+        cruiseRaf = requestAnimationFrame(stepCruiseFrame);
+      }
+
+      function startCruise() {
+        const samples = buildCruiseSamples();
+        if (samples.length < 2) return;
+        stopCruise(true);
+        cruiseSamples = samples;
+        cruiseProgress = 0;
+        cruiseLastTs = 0;
+        cruiseDurationMs = Math.max(8000, Math.min(20000, samples.length * 110));
+        state.cruiseActive = true;
+        state.cruisePaused = false;
+        state.cruiseCoord = { lat: samples[0].lat, lng: samples[0].lng };
+        if (state.engine === 'slippy') {
+          state.zoom = Math.max(state.zoom, 7.2);
+          state.centerLat = samples[0].lat;
+          state.centerLng = samples[0].lng;
+        }
+        applyMapChromeState();
+        emitParent({ type: 'cruiseState', active: true });
+        cruiseRaf = requestAnimationFrame(stepCruiseFrame);
+      }
+
+      btnCruisePause.addEventListener('click', () => {
+        if (!state.cruiseActive) return;
+        if (cruiseProgress >= 1) cruiseProgress = 0;
+        state.cruisePaused = !state.cruisePaused;
+        cruiseLastTs = 0;
+        applyMapChromeState();
+      });
+      btnCruiseStop.addEventListener('click', () => stopCruise());
+
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-          if (state.pickInspect) dismissPickInspect();
+          if (state.cruiseActive) stopCruise();
+          else if (state.pickInspect) dismissPickInspect();
           else if (state.pickMode) setPickMode(false);
           else if (state.searchResults.length) clearSearch();
         }
@@ -2886,6 +3372,7 @@
       let lastPointerWasDrag = false;
       slippyWrap.addEventListener('pointerdown', (e) => {
         if (e.target.closest('.pin-dot, .draft-route-pill, .draft-pin-wrap')) return;
+        if (state.cruiseActive) stopCruise();
         moved = false;
         lastPointerWasDrag = false;
         drag = { x: e.clientX, y: e.clientY, lat: state.centerLat, lng: state.centerLng, z: state.zoom };
@@ -2949,6 +3436,7 @@
       // Silky-smooth cursor-anchored trackpad / pinch / mouse wheel zoom
       slippyWrap.addEventListener('wheel', (e) => {
         e.preventDefault();
+        if (state.cruiseActive) stopCruise();
         const rect = slippyWrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
@@ -3019,6 +3507,12 @@
           notifyViewportChanged();
         }
       });
+      btnFocus.addEventListener('click', () => {
+        if (state.cruiseActive) stopCruise();
+        state.focusMode = !state.focusMode;
+        applyMapChromeState();
+        emitParent({ type: 'toggleFocusMode', value: state.focusMode });
+      });
       btnToggleRoutes.addEventListener('click', () => {
         state.showRoutes = !state.showRoutes;
         syncVisControls();
@@ -3035,16 +3529,16 @@
         emitParent({ type: 'toggleMapLayer', key: 'drafts', value: state.showDrafts });
         chooseAndRender();
       });
-      btnStd.addEventListener('click', () => {
-        state.layer = 'std';
-        btnStd.classList.add('on'); btnTopo.classList.remove('on');
-        if (state.engine === 'slippy') renderSlippy();
-      });
-      btnTopo.addEventListener('click', () => {
-        state.layer = 'topo';
-        btnTopo.classList.add('on'); btnStd.classList.remove('on');
-        if (state.engine === 'slippy') renderSlippy();
-      });
+      function setMapLayer(nextLayer) {
+        if (nextLayer !== 'std' && nextLayer !== 'topo' && nextLayer !== 'dark') return;
+        state.layer = nextLayer;
+        applyMapChromeState();
+        emitParent({ type: 'setMapLayer', layer: state.layer });
+        chooseAndRender();
+      }
+      btnStd.addEventListener('click', () => setMapLayer('std'));
+      btnTopo.addEventListener('click', () => setMapLayer('topo'));
+      btnDark.addEventListener('click', () => setMapLayer('dark'));
 
       window.addEventListener('resize', () => {
         if (state.engine === 'slippy') scheduleSlippyRender();
@@ -3285,9 +3779,19 @@
           return;
         }
 
+        if (msg.type === 'travel-cruise-start') {
+          startCruise();
+          return;
+        }
+
         if (msg.type !== 'travel-map-state') return;
         const nextDay = typeof msg.dayFilter === 'string' ? msg.dayFilter : 'all';
         const nextViewportKey = typeof msg.viewportKey === 'string' ? msg.viewportKey : nextDay;
+        if (msg.mapLayer === 'std' || msg.mapLayer === 'topo' || msg.mapLayer === 'dark') state.layer = msg.mapLayer;
+        if (typeof msg.focusMode === 'boolean') state.focusMode = msg.focusMode;
+        if (typeof msg.leftHudOpen === 'boolean') state.leftHudOpen = msg.leftHudOpen;
+        state.highlightDayIndex = Number.isFinite(Number(msg.highlightDayIndex)) && Number(msg.highlightDayIndex) >= 1 ? Math.floor(Number(msg.highlightDayIndex)) : null;
+        if (typeof msg.mapScope === 'string') state.mapScope = msg.mapScope;
         const nextData = sanitizeMapData(msg.mapData);
         const stopPart = (nextData?.stops || [])
           .map((s) => `${s.id}:${s.wgs84 ? s.wgs84.lat.toFixed(5) + ',' + s.wgs84.lng.toFixed(5) : ''}`)
@@ -3336,6 +3840,7 @@
           state.fittedOnce = false;
         }
         if (dayChanged || viewportKeyChanged || tripChanged) {
+          if (state.cruiseActive) stopCruise(true);
           state.draftCoord = null;
           state.pickInspect = null;
         }

@@ -254,10 +254,98 @@
 
   /** Empty current topic right card */
   PDL_COMPONENTS['plugin:travel/tripIndex'] = () => `
-    <div class="tr-empty-side">
+    <div class="tr-empty-side tr-hud-float-right">
       <button type="button" class="tr-btn primary" data-act="plugin:travel/openTripDialog">＋ 新建方案</button>
-      <div class="tr-muted">也可直接在左侧地图搜点或点「标点」开始。</div>
+      <div class="tr-muted">也可直接在地图搜点或点「标点」开始。</div>
     </div>`;
+
+  /**
+   * Floating Left HUD + Top-Center Scope Pill over Full-Bleed Map Stage
+   */
+  PDL_COMPONENTS['plugin:travel/mapHudLeft'] = (props) => {
+    if (!props || props.focusMode) return '';
+    const hasTrip = !!props.hasTrip;
+    const leftOpen = props.leftHudOpen !== false;
+    const menuOpen = !!props.planMenuOpen;
+    const tab = props.tab || 'map';
+    const title = props.title || '行程规划';
+    const subtitle = props.subtitle || '';
+    const planOptions = Array.isArray(props.planOptions) ? props.planOptions : [];
+    const activeTripId = props.activeTripId || '';
+    const mapScope = props.mapScope || 'full';
+    const hasLongHaul = !!props.hasLongHaul;
+
+    const planSelectHtml = planOptions.length > 1
+      ? `<select id="tr-plan-select" class="tr-hud-select" data-change="plugin:travel/selectPlan" aria-label="切换方案">
+          ${planOptions
+            .map(([id, label]) => `<option value="${h(id)}" ${id === activeTripId ? 'selected' : ''}>${h(label)}</option>`)
+            .join('')}
+         </select>`
+      : '';
+
+    const planPopHtml = menuOpen
+      ? `<div class="tr-hud-plan-pop" role="dialog" aria-label="方案管理">
+          ${planSelectHtml}
+          <div class="tr-hud-plan-acts">
+            ${
+              hasTrip
+                ? `<button type="button" class="tr-mini-btn" data-act="plugin:travel/openNewTripDialog">＋ 新建</button>
+                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/openTripDialog">✎ 编辑</button>
+                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/recompute" ${props.busy ? 'disabled' : ''}>↻ 重算</button>
+                   <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openSyncModal" ${props.busy ? 'disabled' : ''}>同步手机</button>
+                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>
+                   <button type="button" class="tr-mini-btn danger" data-act="plugin:travel/confirmDeleteCurrentPlan" ${props.busy ? 'disabled' : ''}>删除</button>`
+                : `<button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openTripDialog">＋ 新建方案</button>
+                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>`
+            }
+          </div>
+        </div>`
+      : '';
+
+    const railHtml = leftOpen && hasTrip
+      ? `<nav class="tr-hud-rail" aria-label="视图切换">
+          <button type="button" class="tr-rail-btn ${tab === 'map' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="map" title="路线与地图">
+            <span class="tr-rail-ic" aria-hidden="true">⌖</span>
+            <span>路线</span>
+          </button>
+          <button type="button" class="tr-rail-btn ${tab === 'schedule' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="schedule" title="日程安排">
+            <span class="tr-rail-ic" aria-hidden="true">◫</span>
+            <span>日程</span>
+          </button>
+          <button type="button" class="tr-rail-btn ${tab === 'checklist' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="checklist" title="准备清单">
+            <span class="tr-rail-ic" aria-hidden="true">☑</span>
+            <span>清单</span>
+          </button>
+        </nav>`
+      : '';
+
+    const scopePillHtml = hasTrip
+      ? `<div class="tr-hud-scope-pill" role="group" aria-label="地图视角">
+          <button type="button" class="tr-scope-btn ${mapScope === 'full' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="full" title="查看全部行程含大交通">全程</button>
+          ${
+            hasLongHaul
+              ? `<button type="button" class="tr-scope-btn ${mapScope === 'main' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="main" title="聚焦目的地地面主行程，隐藏跨省航班/远端起降连线">主段</button>`
+              : ''
+          }
+          <button type="button" class="tr-scope-btn ${mapScope === 'day' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="day" title="聚焦单日行程">单日</button>
+        </div>`
+      : '';
+
+    return `
+      <div class="tr-hud-top-left">
+        <div class="tr-hud-head-bar">
+          <button type="button" class="tr-hud-menu-btn ${leftOpen ? 'on' : ''}" data-act="plugin:travel/toggleLeftHud" title="${leftOpen ? '收起左侧菜单' : '展开左侧菜单'}" aria-label="收起或展开左侧菜单">≡</button>
+          <button type="button" class="tr-hud-title-btn" data-act="plugin:travel/togglePlanMenu" title="切换方案与同步操作">
+            <span class="tr-hud-title-main">${h(title)}</span>
+            ${subtitle ? `<span class="tr-hud-title-sub">${h(subtitle)}</span>` : ''}
+            <span class="tr-hud-caret" aria-hidden="true">▾</span>
+          </button>
+        </div>
+        ${planPopHtml}
+        ${railHtml}
+      </div>
+      ${scopePillHtml}`;
+  };
 
   /** All-plans list view (`scope === 'all'`) */
   PDL_COMPONENTS['plugin:travel/tripList'] = (props) => {
@@ -281,22 +369,45 @@
   };
 
   /**
-   * Tab 1 Right Panel: Date Range + Minimal Route Sequence List (click to expand inline notes/details)
+   * Tab 1 Right Panel: Collapsible Floating Route Drawer (date range, day stepper, temp stop skip A->C, candidates, route cruise)
    */
   PDL_COMPONENTS['plugin:travel/routePanel'] = (props) => {
     const bundle = props?.bundle;
     if (!bundle) return '';
+    if (props?.focusMode) return '';
     const { stops = [], legs = [] } = bundle;
+    const isFloating = !!props?.floating;
+    const isOpen = props?.open !== false;
     const visibleDays = sortDaysCanonical((props?.visibleDays || bundle.days || []).filter((d) => d.dayIndex >= 1));
     const selectedStopId = props?.selectedStopId || '';
+    const longHaulExcludedSet = new Set(Array.isArray(props?.longHaulExcludedIds) ? props.longHaulExcludedIds : []);
+    const tempSkippedSet = new Set(Array.isArray(props?.tempSkippedIds) ? props.tempSkippedIds : []);
+    const bypassByFromId = props?.bypassByFromId && typeof props.bypassByFromId === 'object' ? props.bypassByFromId : {};
     const legByPair = new Map();
     for (const l of legs) legByPair.set(`${l.fromStopId}->${l.toStopId}`, l);
+
     const orderedRouteStops = [];
     for (const day of visibleDays) {
-      for (const s of stops.filter((x) => x.dayIndex === day.dayIndex && x.kind !== 'prep' && x.status !== 'skipped')) {
+      for (const s of stops.filter(
+        (x) =>
+          x.dayIndex === day.dayIndex &&
+          x.kind !== 'prep' &&
+          x.status !== 'skipped' &&
+          !longHaulExcludedSet.has(x.id),
+      )) {
         orderedRouteStops.push(s);
       }
     }
+    const activeStopCount = orderedRouteStops.filter((s) => !tempSkippedSet.has(s.id)).length;
+
+    if (isFloating && !isOpen) {
+      return `
+        <button type="button" class="tr-route-collapsed-pill" data-act="plugin:travel/toggleRightHud" title="展开途经点浮窗">
+          <span>途经点 · ${activeStopCount} 站</span>
+          <span aria-hidden="true">◂</span>
+        </button>`;
+    }
+
     const nextStopById = new Map();
     for (let i = 0; i < orderedRouteStops.length - 1; i++) {
       nextStopById.set(orderedRouteStops[i].id, orderedRouteStops[i + 1].id);
@@ -304,28 +415,44 @@
 
     const groupsHtml = visibleDays
       .map((day) => {
-        const dayStops = stops.filter((s) => s.dayIndex === day.dayIndex && s.kind !== 'prep' && s.status !== 'skipped');
+        const dayStops = stops.filter(
+          (s) =>
+            s.dayIndex === day.dayIndex &&
+            s.kind !== 'prep' &&
+            s.status !== 'skipped' &&
+            !longHaulExcludedSet.has(s.id),
+        );
         if (!dayStops.length) return '';
         const color = dayColor(day.dayIndex);
         const dayTag = day.date ? `D${day.dayIndex} · ${day.date.slice(5)}` : `Day ${day.dayIndex}`;
         const itemsHtml = dayStops
           .map((stop, idx) => {
+            const isSkipped = tempSkippedSet.has(stop.id);
             const nextId = nextStopById.get(stop.id);
-            const leg = nextId ? legByPair.get(`${stop.id}->${nextId}`) : undefined;
-            const isSelected = stop.id === selectedStopId;
+            const nextIsSkipped = nextId ? tempSkippedSet.has(nextId) : false;
+            const bypass = !isSkipped ? bypassByFromId[stop.id] : null;
+            // Strict rule: if current or next stop is temp-skipped, NEVER display stale old leg distance/duration!
+            const leg = !isSkipped && nextId && !nextIsSkipped ? legByPair.get(`${stop.id}->${nextId}`) : undefined;
+            const isSelected = !isSkipped && stop.id === selectedStopId;
             const badgeText = stop.kind === 'origin' ? '起' : stop.kind === 'return' ? '终' : String(idx + 1);
             const legInfo = leg
               ? [MODE_LABELS[leg.mode] || leg.mode, fmtDist(leg.distanceMeters), fmtDur(leg.durationSeconds)].filter(Boolean).join(' · ')
               : '';
+            const bypassHtml = bypass
+              ? `<div class="tr-route-leg bypass" data-bypass-from="${h(stop.id)}" data-bypass-to="${h(bypass.toId)}">┆ 直连「${h(bypass.toName)}」· 待算路</div>`
+              : '';
 
+            const itemCls = ['tr-route-item', isSelected ? 'selected' : '', isSkipped ? 'temp-skipped' : ''].filter(Boolean).join(' ');
             return `
-              <div class="tr-route-item ${isSelected ? 'selected' : ''}" data-stop-id="${h(stop.id)}">
-                <button type="button" class="tr-route-row" data-act="plugin:travel/toggleRouteStop" data-stop-id="${h(stop.id)}">
-                  <span class="tr-route-dot" style="background:${color}">${h(badgeText)}</span>
+              <div class="${itemCls}" data-stop-id="${h(stop.id)}">
+                <button type="button" class="tr-route-row" data-act="plugin:travel/toggleRouteStop" data-stop-id="${h(stop.id)}" ${isSkipped ? 'disabled' : ''}>
+                  <span class="tr-route-dot" style="background:${isSkipped ? 'var(--fg-muted)' : color}">${h(badgeText)}</span>
                   <span class="tr-route-name">${h(stop.name)}</span>
                 </button>
+                <button type="button" class="tr-route-skip-btn ${isSkipped ? 'restore' : ''}" data-act="plugin:travel/toggleSkipStop" data-stop-id="${h(stop.id)}" title="${isSkipped ? '恢复该点位' : '临时跳过该点位（不改原日程与同步）'}">${isSkipped ? '恢复' : '跳过'}</button>
               </div>
-              ${legInfo ? `<div class="tr-route-leg">↓ ${h(legInfo)}</div>` : ''}`;
+              ${legInfo ? `<div class="tr-route-leg">↓ ${h(legInfo)}</div>` : ''}
+              ${bypassHtml}`;
           })
           .join('');
 
@@ -403,16 +530,50 @@
         </div>`
       : '';
 
+    const stepper = props?.activeDayStepper;
+    const stepperHtml = stepper
+      ? `<div class="tr-day-stepper">
+          <button type="button" class="tr-icon-btn" data-act="plugin:travel/stepFocusDay" data-delta="-1" ${stepper.hasPrev ? '' : 'disabled'} aria-label="上一天">‹</button>
+          <span class="tr-day-stepper-label">${h(stepper.label)}</span>
+          <button type="button" class="tr-icon-btn" data-act="plugin:travel/stepFocusDay" data-delta="1" ${stepper.hasNext ? '' : 'disabled'} aria-label="下一天">›</button>
+        </div>`
+      : '';
+
+    const skippedBannerHtml = tempSkippedSet.size > 0
+      ? `<div class="tr-skip-banner">
+          <span>试排中（已跳过 ${tempSkippedSet.size} 站）· 虚线仅示意衔接，原日程与同步不变</span>
+          <button type="button" class="tr-mini-btn" data-act="plugin:travel/clearTempSkipped">恢复全部</button>
+        </div>`
+      : '';
+
+    const cruiseBtnHtml = isFloating && props?.canCruise
+      ? `<button type="button" class="tr-cruise-btn" data-act="plugin:travel/startRouteCruise" title="收起浮窗并沿当前可见路线巡航浏览">▶ 沿线预演</button>`
+      : '';
+
+    const drawerHeaderHtml = isFloating
+      ? `<div class="tr-drawer-head">
+          <span class="tr-drawer-title">途经点 <span class="tr-muted">${activeStopCount} 站</span></span>
+          <div class="tr-drawer-head-acts">
+            <button type="button" class="tr-icon-btn" data-act="plugin:travel/openAddStopDialog" title="添加点位" aria-label="添加点位">＋</button>
+            <button type="button" class="tr-icon-btn" data-act="plugin:travel/toggleRightHud" title="收起途经点浮窗" aria-label="收起途经点浮窗">⇥</button>
+          </div>
+        </div>`
+      : '';
+
     return `
-      <div class="tr-route-panel">
+      <div class="tr-route-panel ${isFloating ? 'floating' : ''}">
+        ${drawerHeaderHtml}
         <div class="tr-panel-bar">
           ${renderRangePicker(props?.rangePicker)}
-          <button type="button" class="tr-icon-btn" data-act="plugin:travel/openAddStopDialog" title="添加点位" aria-label="添加点位">＋</button>
+          ${!isFloating ? `<button type="button" class="tr-icon-btn" data-act="plugin:travel/openAddStopDialog" title="添加点位" aria-label="添加点位">＋</button>` : ''}
         </div>
+        ${stepperHtml}
         <div class="tr-scroll-body">
           ${draftSectionHtml}
           ${groupsHtml || (draftTotal ? '' : '<div class="tr-muted tr-pad">该范围内暂无点位。</div>')}
         </div>
+        ${skippedBannerHtml}
+        ${cruiseBtnHtml}
       </div>`;
   };
 
