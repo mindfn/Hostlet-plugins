@@ -71,87 +71,10 @@
           "when": "$.loading"
         },
         {
-          "type": "toolbar",
-          "when": "$.showTopChrome",
-          "items": [
-            {
-              "type": "seg",
-              "value": "$.scope",
-              "act": "plugSet",
-              "args": { "k": "scope" },
-              "options": [
-                { "v": "current", "label": "t:travel.scopeCurrent" },
-                { "v": "all", "label": "t:travel.scopeAll" }
-              ]
-            },
-            {
-              "type": "seg",
-              "value": "$.tab",
-              "act": "plugSet",
-              "args": { "k": "tab" },
-              "when": "$.showCurrentTrip",
-              "options": [
-                { "v": "map", "label": "t:travel.tabMap" },
-                { "v": "schedule", "label": "t:travel.tabSchedule" },
-                { "v": "checklist", "label": "t:travel.tabChecklist" }
-              ]
-            },
-            {
-              "type": "select",
-              "id": "tr-plan-select",
-              "label": "切换方案",
-              "value": "$.activeTripId",
-              "options": "$.planOptions",
-              "change": "plugin:travel/selectPlan",
-              "when": "$.showPlanSelect"
-            },
-            {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "plus",
-              "label": "t:travel.createTrip",
-              "act": "plugin:travel/openNewTripDialog",
-              "when": "$.showCurrentTrip"
-            },
-            {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "pen",
-              "label": "t:travel.editTrip",
-              "act": "plugin:travel/openTripDialog",
-              "when": "$.showCurrentTrip"
-            },
-            {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "delete",
-              "label": "t:travel.deleteTrip",
-              "act": "plugin:travel/confirmDeleteCurrentPlan",
-              "when": "$.showCurrentTrip",
-              "disabled": "$.busy"
-            },
-            {
-              "type": "grow"
-            },
-            {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "refresh",
-              "label": "t:travel.recompute",
-              "act": "plugin:travel/recompute",
-              "when": "$.showCurrentTrip",
-              "disabled": "$.busy"
-            },
-            {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "link",
-              "label": "t:travel.syncPhone",
-              "act": "plugin:travel/openSyncModal",
-              "when": "$.showCurrentTrip",
-              "disabled": "$.busy"
-            }
-          ]
+          "type": "component",
+          "use": "plugin:travel/topHeader",
+          "props": "$.topHeaderProps",
+          "when": "$.showTopChrome"
         },
         {
           "type": "box",

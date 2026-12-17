@@ -2174,8 +2174,8 @@
         skipBtn.type = 'button';
         skipBtn.className = 'hud-btn';
         skipBtn.setAttribute('data-popup-act', 'skip');
-        skipBtn.title = '临时跳过此点位（仅在当前视图隐藏并示意直连，不改日程与同步）';
-        skipBtn.textContent = '跳过';
+        skipBtn.title = '仅在当前地图临时隐藏并示意直连，不改日程与同步';
+        skipBtn.textContent = '隐藏';
         skipBtn.addEventListener('click', () => {
           state.selectedStopId = '';
           renderPopup();

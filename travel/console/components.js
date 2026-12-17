@@ -259,6 +259,102 @@
       <div class="tr-muted">也可直接在地图搜点或点「标点」开始。</div>
     </div>`;
 
+  const EYE_OPEN_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF_SVG =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
+
+  function renderPlanPopover(props) {
+    if (!props?.planMenuOpen) return '';
+    const hasTrip = !!props.hasTrip;
+    const planOptions = Array.isArray(props.planOptions) ? props.planOptions : [];
+    const activeTripId = props.activeTripId || '';
+    const planSelectHtml =
+      planOptions.length > 1
+        ? `<select id="tr-plan-select" class="tr-hud-select" data-change="plugin:travel/selectPlan" aria-label="切换方案">
+            ${planOptions
+              .map(([id, label]) => `<option value="${h(id)}" ${id === activeTripId ? 'selected' : ''}>${h(label)}</option>`)
+              .join('')}
+           </select>`
+        : '';
+    return `<div class="tr-hud-plan-pop" role="dialog" aria-label="方案管理">
+      ${planSelectHtml}
+      <div class="tr-hud-plan-acts">
+        ${
+          hasTrip
+            ? `<button type="button" class="tr-mini-btn" data-act="plugin:travel/openNewTripDialog">＋ 新建</button>
+               <button type="button" class="tr-mini-btn" data-act="plugin:travel/openTripDialog">✎ 编辑</button>
+               <button type="button" class="tr-mini-btn" data-act="plugin:travel/recompute" ${props.busy ? 'disabled' : ''}>↻ 重算</button>
+               <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openSyncModal" ${props.busy ? 'disabled' : ''}>同步手机</button>
+               <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>
+               <button type="button" class="tr-mini-btn danger" data-act="plugin:travel/confirmDeleteCurrentPlan" ${props.busy ? 'disabled' : ''}>删除</button>`
+            : `<button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openTripDialog">＋ 新建方案</button>
+               <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>`
+        }
+      </div>
+    </div>`;
+  }
+
+  /**
+   * Unified Single-Row Top Header for Schedule / Checklist / All-Plans
+   * Left: view tabs (路线与地图 / 日程安排 / 准备清单) + compact plan menu pill
+   * Right: date range picker + primary add action (on Schedule) or sync (on Checklist)
+   */
+  PDL_COMPONENTS['plugin:travel/topHeader'] = (props) => {
+    if (!props) return '';
+    const scope = props.scope === 'all' ? 'all' : 'current';
+    const hasTrip = !!props.hasTrip;
+    const tab = props.tab || 'schedule';
+    const title = props.title || '行程规划';
+
+    if (scope === 'all') {
+      return `
+        <header class="tr-top-header">
+          <div class="tr-top-left">
+            ${
+              hasTrip
+                ? `<button type="button" class="tr-top-back-btn" data-act="plugin:travel/switchViewScope" data-scope="current">← 返回当前方案</button>`
+                : ''
+            }
+            <span class="tr-top-scope-title">全部方案</span>
+          </div>
+          <div class="tr-top-right">
+            <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openNewTripDialog">＋ 新建方案</button>
+          </div>
+        </header>`;
+    }
+
+    const planPopHtml = renderPlanPopover(props);
+    const rightHtml =
+      tab === 'schedule'
+        ? `${renderRangePicker(props.rangePicker)}
+           <button type="button" class="tr-mini-btn primary tr-top-add-btn" data-act="plugin:travel/openAddActivityDialog">＋ 添加活动</button>`
+        : tab === 'checklist'
+          ? `<button type="button" class="tr-mini-btn" data-act="plugin:travel/openSyncModal" ${props.busy ? 'disabled' : ''}>同步手机</button>`
+          : '';
+
+    return `
+      <header class="tr-top-header">
+        <div class="tr-top-left">
+          <nav class="tr-top-tabs" role="tablist" aria-label="视图切换">
+            <button type="button" class="tr-top-tab ${tab === 'map' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="map">路线与地图</button>
+            <button type="button" class="tr-top-tab ${tab === 'schedule' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="schedule">日程安排</button>
+            <button type="button" class="tr-top-tab ${tab === 'checklist' ? 'on' : ''}" data-act="plugin:travel/switchViewTab" data-tab="checklist">准备清单</button>
+          </nav>
+          <div class="tr-top-plan-wrap">
+            <button type="button" class="tr-top-plan-btn" data-act="plugin:travel/togglePlanMenu" title="切换方案、编辑、重算或同步手机">
+              <span class="tr-top-plan-name">${h(title)}</span>
+              <span class="tr-hud-caret" aria-hidden="true">▾</span>
+            </button>
+            ${planPopHtml}
+          </div>
+        </div>
+        <div class="tr-top-right">
+          ${rightHtml}
+        </div>
+      </header>`;
+  };
+
   /**
    * Floating Left HUD + Top-Center Scope Pill over Full-Bleed Map Stage
    */
@@ -266,41 +362,13 @@
     if (!props || props.focusMode) return '';
     const hasTrip = !!props.hasTrip;
     const leftOpen = props.leftHudOpen !== false;
-    const menuOpen = !!props.planMenuOpen;
     const tab = props.tab || 'map';
     const title = props.title || '行程规划';
     const subtitle = props.subtitle || '';
-    const planOptions = Array.isArray(props.planOptions) ? props.planOptions : [];
-    const activeTripId = props.activeTripId || '';
     const mapScope = props.mapScope || 'full';
     const hasLongHaul = !!props.hasLongHaul;
 
-    const planSelectHtml = planOptions.length > 1
-      ? `<select id="tr-plan-select" class="tr-hud-select" data-change="plugin:travel/selectPlan" aria-label="切换方案">
-          ${planOptions
-            .map(([id, label]) => `<option value="${h(id)}" ${id === activeTripId ? 'selected' : ''}>${h(label)}</option>`)
-            .join('')}
-         </select>`
-      : '';
-
-    const planPopHtml = menuOpen
-      ? `<div class="tr-hud-plan-pop" role="dialog" aria-label="方案管理">
-          ${planSelectHtml}
-          <div class="tr-hud-plan-acts">
-            ${
-              hasTrip
-                ? `<button type="button" class="tr-mini-btn" data-act="plugin:travel/openNewTripDialog">＋ 新建</button>
-                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/openTripDialog">✎ 编辑</button>
-                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/recompute" ${props.busy ? 'disabled' : ''}>↻ 重算</button>
-                   <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openSyncModal" ${props.busy ? 'disabled' : ''}>同步手机</button>
-                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>
-                   <button type="button" class="tr-mini-btn danger" data-act="plugin:travel/confirmDeleteCurrentPlan" ${props.busy ? 'disabled' : ''}>删除</button>`
-                : `<button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openTripDialog">＋ 新建方案</button>
-                   <button type="button" class="tr-mini-btn" data-act="plugin:travel/switchViewScope" data-scope="all">全部方案</button>`
-            }
-          </div>
-        </div>`
-      : '';
+    const planPopHtml = renderPlanPopover(props);
 
     const railHtml = leftOpen && hasTrip
       ? `<nav class="tr-hud-rail" aria-label="视图切换">
@@ -320,14 +388,14 @@
       : '';
 
     const scopePillHtml = hasTrip
-      ? `<div class="tr-hud-scope-pill" role="group" aria-label="地图视角">
-          <button type="button" class="tr-scope-btn ${mapScope === 'full' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="full" title="查看全部行程含大交通">全程</button>
+      ? `<div class="tr-hud-scope-pill" role="group" aria-label="地图显示范围">
           ${
             hasLongHaul
-              ? `<button type="button" class="tr-scope-btn ${mapScope === 'main' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="main" title="聚焦目的地地面主行程，隐藏跨省航班/远端起降连线">主段</button>`
-              : ''
+              ? `<button type="button" class="tr-scope-btn ${mapScope === 'main' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="main" title="仅看目的地当地行程，隐藏跨省往返大交通">仅当地</button>
+                 <button type="button" class="tr-scope-btn ${mapScope === 'full' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="full" title="查看含出发地与返程大交通的完整路线">含往返</button>`
+              : `<button type="button" class="tr-scope-btn ${mapScope === 'full' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="full" title="查看全部行程点位">全部</button>`
           }
-          <button type="button" class="tr-scope-btn ${mapScope === 'day' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="day" title="聚焦单日行程">单日</button>
+          <button type="button" class="tr-scope-btn ${mapScope === 'day' ? 'on' : ''}" data-act="plugin:travel/setMapScope" data-scope="day" title="逐日聚焦单天行程，支持左右切天">按天</button>
         </div>`
       : '';
 
@@ -449,7 +517,7 @@
                   <span class="tr-route-dot" style="background:${isSkipped ? 'var(--fg-muted)' : color}">${h(badgeText)}</span>
                   <span class="tr-route-name">${h(stop.name)}</span>
                 </button>
-                <button type="button" class="tr-route-skip-btn ${isSkipped ? 'restore' : ''}" data-act="plugin:travel/toggleSkipStop" data-stop-id="${h(stop.id)}" title="${isSkipped ? '恢复该点位' : '临时跳过该点位（不改原日程与同步）'}">${isSkipped ? '恢复' : '跳过'}</button>
+                <button type="button" class="tr-route-vis-btn ${isSkipped ? 'hidden-stop' : ''}" data-act="plugin:travel/toggleSkipStop" data-stop-id="${h(stop.id)}" aria-pressed="${isSkipped ? 'true' : 'false'}" aria-label="${isSkipped ? '显示该点位' : '隐藏该点位'}" title="${isSkipped ? '恢复显示' : '临时隐藏'}">${isSkipped ? EYE_OFF_SVG : EYE_OPEN_SVG}</button>
               </div>
               ${legInfo ? `<div class="tr-route-leg">↓ ${h(legInfo)}</div>` : ''}
               ${bypassHtml}`;
@@ -541,8 +609,8 @@
 
     const skippedBannerHtml = tempSkippedSet.size > 0
       ? `<div class="tr-skip-banner">
-          <span>试排中（已跳过 ${tempSkippedSet.size} 站）· 虚线仅示意衔接，原日程与同步不变</span>
-          <button type="button" class="tr-mini-btn" data-act="plugin:travel/clearTempSkipped">恢复全部</button>
+          <span>已临时隐藏 ${tempSkippedSet.size} 站 · 虚线仅示意衔接，原日程与同步不变</span>
+          <button type="button" class="tr-mini-btn" data-act="plugin:travel/clearTempSkipped">全部显示</button>
         </div>`
       : '';
 
@@ -1020,20 +1088,18 @@
         : `<button type="button" class="tr-tl-fold-toggle active" data-act="plugin:travel/toggleTimelineCollapseAll" data-mode="collapse" title="折叠全日程无安排的连续空时段（共 ${collapsibleHoursTotal} 小时）">折叠空时段</button>`
       : '';
 
-    return `
-      <div class="tr-tl-page">
-        <div class="tr-panel-bar">
+    const topBarHtml = props?.hideTopBar
+      ? ''
+      : `<div class="tr-panel-bar">
           ${renderRangePicker(props?.rangePicker)}
           <div class="tr-tl-bar-actions">
-            ${foldToggleHtml}
-            <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放">
-              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度" aria-label="缩小时间刻度" ${hourPx <= 60 ? 'disabled' : ''}>－</button>
-              <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复默认刻度">${h(zoomTag)}</button>
-              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineIn" title="放大时间刻度" aria-label="放大时间刻度" ${hourPx >= 240 ? 'disabled' : ''}>＋</button>
-            </div>
             <button type="button" class="tr-mini-btn primary" data-act="plugin:travel/openAddActivityDialog">＋ 添加活动</button>
           </div>
-        </div>
+        </div>`;
+
+    return `
+      <div class="tr-tl-page">
+        ${topBarHtml}
         <div class="tr-tl-layout ${detailStop ? 'with-detail' : ''}">
           <div class="tr-tl-main" data-initial-scroll-px="${initialScrollPx}" data-axis-map="${h(axisMapJson)}">
             <div class="tr-tl-canvas" style="width:${canvasWidthPx}px;min-width:${canvasWidthPx}px">
@@ -1044,6 +1110,14 @@
               <div class="tr-tl-body">
                 ${rowsParts.join('') || '<div class="tr-muted tr-pad">暂无日程活动，点「＋ 添加活动」开始排期。</div>'}
               </div>
+            </div>
+          </div>
+          <div class="tr-tl-float-ctrl" role="group" aria-label="时间轴视图控制">
+            ${foldToggleHtml}
+            <div class="tr-tl-zoom" role="group" aria-label="时间轴缩放（支持双指捏合 / Ctrl+滚轮）">
+              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineOut" title="缩小时间刻度（支持双指捏合）" aria-label="缩小时间刻度" ${hourPx <= 50 ? 'disabled' : ''}>－</button>
+              <button type="button" class="tr-tl-zoom-val" data-act="plugin:travel/resetTimelineZoom" title="恢复 1x 默认刻度">${h(zoomTag)}</button>
+              <button type="button" class="tr-icon-btn" data-act="plugin:travel/zoomTimelineIn" title="放大时间刻度（支持双指捏合）" aria-label="放大时间刻度" ${hourPx >= 260 ? 'disabled' : ''}>＋</button>
             </div>
           </div>
           ${detailHtml}

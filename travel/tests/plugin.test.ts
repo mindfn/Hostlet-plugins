@@ -5952,9 +5952,10 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
       'main scope hides flight legs',
     );
     const hudHtml = g.PDL_COMPONENTS['plugin:travel/mapHudLeft'](vmMain.mapHudLeftProps);
-    assert.match(hudHtml, /全程/, 'scope pill renders 全程');
-    assert.match(hudHtml, /主段/, 'scope pill renders 主段 for long-haul trip');
-    assert.match(hudHtml, /单日/, 'scope pill renders 单日');
+    assert.match(hudHtml, /仅当地/, 'scope pill renders 仅当地 for long-haul trip');
+    assert.match(hudHtml, /含往返/, 'scope pill renders 含往返 for long-haul trip');
+    assert.match(hudHtml, /按天/, 'scope pill renders 按天');
+    assert.doesNotMatch(hudHtml, /主段/, 'ambiguous 主段 label removed in favor of 仅当地');
     assert.match(hudHtml, /tr-hud-rail/, 'vertical floating tab rail renders when leftHudOpen');
 
     // 2. Temporary skip middle stop 布尔津 (st_brq): drops BOTH stale old legs & draws explicit bypass 乌鲁木齐 -> 喀纳斯
@@ -5973,12 +5974,15 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
     assert.equal(currentBoard.bundle.legs.length, 4, 'backend bundle legs remain completely untouched');
 
     const drawerSkipHtml = g.PDL_COMPONENTS['plugin:travel/routePanel'](vmSkip.routePanelProps);
-    assert.match(drawerSkipHtml, /temp-skipped/, 'skipped stop stays visible as dimmed row with restore action');
-    assert.match(drawerSkipHtml, /恢复/, 'skipped stop offers restore button');
+    assert.match(drawerSkipHtml, /temp-skipped/, 'skipped stop stays visible as dimmed row with eye-off toggle');
+    assert.match(drawerSkipHtml, /tr-route-vis-btn hidden-stop/, 'hidden stop uses eye-off visibility icon button');
+    assert.match(drawerSkipHtml, /title="恢复显示"/, 'hidden stop eye icon exposes concise restore title');
+    assert.doesNotMatch(drawerSkipHtml, /data-tip=/, 'drawer visibility button avoids clipped right-edge data-tip');
     assert.match(drawerSkipHtml, /直连「喀纳斯」· 待算路/, 'drawer shows explicit A->C bypass cue');
     assert.doesNotMatch(drawerSkipHtml, /620\.0 km/, 'stale A->B distance MUST be removed when B is skipped');
     assert.doesNotMatch(drawerSkipHtml, /150\.0 km/, 'stale B->C distance MUST be removed when B is skipped');
-    assert.match(drawerSkipHtml, /试排中（已跳过 1 站）/, 'drawer renders temporary skip banner with clear-all button');
+    assert.match(drawerSkipHtml, /已临时隐藏 1 站/, 'drawer renders temporary hide banner with show-all button');
+    assert.match(drawerSkipHtml, /全部显示/, 'drawer banner offers 全部显示 restore button');
 
     // Restore all skipped stops
     bindings.actions.clearTempSkipped();
@@ -6127,7 +6131,7 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
       'view.mjs orders legs by visible stop sequence even when backend legs arrive out of order',
     );
 
-    // 5. Local trip without long-haul flight omits 主段 button and stays full
+    // 5. Local trip without long-haul flight omits 仅当地 / 含往返 and shows 全部 | 按天
     currentBoard = makeBoard(false);
     bindings.actions.clearDateRange();
     bindings.actions.setMapScope({ scope: 'full' });
@@ -6135,11 +6139,25 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
     assert.equal(vmLocal.mapHudLeftProps.hasLongHaul, false);
     assert.equal(vmLocal.mapHudLeftProps.mapScope, 'full');
     const localHudHtml = g.PDL_COMPONENTS['plugin:travel/mapHudLeft'](vmLocal.mapHudLeftProps);
-    assert.doesNotMatch(localHudHtml, /主段/, 'local trip omits 主段 button');
+    assert.doesNotMatch(localHudHtml, /仅当地/, 'local trip omits 仅当地 button');
+    assert.doesNotMatch(localHudHtml, /含往返/, 'local trip omits 含往返 button');
+    assert.match(localHudHtml, />全部</, 'local trip shows 全部 button');
+    assert.match(localHudHtml, />按天</, 'local trip shows 按天 button');
 
-    // 6. Switching to schedule tab restores top chrome cleanly
+    // 6. Switching to schedule tab shows unified single-row topHeader & hides duplicate timeline panel bar
     bindings.actions.switchViewTab({ tab: 'schedule' });
-    assert.equal(bindings.models.workbench().showTopChrome, true, 'non-map tab shows compact top toolbar');
+    const vmSched = bindings.models.workbench();
+    assert.equal(vmSched.showTopChrome, true, 'non-map tab shows unified top header');
+    assert.equal(vmSched.scheduleProps.hideTopBar, true, 'schedule tab suppresses redundant second top bar');
+    const topHeaderHtml = g.PDL_COMPONENTS['plugin:travel/topHeader'](vmSched.topHeaderProps);
+    assert.match(topHeaderHtml, /路线与地图/, 'unified header left renders 路线与地图');
+    assert.match(topHeaderHtml, /日程安排/, 'unified header left renders 日程安排');
+    assert.match(topHeaderHtml, /准备清单/, 'unified header left renders 准备清单');
+    assert.match(topHeaderHtml, /全部日期/, 'unified header right renders 全部日期');
+    assert.match(topHeaderHtml, /添加活动/, 'unified header right renders 添加活动');
+    const schedHtml = g.PDL_COMPONENTS['plugin:travel/scheduleTimeline'](vmSched.scheduleProps);
+    assert.doesNotMatch(schedHtml, /class="tr-panel-bar"/, 'scheduleTimeline omits second top bar when hideTopBar=true');
+    assert.match(schedHtml, /class="tr-tl-float-ctrl"/, 'scheduleTimeline renders bottom-right floating zoom & fold pill');
     assert.ok(renderCount > 0);
   } finally {
     g.S = prev.S;
@@ -6252,4 +6270,159 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
   const justAfter = hSkipped.sampleCruiseAt(segsSkipped, boundaryT + 1e-6);
   assert.ok(Math.abs(justBefore.lng - fStop.wgs84.lng) < 0.05, 'just before gap stays at 富蕴');
   assert.ok(Math.abs(justAfter.lng - bStop.wgs84.lng) < 0.05, 'just after gap jumps cleanly to 布尔津 without cross-gap interpolation');
+});
+
+test('travel 0.1.0-alpha.9: full-height timeline CSS, unified topHeader, eye visibility icons & cursor-anchored pinch/Ctrl+wheel zoom', async () => {
+  const css = readFileSync(new URL('../console/components.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /max-height:\s*calc\(100vh\s*-\s*230px\)/, 'timeline removes legacy fixed 100vh-230px cap so it fills 100% height');
+  assert.match(css, /\.tr-tl-float-ctrl/, 'timeline styles bottom-right floating zoom & fold pill');
+  assert.match(css, /\.tr-route-vis-btn/, 'route drawer styles compact eye visibility icon button');
+  assert.match(css, /\.tr-top-header/, 'non-map pages style unified single-row top header');
+
+  const pdl = JSON.parse(readFileSync(new URL('../console/pdl.json', import.meta.url), 'utf8'));
+  const headerBlock = pdl.views['travel.plan'].blocks.find((b: any) => b.use === 'plugin:travel/topHeader');
+  assert.ok(headerBlock, 'pdl.json uses unified plugin:travel/topHeader component');
+  assert.equal(pdl.views['travel.plan'].blocks.some((b: any) => b.type === 'toolbar'), false, 'pdl.json removes legacy bulky toolbar');
+
+  // Cursor-anchored trackpad pinch (ctrlKey + wheel) zoom keeps time under cursor stationary across folded columns
+  const { default: registerTravelView } = await import(
+    new URL('../console/view.mjs', import.meta.url).href + '?v=alpha9-wheel-test'
+  );
+  const g = globalThis as any;
+  const prev = {
+    S: g.S,
+    HL: g.HL,
+    VM: g.VM,
+    render: g.render,
+    window: g.window,
+    document: g.document,
+    PDL_COMPONENTS: g.PDL_COMPONENTS,
+    h: g.h,
+    requestAnimationFrame: g.requestAnimationFrame,
+  };
+  try {
+    g.PDL_COMPONENTS = {};
+    g.h = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    new Function(readFileSync(new URL('../console/components.js', import.meta.url), 'utf8'))();
+    const renderTl = g.PDL_COMPONENTS['plugin:travel/scheduleTimeline'];
+
+    const days = [{ dayIndex: 1, date: '2026-09-29', title: 'D1' }];
+    const stops = [
+      { id: 's1', dayIndex: 1, kind: 'sight', name: '早段', startTime: '08:00', endTime: '11:00', status: 'planned' },
+      { id: 's2', dayIndex: 1, kind: 'sight', name: '晚段', startTime: '14:00', endTime: '18:00', status: 'planned' },
+    ];
+    const trip = { id: 'trip_pinch', title: '捏合缩放测试', region: 'cn', defaultProvider: 'amap' };
+
+    g.S = { plug: { travel: { top_a9: { tab: 'schedule', tlHourPx: 100, tlCollapseEmpty: true } } } };
+    g.HL = { topic: { id: 'top_a9', title: '捏合测试' } };
+    g.VM = {
+      plugin: () => ({
+        board: {
+          hasTrip: true,
+          activeTripId: trip.id,
+          topicPlans: [{ id: trip.id, title: trip.title, isActive: true }],
+          trips: [],
+          mapConfig: {},
+          bundle: { trip, days, stops, legs: [], prepItems: [] },
+          mapData: { tripId: trip.id, stops: [], legs: [], draftMarkers: [], draftRoutes: [] },
+        },
+        load: false,
+        pending: false,
+      }),
+    };
+
+    const extractAxisMap = (hourPx: number) => {
+      const html = renderTl({
+        bundle: { trip, days, stops, legs: [], prepItems: [] },
+        visibleDays: days,
+        hourPx,
+        hideTopBar: true,
+      });
+      const m = /data-axis-map="([^"]+)"/.exec(html);
+      assert.ok(m);
+      return JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    };
+
+    let curMapObj = extractAxisMap(100);
+    const attrs = new Map<string, string>([
+      ['data-initial-scroll-px', '0'],
+      ['data-axis-map', JSON.stringify(curMapObj)],
+    ]);
+    const elListeners: Record<string, ((e: any) => void)[]> = {};
+    const mockTlEl: any = {
+      scrollLeft: 0,
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      getBoundingClientRect: () => ({ left: 100, top: 60 }),
+      querySelector: (sel: string) =>
+        sel === '.tr-tl-ruler'
+          ? { clientWidth: curMapObj.trackPx - 10 }
+          : sel === '.tr-tl-day-corner'
+            ? { offsetWidth: 88 }
+            : null,
+      addEventListener: (ev: string, fn: (e: any) => void) => { (elListeners[ev] ||= []).push(fn); },
+    };
+
+    g.document = {
+      addEventListener: () => {},
+      querySelector: (sel: string) => (sel === '.tr-tl-main' ? mockTlEl : null),
+      querySelectorAll: () => [],
+    };
+    g.window = { location: { origin: 'http://127.0.0.1:4170' }, addEventListener: () => {} };
+    g.requestAnimationFrame = (fn: () => void) => { fn(); return 1; };
+
+    let ctrl: any;
+    g.render = () => {
+      const hrPx = g.S.plug.travel.top_a9.tlHourPx;
+      curMapObj = extractAxisMap(hrPx);
+      attrs.set('data-axis-map', JSON.stringify(curMapObj));
+      ctrl.models.workbench();
+    };
+
+    ctrl = registerTravelView({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    ctrl.models.workbench();
+    assert.ok((elListeners.wheel || []).length > 0, '.tr-tl-main registers wheel listener for trackpad pinch / Ctrl+wheel zoom');
+
+    // Scroll to 200px, then pinch-zoom IN at clientX = 100 (left) + 88 (dayCol) + 250 (cursorViewX) = 438
+    mockTlEl.scrollLeft = 200;
+    (elListeners.scroll || []).forEach((fn) => fn({}));
+
+    const cursorViewX = 250;
+    const minUnderCursor = (scrollLeft: number, mapObj: any) => {
+      const domW = mapObj.trackPx - 10;
+      const axisPx = ((scrollLeft + cursorViewX) / domW) * mapObj.trackPx;
+      for (const [sHr, eHr, x0, w] of mapObj.segments) {
+        if (axisPx <= x0 + w + 1e-6) return sHr * 60 + ((axisPx - x0) / w) * (eHr - sHr) * 60;
+      }
+      return 1440;
+    };
+    const minBefore = minUnderCursor(mockTlEl.scrollLeft, curMapObj);
+
+    let prevented = false;
+    (elListeners.wheel || []).forEach((fn) =>
+      fn({ ctrlKey: true, metaKey: false, deltaMode: 0, deltaY: -60, clientX: 100 + 88 + cursorViewX, preventDefault: () => { prevented = true; } }),
+    );
+    assert.equal(prevented, true, 'Ctrl+wheel / trackpad pinch prevents browser page zoom');
+    const zoomedHourPx = g.S.plug.travel.top_a9.tlHourPx;
+    assert.ok(zoomedHourPx > 100 && zoomedHourPx <= 260, `expected smooth zoom-in > 100, got ${zoomedHourPx}`);
+    const minAfter = minUnderCursor(mockTlEl.scrollLeft, curMapObj);
+    assert.ok(Math.abs(minAfter - minBefore) < 2, `cursor-anchored pinch keeps time under pointer steady (before=${minBefore.toFixed(1)}, after=${minAfter.toFixed(1)})`);
+
+    // Plain wheel without ctrlKey/metaKey must NOT preventDefault (normal horizontal/vertical scroll stays intact)
+    let plainPrevented = false;
+    (elListeners.wheel || []).forEach((fn) =>
+      fn({ ctrlKey: false, metaKey: false, deltaMode: 0, deltaY: -60, clientX: 400, preventDefault: () => { plainPrevented = true; } }),
+    );
+    assert.equal(plainPrevented, false, 'plain wheel scroll is untouched');
+  } finally {
+    g.S = prev.S;
+    g.HL = prev.HL;
+    g.VM = prev.VM;
+    g.render = prev.render;
+    g.window = prev.window;
+    g.document = prev.document;
+    g.PDL_COMPONENTS = prev.PDL_COMPONENTS;
+    g.h = prev.h;
+    g.requestAnimationFrame = prev.requestAnimationFrame;
+  }
 });
