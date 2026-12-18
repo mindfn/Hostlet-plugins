@@ -99,21 +99,21 @@ test('ignore engine: head_changed respects ignoreSelf without blocking collabora
 
   // Self push suppressed under ignoreSelf=true (case-insensitive)
   assert.deepEqual(
-    evaluateIgnore({ eventType: 'head_changed', actor: 'MindFn' }, strict, 'mindfn'),
+    evaluateIgnore({ eventType: 'head_changed', actor: 'OctoCat' }, strict, 'octocat'),
     { ignored: true, reason: 'self_echo' },
   );
 
   // Other users, bots, and unknown commit actors are NOT dropped by allowAuthors/ignoreBots/onlyMentioned
-  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'bob' }, strict, 'mindfn').ignored, false);
-  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'dependabot[bot]', actorType: 'Bot' }, strict, 'mindfn').ignored, false);
-  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'unknown' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'bob' }, strict, 'octocat').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'dependabot[bot]', actorType: 'Bot' }, strict, 'octocat').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'unknown' }, strict, 'octocat').ignored, false);
 
   // Turning off ignoreSelf lets self pushes notify
   const selfAllowed = mergeIgnoreRules(strict, { ignoreSelf: false });
-  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'mindfn' }, selfAllowed, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'octocat' }, selfAllowed, 'octocat').ignored, false);
 
   // Critical non-author signals from self-authored PRs remain delivered
-  assert.equal(evaluateIgnore({ eventType: 'ci_terminal', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
-  assert.equal(evaluateIgnore({ eventType: 'conflict', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
-  assert.equal(evaluateIgnore({ eventType: 'state_changed', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'ci_terminal', actor: 'octocat' }, strict, 'octocat').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'conflict', actor: 'octocat' }, strict, 'octocat').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'state_changed', actor: 'octocat' }, strict, 'octocat').ignored, false);
 });

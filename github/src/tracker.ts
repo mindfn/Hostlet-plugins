@@ -516,6 +516,16 @@ export class GitHubTracker {
         signal,
       });
       const selfLogin = await this.api.getSelfLogin(signal).then((r) => r.login).catch(() => null);
+      if (
+        snapshot.kind === 'pr' &&
+        snapshot.headSha &&
+        binding.baseline.headSha &&
+        snapshot.headSha !== binding.baseline.headSha &&
+        snapshot.headActor === undefined &&
+        typeof this.api.fetchCommitActor === 'function'
+      ) {
+        snapshot.headActor = await this.api.fetchCommitActor(binding.repo, snapshot.headSha, signal).catch(() => null);
+      }
 
       const current = this.store.getTracking(binding.subjectKey);
       if (!current || current.createdAt !== binding.createdAt) {
@@ -550,17 +560,6 @@ export class GitHubTracker {
         : undefined;
       const effectiveRules = mergeIgnoreRules(this.getDefaultIgnore(), repoCfg?.ignore, itemOverride);
       const kindRule = this.repoRuleFor(current);
-
-      if (
-        snapshot.kind === 'pr' &&
-        snapshot.headSha &&
-        current.baseline.headSha &&
-        snapshot.headSha !== current.baseline.headSha &&
-        snapshot.headActor === undefined &&
-        typeof this.api.fetchCommitActor === 'function'
-      ) {
-        snapshot.headActor = await this.api.fetchCommitActor(current.repo, snapshot.headSha, signal).catch(() => null);
-      }
 
       const deltas = diffSnapshot(current.baseline, snapshot);
       const deliverable: DetectedDelta[] = [];

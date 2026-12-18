@@ -258,10 +258,10 @@ test('github-api: createPullRequest posts to /pulls and maps PR snapshot with re
 });
 
 test('github-api: resolveCommitActor, GraphQL headCommit extraction, and REST fetchCommitActor fallback', async () => {
-  assert.equal(resolveCommitActor('mindfn', 'mindfn'), 'mindfn');
-  assert.equal(resolveCommitActor('mindfn', 'web-flow'), 'mindfn');
-  assert.equal(resolveCommitActor('alice', 'mindfn'), 'mindfn');
-  assert.equal(resolveCommitActor('mindfn', 'bob'), 'bob');
+  assert.equal(resolveCommitActor('octocat', 'octocat'), 'octocat');
+  assert.equal(resolveCommitActor('octocat', 'web-flow'), 'octocat');
+  assert.equal(resolveCommitActor('alice', 'octocat'), 'octocat');
+  assert.equal(resolveCommitActor('octocat', 'bob'), 'bob');
   assert.equal(resolveCommitActor(null, null), null);
 
   let commitRestCalls = 0;
@@ -278,8 +278,8 @@ test('github-api: resolveCommitActor, GraphQL headCommit extraction, and REST fe
                 commits: {
                   nodes: [{
                     commit: {
-                      oid: '0d5a06273ec56b1590b34964eb51d1b392724814',
-                      author: { user: { login: 'mindfn' } },
+                      oid: '22223333444455556666777788889999aaaabbbb',
+                      author: { user: { login: 'octocat' } },
                       committer: { user: { login: 'web-flow' } },
                     },
                   }],
@@ -292,7 +292,7 @@ test('github-api: resolveCommitActor, GraphQL headCommit extraction, and REST fe
       if (url.includes('/commits/')) {
         commitRestCalls++;
         if (url.includes('deadbeef')) {
-          return jsonResponse({ author: { login: 'alice' }, committer: { login: 'mindfn' } });
+          return jsonResponse({ author: { login: 'alice' }, committer: { login: 'octocat' } });
         }
         return jsonResponse({ message: 'Not Found' }, { status: 404 });
       }
@@ -300,12 +300,12 @@ test('github-api: resolveCommitActor, GraphQL headCommit extraction, and REST fe
     },
   });
 
-  const threadsRes = await api.fetchPrReviewThreads('mindfn/niuma', 2);
+  const threadsRes = await api.fetchPrReviewThreads('acme/demo', 2);
   assert.deepEqual(threadsRes.headCommit, {
-    oid: '0d5a06273ec56b1590b34964eb51d1b392724814',
-    actor: 'mindfn',
+    oid: '22223333444455556666777788889999aaaabbbb',
+    actor: 'octocat',
   });
-  assert.equal(await api.fetchCommitActor('mindfn/niuma', 'deadbeef'), 'mindfn');
-  assert.equal(await api.fetchCommitActor('mindfn/niuma', 'missing000'), null);
+  assert.equal(await api.fetchCommitActor('acme/demo', 'deadbeef'), 'octocat');
+  assert.equal(await api.fetchCommitActor('acme/demo', 'missing000'), null);
   assert.equal(commitRestCalls, 2);
 });

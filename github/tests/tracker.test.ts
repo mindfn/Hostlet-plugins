@@ -657,17 +657,17 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   const store = new GitHubStore(':memory:');
   const sent: TopicNotification[] = [];
   let snap = baseSnapshot({
-    repo: 'mindfn/niuma',
-    subjectKey: 'pr:mindfn/niuma#2',
+    repo: 'acme/demo',
+    subjectKey: 'pr:acme/demo#2',
     number: 2,
-    author: 'mindfn',
-    headSha: '2c82055000000000000000000000000000000001',
-    headActor: 'mindfn',
+    author: 'octocat',
+    headSha: '1111111000000000000000000000000000000001',
+    headActor: 'octocat',
     ciStatus: 'unknown',
     ciFingerprint: null,
   });
   let restFallbackCalls = 0;
-  let fallbackActor: string | null = 'mindfn';
+  let fallbackActor: string | null = 'octocat';
 
   const fakeApi = {
     fetchSubjectSnapshot: async () => snap,
@@ -675,7 +675,7 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
       restFallbackCalls++;
       return fallbackActor;
     },
-    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+    getSelfLogin: async () => ({ login: 'octocat', source: 'gh' as const }),
   } as unknown as GitHubApiClient;
 
   const tracker = new GitHubTracker({
@@ -688,15 +688,15 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
     },
   });
 
-  let { binding } = await tracker.bind({ repo: 'mindfn/niuma', kind: 'pr', number: 2, topicId: 'top_niuma' });
+  let { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 2, topicId: 'top_demo' });
 
   // 1. Self push (headActor resolved from GraphQL) -> silently advances headSha, no topic message.
   snap = baseSnapshot({
     ...snap,
-    headSha: '0d5a06273ec56b1590b34964eb51d1b392724814',
-    headActor: 'mindfn',
+    headSha: '2222222000000000000000000000000000000002',
+    headActor: 'octocat',
     ciStatus: 'pending',
-    ciFingerprint: '0d5a06273ec56b1590b34964eb51d1b392724814:pending:0',
+    ciFingerprint: '2222222000000000000000000000000000000002:pending:0',
   });
   const r1 = await tracker.pollOne(binding);
   binding = r1.binding!;
@@ -704,15 +704,15 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   assert.equal(r1.ignored, 1);
   assert.equal(sent.length, 0);
   assert.equal(restFallbackCalls, 0);
-  assert.equal(binding.baseline.headSha, '0d5a06273ec56b1590b34964eb51d1b392724814');
-  assert.equal(store.listEvents('pr:mindfn/niuma#2').items[0]?.ignoredReason, 'self_echo');
+  assert.equal(binding.baseline.headSha, '2222222000000000000000000000000000000002');
+  assert.equal(store.listEvents('pr:acme/demo#2').items[0]?.ignoredReason, 'self_echo');
 
   // 2. Subsequent CI failure + conflict on that self push MUST still notify!
   snap = baseSnapshot({
     ...snap,
     ciStatus: 'fail',
     ciBlockers: 1,
-    ciFingerprint: '0d5a06273ec56b1590b34964eb51d1b392724814:fail:1',
+    ciFingerprint: '2222222000000000000000000000000000000002:fail:1',
     mergeableState: 'CONFLICTING',
   });
   const r2 = await tracker.pollOne(binding);
@@ -722,7 +722,7 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   assert.match(sent[0]!.content, /CI 检查失败/);
   assert.match(sent[0]!.content, /合并冲突/);
 
-  // 3. Collaborator pushes to mindfn's own PR -> MUST notify!
+  // 3. Collaborator pushes to octocat's own PR -> MUST notify!
   snap = baseSnapshot({
     ...snap,
     headSha: 'bbbb222200000000000000000000000000000002',
@@ -736,7 +736,7 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   binding = r3.binding!;
   assert.equal(r3.delivered, 2); // head_changed + ci_terminal
   assert.equal(sent.length, 2);
-  assert.match(sent[1]!.content, /推送新提交 HEAD 0d5a062 → bbbb222/);
+  assert.match(sent[1]!.content, /推送新提交 HEAD 2222222 → bbbb222/);
 
   // 4. GraphQL missed headActor (undefined) -> falls back once to fetchCommitActor and suppresses self push.
   snap = baseSnapshot({
@@ -744,7 +744,7 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
     headSha: 'cccc333300000000000000000000000000000003',
     headActor: undefined,
   });
-  fallbackActor = 'mindfn';
+  fallbackActor = 'octocat';
   const r4 = await tracker.pollOne(binding);
   binding = r4.binding!;
   assert.equal(restFallbackCalls, 1);
@@ -754,11 +754,11 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   assert.equal(binding.baseline.headSha, 'cccc333300000000000000000000000000000003');
 
   // 5. Explicitly disabling ignoreSelf on the repo allows self push notifications.
-  store.upsertRepo({ repo: 'mindfn/niuma', ignore: { ignoreSelf: false } });
+  store.upsertRepo({ repo: 'acme/demo', ignore: { ignoreSelf: false } });
   snap = baseSnapshot({
     ...snap,
     headSha: 'dddd444400000000000000000000000000000004',
-    headActor: 'mindfn',
+    headActor: 'octocat',
     ciStatus: 'unknown',
     ciFingerprint: null,
   });
@@ -766,6 +766,96 @@ test('tracker: silently ignores self PR pushes under ignoreSelf while still noti
   assert.equal(r5.delivered, 1);
   assert.equal(sent.length, 3);
   assert.match(sent[2]!.content, /推送新提交 HEAD cccc333 → dddd444/);
+
+  store.close();
+});
+
+test('tracker: concurrent unbind, rebind, reassignment, and ignoreSelf changes during fetchCommitActor wait are preserved', async () => {
+  const store = new GitHubStore(':memory:');
+  const sent: TopicNotification[] = [];
+  let snap = baseSnapshot({
+    repo: 'acme/demo',
+    subjectKey: 'pr:acme/demo#99',
+    number: 99,
+    author: 'octocat',
+    headSha: '1111000000000000000000000000000000000001',
+    headActor: undefined,
+    ciStatus: 'unknown',
+    ciFingerprint: null,
+  });
+
+  let releaseCommit: ((actor: string | null) => void) | null = null;
+  let commitStarted: (() => void) | null = null;
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => snap,
+    fetchCommitActor: async () => new Promise<string | null>((resolve) => {
+      releaseCommit = resolve;
+      commitStarted?.();
+    }),
+    getSelfLogin: async () => ({ login: 'octocat', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({ defaultIgnoreSelf: true }),
+    delivery: {
+      sendTopicMessage(input) { sent.push(input); },
+      notifyPaused() {},
+    },
+  });
+
+  // Case 1: Unbind + rebind to top_b while fetchCommitActor is suspended on a stale closed snapshot.
+  const oldBinding = (await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 99, topicId: 'top_a' })).binding;
+  snap = baseSnapshot({
+    ...snap,
+    state: 'closed',
+    headSha: '2222000000000000000000000000000000000002',
+    headActor: undefined,
+  });
+  let startedPromise = new Promise<void>((resolve) => { commitStarted = resolve; });
+  const stalePoll = tracker.pollOne(oldBinding);
+  await startedPromise;
+
+  tracker.unbind('pr:acme/demo#99');
+  const freshOpenSnap = baseSnapshot({
+    ...snap,
+    state: 'open',
+    headSha: '3333000000000000000000000000000000000003',
+    headActor: 'bob',
+  });
+  const newBinding = (await tracker.bind({
+    repo: 'acme/demo', kind: 'pr', number: 99, topicId: 'top_b', snapshot: freshOpenSnap,
+  })).binding;
+
+  releaseCommit!('bob');
+  await stalePoll;
+  assert.equal(store.getTracking('pr:acme/demo#99')?.topicId, 'top_b');
+  assert.equal(store.getTracking('pr:acme/demo#99')?.createdAt, newBinding.createdAt);
+  assert.equal(store.getItem('pr:acme/demo#99')?.state, 'open');
+  assert.equal(sent.length, 0);
+
+  // Case 2: Same-binding reassignment (top_b -> top_c) AND repo ignoreSelf=false while fetchCommitActor is suspended.
+  snap = baseSnapshot({
+    ...freshOpenSnap,
+    headSha: '4444000000000000000000000000000000000004',
+    headActor: undefined,
+  });
+  startedPromise = new Promise<void>((resolve) => { commitStarted = resolve; });
+  const activePoll = tracker.pollOne(newBinding);
+  await startedPromise;
+
+  await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 99, topicId: 'top_c', memberId: '@mem_c' });
+  store.upsertRepo({ repo: 'acme/demo', ignore: { ignoreSelf: false } });
+
+  releaseCommit!('octocat');
+  const res = await activePoll;
+  assert.equal(res.delivered, 1);
+  assert.equal(store.getTracking('pr:acme/demo#99')?.topicId, 'top_c');
+  assert.equal(store.getTracking('pr:acme/demo#99')?.memberId, '@mem_c');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.topicId, 'top_c');
+  assert.equal(sent[0]!.memberId, '@mem_c');
 
   store.close();
 });
