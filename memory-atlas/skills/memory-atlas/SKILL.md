@@ -14,6 +14,15 @@ description: 在 Hostlet 的认知图谱记忆中按意图检索消息、资料�
   - 查偏好和约定时，用 `atlas_profile` 的 `list` 加 `subject`，可按 `dimension`（`taste` / `principle` / `fact` / `habit`）筛选。
   - 查何时拍板、纠错或完成里程碑时，用 `atlas_event` 的 `list` 按 `entity`、`who`、`kind`、`topicId` 或 `since` / `until` 收窄；按编号读取可加 `history: true` 追溯版本。
 
+## 复用或修正一条笔记
+
+普通读取不改层级。需要评估笔记时，先用 `memory_get` 核对当前版本、出处和适用条件。综合检索里随消息附带的「主题摘要」是当前背景，引用原话请打开消息自身的出处。
+
+1. 用 `host_invoke` 调 `memory_atlas.consumption`，传 `{ id }`。返回的 `counts.search`、`counts.get`、`counts.cite` 是命中、主动读取和明确引用的次数。次数只说明使用情况。
+2. 实际复用并验证后，在公开结论里写明笔记编号和验证结果。有可核对出处且当前版本被明确引用时，Atlas 给出 `promote` 和对应的 `citedBy` 消息编号。读回引用，确认适用时才调同一操作，传 `{ id, action: 'promote', baseVersion, reason }`，在理由里写清验证依据。未标层级按观察处理，每次只从观察到经验，或从经验到准则。
+3. `demote` 表示可以退回的层级。发现反例或适用条件改变时，传 `{ id, action: 'demote', baseVersion, reason }`，写清反例和出处。近期无人读取不构成反例。日常笔记由使用成员判断，改变机主明确决定须先请机主拍板。
+4. 遇到 `conflict: true` 重新核对最新版本。写回后用 `memory_get` 加 `history: true` 核对标签和依据。修订正文或退役仍用 `memory_update`。
+
 ## 登记和修订
 
 1. 先查同一主体、事件或别名的现有记录，核对原话。画像用 `atlas_profile` 的 `add`，填 `subject`、`dimension`、`text`。事件用 `atlas_event` 的 `add`，填 `kind`、`title`、`summary`，有明确时间时填毫秒时间戳 `at`，关联已登记的实体可填 `entities`。

@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type { MemoryDoc, MemorySearchFilters, MemorySearchResult, RankedDoc } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
 import { words } from './model.ts';
+import { breakTies } from './consumption.ts';
 import type { Family } from './model.ts';
 import { searchVectorsWithNotes } from './vector-store.ts';
 
@@ -130,10 +131,11 @@ export function queryTokenMatchCount(doc: MemoryDoc, uniqueQueryTokens: string[]
   return matched;
 }
 
-function excerpt(text: string, tokens: string[]) {
-  if (text.length <= 300) return text;
+function excerpt(text: string, tokens: string[], budget = 300) {
+  if (text.length <= budget) return text;
   const at = tokens.map((word) => text.toLowerCase().indexOf(word.toLowerCase())).find((position) => position >= 0) ?? 0;
-  const start = Math.max(0, at - 55);
+  let start = Math.max(0, at - 55);
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
   return (start ? '…' : '') + text.slice(start);
 }
 
@@ -153,8 +155,9 @@ function hit(row: Candidate, tokens: string[], parsedDocs: Map<string, MemoryDoc
 
 // Clowder F200 Phase C: Maximal Marginal Relevance dedup (lambda=0.7, triggers at >= 3 * limit).
 // Uses tokenized candidate sets directly without extra DB vocabulary scans.
+const shouldDiversify = (size: number, limit: number) => limit > 1 && size >= 3 * limit;
 export function applyMMR(ranked: RankedDoc[], limit: number, lambda = MMR_LAMBDA): RankedDoc[] {
-  if (ranked.length < 3 * limit || limit <= 1) return ranked.slice(0, limit);
+  if (!shouldDiversify(ranked.length, limit)) return ranked.slice(0, limit);
   const pool = ranked.slice(0, Math.min(ranked.length, Math.max(40, limit * 4)));
   const tokenSets = pool.map((doc) => new Set(words((doc.match?.text ?? doc.text).slice(0, 1500))));
   const maxScore = Math.max(...pool.map((d) => d.score ?? 1), 1e-9);
@@ -572,9 +575,33 @@ export function search(
     }
   }
   const ranked = [...anchored.values()];
-  return {
-    by: mode,
-    total: ranked.length,
-    hits: mode === 'atlas' ? applyMMR(ranked, opts.limit) : ranked.slice(0, opts.limit),
-  };
+  if (mode !== 'atlas') return { by: mode, total: ranked.length, hits: ranked.slice(0, opts.limit) };
+  // Diversify first so changing a tie cannot displace a protected item through MMR.
+  const selected = shouldDiversify(ranked.length, opts.limit) ? applyMMR(ranked, opts.limit) : ranked;
+  breakTies(db, selected);
+  const hits = selected.slice(0, opts.limit);
+  attachSummaries(db, hits, queryTokens);
+  return { by: mode, total: ranked.length, hits };
+}
+
+// topic_id is the same membership edge used by the graph. A contextual excerpt
+// isn't another result and must never change the attribution of the matching message.
+function attachSummaries(db: DatabaseSync, hits: RankedDoc[], tokens: string[]) {
+  const seen = new Set(hits.map(hit => hit.id));
+  const read = db.prepare("SELECT doc FROM items WHERE id=? AND kind='page' AND state='active'");
+  for (const hit of hits) {
+    if (hit.kind !== 'message' || !hit.topicId || !hit.match?.text) continue;
+    const id = 'page:' + hit.topicId + ':summary';
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const row = read.get(id);
+    if (!row) continue;
+    const summary = JSON.parse(String(row.doc)) as MemoryDoc;
+    const short = (text: string, size: number) => text.length <= size ? text
+      : text.slice(0, size - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+    const source = summary.origin.resource ?? id;
+    const context = '\n[主题摘要](' + source + ') ' + short(summary.text.replace(/\s+/g, ' '), 100);
+    const budget = 300 - context.length;
+    hit.match.text = short(excerpt(hit.match.text, tokens, budget), budget) + context;
+  }
 }

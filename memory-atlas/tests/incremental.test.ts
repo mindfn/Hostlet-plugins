@@ -54,6 +54,80 @@ function projection(dir: string) {
   } finally { db.close(); }
 }
 
+test('summary hubs follow the live topic hierarchy, material and message membership without a rebuild', async () => {
+  await fixture(async index => {
+    const hub = 'page:top_a:summary';
+    const topic = (topicId: string) => message('topic:' + topicId, topicId, { topicId, title: 'Project ' + topicId, kind: 'topic' });
+    const summary = message(hub, 'Current policy', { kind: 'page', topicPath: ['Rollout'],
+      origin: { topicId: 'top_a', doc: 'summary.md', url: '#summary', resource: 'res:topic/top_a/summary.md' } });
+    const first = message('msg_1', 'lostprobe ' + 'evidence '.repeat(55));
+    const second = message('msg_2', 'lostprobe second ' + 'context '.repeat(33) + 'tailprobe');
+    const docs = [
+      { ...topic('top_a'), meta: { parentId: 'top_b', topicRefs: ['top_c'] } }, topic('top_b'), topic('top_c'),
+      message('page:top_b:summary', 'Parent', { topicId: 'top_b', kind: 'page' }),
+      first, second, message('note_observation', 'note', { kind: 'note' }),
+      message('file:top_a:artifacts/test.md', 'file', { kind: 'file', title: 'Test',
+        origin: { topicId: 'top_a', doc: 'artifacts/test.md', url: '#file' } }),
+      message('page:top_a:works', 'outputs', { kind: 'page' }),
+      message('note_global', 'global', { topicId: null, kind: 'note' }),
+    ];
+    await index.rebuild(stream(docs));
+    assert.equal((await index.graph('top_a', 1, 20)).focus, 'topic:top_a');
+    await index.upsert([summary]);
+    const graph = await index.graph('top_a', 1, 20);
+    assert.equal(graph.focus, hub);
+    assert.equal(graph.nodes.find(n => n.id === hub)?.source?.doc, 'summary.md');
+    assert.equal(graph.nodes.some(n => n.id === 'topic:top_a'), false);
+    assert.ok(graph.edges.some(e => e.kind === 'parent' && e.source === hub && e.target === 'page:top_b:summary'));
+    assert.ok(graph.edges.some(e => e.kind === 'topic_ref' && e.source === hub && e.target === 'topic:top_c'));
+    assert.deepEqual(graph.edges.filter(e => e.kind === 'belongs' && e.target === hub).map(e => e.source).sort(),
+      ['file:top_a:artifacts/test.md', 'msg_1', 'msg_2', 'note_observation', 'page:top_a:works']);
+    assert.ok((await index.graph('msg_1', 1, 2)).nodes.some(n => n.id === hub));
+    assert.equal((await index.graph(hub, 1, 3)).focus, hub);
+    const find = () => index.search('lostprobe', { limit: 2, kinds: ['message'] });
+    const hits = (await find()).hits;
+    assert.equal(hits.length, 2);
+    assert.equal(hits.filter(h => h.match?.text?.includes('Current policy')).length, 1);
+    assert.ok(hits[0]!.match!.text!.length <= 300);
+    assert.match(hits[0]!.match!.text!, /res:topic\/top_a\/summary\.md/);
+    const late = await index.search('tailprobe', { limit: 1, kinds: ['message'] });
+    assert.match(late.hits[0]!.match!.text!, /tailprobe[\s\S]*Current policy/);
+    assert.equal(hits[0]!.origin.messageId, hits[0]!.id);
+    assert.ok((await index.search('lostprobe', { limit: 2, mode: 'lexical' })).hits.every(h => !h.match?.text?.includes('Current policy')));
+    await index.upsert([{ ...summary, text: 'Replacement' }]);
+    assert.match((await find()).hits[0]!.match!.text!, /Replacement/);
+    await index.remove([hub]);
+    assert.equal((await index.graph('msg_2', 1, 2)).edges[0]?.target, 'topic:top_a');
+    assert.ok((await find()).hits.every(h => !h.match?.text?.includes('Replacement')));
+  });
+});
+
+test('only equal Atlas scores move by citations then reads, with protected slots and append-only history', async () => {
+  await fixture(async (index, _facts, dir) => {
+    const ids = ['msg_a', 'msg_b', 'msg_c', 'msg_d', 'msg_e'];
+    const seed = message('msg_seed', 'tieterm ' + ids.map(id => '#chat-top_a/' + id).join(' '));
+    const docs = [seed, ...ids.map((id, i) => message(id, 'neighbor', {
+      tags: i === 1 ? ['准则'] : i === 3 ? ['宪法'] : [],
+    }))];
+    await index.rebuild(stream(docs));
+    const order = async () => (await index.search('tieterm', { limit: 8 })).hits.map(h => h.id);
+    assert.deepEqual(await order(), [seed.id, ...ids]);
+    await index.consume({ action: 'search', items: { msg_e: null }, at: 1 });
+    assert.deepEqual(await order(), [seed.id, ...ids]);
+    await index.consume({ action: 'get', items: { msg_c: null }, at: 1 });
+    await index.consume({ action: 'get', items: { msg_c: null }, at: 1 });
+    assert.deepEqual(await order(), [seed.id, 'msg_c', 'msg_b', 'msg_a', 'msg_d', 'msg_e']);
+    await index.consume({ action: 'cite', items: { msg_e: null, msg_absent: null }, at: 1, source: 'msg_ref' });
+    await index.consume({ action: 'cite', items: { msg_e: null }, at: 2, source: 'msg_ref' });
+    assert.equal((await index.consumption('msg_e')).cite, 1);
+    assert.equal((await index.consumption('msg_absent')).cite, 0);
+    assert.deepEqual(await order(), [seed.id, 'msg_e', 'msg_b', 'msg_c', 'msg_d', 'msg_a']);
+    const log = new DatabaseSync(join(dir, 'consumption.db'), { readOnly: true });
+    try { assert.equal(log.prepare('SELECT count(*) AS n FROM consumption').get()!.n, 4); }
+    finally { log.close(); }
+  });
+});
+
 test('ordinary writes only replace their own postings, and read paths never repair the index', async () => {
   await fixture(async (index, facts, dir) => {
     facts.entities.push(seed('concept', 'manual', 'Stable'));

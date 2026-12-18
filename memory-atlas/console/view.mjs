@@ -4,7 +4,7 @@ const records = { profiles: '画像', entities: '实体', events: '认知事件'
 const dimensions = { taste: '品味', principle: '原则', fact: '事实', habit: '习惯' };
 const entityTypes = { person: '人物', project: '项目主题', concept: '概念', tool: '工具组件', artifact: '产物文件' };
 const eventKinds = { decision: '决定', correction: '纠错', milestone: '里程碑', preference: '偏好' };
-const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', thread: '同楼回复', chat_link: '文内链接', mentions: '实体提及', about: '认知关联' };
+const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', belongs: '所属主题', thread: '同楼回复', chat_link: '文内链接', mentions: '实体提及', about: '认知关联' };
 const nodeKinds = { entity: '实体', document: '文档', profile: '画像', event: '事件' };
 const kindKeys = [['topic', 'kindTopic'], ['message', 'kindMessage'], ['note', 'kindNote'], ['page', 'kindPage'], ['file', 'kindFile']];
 const values = (map) => Object.entries(map).map(([id, label]) => ({ id, label }));
@@ -561,7 +561,7 @@ export default function (ui) {
     if (submitted) return find(submitted).catch(ui.fail);
     ui.render();
   };
-  actions.note = (d = {}) => {
+  actions.note = async (d = {}) => {
     const note = d.id && (notesList || []).find((x) => x.id === d.id);
     const topic = ui.route().route === 'chat' && ui.topicById(ui.topic()?.id);
     const fields = [
@@ -571,6 +571,14 @@ export default function (ui) {
     ];
     if (note) fields.push({ id: 'hl-mem-state', label: t('noteState'), value: note.state, options: [['active', t('noteActive')], ['retired', t('retired')]] });
     else if (topic && topic.archivedAt == null) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
+    if (note && status?.sync.state === 'ready') {
+      const usage = await ui.request('POST', api + '/consumption', { id: note.id }).catch(() => null);
+      if (usage && usage.version === note.version) {
+        const { search, get, cite } = usage.counts;
+        const suggestion = usage.promote ? t('notePromote', usage.promote) : '';
+        fields.push({ label: t('noteUsage'), text: t('noteCounts', search, get, cite) + suggestion });
+      }
+    }
     ui.dialog({
       title: note ? t('noteEdit') : t('noteNew'), ok: note ? t('save') : t('noteSaveNew'), fields,
       on() {

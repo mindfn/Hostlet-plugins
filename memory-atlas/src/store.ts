@@ -2,6 +2,7 @@ import { rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { MemoryDoc, MemorySearchFilters, MemoryOrigin, resolveSource } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
+import { appendConsumption, attachConsumption, consumption, type ConsumptionEvent } from './consumption.ts';
 import { edgeKinds, matchesOrigin, passages, structural, words } from './model.ts';
 import type { EdgeKind, Entity, EntityView, Family, Profile, TimelineEvent } from './model.ts';
 import { type Anchors, changedBindings, Postings, SeedIndex, seeds } from './projection.ts';
@@ -37,6 +38,13 @@ function factItem(record: Profile | TimelineEvent, original: MemoryDoc | undefin
 }
 
 const VERSION = 4;
+// Membership is already indexed by items.topic_id. Keep it out of the generic
+// search expansion so a matching summary never drags in unrelated siblings.
+const membership = `SELECT id AS source, 'topic:' || topic_id AS target, 'belongs' AS kind FROM items
+  WHERE family='corpus' AND state='active' AND topic_id IS NOT NULL
+    AND (kind IN ('note','file','message') OR id='page:' || topic_id || ':works')`;
+const topicKey = (id: string) => id.replace(/^page:(top_[\w-]+):summary$/, 'topic:$1');
+const hubKeys = (id: string) => id.startsWith('topic:') ? [id, 'page:' + id.slice(6) + ':summary'] : [id];
 const encoded = (facts: Snapshot) => JSON.stringify({ ...facts, sources: [...facts.sources] });
 
 export class Store {
@@ -55,12 +63,14 @@ export class Store {
   private connect() {
     this.db = new DatabaseSync(this.filename);
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA synchronous=NORMAL');
+    attachConsumption(this.db, this.filename, true);
   }
 
   private openReader() {
     this.closeReader();
     const reader = new DatabaseSync(this.filename, { readOnly: true, timeout: 5000 });
     reader.exec('PRAGMA cache_size=-32768');
+    attachConsumption(reader, this.filename, false);
     this.readDb = reader;
   }
 
@@ -327,6 +337,12 @@ export class Store {
     return search(this.reader(), this.catalog, query, opts, vectorQuery);
   }
 
+  consume(event: ConsumptionEvent) { appendConsumption(this.db, event); }
+
+  consumption(id: string, version?: number) {
+    return consumption(this.reader(), id, version);
+  }
+
   mentions(id: string, limit: number) {
     const rows = this.reader().prepare(`
       SELECT p.body, p.heading, p.start_line AS line, p.end_line AS endLine, p.item AS docId, m.doc
@@ -374,26 +390,38 @@ export class Store {
     const node = (id: string): GraphNode | undefined => {
       const entity = catalog.resolve(id);
       if (entity) return { id: entity.id, kind: 'entity', type: entity.type, label: entity.name, text: entity.summary };
-      const row = get.get(id, 'active') as IndexRow | undefined;
+      const summary = hubKeys(id)[1];
+      const row = ((summary && get.get(summary, 'active')) || get.get(id, 'active')) as IndexRow | undefined;
       if (!row) return undefined;
       const doc = JSON.parse(row.doc) as MemoryDoc;
-      return { id, kind: row.family === 'corpus' ? 'document' : row.family, type: doc.kind,
-        label: doc.title || doc.text.slice(0, 55).replace(/\s+/g, ' '), text: doc.text.slice(0, 240), source: doc.origin };
+      return { id: row.id, kind: row.family === 'corpus' ? 'document' : row.family, type: doc.kind,
+        label: row.id === summary ? (doc.topicPath.at(-1) ?? doc.title) + ' · 摘要'
+          : doc.title || doc.text.slice(0, 55).replace(/\s+/g, ' '),
+        text: doc.text.slice(0, 240), source: doc.origin };
     };
     const alias = focus && catalog.resolve(focus);
-    const root = focus && node(alias ? alias.id : /^top_/.test(focus) ? 'topic:' + focus : focus);
+    const root = focus && node(alias ? alias.id : /^top_/.test(focus) ? 'topic:' + focus : topicKey(focus));
     const select = db.prepare(`
-      WITH adjacent AS (SELECT target AS node FROM edges WHERE source=? UNION ALL SELECT source AS node FROM edges WHERE target=?)
-      SELECT node,count(*) AS degree FROM adjacent GROUP BY node ORDER BY degree DESC,node LIMIT ?
+      WITH focus AS (SELECT value FROM json_each(?)), adjacent AS (
+        SELECT target AS node,kind FROM edges WHERE source IN focus UNION ALL
+        SELECT source,kind FROM edges WHERE target IN focus UNION ALL
+        SELECT target,'hub' FROM (${membership} AND id=?) UNION ALL
+        SELECT source,kind FROM (${membership} AND topic_id=?)
+      )
+      SELECT node FROM adjacent GROUP BY node
+      ORDER BY max(kind IN ('hub','parent','topic_ref')) DESC, count(*) DESC, node LIMIT ?
     `);
     const ids = new Set<string>();
     if (root) {
-      ids.add(root.id);
-      let level = [root.id];
+      ids.add(topicKey(root.id));
+      let level = [...ids];
       for (let hop = 0; hop < depth && ids.size < limit; hop++) {
         const next: string[] = [];
         for (const id of level) {
-          for (const { node: neighbor } of select.all(id, id, limit) as { node: string }[]) {
+          const keys = JSON.stringify(hubKeys(id));
+          const topic = id.startsWith('topic:') ? id.slice(6) : null;
+          for (const row of select.all(keys, id, topic, limit)) {
+            const neighbor = topicKey(String(row.node));
             if (ids.size >= limit) break;
             if (!ids.has(neighbor)) { ids.add(neighbor); next.push(neighbor); }
           }
@@ -402,19 +430,22 @@ export class Store {
       }
     } else if (!focus) {
       const top = db.prepare(`
-        WITH e AS MATERIALIZED (SELECT source, target FROM edges)
+        WITH e AS MATERIALIZED (SELECT source, target FROM edges UNION ALL SELECT source,target FROM (${membership}))
         SELECT node,count(*) AS degree FROM (SELECT source AS node FROM e UNION ALL SELECT target AS node FROM e)
         GROUP BY node ORDER BY degree DESC,node LIMIT ?
       `).all(limit) as { node: string }[];
-      top.forEach(({ node }) => ids.add(node));
+      top.forEach(({ node }) => ids.add(topicKey(node)));
     }
     const nodes = [...ids].flatMap((id) => node(id) ?? []);
-    const keys = JSON.stringify(nodes.map(({ id }) => id));
+    const shown = new Map(nodes.map(({ id }) => [topicKey(id), id]));
+    const keys = JSON.stringify([...shown.keys()].flatMap(hubKeys));
     const edges = db.prepare(`
-      SELECT source,target,kind FROM edges
+      SELECT source,target,kind FROM (SELECT * FROM edges UNION ALL ${membership})
       WHERE source IN (SELECT value FROM json_each(?)) AND target IN (SELECT value FROM json_each(?))
       ORDER BY kind,source,target
-    `).all(keys, keys);
+    `).all(keys, keys).map(({ source, target, kind }) => ({
+      source: shown.get(topicKey(String(source)))!, target: shown.get(topicKey(String(target)))!, kind,
+    })).filter(edge => edge.source !== edge.target);
     return { focus: root ? root.id : null, nodes, edges };
   }
 }

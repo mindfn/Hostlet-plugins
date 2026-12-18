@@ -2,7 +2,7 @@ import { Store } from './store.ts';
 
 const store = new Store();
 const writes = new Set<keyof Store>(['open', 'finish', 'upsert', 'remove', 'removeTopic', 'updateFacts']);
-const reads = new Set<keyof Store>(['search', 'mentions', 'orphans', 'graph', 'fingerprints', 'vectorCount', 'pendingVectors']);
+const reads = new Set<keyof Store>(['search', 'consumption', 'mentions', 'orphans', 'graph', 'fingerprints', 'vectorCount', 'pendingVectors']);
 type Request = { id: number; method: keyof Store; args: unknown[] };
 
 // Single writer queue serializes source mutations, entity publication, and vector commits.

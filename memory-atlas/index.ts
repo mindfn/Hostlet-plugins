@@ -1,9 +1,9 @@
 import { fileURLToPath } from 'node:url';
-import { mountMemoryPlugin } from 'hostlet/sdk';
+import { mountMemoryPlugin, visibleTo } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, MemoryPluginHandle, Op, Plugin, Schema } from 'hostlet/sdk';
 import { EmbeddingService } from './src/embedding-service.ts';
-import { Knowledge } from './src/knowledge.ts';
-import type { EntityArgs, EventArgs, Paging, ProfileArgs } from './src/knowledge.ts';
+import { Knowledge, citedIds } from './src/knowledge.ts';
+import type { EntityArgs, EventArgs, Paging, ProfileArgs, UsageArgs } from './src/knowledge.ts';
 import { dimensions, entityTypes, eventKinds } from './src/model.ts';
 
 const api = '/api/memory-atlas';
@@ -29,9 +29,10 @@ function registerOperations(ctx: Ctx, memory: MemoryPluginHandle, atlas: Knowled
   const entry = ctx.get('entry');
   const plugin = ctx.name;
   ctx.effect(entry.group('memory_atlas', '认知图谱、人物画像、实体、事件与本地嵌入模型'));
-  const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run']) =>
+  const op = (name: string, route: Op['http'], about: string, input: Schema, run: Op['run'], agent?: Op['agent']) =>
     ctx.effect(entry.op({
       name: 'memory_atlas.' + name,
+      agent,
       http: route,
       about,
       input,
@@ -39,6 +40,10 @@ function registerOperations(ctx: Ctx, memory: MemoryPluginHandle, atlas: Knowled
     }));
 
   op('overview', ['GET', api + '/overview'], '查看索引覆盖、知识统计及引用健康度。', object({}), () => atlas.overview());
+  op('consumption', ['POST', api + '/consumption'],
+    '查文档的检索命中、主动读取、引用次数和笔记升降级建议。验证复用后 promote，有反例或条件变化时 demote，须传 baseVersion 和 reason。',
+    object({ id: string, action: enumeration(['inspect', 'promote', 'demote']), baseVersion: integer, reason: string }, ['id']),
+    (args: UsageArgs, caller) => atlas.usage(args, caller), true);
   op('embed_preview', ['GET', api + '/embed/preview'], '查看本机环境和可用的语义模型。', object({}), () => embed.preview());
   op('embed_configure', ['POST', api + '/embed/configure'], '在语义模型停用时选择模型并按需安装。',
     object({ model: string, install: boolean }, ['model']),
@@ -142,6 +147,9 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
       let atlas!: Knowledge;
       const memory = mountMemoryPlugin(ctx, {
         dir: home.path('data', ext.id, 'index'),
+        onRead: (action, ids) => atlas.index.consume({
+          action, at: Date.now(), items: Object.fromEntries(ids.map(id => [id, null])),
+        }),
         skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
         engine: (corpus) => {
           atlas = new Knowledge(ctx, home.path('data', ext.id), {
@@ -150,6 +158,18 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
           }, embed);
           return atlas.index;
         },
+      });
+      ctx.on('message.appended', ({ message }) => {
+        if (message.terminal || message.from.kind !== 'member' || ctx.get('members').get(message.from.id)?.kind !== 'agent'
+          || !visibleTo(message.visibility, null)) return;
+        const ids = citedIds(message.content).filter(id => id !== message.id);
+        if (!ids.length) return;
+        // Read note versions before yielding. A subsequent edit can already be
+        // queued by the time the SDK has flushed and the worker handles this batch.
+        const notes = ctx.when('notes');
+        const items = Object.fromEntries(ids.map(id => [id, id.startsWith('note_') ? notes?.get(id)?.version ?? null : null]));
+        void memory.withReady(() => atlas.index.consume({ action: 'cite', items, at: message.createdAt, source: message.id }))
+          .catch(error => ctx.runtime.onError('Atlas citation', error));
       });
       ctx.on('members.changed', () => atlas.index.factsChanged());
       ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));

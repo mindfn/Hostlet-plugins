@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Ctx, MemorySearchResult } from 'hostlet/sdk';
+import { citedIds } from '../src/knowledge.ts';
 import { Ledger, revise } from '../src/ledger.ts';
 import type { Revision } from '../src/ledger.ts';
 
@@ -58,8 +59,9 @@ async function assertCapabilities(host: Host, active: boolean) {
   const { groups, ops } = host.runtime.get('entry').ops();
   assert.equal(groups.some(({ name }) => name === 'memory_atlas'), active);
   const atlasOps = ops.filter(({ name }) => name.startsWith('memory_atlas.'));
-  assert.equal(atlasOps.length, active ? 18 : 0);
-  assert.deepEqual(atlasOps.filter(({ agent }) => agent === true).map(({ tool }) => tool?.name).sort(),
+  assert.equal(atlasOps.length, active ? 19 : 0);
+  assert.equal(atlasOps.some(op => op.name === 'memory_atlas.consumption' && op.agent === true), active);
+  assert.deepEqual(atlasOps.filter(({ agent, tool }) => agent === true && tool).map(({ tool }) => tool?.name).sort(),
     active ? ['atlas_entity', 'atlas_event', 'atlas_profile'] : []);
   const fragments = await read(host, '/api/console/pdl');
   assert.equal(Object.hasOwn(fragments, 'memory-atlas'), active);
@@ -302,6 +304,109 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     const fromDoc = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Keep the rollback probe',
       summary: 'The handbook keeps vega_probe for rollback', source: { topicId: topic.id, doc: 'artifacts/handbook.md' } })).record;
     assert.equal(fromDoc.source.doc, 'artifacts/handbook.md');
+  } finally {
+    await host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('explicit citations resolve to individual corpus records and are unique within a message', () => {
+  const resource = 'res:topic/top_x/artifacts/a%20b.md';
+  const source = encodeURIComponent(JSON.stringify({ resource }));
+  assert.deepEqual(citedIds(`note_demo [link](#chat-top_x/msg_a) msg_a [file](#chat-top_x?source=${source})
+    ${resource} \`note_demo\` [summary](res:topic/top_y/summary.md) #chat-top_z`),
+    ['note_demo', 'msg_a', 'file:top_x:artifacts/a b.md', 'page:top_y:summary', 'topic:top_z']);
+});
+
+test('Atlas counts member reads and lets a member review one note revision at a time', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-usage-'));
+  const host = await hostAt(home);
+  try {
+    const rt = host.runtime;
+    const member = rt.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
+    const topic = rt.get('topics').create({ title: 'Field checks', summary: 'Current procedure' });
+    const topicId = topic.id;
+    const messages = rt.get('messages');
+    const publish = (content: string, id = member.id) => messages.publish({ topicId, from: { kind: 'member', id }, content });
+    const source = { topicId, messageId: publish('Observed wharfmarker in use').id };
+    const notes = rt.get('notes');
+    const note = notes.add({ topicId, source, who: 'Mira', tags: ['field'], text: 'wharfmarker requires a probe' });
+    const id = note.id;
+    publish('pre-install ' + id);
+    await installPlugin(host);
+    await select(host, 'atlas');
+    const server = (await rt.serial('session.mcp', { topicId, member })).flat().find(s => s.name === 'hostlet')!;
+    const call = async (name: string, args: object) => {
+      const res = await fetch(server.url!, { method: 'POST', headers: { ...server.headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+      return (await res.json() as { result: any }).result;
+    };
+    const usage = (item = id) => read(host, api + '/consumption', 'POST', { id: item });
+    const review = (args: object) => call('host_invoke', { name: 'memory_atlas.consumption', args: { id, ...args } });
+    const promote = (baseVersion: number) => review({ action: 'promote', baseVersion, reason: 'Reproduced in field test' });
+    await search(host, 'wharfmarker');
+    await memoryOf(host).get(id);
+    await call('memory_search', { topicId });
+    await call('memory_get', { id: 'note_unknown' });
+    publish('owner browsing ' + id, 'owner');
+    messages.publish({ topicId, from: { kind: 'member', id: member.id }, visibility: [member.id], content: 'private ' + id });
+    const aborted = messages.openReply({ topicId, memberId: member.id, turnId: 'turn_interrupted' });
+    messages.closeReply(aborted.id, { content: 'unverified ' + id, parts: [], status: 'canceled' });
+    assert.deepEqual((await usage()).counts, { search: 0, get: 0, cite: 0 });
+    const result = await call('memory_search', { query: 'wharfmarker', kinds: ['message'], limit: 1 });
+    assert.match(result.content[0].text, /Current procedure/);
+    assert.deepEqual((await usage(source.messageId)).counts, { search: 1, get: 0, cite: 0 });
+    assert.deepEqual((await usage('page:' + topicId + ':summary')).counts, { search: 0, get: 0, cite: 0 });
+    await call('memory_search', { query: id });
+    await call('memory_get', { id, history: true });
+    assert.deepEqual((await usage()).counts, { search: 1, get: 1, cite: 0 });
+    assert.equal((await promote(1)).isError, true);
+    const example = publish('Reproduced ' + id + ' citing ' + id);
+    const proposal = await usage();
+    assert.deepEqual(proposal.counts, { search: 1, get: 1, cite: 1 });
+    assert.equal(proposal.citedBy, example.id);
+    assert.equal(proposal.promote, '经验');
+    assert.equal(notes.get(id)!.version, 1);
+    assert.equal((await review({ action: 'promote', baseVersion: 1 })).isError, true);
+    const applied = await promote(1);
+    assert.ok(!applied.isError, JSON.stringify(applied));
+    const v2 = notes.get(id)!;
+    assert.deepEqual(v2.tags, ['field', '经验']);
+    assert.equal(v2.text, note.text);
+    assert.deepEqual(v2.source, source);
+    assert.ok(v2.reason!.includes(example.id) && v2.reason!.includes('mira'));
+    assert.match((await promote(1)).content[0].text, /"conflict": true/);
+    assert.equal((await usage()).promote, undefined);
+    await memoryOf(host).rebuild();
+    assert.deepEqual((await usage()).counts, proposal.counts);
+    assert.equal((await promote(2)).isError, true);
+    publish('Second check ' + id);
+    assert.equal((await usage()).promote, '准则');
+    await promote(2);
+    assert.deepEqual(notes.get(id)!.tags, ['field', '准则']);
+    assert.equal((await usage()).promote, undefined);
+    await review({ action: 'demote', baseVersion: 3, reason: 'Counterexample on dry run' });
+    assert.deepEqual(notes.get(id)!.tags, ['field', '经验']);
+    assert.ok(notes.get(id)!.reason!.includes('Counterexample'));
+    assert.deepEqual(notes.read(id, { history: true })!.history!.map(n => n.version), [1, 2, 3, 4]);
+    notes.update(id, { state: 'retired' });
+    assert.equal((await review({ action: 'demote', baseVersion: 5, reason: 'retired' })).isError, true);
+    assert.equal(notes.get(id)!.version, 5);
+    const changed = notes.add({ topicId, source, who: 'Mira', text: 'original advice' });
+    publish('Validated ' + changed.id);
+    notes.update(changed.id, { text: 'different advice' });
+    const afterEdit = await usage(changed.id);
+    assert.equal(afterEdit.counts.cite, 1);
+    assert.equal(afterEdit.promote, undefined, 'an update queued before indexing must not inherit a citation');
+    const valid = publish('Verified ' + changed.id);
+    const obsolete = publish('Also verified ' + changed.id);
+    messages.revise(obsolete.id, { content: 'Reference removed', parts: [] });
+    assert.equal((await usage(changed.id)).citedBy, valid.id);
+    messages.revise(valid.id, { content: 'No longer applicable', parts: [] });
+    assert.equal((await usage(changed.id)).promote, undefined);
+    const noSource = notes.add({ topicId, who: 'Mira', text: 'no provenance' });
+    publish('Tested ' + noSource.id);
+    assert.equal((await usage(noSource.id)).promote, undefined);
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import { resolveSource, whereOf } from 'hostlet/sdk';
 import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode, MemoryOrigin } from 'hostlet/sdk';
 import { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
+import type { ConsumptionEvent } from './consumption.ts';
 import type { Mention } from './model.ts';
 import type { SearchVectorQuery } from './search.ts';
 import type { Facts, Snapshot, Store } from './store.ts';
@@ -228,6 +229,10 @@ export class AtlasIndex implements MemoryEngine {
   }
 
   graph(focus: string | undefined, depth: number, limit: number) { return this.call('graph', focus, depth, limit); }
+
+  consume(event: ConsumptionEvent) { return this.call('consume', event); }
+
+  consumption(id: string, version?: number) { return this.call('consumption', id, version); }
 
   async rebuild(corpus: AsyncIterable<MemoryDoc>) {
     await this.stopVectorFill();

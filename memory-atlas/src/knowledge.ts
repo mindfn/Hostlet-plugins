@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { resolveSource } from 'hostlet/sdk';
+import { memoryDocumentKey, resolveSource, visibleTo } from 'hostlet/sdk';
 import type { Caller, Ctx, MemoryRead, MemoryStatus } from 'hostlet/sdk';
 import type { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
@@ -11,6 +11,7 @@ import type { Dimension, Entity, EntityType, EntityView, EventKind, Profile, Sou
 
 export type Paging = { limit?: number; offset?: number; state?: Revision['state']; id?: string; history?: boolean };
 export type EntityArgs = Paging & { name?: string; type?: EntityType; aliases?: string[]; summary?: string; query?: string; targetId?: string; baseVersion?: number };
+export type UsageArgs = { id: string; action?: 'inspect' | 'promote' | 'demote'; baseVersion?: number; reason?: string };
 export type ProfileArgs = Paging & { subject?: string; dimension?: Dimension; text?: string; source?: Source; baseVersion?: number; reason?: string };
 export type EventArgs = Paging & { kind?: EventKind; title?: string; summary?: string; who?: string; entities?: string[]; entity?: string; topicId?: string;
   source?: Source; at?: number; since?: string; until?: string; baseVersion?: number; reason?: string; includeFilters?: boolean };
@@ -28,6 +29,28 @@ const fits = (item: Revision, args: Paging) => (!args.id || args.id === item.id)
 const matches = (search: string | undefined, value: string) => !search || normalized(value).includes(normalized(search));
 const restOf = ({ automatic: _derived, ...record }: EntityView): Entity => record;
 const stale = (record: Revision, args: { baseVersion?: number }) => args.baseVersion !== undefined && args.baseVersion !== record.version;
+
+const levels = ['观察', '经验', '准则'];
+
+// Parse authored content only. A chat deep link identifies one target, not both
+// the message and its containing topic. Let the SDK resolve resource addresses.
+export function citedIds(content: string) {
+  const ids = new Set<string>();
+  const refs = /#chat-(top_[\w-]+)(?:\/(msg_[\w-]+))?(?:\?source=([\w%.-]+))?|\b(?:res:topic\/|file:top_)[^\s\x60<>\])]+?\.(?:md|txt)\b|\b(?:page:top_[\w-]+:[\w-]+|topic:top_[\w-]+|(?:note|msg|top)_[\w-]+)/gu;
+  for (const [raw, topic, message, source] of content.matchAll(refs)) {
+    let key = message ?? topic ?? raw;
+    if (source && !message) {
+      try {
+        const locator = JSON.parse(decodeURIComponent(source));
+        if (typeof locator?.resource !== 'string' || !locator.resource.startsWith('res:topic/' + topic + '/')) continue;
+        key = locator.resource;
+      } catch { continue; }
+    }
+    const target = memoryDocumentKey(key);
+    if (target && 'id' in target) ids.add(target.id);
+  }
+  return [...ids];
+}
 
 function date(value: string | undefined, inclusiveEnd = false): number | undefined {
   if (value === undefined) return undefined;
@@ -66,6 +89,41 @@ export class Knowledge {
     if (!original) return false;
     const current = await this.memory.get(original.id);
     return matchesOrigin(current, original.origin);
+  }
+
+  async usage({ id, action = 'inspect', baseVersion, reason }: UsageArgs, caller: Caller) {
+    const notes = this.ctx.when('notes');
+    const note = id.startsWith('note_') ? notes?.read(id) : undefined;
+    if (action !== 'inspect') {
+      if (!note || !notes) throw new Error('没有这条笔记');
+      if (baseVersion === undefined || !reason?.trim()) throw new Error('请提供当前版本和复用验证、反例或适用条件变化的依据');
+      if (note.version !== baseVersion) return { conflict: true, note };
+    }
+    const { citations, ...counts } = await this.index.consumption(id, note?.version);
+    if (!note || !notes) return { id, counts };
+
+    const tags = note.tags.filter(tag => levels.includes(tag));
+    const level = tags[0] ?? levels[0]!;
+    const position = levels.indexOf(level);
+    const active = note.state === 'active' && !note.archived && !note.replacedBy && tags.length <= 1;
+    const citedBy = citations.find(source => {
+      const message = this.ctx.get('messages').get(source);
+      return message && visibleTo(message.visibility, caller.member?.id) && citedIds(message.content).includes(id);
+    });
+    const source = note.source;
+    const promote = active && citedBy && source?.topicId && await this.sourceExists({ ...source, topicId: source.topicId })
+      ? levels[position + 1] : undefined;
+    const demote = active ? levels[position - 1] : undefined;
+    if (action === 'inspect') return { id, counts, version: note.version, level, citedBy, promote, demote };
+
+    const next = action === 'promote' ? promote : demote;
+    if (!next) throw new Error('请核对笔记状态、层级、出处及当前版本的明确引用');
+    const actor = caller.member ?? this.ctx.get('members').owner();
+    const evidenceId = action === 'promote' ? citedBy : caller.messageId;
+    return notes.update(id, {
+      baseVersion, tags: [...note.tags.filter(tag => !levels.includes(tag)), next],
+      reason: `@${actor.handle} ${level} → ${next} · ${reason!.trim()}${evidenceId ? ' · ' + evidenceId : ''}`,
+    });
   }
 
   private async source(input: Source | undefined, caller: Caller & { messageId?: string }): Promise<Source> {
