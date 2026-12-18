@@ -10,11 +10,10 @@ import { convertMessages as convertOpenAIMessages } from '@earendil-works/pi-ai/
 import { SessionGoneError, type ApiKey, type InstanceContext, type InstanceEvent, type Member, type StartInput } from 'hostlet/sdk';
 import { createPiAdapter } from '../index.ts';
 import { JsonlSessionStore } from '../src/jsonl-session-store.ts';
-import { classifyProviderFailure, redactSecret } from '../src/key-error-classifier.ts';
 import { McpAskGate } from '../src/mcp-ask-gate.ts';
 import { connectMcpToolbox, type McpClientHandle } from '../src/mcp-bridge.ts';
 import { buildPiModel, normalizeBaseUrl } from '../src/model-bridge.ts';
-import { createPiInstance, pruneOverflowMessages } from '../src/pi-instance.ts';
+import { createPiInstance, pruneOverflowMessages, redactSecret } from '../src/pi-instance.ts';
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), 'adapter-pi-test-'));
@@ -132,43 +131,15 @@ test('model-bridge maps all four protocols and normalizes endpoints', () => {
   }
 });
 
-test('key-error-classifier classifies 401/402/429/5xx/network/400 accurately and redacts secrets', () => {
+test('redactSecret strips plain and URL-encoded API keys without altering other text', () => {
   const secret = 'sk-super-secret+key/123';
-  const auth = classifyProviderFailure({ status: 401, message: `Unauthorized with ${secret}`, apiKey: secret });
-  assert.equal(auth.failure, 'account');
-  assert.ok(!auth.message.includes(secret));
-  assert.ok(auth.message.includes('[已隐藏]'));
-
-  const billing = classifyProviderFailure({ status: 402, message: 'Payment required', apiKey: secret });
-  assert.equal(billing.failure, 'account');
-
-  const quota = classifyProviderFailure({
-    status: 429,
-    error: { error: { code: 'insufficient_quota' } },
-    message: 'Quota exhausted',
-  });
-  assert.equal(quota.failure, 'account');
-
-  const now = 1_700_000_000_000;
-  const rate = classifyProviderFailure({
-    status: 429,
-    headers: { 'retry-after': '12' },
-    message: 'Too many requests',
-  }, now);
-  assert.equal(rate.failure, 'provider');
-  assert.equal(rate.retryAt, now + 12_000);
-
-  const server = classifyProviderFailure({ status: 503, message: 'Service unavailable' });
-  assert.equal(server.failure, 'provider');
-
-  const net = classifyProviderFailure({ error: Object.assign(new Error('connect failed'), { code: 'ECONNRESET' }) });
-  assert.equal(net.failure, 'network');
-
-  const badReq = classifyProviderFailure({ status: 400, message: 'Invalid JSON schema' });
-  assert.equal(badReq.failure, undefined);
+  const redacted = redactSecret(`Unauthorized with ${secret}`, secret);
+  assert.ok(!redacted.includes(secret));
+  assert.equal(redacted, 'Unauthorized with [已隐藏]');
 
   const encoded = encodeURIComponent(secret);
   assert.equal(redactSecret(`url?key=${encoded}`, secret), 'url?key=[已隐藏]');
+  assert.equal(redactSecret('Plain upstream error', undefined), 'Plain upstream error');
 });
 
 test('JsonlSessionStore supports lazy write, SessionGoneError, crash trailing line recovery, and archiving', () => {
@@ -574,7 +545,7 @@ test('PiInstance interrupt cancels pending external ask cleanly and enforces max
   }
 });
 
-test('PiInstance classifies provider HTTP errors via onResponse and never falls back to process.env keys', async () => {
+test('PiInstance reports raw redacted provider errors without classification and never falls back to process.env keys', async () => {
   const dir = makeTempDir();
   const prevEnv = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = 'sk-from-env-must-not-be-used';
@@ -588,19 +559,23 @@ test('PiInstance classifies provider HTTP errors via onResponse and never falls 
 
     const events: InstanceEvent[] = [];
     const secret = 'sk-leak-check-999';
-    const streamFn: StreamFn = (model, _ctx, opts) => {
-      opts?.onResponse?.({ status: 429, headers: { 'retry-after': '30' } }, model);
-      return emitAssistantStream({
-        role: 'assistant',
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        stopReason: 'error',
-        errorMessage: `Rate limited for key ${secret}`,
-        timestamp: Date.now(),
-        usage: makeUsage({ input: 0, output: 0 }),
-        content: [],
-      });
+    let call = 0;
+    const streamFn: StreamFn = (model) => {
+      call += 1;
+      if (call === 1) {
+        return emitAssistantStream({
+          role: 'assistant',
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          stopReason: 'error',
+          errorMessage: `Rate limited for key ${secret}`,
+          timestamp: Date.now(),
+          usage: makeUsage({ input: 0, output: 0 }),
+          content: [],
+        });
+      }
+      throw new Error(`Network failure with key ${secret}`);
     };
 
     const inst = createPiInstance(
@@ -614,13 +589,21 @@ test('PiInstance classifies provider HTTP errors via onResponse and never falls 
       key: { protocol: 'openai', apiKey: secret },
       options: { model: 'gpt-4o-mini' },
     });
+
     inst.send({ turnId: 't_err', text: 'hi' });
     const ended = await waitForTurnEnd(events, 't_err');
     assert.equal(ended.outcome, 'failed');
-    assert.equal(ended.failure, 'provider');
-    assert.ok(typeof ended.retryAt === 'number' && ended.retryAt > Date.now());
-    assert.ok(!ended.error?.includes(secret));
-    assert.ok(ended.error?.includes('[已隐藏]'));
+    assert.equal(ended.failure, undefined);
+    assert.equal('retryAt' in ended, false);
+    assert.equal(ended.error, 'Rate limited for key [已隐藏]');
+
+    inst.send({ turnId: 't_throw', text: 'hi again' });
+    const thrown = await waitForTurnEnd(events, 't_throw');
+    assert.equal(thrown.outcome, 'failed');
+    assert.equal(thrown.failure, undefined);
+    assert.equal('retryAt' in thrown, false);
+    assert.equal(thrown.error, 'Network failure with key [已隐藏]');
+
     await inst.stop({ force: false });
   } finally {
     if (prevEnv === undefined) delete process.env.OPENAI_API_KEY;

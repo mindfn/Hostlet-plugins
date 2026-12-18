@@ -1,9 +1,8 @@
 import { Agent, type AgentEvent, type AgentMessage, type StreamFn } from '@earendil-works/pi-agent-core';
-import { createAssistantMessageEventStream, type AssistantMessage, type Model, type ProviderResponse, type TextContent, type ToolResultMessage, type UserMessage } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, type AssistantMessage, type Model, type TextContent, type ToolResultMessage, type UserMessage } from '@earendil-works/pi-ai';
 import { configuredContextWindow, keyedModel } from 'hostlet/adapter-kit';
 import type { ApiKey, Instance, InstanceContext, StartInput, TurnInput } from 'hostlet/sdk';
 import { JsonlSessionStore } from './jsonl-session-store.ts';
-import { classifyProviderFailure, redactSecret } from './key-error-classifier.ts';
 import { McpAskGate } from './mcp-ask-gate.ts';
 import { connectMcpToolbox, type ConnectedMcpToolbox, type ConnectMcpOptions } from './mcp-bridge.ts';
 import { buildPiModel, fourProtocolStreamFn, type SupportedPiApi } from './model-bridge.ts';
@@ -24,9 +23,27 @@ interface ActiveTurn {
   steps: number;
   aborted: boolean;
   ended: boolean;
-  lastResponse?: ProviderResponse;
   lastAssistant?: AssistantMessage;
   stepLimitHit?: boolean;
+}
+
+export function redactSecret(text: string, apiKey?: string): string {
+  if (!apiKey) return text;
+  let output = text.replaceAll(apiKey, '[已隐藏]');
+  const encoded = encodeURIComponent(apiKey);
+  if (encoded && encoded !== apiKey) {
+    output = output.replaceAll(encoded, '[已隐藏]');
+  }
+  return output;
+}
+
+function formatErrorMessage(error: unknown, fallback = '模型调用失败'): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error) return error;
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string' && error.message) {
+    return error.message;
+  }
+  return error ? String(error) : fallback;
 }
 
 type PersistedMessage = UserMessage | AssistantMessage | ToolResultMessage;
@@ -152,7 +169,7 @@ export function createPiInstance(ctx: InstanceContext, deps: PiInstanceDependenc
   const endTurn = (
     turnId: string,
     outcome: 'completed' | 'failed' | 'canceled',
-    extra?: { error?: string; failure?: 'network' | 'account' | 'provider'; retryAt?: number },
+    extra?: { error?: string },
   ) => {
     if (!activeTurn || activeTurn.id !== turnId || activeTurn.ended) return;
     activeTurn.ended = true;
@@ -163,8 +180,6 @@ export function createPiInstance(ctx: InstanceContext, deps: PiInstanceDependenc
       turn: finalized.id,
       outcome,
       ...(extra?.error !== undefined ? { error: extra.error } : {}),
-      ...(extra?.failure !== undefined ? { failure: extra.failure } : {}),
-      ...(extra?.retryAt !== undefined ? { retryAt: extra.retryAt } : {}),
     });
   };
 
@@ -351,9 +366,6 @@ export function createPiInstance(ctx: InstanceContext, deps: PiInstanceDependenc
         // Do not impersonate the standalone pi CLI.
         identity: { attribution: null },
         sessionId: activeSessionId,
-        onResponse: (response) => {
-          if (activeTurn) activeTurn.lastResponse = response;
-        },
         transformContext: async (messages) => pruneOverflowMessages(messages, piModel.contextWindow, systemPrompt.length),
         finishTurn: () => {
           const turn = activeTurn;
@@ -436,15 +448,8 @@ export function createPiInstance(ctx: InstanceContext, deps: PiInstanceDependenc
             return;
           }
           if (last?.stopReason === 'error') {
-            const classified = classifyProviderFailure({
-              message: last.errorMessage ?? '模型调用失败',
-              ...(turn.lastResponse ? { status: turn.lastResponse.status, headers: turn.lastResponse.headers } : {}),
-              apiKey: key?.apiKey,
-            });
             endTurn(turn.id, 'failed', {
-              error: classified.message,
-              ...(classified.failure ? { failure: classified.failure } : {}),
-              ...(classified.retryAt !== undefined ? { retryAt: classified.retryAt } : {}),
+              error: redactSecret(last.errorMessage ?? '模型调用失败', key?.apiKey),
             });
             return;
           }
@@ -456,15 +461,8 @@ export function createPiInstance(ctx: InstanceContext, deps: PiInstanceDependenc
             endTurn(turn.id, 'canceled');
             return;
           }
-          const classified = classifyProviderFailure({
-            error,
-            ...(turn.lastResponse ? { status: turn.lastResponse.status, headers: turn.lastResponse.headers } : {}),
-            apiKey: key?.apiKey,
-          });
           endTurn(turn.id, 'failed', {
-            error: redactSecret(classified.message, key?.apiKey),
-            ...(classified.failure ? { failure: classified.failure } : {}),
-            ...(classified.retryAt !== undefined ? { retryAt: classified.retryAt } : {}),
+            error: redactSecret(formatErrorMessage(error), key?.apiKey),
           });
         },
       );
