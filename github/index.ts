@@ -61,7 +61,7 @@ const ignorePatchSchema: Schema = object({
   allowAuthors: describe(strings, '只通知这些 GitHub 作者，空数组表示不限作者。'),
   ignoreBots: describe(boolean, '是否忽略 Bot 的评论与审查。'),
   botAllowlist: describe(strings, '即使忽略 Bot 也保留通知的 GitHub 账号。'),
-  ignoreSelf: describe(boolean, '是否忽略当前认证账号自己的评论与审查。'),
+  ignoreSelf: describe(boolean, '是否忽略当前认证账号自己的评论、审查和 PR 提交推送（CI、冲突与终态仍通知）。'),
   ignorePatterns: describe(strings, '匹配评论正文时忽略的正则表达式。'),
   ignoreEventKinds: describe({ type: 'array', items: enumeration(ALL_EVENT_KINDS) }, '不发送通知的事件种类。'),
   onlyMentioned: describe(boolean, '单条跟踪的默认评论过滤是否仅接收指定账号被 @ 的评论。'),

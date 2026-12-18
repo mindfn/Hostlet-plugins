@@ -62,6 +62,7 @@ export interface SubjectSnapshot {
   draft: boolean;
   labels: string[];
   headSha: string | null;
+  headActor?: string | null;
   mergeableState: string | null;
   ciStatus: CiStatus;
   ciBlockers: number;
@@ -269,6 +270,17 @@ function mapRawComment(
     createdAt,
     updatedAt: parseTime(raw.updated_at, createdAt),
   };
+}
+
+export function resolveCommitActor(
+  authorLogin?: string | null,
+  committerLogin?: string | null,
+): string | null {
+  const committer = committerLogin?.trim() || null;
+  const author = authorLogin?.trim() || null;
+  // GitHub signs web-UI / "Update branch" commits as synthetic committer `web-flow`.
+  if (committer && committer.toLowerCase() !== 'web-flow') return committer;
+  return author ?? committer;
 }
 
 export class GitHubApiClient {
@@ -590,17 +602,40 @@ export class GitHubApiClient {
     return { ciStatus, ciBlockers: blockers, ciFingerprint: `${headSha}:${ciStatus}:${blockers}` };
   }
 
+  async fetchCommitActor(
+    repo: string,
+    sha: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    try {
+      const { data } = await this.getJson<{
+        author?: { login?: string | null } | null;
+        committer?: { login?: string | null } | null;
+      }>(`/repos/${repo}/commits/${encodeURIComponent(sha)}`, { signal });
+      return resolveCommitActor(data?.author?.login, data?.committer?.login);
+    } catch {
+      return null;
+    }
+  }
+
   async fetchPrReviewThreads(
     repo: string,
     number: number,
     signal?: AbortSignal,
-  ): Promise<{ threads: Record<string, ReviewThreadSnapshot>; unresolvedThreads: number }> {
+  ): Promise<{
+    threads: Record<string, ReviewThreadSnapshot>;
+    unresolvedThreads: number;
+    headCommit?: { oid: string; actor: string | null };
+  }> {
     const [owner, name] = repo.split('/');
     const query = `query($owner:String!,$name:String!,$number:Int!){
       repository(owner:$owner,name:$name){
         pullRequest(number:$number){
           reviewThreads(last:50){
             nodes{ id isResolved comments(last:1){ nodes{ id } } }
+          }
+          commits(last:1){
+            nodes{ commit{ oid author{ user{ login } } committer{ user{ login } } } }
           }
         }
       }
@@ -613,11 +648,21 @@ export class GitHubApiClient {
               reviewThreads?: {
                 nodes?: Array<{ id?: string; isResolved?: boolean; comments?: { nodes?: Array<{ id?: string }> } }>;
               };
+              commits?: {
+                nodes?: Array<{
+                  commit?: {
+                    oid?: string;
+                    author?: { user?: { login?: string | null } | null } | null;
+                    committer?: { user?: { login?: string | null } | null } | null;
+                  } | null;
+                }>;
+              };
             };
           };
         };
       }>('/graphql', { method: 'POST', body: { query, variables: { owner, name, number } }, signal });
-      const nodes = data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+      const prData = data?.data?.repository?.pullRequest;
+      const nodes = prData?.reviewThreads?.nodes ?? [];
       const threads: Record<string, ReviewThreadSnapshot> = {};
       let unresolvedThreads = 0;
       for (const n of nodes) {
@@ -626,7 +671,11 @@ export class GitHubApiClient {
         if (!resolved) unresolvedThreads++;
         threads[n.id] = { resolved, lastCommentId: n.comments?.nodes?.at(-1)?.id ?? null };
       }
-      return { threads, unresolvedThreads };
+      const headNode = prData?.commits?.nodes?.at(-1)?.commit;
+      const headCommit = headNode?.oid
+        ? { oid: headNode.oid, actor: resolveCommitActor(headNode.author?.user?.login, headNode.committer?.user?.login) }
+        : undefined;
+      return { threads, unresolvedThreads, headCommit };
     } catch {
       // GraphQL thread inspection is optional enrichment; never fail a poll if GraphQL is unavailable.
       return { threads: {}, unresolvedThreads: 0 };
@@ -700,6 +749,13 @@ export class GitHubApiClient {
       snapshot.ciFingerprint = ciRes.ciFingerprint || null;
       snapshot.reviewThreads = threadsRes.threads;
       snapshot.unresolvedThreads = threadsRes.unresolvedThreads;
+      if (
+        threadsRes.headCommit &&
+        snapshot.headSha &&
+        threadsRes.headCommit.oid.toLowerCase() === snapshot.headSha.toLowerCase()
+      ) {
+        snapshot.headActor = threadsRes.headCommit.actor;
+      }
 
       // Derive latest formal review decision per reviewer.
       const latestByReviewer = new Map<string, string>();

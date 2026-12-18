@@ -109,7 +109,7 @@ export function diffSnapshot(baseline: TrackingBaseline, snapshot: SubjectSnapsh
     if (snapshot.headSha && baseline.headSha && snapshot.headSha !== baseline.headSha) {
       deltas.push({
         eventType: 'head_changed',
-        actor: snapshot.author,
+        actor: snapshot.headActor?.trim() || 'unknown',
         actorType: 'User',
         summary: `推送新提交 HEAD ${baseline.headSha.slice(0, 7)} → ${snapshot.headSha.slice(0, 7)}`,
         body: null,
@@ -550,6 +550,17 @@ export class GitHubTracker {
         : undefined;
       const effectiveRules = mergeIgnoreRules(this.getDefaultIgnore(), repoCfg?.ignore, itemOverride);
       const kindRule = this.repoRuleFor(current);
+
+      if (
+        snapshot.kind === 'pr' &&
+        snapshot.headSha &&
+        current.baseline.headSha &&
+        snapshot.headSha !== current.baseline.headSha &&
+        snapshot.headActor === undefined &&
+        typeof this.api.fetchCommitActor === 'function'
+      ) {
+        snapshot.headActor = await this.api.fetchCommitActor(current.repo, snapshot.headSha, signal).catch(() => null);
+      }
 
       const deltas = diffSnapshot(current.baseline, snapshot);
       const deliverable: DetectedDelta[] = [];

@@ -1,5 +1,5 @@
 pluginId: github
-version: 0.1.0-alpha.8
+version: 0.1.0-alpha.9
 console: console/
 name: GitHub 协作
 description:
@@ -42,7 +42,7 @@ configuration:
     kind: boolean
     required: false
     default: true
-    description: 默认忽略当前认证 GitHub 账号自己发表的评论和审查。
+    description: 默认忽略当前认证 GitHub 账号自己发表的评论、审查和 PR 提交推送（CI、合并冲突与合并/关闭通知不受影响）。
   - key: defaultIgnorePatterns
     label: 新建仓库默认忽略正文正则
     kind: string

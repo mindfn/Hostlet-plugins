@@ -90,3 +90,30 @@ test('ignore engine: onlyMentioned filters comments without @mention (defaulting
     'only_mentioned_not_matched',
   );
 });
+
+test('ignore engine: head_changed respects ignoreSelf without blocking collaborator pushes, bots, or CI/conflict/state', () => {
+  const strict = mergeIgnoreRules(
+    defaultGlobalIgnoreRules({ ignoreSelf: true, ignoreBots: true }),
+    { allowAuthors: ['alice'], onlyMentioned: true },
+  );
+
+  // Self push suppressed under ignoreSelf=true (case-insensitive)
+  assert.deepEqual(
+    evaluateIgnore({ eventType: 'head_changed', actor: 'MindFn' }, strict, 'mindfn'),
+    { ignored: true, reason: 'self_echo' },
+  );
+
+  // Other users, bots, and unknown commit actors are NOT dropped by allowAuthors/ignoreBots/onlyMentioned
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'bob' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'dependabot[bot]', actorType: 'Bot' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'unknown' }, strict, 'mindfn').ignored, false);
+
+  // Turning off ignoreSelf lets self pushes notify
+  const selfAllowed = mergeIgnoreRules(strict, { ignoreSelf: false });
+  assert.equal(evaluateIgnore({ eventType: 'head_changed', actor: 'mindfn' }, selfAllowed, 'mindfn').ignored, false);
+
+  // Critical non-author signals from self-authored PRs remain delivered
+  assert.equal(evaluateIgnore({ eventType: 'ci_terminal', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'conflict', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
+  assert.equal(evaluateIgnore({ eventType: 'state_changed', actor: 'mindfn' }, strict, 'mindfn').ignored, false);
+});

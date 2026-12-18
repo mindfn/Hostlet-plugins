@@ -653,6 +653,123 @@ test('tracker: transient failures enter backing_off; permanent 404 pauses after 
   store.close();
 });
 
+test('tracker: silently ignores self PR pushes under ignoreSelf while still notifying CI/conflict and collaborator pushes', async () => {
+  const store = new GitHubStore(':memory:');
+  const sent: TopicNotification[] = [];
+  let snap = baseSnapshot({
+    repo: 'mindfn/niuma',
+    subjectKey: 'pr:mindfn/niuma#2',
+    number: 2,
+    author: 'mindfn',
+    headSha: '2c82055000000000000000000000000000000001',
+    headActor: 'mindfn',
+    ciStatus: 'unknown',
+    ciFingerprint: null,
+  });
+  let restFallbackCalls = 0;
+  let fallbackActor: string | null = 'mindfn';
+
+  const fakeApi = {
+    fetchSubjectSnapshot: async () => snap,
+    fetchCommitActor: async () => {
+      restFallbackCalls++;
+      return fallbackActor;
+    },
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({ defaultIgnoreSelf: true }),
+    delivery: {
+      sendTopicMessage(input) { sent.push(input); },
+      notifyPaused() {},
+    },
+  });
+
+  let { binding } = await tracker.bind({ repo: 'mindfn/niuma', kind: 'pr', number: 2, topicId: 'top_niuma' });
+
+  // 1. Self push (headActor resolved from GraphQL) -> silently advances headSha, no topic message.
+  snap = baseSnapshot({
+    ...snap,
+    headSha: '0d5a06273ec56b1590b34964eb51d1b392724814',
+    headActor: 'mindfn',
+    ciStatus: 'pending',
+    ciFingerprint: '0d5a06273ec56b1590b34964eb51d1b392724814:pending:0',
+  });
+  const r1 = await tracker.pollOne(binding);
+  binding = r1.binding!;
+  assert.equal(r1.delivered, 0);
+  assert.equal(r1.ignored, 1);
+  assert.equal(sent.length, 0);
+  assert.equal(restFallbackCalls, 0);
+  assert.equal(binding.baseline.headSha, '0d5a06273ec56b1590b34964eb51d1b392724814');
+  assert.equal(store.listEvents('pr:mindfn/niuma#2').items[0]?.ignoredReason, 'self_echo');
+
+  // 2. Subsequent CI failure + conflict on that self push MUST still notify!
+  snap = baseSnapshot({
+    ...snap,
+    ciStatus: 'fail',
+    ciBlockers: 1,
+    ciFingerprint: '0d5a06273ec56b1590b34964eb51d1b392724814:fail:1',
+    mergeableState: 'CONFLICTING',
+  });
+  const r2 = await tracker.pollOne(binding);
+  binding = r2.binding!;
+  assert.equal(r2.delivered, 2);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.content, /CI 检查失败/);
+  assert.match(sent[0]!.content, /合并冲突/);
+
+  // 3. Collaborator pushes to mindfn's own PR -> MUST notify!
+  snap = baseSnapshot({
+    ...snap,
+    headSha: 'bbbb222200000000000000000000000000000002',
+    headActor: 'bob',
+    ciStatus: 'pass',
+    ciBlockers: 0,
+    ciFingerprint: 'bbbb222200000000000000000000000000000002:pass:0',
+    mergeableState: 'CLEAN',
+  });
+  const r3 = await tracker.pollOne(binding);
+  binding = r3.binding!;
+  assert.equal(r3.delivered, 2); // head_changed + ci_terminal
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!.content, /推送新提交 HEAD 0d5a062 → bbbb222/);
+
+  // 4. GraphQL missed headActor (undefined) -> falls back once to fetchCommitActor and suppresses self push.
+  snap = baseSnapshot({
+    ...snap,
+    headSha: 'cccc333300000000000000000000000000000003',
+    headActor: undefined,
+  });
+  fallbackActor = 'mindfn';
+  const r4 = await tracker.pollOne(binding);
+  binding = r4.binding!;
+  assert.equal(restFallbackCalls, 1);
+  assert.equal(r4.delivered, 0);
+  assert.equal(r4.ignored, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(binding.baseline.headSha, 'cccc333300000000000000000000000000000003');
+
+  // 5. Explicitly disabling ignoreSelf on the repo allows self push notifications.
+  store.upsertRepo({ repo: 'mindfn/niuma', ignore: { ignoreSelf: false } });
+  snap = baseSnapshot({
+    ...snap,
+    headSha: 'dddd444400000000000000000000000000000004',
+    headActor: 'mindfn',
+    ciStatus: 'unknown',
+    ciFingerprint: null,
+  });
+  const r5 = await tracker.pollOne(binding);
+  assert.equal(r5.delivered, 1);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2]!.content, /推送新提交 HEAD cccc333 → dddd444/);
+
+  store.close();
+});
+
 test('model: mentionsAnyAccount, sanitizeExternalText, and 64KB byte budget', () => {
   assert.equal(mentionsAnyAccount('cc @mindfn please review', ['mindfn']), true);
   assert.equal(mentionsAnyAccount('email test@mindfn.com should not match', ['mindfn']), false);

@@ -126,6 +126,10 @@ export interface IgnoreVerdict {
   reason: string | null;
 }
 
+const SELF_ONLY_EVENTS = new Set<EventKind>([
+  'head_changed',
+]);
+
 const AUTHOR_FILTERED_EVENTS = new Set<EventKind>([
   'conversation_comment',
   'inline_comment',
@@ -152,11 +156,17 @@ export function evaluateIgnore(
   if (rules.ignoreEventKinds.includes(candidate.eventType)) {
     return { ignored: true, reason: `event_kind:${candidate.eventType}` };
   }
+  const actor = (candidate.actor ?? '').trim();
+  if (SELF_ONLY_EVENTS.has(candidate.eventType)) {
+    if (actor && rules.ignoreSelf && selfLogin && actor.toLowerCase() === selfLogin.trim().toLowerCase()) {
+      return { ignored: true, reason: 'self_echo' };
+    }
+    return { ignored: false, reason: null };
+  }
   if (!AUTHOR_FILTERED_EVENTS.has(candidate.eventType)) {
     return { ignored: false, reason: null };
   }
 
-  const actor = (candidate.actor ?? '').trim();
   if (actor) {
     if (rules.ignoreSelf && selfLogin && actor.toLowerCase() === selfLogin.trim().toLowerCase()) {
       return { ignored: true, reason: 'self_echo' };

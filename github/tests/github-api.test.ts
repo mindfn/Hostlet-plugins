@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GitHubApiClient, GitHubApiError } from '../src/github-api.ts';
+import { GitHubApiClient, GitHubApiError, resolveCommitActor } from '../src/github-api.ts';
 import { GitHubStore } from '../src/store.ts';
 
 function jsonResponse(body: unknown, opts: { status?: number; headers?: Record<string, string> } = {}): Response {
@@ -255,4 +255,57 @@ test('github-api: createPullRequest posts to /pulls and maps PR snapshot with re
     () => flaky.createPullRequest('acme/demo', { title: 'x', head: 'feat/x', base: 'main' }),
     /请先在目标仓库确认 PR 是否已创建/,
   );
+});
+
+test('github-api: resolveCommitActor, GraphQL headCommit extraction, and REST fetchCommitActor fallback', async () => {
+  assert.equal(resolveCommitActor('mindfn', 'mindfn'), 'mindfn');
+  assert.equal(resolveCommitActor('mindfn', 'web-flow'), 'mindfn');
+  assert.equal(resolveCommitActor('alice', 'mindfn'), 'mindfn');
+  assert.equal(resolveCommitActor('mindfn', 'bob'), 'bob');
+  assert.equal(resolveCommitActor(null, null), null);
+
+  let commitRestCalls = 0;
+  const api = new GitHubApiClient({
+    getConfigToken: () => 'ghp_testtoken1234567890',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/graphql')) {
+        return jsonResponse({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: { nodes: [] },
+                commits: {
+                  nodes: [{
+                    commit: {
+                      oid: '0d5a06273ec56b1590b34964eb51d1b392724814',
+                      author: { user: { login: 'mindfn' } },
+                      committer: { user: { login: 'web-flow' } },
+                    },
+                  }],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (url.includes('/commits/')) {
+        commitRestCalls++;
+        if (url.includes('deadbeef')) {
+          return jsonResponse({ author: { login: 'alice' }, committer: { login: 'mindfn' } });
+        }
+        return jsonResponse({ message: 'Not Found' }, { status: 404 });
+      }
+      return jsonResponse({});
+    },
+  });
+
+  const threadsRes = await api.fetchPrReviewThreads('mindfn/niuma', 2);
+  assert.deepEqual(threadsRes.headCommit, {
+    oid: '0d5a06273ec56b1590b34964eb51d1b392724814',
+    actor: 'mindfn',
+  });
+  assert.equal(await api.fetchCommitActor('mindfn/niuma', 'deadbeef'), 'mindfn');
+  assert.equal(await api.fetchCommitActor('mindfn/niuma', 'missing000'), null);
+  assert.equal(commitRestCalls, 2);
 });

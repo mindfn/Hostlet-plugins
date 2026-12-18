@@ -171,7 +171,11 @@ export default function (ui) {
         pane: 'basic', id: 'igBotAllow', label: '放行的 Bot 白名单（逗号分隔）',
         value: f.igBotAllow, placeholder: 'chatgpt-codex-connector[bot]',
       }] : []),
-      toggleField({ pane: 'basic', id: 'igSelf', label: '忽略当前账号自身回声', value: f.igSelf, scope: 'repo' }),
+      toggleField({
+        pane: 'basic', id: 'igSelf', label: '忽略当前账号自身回声',
+        help: '默认忽略当前认证 GitHub 账号自己的评论、审查和 PR 提交推送；他人动态以及 CI、合并冲突、合并/关闭通知不受影响。',
+        value: f.igSelf, scope: 'repo',
+      }),
       { pane: 'basic', id: 'igBlock', label: '忽略作者黑名单（逗号分隔，优先）', value: f.igBlock, placeholder: 'spam-user' },
       { pane: 'basic', id: 'igAllow', label: '仅接收作者白名单（留空不限）', value: f.igAllow },
       { pane: 'basic', id: 'igPat', label: '忽略正文正则（逗号或换行分隔）', value: f.igPat, placeholder: '^@(codex|copilot)\\s+review$' },
