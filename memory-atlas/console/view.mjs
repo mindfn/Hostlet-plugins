@@ -571,14 +571,6 @@ export default function (ui) {
     ];
     if (note) fields.push({ id: 'hl-mem-state', label: t('noteState'), value: note.state, options: [['active', t('noteActive')], ['retired', t('retired')]] });
     else if (topic && topic.archivedAt == null) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
-    if (note && status?.sync.state === 'ready') {
-      const usage = await ui.request('POST', api + '/consumption', { id: note.id }).catch(() => null);
-      if (usage && usage.version === note.version) {
-        const { search, get, cite } = usage.counts;
-        const suggestion = usage.promote ? t('notePromote', usage.promote) : '';
-        fields.push({ label: t('noteUsage'), text: t('noteCounts', search, get, cite) + suggestion });
-      }
-    }
     ui.dialog({
       title: note ? t('noteEdit') : t('noteNew'), ok: note ? t('save') : t('noteSaveNew'), fields,
       on() {
@@ -593,6 +585,14 @@ export default function (ui) {
           }));
       },
     });
+    if (!note || status?.sync.state !== 'ready') return;
+    const usage = await ui.request('POST', api + '/consumption', { id: note.id }).catch(() => null);
+    if (!usage || usage.version !== note.version || ui.dialogState()?.fields !== fields) return;
+    const { search, get, cite } = usage.counts;
+    const suggestion = usage.promote ? t('notePromote', usage.promote) : '';
+    ui.syncDialog();
+    fields.push({ label: t('noteUsage'), text: t('noteCounts', search, get, cite) + suggestion });
+    ui.render();
   };
   actions.forget = (d) => {
     ui.dialog({

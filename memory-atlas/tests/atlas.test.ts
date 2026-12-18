@@ -377,8 +377,10 @@ test('Atlas counts member reads and lets a member review one note revision at a 
     assert.ok(v2.reason!.includes(example.id) && v2.reason!.includes('mira'));
     assert.match((await promote(1)).content[0].text, /"conflict": true/);
     assert.equal((await usage()).promote, undefined);
-    await memoryOf(host).rebuild();
-    assert.deepEqual((await usage()).counts, proposal.counts);
+    const rebuilding = memoryOf(host).rebuild();
+    assert.ok(!(await call('memory_get', { id })).isError);
+    await rebuilding;
+    assert.deepEqual((await usage()).counts, { ...proposal.counts, get: 2 });
     assert.equal((await promote(2)).isError, true);
     publish('Second check ' + id);
     assert.equal((await usage()).promote, '准则');
@@ -438,6 +440,32 @@ test('the built host loads the same external TypeScript plugin and preserves dur
     await reopened.stop();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('the note editor opens immediately and a late usage result only updates its own dialog', async () => {
+  const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  const note = { id: 'note_1', state: 'active', version: 1, tags: [], text: 'Original' };
+  const pending = Promise.withResolvers<object>();
+  let current: any;
+  const view = panel({
+    t: (key: string) => key, key: (name: string) => name, signal: new AbortController().signal, route: () => ({}), shown: () => true,
+    dialog: (spec: object) => { current = spec; }, dialogState: () => current, render() {},
+    syncDialog() { current.fields[1].value = 'Unsaved draft'; },
+    request: async (_method: string, path: string) => path.startsWith('/api/notes') ? [note]
+      : path.endsWith('/consumption') ? pending.promise : { sync: { state: 'ready' }, modes: [] },
+  });
+  await view.actions.tab({ v: 'notes' });
+  await view.events['memory.changed']();
+  const first = view.actions.note(note);
+  assert.equal(current.title, 'noteEdit');
+  const closed = current;
+  const second = view.actions.note(note);
+  assert.notEqual(current, closed);
+  pending.resolve({ version: 1, counts: { search: 1, get: 1, cite: 1 }, promote: '经验' });
+  await Promise.all([first, second]);
+  assert.equal(closed.fields.length, 4);
+  assert.equal(current.fields[1].value, 'Unsaved draft');
+  assert.equal(current.fields.at(-1).text, 'noteCountsnotePromote');
 });
 
 test('Atlas opens the supplied origin through the panel API and leaves unresolved records unlinked', async () => {

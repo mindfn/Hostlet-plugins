@@ -18,7 +18,9 @@ Hostlet 外部认知混合记忆插件（引擎 `atlas`）。合并原 `memory-e
 
 Atlas 在索引目录的 `consumption.db` 里追加成员主动检索返回的编号、主动读取的主记录编号和公开新消息中的明确引用。每条消息对同一条记录最多记一次引用。自动提示、浏览、重建和未命中的查询均不计。记录仅含编号、动作、时间及引用对应的来源编号和笔记版本。重建索引保留记录，统计值在读取时计算。综合检索遇到同分才依次比较引用和主动读取次数，标有「宪法」「准则」的结果保留原位。
 
-在笔记编辑框可查看使用次数和晋升建议。成员调用 `memory_atlas.consumption`（`POST /api/memory-atlas/consumption`），传 `id` 查看次数和可调整的层级。日常笔记由实际使用的成员核对依据后显式调整，升降一次只走一级。Atlas 通过 `notes.update` 写回层级标签和理由，保留正文、出处及其他标签。使用次数不会触发写回。操作步骤见[随包 Skill](skills/memory-atlas/SKILL.md)。
+笔记编辑框先显示原文，统计和晋升建议随后补上，保留正在输入的内容。重建索引时成员仍可读取原文，这次读取在重建完成后计入。
+
+成员调用 `memory_atlas.consumption`（`POST /api/memory-atlas/consumption`），传 `id` 查看次数和可调整的层级。日常笔记由实际使用的成员核对依据后显式调整，升降一次只走一级。Atlas 通过 `notes.update` 写回层级标签和理由，保留正文、出处及其他标签。使用次数不会触发写回。操作步骤见[随包 Skill](skills/memory-atlas/SKILL.md)。
 
 ## 索引维护与读写分离
 

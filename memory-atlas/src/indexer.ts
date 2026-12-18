@@ -230,7 +230,9 @@ export class AtlasIndex implements MemoryEngine {
 
   graph(focus: string | undefined, depth: number, limit: number) { return this.call('graph', focus, depth, limit); }
 
-  consume(event: ConsumptionEvent) { return this.call('consume', event); }
+  consume(event: ConsumptionEvent) {
+    if (this.worker?.connected && this.stats) return this.call('consume', event);
+  }
 
   consumption(id: string, version?: number) { return this.call('consumption', id, version); }
 

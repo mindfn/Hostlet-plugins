@@ -54,6 +54,13 @@ function projection(dir: string) {
   } finally { db.close(); }
 }
 
+test('optional read accounting does not send to a missing worker or uninitialized database', async () => {
+  const event = { action: 'get' as const, at: 1, items: { note_1: null } };
+  const index = new AtlasIndex(() => ({ people: [], entities: [], profiles: [], events: [] }));
+  await index.consume(event);
+  await fixture(async opening => { await opening.consume(event); });
+});
+
 test('summary hubs follow the live topic hierarchy, material and message membership without a rebuild', async () => {
   await fixture(async index => {
     const hub = 'page:top_a:summary';

@@ -147,9 +147,14 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
       let atlas!: Knowledge;
       const memory = mountMemoryPlugin(ctx, {
         dir: home.path('data', ext.id, 'index'),
-        onRead: (action, ids) => atlas.index.consume({
-          action, at: Date.now(), items: Object.fromEntries(ids.map(id => [id, null])),
-        }),
+        onRead: (action, ids) => {
+          // memory_get can finish while the projection is being built. Queue the
+          // write behind that sync without delaying the member's read.
+          const at = Date.now();
+          return memory.withReady(() => atlas.index.consume({
+            action, at, items: Object.fromEntries(ids.map(id => [id, null])),
+          }));
+        },
         skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
         engine: (corpus) => {
           atlas = new Knowledge(ctx, home.path('data', ext.id), {
