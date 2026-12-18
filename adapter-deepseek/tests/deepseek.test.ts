@@ -69,7 +69,7 @@ test('installs the external DeepSeek adapter with account and API key capabiliti
   assert.equal(h.instances.adapters().some(({ name }) => name === 'deepseek'), false);
 });
 
-test('resumes the topic, recovers a missing session, and classifies known dsh errors', async (t) => {
+test('resumes the topic, recovers a missing session, and reports dsh errors as the client said them', async (t) => {
   const { h } = await installedHost(t);
   const member = h.members.save({
     name: 'DeepSeek', handle: 'deepseek', adapter: 'deepseek',
@@ -108,16 +108,16 @@ test('resumes the topic, recovers a missing session, and classifies known dsh er
 
   const remoteError = await run('fixture-provider-error', 'failed');
   assert.match(remoteError.error ?? '', /fixture HTTP 402/);
-  assert.notEqual(remoteError.failure, 'account');
+  assert.equal(remoteError.failure, undefined);
   const missingKey = await run('fixture-missing-key', 'failed');
   assert.match(missingKey.error ?? '', /no API key for provider route/);
-  assert.equal(missingKey.failure, 'account');
+  assert.equal(missingKey.failure, undefined);
   const missingAccount = await run('fixture-missing-account', 'failed');
   assert.match(missingAccount.error ?? '', /Sign in to DeepSeek/);
-  assert.equal(missingAccount.failure, 'account');
+  assert.equal(missingAccount.failure, undefined);
   const missingPiAi = await run('fixture-missing-piai-key', 'failed');
   assert.match(missingPiAi.error ?? '', /llm-pi-ai: no credential/);
-  assert.equal(missingPiAi.failure, 'account');
+  assert.equal(missingPiAi.failure, undefined);
 });
 
 test('manages isolated DeepSeek accounts: login detection, account route patch, and credentialFile logout', async (t) => {

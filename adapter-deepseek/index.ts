@@ -204,15 +204,6 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
           return new sdk.SessionGoneError(error.message);
         }
       },
-      failure(_data, error) {
-        if (error?.code !== -32603 || !error.message) return;
-        // The ACP reply drops the provider status and code. Match only messages owned by dsh.
-        if (
-          error.message.startsWith('Internal error: turn failed: llm-deepseek: no API key for provider route "deepseek-official";') ||
-          error.message.startsWith('Internal error: turn failed: Sign in to DeepSeek to use the account provider.') ||
-          error.message.startsWith('Internal error: turn failed: llm-pi-ai: no credential for provider route ')
-        ) return 'account';
-      },
     },
     '通过 dsh --profile acp 接入官方 DeepSeek Harness。支持本机 dsh 凭据、Hostlet 托管 DeepSeek 账号登录与 Hostlet API 密钥。',
     { home, ...(ext ? { ext } : {}) },
