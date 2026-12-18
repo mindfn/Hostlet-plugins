@@ -31,7 +31,7 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
       fetchImpl,
     });
 
-    assert.equal(plugins.length, 12);
+    assert.equal(plugins.length, 13);
     for (const entry of plugins) {
       assert.ok(entry.id, `missing id for ${entry.package}`);
       assert.equal(entry.package, `@hostlet-plugins/${entry.id}`);
@@ -39,6 +39,10 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
       assert.ok(entry.description, `missing description for ${entry.package}`);
       assert.notEqual(entry.description, 'TRUNCATED README SENTENCE SHOULD NEVER APPEAR');
     }
+
+    const remote = plugins.find((p) => p.id === 'remote-access');
+    assert.equal(remote.name, '远程接入');
+    assert.match(remote.description, /完整机主权限/);
 
     const feishu = plugins.find((p) => p.id === 'feishu');
     assert.equal(feishu.name, '飞书 / Lark');
@@ -60,7 +64,7 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
       assert.equal(entry.icon, `${iconBaseUrl}/icon-${entry.id}.svg`, `missing icon for ${entry.id}`);
     }
 
-    assert.equal(copiedIcons.length, 12);
+    assert.equal(copiedIcons.length, plugins.length);
     const written = JSON.parse(await readFile(output, 'utf8'));
     assert.deepEqual(written.plugins, plugins);
   } finally {

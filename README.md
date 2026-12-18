@@ -2,11 +2,13 @@
 
 [简体中文](./README.zh-CN.md) · [Hostlet Main Repo](https://github.com/mindfn/hostlet) · [Website (hostlet.dev)](https://hostlet.dev) · [Official Catalog JSON](https://hostlet.dev/plugins.json)
 
-Official external plugins for [Hostlet](https://github.com/mindfn/hostlet), plus a starter template, contract guide, and AI authoring Skill for building your own. Hostlet keeps its microkernel small—topics, members, messages, and plugin runtime—and pushes domain workflows into hot-reloadable external packages. Each top-level directory here is a standalone plugin published under `@hostlet-plugins/*`.
+Official external plugins for [Hostlet](https://github.com/mindfn/hostlet), plus a starter template, contract guide, and AI authoring Skill for building your own. Hostlet keeps its microkernel small—topics, members, messages, and plugin runtime—and pushes domain workflows into hot-reloadable external packages. Each plugin directory is a standalone package.
 
 ## Official Plugins
 
-All 12 plugins are published on npm and listed in the official catalog ([`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)):
+[Remote access](remote-access/) connects a phone over a trusted LAN, a Cloudflare tunnel or your HTTPS server. Install from the directory or upload its `npm pack` archive. If you use the built-in gateway, install the plugin over it before upgrading Hostlet.
+
+The following plugins are published on npm and listed in the official catalog ([`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)):
 
 | Plugin | npm Package | Capabilities | Prerequisites |
 |---|---|---|---|

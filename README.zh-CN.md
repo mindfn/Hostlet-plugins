@@ -2,11 +2,13 @@
 
 [English](./README.md) · [Hostlet 主仓](https://github.com/mindfn/hostlet) · [官网 (hostlet.dev)](https://hostlet.dev/?lang=zh) · [官方插件目录 JSON](https://hostlet.dev/plugins.json)
 
-[Hostlet](https://github.com/mindfn/hostlet) 的官方外部插件，以及写插件用的起始模板、契约指南和 AI 插件开发 Skill。Hostlet 的核心只负责主题、成员、消息和插件运行时，具体场景的能力全部外置为可热插拔插件。本仓库的每个一级目录都是一份独立发布在 `@hostlet-plugins/*` 下的插件包。
+[Hostlet](https://github.com/mindfn/hostlet) 的官方外部插件，以及写插件用的起始模板、契约指南和 AI 插件开发 Skill。Hostlet 的核心只负责主题、成员、消息和插件运行时，具体场景的能力全部外置为可热插拔插件。每个插件目录都可以独立安装。
 
 ## 官方插件清单
 
-以下 12 个插件均已上架 npm 并收录进官方目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）：
+[远程接入](remote-access/) 让手机通过可信局域网、Cloudflare 隧道或自备公网服务器使用控制台与主屏 PWA。可从目录安装或上传 `npm pack` 生成的离线包。已在使用内置版时，先在本机覆盖安装并验证原设备，再升级宿主。
+
+以下插件已上架 npm 并收录进官方目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）：
 
 | 插件 | npm 包名 | 能力 | 前置依赖 |
 |---|---|---|---|
