@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acpClientPlugin, type AcpRpcError } from 'hostlet/adapter-kit';
+import { acpClientPlugin, isUpdateAvailable, parseSemver, type AcpRpcError, type ClientSetup } from 'hostlet/adapter-kit';
 import type { ApiKey, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { CREDENTIALS_FILE, readAccountToken } from './credentials.ts';
@@ -10,6 +10,36 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const ACCOUNT_CLI = join(PLUGIN_DIR, 'account-cli.ts');
 const ACCOUNT_ROUTE_PATCH = join(PLUGIN_DIR, 'account-route.yml');
 const HOSTLET_API_KEY_ENV = 'HOSTLET_DSH_API_KEY';
+const DSH_PACKAGE = '@deepseek-ai/dsh';
+const NPM_REGISTRY = 'https://registry.npmjs.org';
+
+/**
+ * dsh ships from npm, and its `latest` tag currently points at release candidates.
+ * The check reads the same `latest` tag that install and upgrade use, so a notice always names a version
+ * the upgrade command will actually reach (never the separate `alpha` channel).
+ */
+export const deepseekClientSetup: ClientSetup = {
+  command: 'dsh',
+  install() {
+    return { command: ['npm', 'install', '-g', `${DSH_PACKAGE}@latest`], summary: `npm install -g ${DSH_PACKAGE}@latest` };
+  },
+  upgrade({ source }) {
+    const pkg = source?.kind === 'npm' ? (source.packageName ?? DSH_PACKAGE) : DSH_PACKAGE;
+    return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
+  },
+  async checkUpdate({ currentVersion, signal }) {
+    const current = parseSemver(currentVersion);
+    if (!current) return undefined;
+    const response = await fetch(`${NPM_REGISTRY}/${encodeURIComponent(DSH_PACKAGE)}/latest`, {
+      headers: { accept: 'application/json' }, signal,
+    });
+    if (!response.ok) return undefined;
+    const payload = await response.json() as { version?: unknown };
+    const latest = typeof payload.version === 'string' ? parseSemver(payload.version)?.normalized : undefined;
+    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+    return { current: current.normalized, latest, releaseUrl: `https://www.npmjs.com/package/${DSH_PACKAGE}` };
+  },
+};
 
 /** Clears inherited DeepSeek auth variables when running inside an isolated managed account directory. */
 const CLEAN_ACCOUNT_ENV: NodeJS.ProcessEnv = {
@@ -126,6 +156,7 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       command: 'dsh',
       args: ['--profile', 'acp'],
       memberTemplate: { name: 'DeepSeek' },
+      setup: deepseekClientSetup,
       skillsDir: '.dsh/skills',
       textBeforeTools: 'progress',
       account: {
@@ -184,6 +215,7 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       },
     },
     '通过 dsh --profile acp 接入官方 DeepSeek Harness。支持本机 dsh 凭据、Hostlet 托管 DeepSeek 账号登录与 Hostlet API 密钥。',
+    { home, ...(ext ? { ext } : {}) },
   );
 }
 
