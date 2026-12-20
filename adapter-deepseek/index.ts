@@ -1,8 +1,11 @@
 import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acpClientPlugin, isUpdateAvailable, parseSemver, type AcpRpcError, type ClientSetup } from 'hostlet/adapter-kit';
-import type { ApiKey, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import {
+  acpClientPlugin, createClientSetup, detectCommand, isUpdateAvailable, parseSemver,
+  type AcpRpcError, type ClientSetup, type ClientSetupController,
+} from 'hostlet/adapter-kit';
+import type { ApiKey, Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { CREDENTIALS_FILE, readAccountToken } from './credentials.ts';
 
@@ -147,7 +150,7 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
   const pluginId = ext?.id ?? 'adapter-deepseek';
   const version = ext?.manifest?.version;
   const icon = `/api/plugins/${encodeURIComponent(pluginId)}/icon${version ? `?v=${encodeURIComponent(version)}` : ''}`;
-  return acpClientPlugin(
+  const plugin = acpClientPlugin(
     sdk,
     {
       id: 'deepseek',
@@ -156,7 +159,6 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       command: 'dsh',
       args: ['--profile', 'acp'],
       memberTemplate: { name: 'DeepSeek' },
-      setup: deepseekClientSetup,
       skillsDir: '.dsh/skills',
       textBeforeTools: 'progress',
       account: {
@@ -206,8 +208,30 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       },
     },
     '通过 dsh --profile acp 接入官方 DeepSeek Harness。支持本机 dsh 凭据、Hostlet 托管 DeepSeek 账号登录与 Hostlet API 密钥。',
-    { home, ...(ext ? { ext } : {}) },
   );
+  return {
+    ...plugin,
+    start(ctx) {
+      plugin.start!(ctx);
+      if (!ext) return;
+      clientSetupOps(ctx, createClientSetup(ctx, {
+        host: sdk, home, ext, id: 'deepseek', title: 'DeepSeek', command: 'dsh',
+        detect: () => detectCommand('dsh', sdk), setup: deepseekClientSetup,
+      }), 'DeepSeek');
+    },
+  };
+}
+
+/** Wires the client install/upgrade control declared in this plugin's `plugin.yaml` to the shared kit flow. */
+function clientSetupOps(ctx: Ctx, client: ClientSetupController, title: string): void {
+  const entry = ctx.when('entry');
+  if (!entry) return;
+  const base = '/api/plugins/adapter-deepseek/client/';
+  ctx.effect(entry.op({ name: 'adapter_deepseek.client_status', about: `读取 ${title} 客户端的安装、版本和升级任务状态。`, http: ['POST', base + 'status'], run: client.status }));
+  ctx.effect(entry.op({ name: 'adapter_deepseek.client_install', about: `在本地控制台终端安装 ${title} 客户端。`, http: ['POST', base + 'install'], localPage: true, run: client.install }));
+  ctx.effect(entry.op({ name: 'adapter_deepseek.client_upgrade', about: `在本地控制台终端升级 ${title} 客户端。`, http: ['POST', base + 'upgrade'], localPage: true, run: client.upgrade }));
+  ctx.effect(entry.op({ name: 'adapter_deepseek.client_progress', about: `重新打开正在运行的 ${title} 安装/升级终端。`, http: ['POST', base + 'progress'], localPage: true, run: client.progress }));
+  if (client.check) ctx.effect(entry.op({ name: 'adapter_deepseek.client_check', about: `立即检查 ${title} 客户端是否有新版本。`, http: ['POST', base + 'check'], run: client.check }));
 }
 
 export default deepseekAdapterPlugin;
