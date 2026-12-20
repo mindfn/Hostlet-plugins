@@ -2,8 +2,9 @@ export default function (ui) {
   const t = ui.t;
   const endpoint = (path) => '/api/plugins/github/' + path;
   const stateFor = (topicId) => (S.plug.github ||= Object.create(null))[topicId] ||= Object.create(null);
-  const memberName = (id) => HL.members.find((m) => m.id === id)?.name ?? id;
-  const agentMembers = () => HL.members.filter((m) => m.enabled && m.kind === 'agent').map((m) => m.id);
+  const memberName = (id) => ui.member(id)?.name ?? id;
+  const topicTitle = (id) => ui.topicById(id)?.title ?? id;
+  const agentMembers = () => ui.members().filter((m) => m.enabled && m.kind === 'agent').map((m) => m.id);
   const topicOptions = (hubId) => hlTopicCatalog()
     .filter((topic) => topic.id !== hubId && topic.archivedAt == null)
     .map((topic) => [topic.id, hlTopicPath(topic.id).map((s) => s.title).join(' › ')]);
@@ -64,7 +65,7 @@ export default function (ui) {
     const kindPrefix = item.kind === 'pr' ? 'PR' : 'Issue';
     const tr = item.tracking;
     const trackingSummary = tr
-      ? `跟踪: ${tr.topicTitle}${tr.memberId ? ' · ' + memberName(tr.memberId) : ''}${tr.status === 'paused' ? '（暂停）' : tr.status === 'backing_off' ? '（退避）' : ''}`
+      ? `跟踪: ${topicTitle(tr.topicId)}${tr.memberId ? ' · ' + memberName(tr.memberId) : ''}${tr.status === 'paused' ? '（暂停）' : tr.status === 'backing_off' ? '（退避）' : ''}`
       : '';
     return {
       ...item,
@@ -597,7 +598,7 @@ export default function (ui) {
           const tr = rawDetail.tracking;
           const effectiveOnlyMention = tr?.onlyMentioned ?? rawDetail.repoDefaults?.onlyMentioned;
           const trackingKv = [
-            { k: '关联主题', v: tr ? tr.topicTitle : t('trackedNo') },
+            { k: '关联主题', v: tr ? topicTitle(tr.topicId) : t('trackedNo') },
             { k: '负责成员', v: tr?.memberId ? memberName(tr.memberId) : '—' },
             { k: t('inboxNotices'), v: formatTrackingInbox(tr) },
             { k: '只看 @ 评论', v: effectiveOnlyMention ? `是（${(tr?.mentionAccounts?.length ? tr.mentionAccounts : rawDetail.repoDefaults?.mentionAccounts || [st._selfLogin]).filter(Boolean).join(', ') || '当前账号'}）` : '否（全部评论）' },

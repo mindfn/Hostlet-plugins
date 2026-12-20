@@ -9,6 +9,6 @@
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
-    "test": "node --test --test-timeout=30000 tests/*.test.ts"
+    "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=30000 tests/*.test.ts"
   }
 }

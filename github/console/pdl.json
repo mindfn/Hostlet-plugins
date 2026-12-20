@@ -161,7 +161,7 @@
   "requests": {
     "board": {
       "path": "board",
-      "invalidateOn": ["github.changed", "topic.updated", "members.changed", "schedule.changed"],
+      "pushed": "github.board",
       "query": {
         "topicId": "host:currentTopic.id",
         "scope": "state.scope",

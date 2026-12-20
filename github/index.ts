@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Caller, ExternalPluginContext, Home, Op, Plugin, Schema, Topic } from 'hostlet/sdk';
+import { queryScope, type Caller, type ExternalPluginContext, type Home, type Op, type Plugin, type Schema, type Topic } from 'hostlet/sdk';
 import {
   ALL_EVENT_KINDS,
   ITEM_STATES,
@@ -124,6 +124,19 @@ interface CreatePrInput {
   topicId?: string;
 }
 
+type BoardQuery = {
+  topicId?: string;
+  scope?: 'topic' | 'lineage' | 'all';
+  tab?: 'board' | 'repos';
+  repo?: string;
+  kind?: ItemKind;
+  state?: ItemState;
+  tracked?: 'all' | 'tracked' | 'untracked';
+  q?: string;
+  selected?: string;
+  page?: number;
+};
+
 export default function githubPlugin(home: Home, ext: ExternalPluginContext, testOpts: GitHubPluginOptions = {}): Plugin {
   return {
     name: 'github',
@@ -148,7 +161,18 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       const hubTopic = ext.topic();
       const hubId = hubTopic.id;
 
-      const publish = () => push.send('github.changed', {});
+      /* The console's board is pushed per query (one row: the whole view). Anything that changes what a board shows
+         syncs every query a console holds; the console reads only on (re)connect and never re-reads after a write. */
+      const boardViews = push.scoped('github.board', {
+        list: async (scope) => {
+          const { page, ...rest } = Object.fromEntries(new URLSearchParams(scope));
+          return [await boardView({ ...rest, ...(page ? { page: Number(page) } : {}) } as BoardQuery)];
+        },
+      });
+      const publish = () => boardViews.sync();
+      /* The board's topic scope follows the tree, and the repos tab shows the scan and polling tasks. */
+      ctx.on('topic.updated', ({ tree, trashChanged }) => { if (tree || trashChanged?.length) publish(); });
+      ctx.on('schedule.changed', publish);
       const ownerId = () => members.people()[0]?.id ?? 'owner';
       const readConfigAll = (): Record<string, unknown> => (ext?.config?.all?.() ?? {}) as Record<string, unknown>;
       const readDefaultIgnore = () => defaultGlobalIgnoreRules(readConfigAll());
@@ -347,7 +371,6 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           state: itemState(item),
           tracking: tracking ? {
             topicId: tracking.topicId,
-            topicTitle: topics.get(tracking.topicId)?.title ?? tracking.topicId,
             memberId: tracking.memberId,
             note: tracking.note,
             onlyMentioned: tracking.onlyMentioned,
@@ -409,18 +432,12 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         q: string,
         selected: string,
         page: integer,
-      }), async (args: {
-        topicId?: string;
-        scope?: 'topic' | 'lineage' | 'all';
-        tab?: 'board' | 'repos';
-        repo?: string;
-        kind?: ItemKind;
-        state?: ItemState;
-        tracked?: 'all' | 'tracked' | 'untracked';
-        q?: string;
-        selected?: string;
-        page?: number;
-      }) => {
+      }), async (args: BoardQuery) => {
+        if ((args.tab ?? 'board') === 'board' && !args.selected) maybeAutoRefreshBoard(args.repo);
+        return (await boardViews.read(queryScope(args)))[0];
+      });
+
+      async function boardView(args: BoardQuery) {
         const topicId = args.topicId || hubId;
         const scope = args.scope ?? 'topic';
         const tab = args.tab === 'repos' ? 'repos' : 'board';
@@ -435,10 +452,6 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         };
         const repoOptions = new Map(store.listTrackedRepoNames(topicIds).map((repo) => [repo.toLowerCase(), repo]));
         for (const repo of [...reposByKind.issue, ...reposByKind.pr]) repoOptions.set(repo.toLowerCase(), repo);
-        if (tab === 'board' && !args.selected) {
-          maybeAutoRefreshBoard(args.repo);
-        }
-
         const page = store.listItems({
           repo: args.repo,
           boardScope: { reposByKind, topicIds },
@@ -487,11 +500,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           selfLogin,
           defaultIgnore: readDefaultIgnore(),
           inboxNotices,
-          repos: allRepos.map((r) => ({
-            ...r,
-            issueTopicTitle: r.issueRule.topicId ? (topics.get(r.issueRule.topicId)?.title ?? r.issueRule.topicId) : null,
-            prTopicTitle: r.prRule.topicId ? (topics.get(r.prRule.topicId)?.title ?? r.prRule.topicId) : null,
-          })),
+          repos: allRepos,
           repoOptions: [...repoOptions.values()].sort((a, b) => a.localeCompare(b)),
           totalItems: page.total,
           page: page.page,
@@ -500,7 +509,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
           detail,
           management,
         };
-      });
+      }
 
       // ---- 2. Unified Public / MCP Operations (8 orthogonal tools) ----
 

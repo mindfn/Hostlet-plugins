@@ -198,7 +198,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
           };
         },
       },
-      push: { send: () => {} },
+      push: { scoped: (_name: string, spec: { list: (scope: string) => unknown }) => ({ sync: () => {}, read: async (scope: string) => spec.list(scope) }) },
       notices: { add: () => {} },
       tools: {
         servers: (_topicId?: string) => toolServers ?? [],
@@ -642,6 +642,7 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
     const sentMessages: PluginMemberSend[] = [];
     const sentNotices: Array<{ key?: string; open?: string; text: string }> = [];
     const pushedEvents: string[] = [];
+    const boardScopes: string[] = [];
     const configListeners: Array<(payload: { scope: string; key?: string }) => void> = [];
     const configStore = new Map<string, unknown>();
     const disposers: Array<() => void> = [];
@@ -718,7 +719,12 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
           send: (msg: PluginMemberSend) => { sentMessages.push(msg); },
         }),
       },
-      push: { send: (event: string) => { pushedEvents.push(event); } },
+      push: {
+        scoped: (name: string, spec: { list: (scope: string) => unknown }) => ({
+          sync: () => { pushedEvents.push(name); },
+          read: async (scope: string) => { boardScopes.push(scope); return spec.list(scope); },
+        }),
+      },
       notices: { add: (notice: { key?: string; open?: string; text: string }) => { sentNotices.push(notice); } },
       works: { link: () => {} },
       schedule: { register: () => () => {} },
@@ -911,11 +917,18 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
     assert.equal(sentNotices.length, noticesBeforePause + 1);
     assert.equal(sentNotices.at(-1)!.key, 'github:paused:pr:acme/demo#1');
 
-    // 9. External config.changed for plugin:github publishes github.changed.
+    // 9. External config.changed for plugin:github syncs the pushed board.
     const pushedBefore = pushedEvents.length;
     for (const listener of configListeners) listener({ scope: 'plugin:github', key: 'sendInboxNotices' });
     assert.equal(pushedEvents.length, pushedBefore + 1);
-    assert.equal(pushedEvents.at(-1), 'github.changed');
+    assert.equal(pushedEvents.at(-1), 'github.board');
+
+    // 10. The board is read through the pushed view, keyed by the console's query scope, with ids only.
+    const boardBefore = boardScopes.length;
+    const pushedBoard = await boardView.run({ topicId: parentTopic.id, tab: 'board', page: 1 }, caller) as { groups: Array<{ items: Array<{ tracking: Record<string, unknown> | null }> }> };
+    assert.equal(boardScopes.length, boardBefore + 1);
+    assert.equal(boardScopes.at(-1), `page=1&tab=board&topicId=${parentTopic.id}`);
+    for (const item of pushedBoard.groups.flatMap((g) => g.items)) assert.equal(item.tracking && 'topicTitle' in item.tracking, false);
 
     for (const d of disposers) d();
   } finally {
