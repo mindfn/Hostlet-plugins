@@ -18,6 +18,8 @@ const indexReady = (status) => status?.available && status.sync?.state === 'read
 const countsEqual = (a, b) => a === b || (!!a && !!b
   && a.topic === b.topic && a.message === b.message && a.note === b.note && a.page === b.page && a.file === b.file);
 const pageSize = 24;
+const corpusRefreshMs = 10_000;
+const corpusQuietMs = 1_000;
 const graphWidth = 720, graphHeight = 520;
 const initialCamera = () => ({ zoom: 1, x: 0, y: 0 });
 
@@ -75,6 +77,7 @@ export default function (ui) {
   const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
   let tab = 'overview', serial = 0, visible = false, pending = false, tabDirty = false, error;
+  let corpusTimer = null, lastCorpusPushAt = 0;
   let status, overview, notesList = [], found, submitted, mode, searchReq, searchRefresh = false, busyAction = false;
   let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false, retryable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
@@ -359,6 +362,32 @@ export default function (ui) {
     return pickNode(next.focus);
   }
 
+  function cancelCorpusRefresh() {
+    if (!corpusTimer) return;
+    clearTimeout(corpusTimer);
+    corpusTimer = null;
+  }
+
+  function scheduleCorpusRefresh() {
+    if (ui.signal.aborted || !ui.shown('memory') || tab === 'notes') return;
+    if (tab === 'search' && !submitted) return;
+    if (corpusTimer) return;
+    const fire = () => {
+      corpusTimer = null;
+      if (ui.signal.aborted || !ui.shown('memory') || !tabDirty) return;
+      const quietLeft = corpusQuietMs - (Date.now() - lastCorpusPushAt);
+      if (quietLeft > 0) {
+        corpusTimer = setTimeout(fire, quietLeft);
+        return;
+      }
+      tabDirty = false;
+      void refreshTab();
+    };
+    corpusTimer = setTimeout(fire, corpusRefreshMs);
+  }
+
+  ui.signal.addEventListener('abort', cancelCorpusRefresh, { once: true });
+
   /* The engine's status and the notes are console-defined resources; kept while the memory page shows them. */
   const memoryList = ui.resource('memory');
   memoryList.hold('memory');
@@ -369,19 +398,28 @@ export default function (ui) {
     status = value;
     if (value.sync.state === 'ready' && mode && !value.modes.some((entry) => entry.id === mode)) mode = undefined;
     if (ui.shown('memory')) ui.render();
-    const indexChanged = previous?.sync.syncedAt !== value.sync.syncedAt
-      || previous?.sync.rebuiltAt !== value.sync.rebuiltAt
-      || previous?.engine?.factsRevision !== value.engine?.factsRevision
-      || previous?.sync.state !== value.sync.state
-      || !countsEqual(previous?.counts, value.counts);
-    if (oldMode !== modeOf() || indexChanged) searchRefresh = true;
-    if (!previous || indexChanged || tabDirty) {
+    const immediateChanged = !previous
+      || previous.sync.state !== value.sync.state
+      || previous.sync.rebuiltAt !== value.sync.rebuiltAt
+      || previous.engine?.factsRevision !== value.engine?.factsRevision;
+    const corpusChanged = !immediateChanged
+      && (previous.sync.syncedAt !== value.sync.syncedAt || !countsEqual(previous.counts, value.counts));
+    if (oldMode !== modeOf() || immediateChanged || corpusChanged) searchRefresh = true;
+    if (immediateChanged || (oldMode !== modeOf() && tab === 'search')) {
+      cancelCorpusRefresh();
       if (ui.shown('memory')) {
         tabDirty = false;
         void refreshTab();
       } else {
         tabDirty = true;
       }
+    } else if (corpusChanged) {
+      lastCorpusPushAt = Date.now();
+      tabDirty = true;
+      scheduleCorpusRefresh();
+    } else if (tabDirty && !corpusTimer && ui.shown('memory')) {
+      tabDirty = false;
+      void refreshTab();
     }
   });
 
@@ -413,6 +451,8 @@ export default function (ui) {
 
   async function refreshTab() {
     if (ui.signal.aborted || !tab || !ui.shown('memory')) return;
+    if (tab === 'notes') return noteList.load().catch(ui.fail);
+    cancelCorpusRefresh();
     if (tab === 'search') {
       if (searchRefresh && submitted && status?.sync.state === 'ready') {
         searchRefresh = false;
@@ -420,7 +460,6 @@ export default function (ui) {
       }
       return;
     }
-    if (tab === 'notes') return noteList.load().catch(ui.fail);
     const kind = tab, request = ++serial;
     pending = true;
     error = undefined;
@@ -496,6 +535,7 @@ export default function (ui) {
   function tabTo(next) {
     if (next === 'health') next = 'overview';
     if (!validTabs.has(next)) return;
+    cancelCorpusRefresh();
     graphTab?.abort();
     graphTab = undefined;
     if (next === 'graph') {
@@ -741,6 +781,7 @@ export default function (ui) {
     update() {
       const shown = ui.shown('memory');
       if (!shown) {
+        cancelCorpusRefresh();
         if (visible) {
           if (pending) { pending = false; tabDirty = true; }
           serial++;
@@ -783,6 +824,7 @@ export default function (ui) {
       }
     },
     dispose() {
+      cancelCorpusRefresh();
       graphTab?.abort();
       graphTab = undefined;
       serial++;

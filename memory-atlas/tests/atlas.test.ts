@@ -549,7 +549,9 @@ test('the note editor opens immediately and a late usage result only updates its
   assert.equal(current.fields.at(-1).text, 'noteCountsnotePromote');
 });
 
-test('memory-atlas consumes memory and notes ui.resource pushes without memory.changed or redundant GETs', async () => {
+test('memory-atlas consumes memory and notes ui.resource pushes without memory.changed or redundant GETs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
   const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
   let shown = true, currentDialog: any;
   const calls: Array<{ method: string; path: string; body?: any }> = [];
@@ -611,47 +613,98 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   assert.deepEqual(resources.get('notes')?.holds, ['memory']);
 
   await view.update();
-  await new Promise((r) => setTimeout(r, 10));
+  await flush();
   assert.deepEqual(called(), ['GET /api/memory', 'GET /api/memory-atlas/overview']);
   assert.match(view.models.view().embedSub, /10\/20/);
 
-  // Embed progress push updates view in place with ZERO HTTP requests.
+  // Embed progress push updates view in place with ZERO HTTP requests (even after 15s).
   resetCalls();
   currentStatus = makeStatus({ engine: { ...currentStatus.engine, embed: { ...currentStatus.engine.embed, vectorized: 18 } } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
-  await new Promise((r) => setTimeout(r, 10));
+  t.mock.timers.tick(15_000);
+  await flush();
   assert.match(view.models.view().embedSub, /18\/20/);
   assert.deepEqual(called(), [], 'embed progress push triggers zero HTTP requests');
 
-  // Counts change (even with unchanged syncedAt) refreshes overview & marks search stale without refetching /api/memory.
-  overviewDocs = 5;
-  currentStatus = makeStatus({ counts: { topic: 1, message: 3, note: 1, page: 0, file: 0 } });
+  // Burst of syncedAt/counts pushes updates countsText immediately, triggers ZERO immediate GETs (<200ms),
+  // respects the 1s quiet window after the last push, and coalesces into ONE overview GET after >=10s.
+  overviewDocs = 8;
+  for (let i = 0; i < 4; i++) {
+    currentStatus = makeStatus({ counts: { topic: 1, message: 3 + i, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000 + i * 2000, rebuiltAt: 1000 } });
+    emit('memory', { op: 'upsert', items: [currentStatus] });
+    await flush();
+    assert.match(view.models.view().countsText, new RegExp(`cntMessage:${3 + i}`));
+    assert.deepEqual(called(), [], `corpus push #${i} must not trigger immediate overview GET`);
+    t.mock.timers.tick(2_000);
+  }
+  // Push again at t=9.5s (only 500ms before the 10s mark): quiet window defers fire until t=10.5s.
+  t.mock.timers.tick(1_500);
+  currentStatus = makeStatus({ counts: { topic: 1, message: 7, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 11_500, rebuiltAt: 1000 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
-  await new Promise((r) => setTimeout(r, 10));
+  t.mock.timers.tick(500);
+  await flush();
+  assert.deepEqual(called(), [], 'quiet window prevents overview GET right after a push');
+  t.mock.timers.tick(500);
+  await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
 
-  // Search tab refreshes active search when sync/counts push arrives without refetching /api/memory.
+  // Immediate triggers: sync.state transition, rebuiltAt bump, and factsRevision bump refresh immediately and cancel pending throttle.
+  resetCalls();
+  currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 12_000, rebuiltAt: 1000 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await flush();
+  assert.deepEqual(called(), []);
+  // rebuiltAt change cancels pending throttled refresh and refreshes immediately.
+  currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 12_500, rebuiltAt: 12_500 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await flush();
+  assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
+  resetCalls();
+  // Advancing past 10s after immediate refresh fires nothing extra (pending timer was cancelled).
+  t.mock.timers.tick(12_000);
+  await flush();
+  assert.deepEqual(called(), []);
+  // sync.state transition syncing -> ready refreshes immediately.
+  currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'syncing', syncedAt: 12_500, rebuiltAt: 12_500 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await flush();
+  assert.deepEqual(called(), []);
+  currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 13_000, rebuiltAt: 12_500 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await flush();
+  assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
+
+  // Search tab coalesces corpus-only pushes via the same trailing throttle (0 immediate GET, 1 GET after 10s).
   resetCalls();
   await view.actions.tab({ v: 'search' });
   await view.actions.memSearch();
   assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
   resetCalls();
-  currentStatus = makeStatus({ counts: { topic: 1, message: 4, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000, rebuiltAt: 1000 } });
+  currentStatus = makeStatus({ counts: { topic: 1, message: 9, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 14_000, rebuiltAt: 12_500 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
-  await new Promise((r) => setTimeout(r, 10));
+  await flush();
+  assert.deepEqual(called(), [], 'corpus push on search tab must not trigger immediate search GET');
+  t.mock.timers.tick(10_000);
+  await flush();
   assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
 
-  // Facts revision bump while hidden triggers zero HTTP requests, then refreshes overview on re-show without refetching /api/memory.
+  // Pending throttled refresh is cancelled on hide (0 GETs while hidden even after 15s), then refreshes once on re-show.
   await view.actions.tab({ v: 'overview' });
   resetCalls();
+  currentStatus = makeStatus({ counts: { topic: 1, message: 10, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 15_000, rebuiltAt: 12_500 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
   shown = false;
   view.update();
-  currentStatus = makeStatus({ counts: { topic: 1, message: 4, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000, rebuiltAt: 1000 }, engine: { ...currentStatus.engine, factsRevision: 2 } });
+  t.mock.timers.tick(15_000);
+  await flush();
+  assert.deepEqual(called(), [], 'hiding view cancels pending throttled refresh');
+  currentStatus = makeStatus({ counts: { topic: 1, message: 10, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 15_000, rebuiltAt: 12_500 }, engine: { ...currentStatus.engine, factsRevision: 2 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(called(), [], 'hidden push triggers zero HTTP requests');
+  await flush();
+  assert.deepEqual(called(), [], 'hidden factsRevision push triggers zero HTTP requests');
   shown = true;
   await view.update();
+  await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
 
   // Notes tab reads once, derives topic path & editable from topicPath (without path/archived on NoteItem),
@@ -692,6 +745,7 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   view.actions.forget({ id: 'note_2' });
   await currentDialog.on();
   assert.deepEqual(called(), ['DELETE /api/notes/note_2']);
+  view.dispose();
 });
 
 test('Atlas opens the supplied origin through the panel API and leaves unresolved records unlinked', async () => {
