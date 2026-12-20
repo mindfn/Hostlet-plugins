@@ -327,6 +327,7 @@ test('Atlas counts member reads and lets a member review one note revision at a 
   try {
     const rt = host.runtime;
     const member = rt.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
+    const other = rt.get('members').save({ name: 'Rhea', handle: 'rhea', adapter: 'echo' });
     const topic = rt.get('topics').create({ title: 'Field checks', summary: 'Current procedure' });
     const topicId = topic.id;
     const messages = rt.get('messages');
@@ -338,8 +339,11 @@ test('Atlas counts member reads and lets a member review one note revision at a 
     publish('pre-install ' + id);
     await installPlugin(host);
     await select(host, 'atlas');
-    const server = (await rt.serial('session.mcp', { topicId, member })).flat().find(s => s.name === 'hostlet')!;
-    const call = async (name: string, args: object) => {
+    const connect = async (who: typeof member) =>
+      (await rt.serial('session.mcp', { topicId, member: who })).flat().find(s => s.name === 'hostlet')!;
+    const primary = await connect(member);
+    const secondary = await connect(other);
+    const call = async (name: string, args: object, server = primary) => {
       const res = await fetch(server.url!, { method: 'POST', headers: { ...server.headers, 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
       return (await res.json() as { result: any }).result;
@@ -364,7 +368,7 @@ test('Atlas counts member reads and lets a member review one note revision at a 
     await call('memory_get', { id, history: true });
     assert.deepEqual((await usage()).counts, { search: 1, get: 1, cite: 0 });
     assert.equal((await promote(1)).isError, true);
-    const example = publish('Reproduced ' + id + ' citing ' + id);
+    const example = publish('Reproduced ' + id + ' citing ' + id, other.id);
     const proposal = await usage();
     assert.deepEqual(proposal.counts, { search: 1, get: 1, cite: 1 });
     assert.equal(proposal.citedBy, example.id);
@@ -380,10 +384,20 @@ test('Atlas counts member reads and lets a member review one note revision at a 
     assert.ok(v2.reason!.includes(example.id) && v2.reason!.includes('mira'));
     assert.match((await promote(1)).content[0].text, /"conflict": true/);
     assert.equal((await usage()).promote, undefined);
+    await call('memory_search', { query: id }, secondary);
     const rebuilding = memoryOf(host).rebuild();
-    assert.ok(!(await call('memory_get', { id })).isError);
+    assert.ok(!(await call('memory_get', { id }, secondary)).isError);
     await rebuilding;
-    assert.deepEqual((await usage()).counts, { ...proposal.counts, get: 2 });
+    assert.deepEqual((await usage()).counts, { search: 2, get: 2, cite: 1 });
+    const db = new DatabaseSync(join(home, 'data', 'memory-atlas', 'index', 'consumption.db'), { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT action,actor,source,version FROM consumption WHERE item=? ORDER BY rowid').all(id);
+      assert.deepEqual(rows.map(r => [r.action, r.actor, r.source, r.version]), [
+        ['search', member.id, null, null], ['get', member.id, null, null],
+        ['cite', other.id, example.id, 1],
+        ['search', other.id, null, null], ['get', other.id, null, null],
+      ]);
+    } finally { db.close(); }
     assert.equal((await promote(2)).isError, true);
     publish('Second check ' + id);
     assert.equal((await usage()).promote, '准则');

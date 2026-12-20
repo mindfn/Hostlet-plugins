@@ -4,6 +4,7 @@ import type { RankedDoc } from 'hostlet/sdk';
 
 export type ConsumptionEvent = {
   action: 'search' | 'get' | 'cite';
+  actor: string;
   at: number;
   items: Record<string, number | null>; // document ID → cited note version, if any
   source?: string;
@@ -18,21 +19,21 @@ export function attachConsumption(db: DatabaseSync, filename: string, writable: 
     PRAGMA usage.journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS usage.consumption (
       item TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL,
-      source TEXT, version INTEGER, UNIQUE(item, source)
+      source TEXT, version INTEGER, actor TEXT, UNIQUE(item, source)
     );
   `);
 }
 
 // A NULL source allows independent reads. A citation counts once per message,
 // against the exact note revision that was live when the member posted it.
-export function appendConsumption(db: DatabaseSync, { action, items, at, source }: ConsumptionEvent) {
+export function appendConsumption(db: DatabaseSync, { action, actor, items, at, source }: ConsumptionEvent) {
   db.prepare(`
-    INSERT INTO usage.consumption(item,action,at,source,version)
-    SELECT j.key,?,?,?,j.value
+    INSERT INTO usage.consumption(item,action,at,source,version,actor)
+    SELECT j.key,?,?,?,j.value,?
     FROM json_each(?) j LEFT JOIN items m ON m.id=j.key
     WHERE ? IS NULL OR (m.family='corpus' AND m.state='active')
     ON CONFLICT(item,source) DO NOTHING
-  `).run(action, at, source ?? null, JSON.stringify(items), source ?? null);
+  `).run(action, at, source ?? null, actor, JSON.stringify(items), source ?? null);
 }
 
 export function consumption(db: DatabaseSync, id: string, version?: number) {

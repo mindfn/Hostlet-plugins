@@ -147,12 +147,12 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
       let atlas!: Knowledge;
       const memory = mountMemoryPlugin(ctx, {
         dir: home.path('data', ext.id, 'index'),
-        onRead: (action, ids) => {
+        onRead: (action, ids, actor) => {
           // memory_get can finish while the projection is being built. Queue the
           // write behind that sync without delaying the member's read.
           const at = Date.now();
           return memory.withReady(() => atlas.index.consume({
-            action, at, items: Object.fromEntries(ids.map(id => [id, null])),
+            action, actor, at, items: Object.fromEntries(ids.map(id => [id, null])),
           }));
         },
         skillsDir: fileURLToPath(new URL('./skills', import.meta.url)),
@@ -173,8 +173,9 @@ export default function memoryAtlas(home: Home, ext: ExternalPluginContext): Plu
         // queued by the time the SDK has flushed and the worker handles this batch.
         const notes = ctx.when('notes');
         const items = Object.fromEntries(ids.map(id => [id, id.startsWith('note_') ? notes?.get(id)?.version ?? null : null]));
-        void memory.withReady(() => atlas.index.consume({ action: 'cite', items, at: message.createdAt, source: message.id }))
-          .catch(error => ctx.runtime.onError('Atlas citation', error));
+        void memory.withReady(() => atlas.index.consume({
+          action: 'cite', actor: message.from.id, items, at: message.createdAt, source: message.id,
+        })).catch(error => ctx.runtime.onError('Atlas citation', error));
       });
       ctx.on('members.changed', () => atlas.index.factsChanged());
       ctx.effect(ctx.get('entry').files('/memory-ui/', fileURLToPath(new URL('./web', import.meta.url))));

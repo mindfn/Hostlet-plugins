@@ -55,7 +55,7 @@ function projection(dir: string) {
 }
 
 test('optional read accounting does not send to a missing worker or uninitialized database', async () => {
-  const event = { action: 'get' as const, at: 1, items: { note_1: null } };
+  const event = { action: 'get' as const, actor: 'mem_a', at: 1, items: { note_1: null } };
   const index = new AtlasIndex(() => ({ people: [], entities: [], profiles: [], events: [] }));
   await index.consume(event);
   await fixture(async opening => { await opening.consume(event); });
@@ -119,19 +119,27 @@ test('only equal Atlas scores move by citations then reads, with protected slots
     await index.rebuild(stream(docs));
     const order = async () => (await index.search('tieterm', { limit: 8 })).hits.map(h => h.id);
     assert.deepEqual(await order(), [seed.id, ...ids]);
-    await index.consume({ action: 'search', items: { msg_e: null }, at: 1 });
+    await index.consume({ action: 'search', actor: 'mem_a', items: { msg_e: null }, at: 1 });
     assert.deepEqual(await order(), [seed.id, ...ids]);
-    await index.consume({ action: 'get', items: { msg_c: null }, at: 1 });
-    await index.consume({ action: 'get', items: { msg_c: null }, at: 1 });
+    await index.consume({ action: 'get', actor: 'mem_a', items: { msg_c: null }, at: 1 });
+    await index.consume({ action: 'get', actor: 'mem_b', items: { msg_c: null }, at: 1 });
+    assert.equal((await index.consumption('msg_c')).get, 2);
     assert.deepEqual(await order(), [seed.id, 'msg_c', 'msg_b', 'msg_a', 'msg_d', 'msg_e']);
-    await index.consume({ action: 'cite', items: { msg_e: null, msg_absent: null }, at: 1, source: 'msg_ref' });
-    await index.consume({ action: 'cite', items: { msg_e: null }, at: 2, source: 'msg_ref' });
+    await index.consume({ action: 'cite', actor: 'mem_b', items: { msg_e: null, msg_absent: null }, at: 1, source: 'msg_ref' });
+    await index.consume({ action: 'cite', actor: 'mem_a', items: { msg_e: null }, at: 2, source: 'msg_ref' });
     assert.equal((await index.consumption('msg_e')).cite, 1);
     assert.equal((await index.consumption('msg_absent')).cite, 0);
     assert.deepEqual(await order(), [seed.id, 'msg_e', 'msg_b', 'msg_c', 'msg_d', 'msg_a']);
-    const log = new DatabaseSync(join(dir, 'consumption.db'), { readOnly: true });
-    try { assert.equal(log.prepare('SELECT count(*) AS n FROM consumption').get()!.n, 4); }
-    finally { log.close(); }
+    const log = new DatabaseSync(join(dir, 'consumption.db'));
+    try {
+      assert.equal(log.prepare('SELECT count(*) AS n FROM consumption').get()!.n, 4);
+      assert.equal(log.prepare("SELECT actor FROM consumption WHERE source='msg_ref'").get()!.actor, 'mem_b');
+      // A previous release omits actor. Its citations still count and break ties globally.
+      log.exec("INSERT INTO consumption(item,action,at,source,version) VALUES ('msg_a','cite',3,'msg_old',NULL)");
+      assert.equal(log.prepare("SELECT actor FROM consumption WHERE source='msg_old'").get()!.actor, null);
+    } finally { log.close(); }
+    assert.equal((await index.consumption('msg_a')).cite, 1);
+    assert.deepEqual(await order(), [seed.id, 'msg_a', 'msg_b', 'msg_e', 'msg_d', 'msg_c']);
   });
 });
 
