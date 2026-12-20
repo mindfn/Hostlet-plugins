@@ -3,7 +3,7 @@ export default function (ui) {
   const endpoint = (path) => '/api/plugins/github/' + path;
   const stateFor = (topicId) => (S.plug.github ||= Object.create(null))[topicId] ||= Object.create(null);
   const memberName = (id) => ui.member(id)?.name ?? id;
-  const topicTitle = (id) => ui.topicById(id)?.title ?? id;
+  const topicTitle = (id) => ui.topicTitle(id) ?? id;
   const agentMembers = () => ui.members().filter((m) => m.enabled && m.kind === 'agent').map((m) => m.id);
   const topicOptions = (hubId) => hlTopicCatalog()
     .filter((topic) => topic.id !== hubId && topic.archivedAt == null)
