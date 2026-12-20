@@ -31,6 +31,8 @@ const API = '/api/plugins/github';
 const BOARD_PAGE_SIZE = 20;
 const REPOSITORY_SCAN_KEY = 'plugin:github:sync';
 const TRACKING_POLL_KEY = 'plugin:github:tracking';
+/** The tool group that carries host_invoke. Another group may register a tool of the same name. */
+const HOST_INVOKE_SERVER = 'hostlet';
 
 const string = { type: 'string' } as const;
 const nullableString = { type: ['string', 'null'] } as const;
@@ -298,8 +300,11 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
 
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
       ctx.note?.('session.init', { title: '提 GitHub Issue / PR 优先用插件接口以自动开启跟踪', when: '每段会话开头' });
+      // Only when plugin:github is enabled and the member can actually call host_invoke in the hostlet tool group.
+      const hostInvokeHere = (topicId: string) => !!ctx.when('tools')?.servers(topicId)
+        .some(({ server, tools }) => server === HOST_INVOKE_SERVER && topics.uses(topicId, `tools:${server}`, true) && tools.some((tool) => tool.name === 'host_invoke'));
       ctx.hook('session.init', ({ topicId }) => {
-        if (topics.uses?.(topicId, 'plugin:github', true) === false) return undefined;
+        if (topics.uses?.(topicId, 'plugin:github', true) === false || !hostInvokeHere(topicId)) return undefined;
         const en = ctx.runtime?.has?.('i18n') && ctx.get('i18n').lang() === 'en';
         return en
           ? '- Prefer host_invoke github.issue_create / github.pr_create when opening GitHub issues or PRs (handles approval and auto-tracking); if created via gh, register tracking with github.item_update.'

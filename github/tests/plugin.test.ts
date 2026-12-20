@@ -47,7 +47,18 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     let prPosts = 0;
     let archiveAfterCreate: Topic | null = null;
     const hooks = new Map<string, Array<(arg: unknown) => unknown>>();
-    const disabledTopics = new Set<string>();
+    const disabledCaps = new Map<string, Set<string>>();
+    const disableCap = (topicId: string, cap: string) => {
+      const set = disabledCaps.get(topicId) ?? new Set<string>();
+      set.add(cap);
+      disabledCaps.set(topicId, set);
+    };
+    const enableCap = (topicId: string, cap: string) => {
+      disabledCaps.get(topicId)?.delete(cap);
+    };
+    let toolServers: Array<{ server: string; url: string; tools: Array<{ name: string }> }> | null = [
+      { server: 'hostlet', url: 'http://127.0.0.1:0/mcp/hostlet', tools: [{ name: 'host_apis' }, { name: 'host_api_info' }, { name: 'host_invoke' }] },
+    ];
     let currentLang: 'zh' | 'en' = 'zh';
     const fakeApi = {
       getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
@@ -172,7 +183,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         scopeIds: (id: string) => topicsMap.has(id) ? [id] : [],
         create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
         update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
-        uses: (id: string, cap: string, fallback: boolean) => (cap === 'plugin:github' && disabledTopics.has(id) ? false : fallback),
+        uses: (id: string, cap: string, fallback: boolean) => (disabledCaps.get(id)?.has(cap) ? false : fallback),
       },
       i18n: { lang: () => currentLang },
       members: {
@@ -189,7 +200,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       },
       push: { send: () => {} },
       notices: { add: () => {} },
-      tools: {},
+      tools: {
+        servers: (_topicId?: string) => toolServers ?? [],
+      },
       works: { link: () => {} },
       schedule: {
         register: (task: ScheduledTask) => {
@@ -208,8 +221,9 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         return services[name];
       },
       when(name: string, use?: (service: unknown) => () => void) {
-        if (!use) return services[name];
-        if (services[name]) disposers.push(use(services[name]));
+        const svc = name === 'tools' && toolServers === null ? undefined : services[name];
+        if (!use) return svc;
+        if (svc) disposers.push(use(svc));
       },
       effect: (fn: () => void) => { disposers.push(fn); },
       on: () => () => {},
@@ -566,17 +580,52 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(prPosts, 3);
     assert.equal(createdDetailLoads, 0);
 
-    // 9. session.init standing prompt hint respects plugin:github topic switch and i18n language.
+    // 9. session.init standing prompt hint respects plugin:github, tools:hostlet, host_invoke availability, and i18n language.
     const sessionInitHooks = hooks.get('session.init') ?? [];
     assert.equal(sessionInitHooks.length, 1);
+    assert.deepEqual(prProject.refs, [], 'hint does not require local repository refs');
     const zhHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
     assert.match(zhHint, /github\.issue_create/);
     assert.match(zhHint, /github\.pr_create/);
+    assert.match(zhHint, /github\.item_update/);
     currentLang = 'en';
     const enHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
+    assert.match(enHint, /github\.issue_create/);
     assert.match(enHint, /github\.pr_create/);
-    disabledTopics.add(prProject.id);
+    assert.match(enHint, /github\.item_update/);
+    currentLang = 'zh';
+
+    // Disabled plugin:github suppresses the hint.
+    disableCap(prProject.id, 'plugin:github');
     assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    enableCap(prProject.id, 'plugin:github');
+
+    // Disabled tools:hostlet suppresses the hint even when host_invoke is registered.
+    disableCap(prProject.id, 'tools:hostlet');
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    enableCap(prProject.id, 'tools:hostlet');
+
+    // Missing host_invoke in hostlet server (e.g., host-api disabled) suppresses the hint.
+    toolServers = [
+      { server: 'hostlet', url: 'http://127.0.0.1:0/mcp/hostlet', tools: [{ name: 'topic_read' }, { name: 'post_message' }] },
+    ];
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+
+    // Another tool group exposing host_invoke does not satisfy the hostlet tool group gate.
+    toolServers = [
+      { server: 'other', url: 'http://127.0.0.1:0/mcp/other', tools: [{ name: 'host_invoke' }] },
+    ];
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+
+    // Absent tools service suppresses the hint cleanly without throwing.
+    toolServers = null;
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+
+    // Restoring hostlet + host_invoke restores the hint.
+    toolServers = [
+      { server: 'hostlet', url: 'http://127.0.0.1:0/mcp/hostlet', tools: [{ name: 'host_invoke' }] },
+    ];
+    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), zhHint);
 
     for (const d of disposers) d();
   } finally {
