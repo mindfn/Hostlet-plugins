@@ -45,13 +45,20 @@ async function installedHost(t: TestContext) {
   return { invoke };
 }
 
-test('offers an npm upgrade and reports updates from the latest tag only', async (t) => {
+test('offers a single-action plugin detail check/upgrade flow from the latest tag only', async (t) => {
   let version = 'dsh 0.2.2-rc.5';
   let latest = '0.3.0-rc.4';
   const client = fakeClient(t, () => version, () => latest);
   const { invoke } = await installedHost(t);
 
+  // Before any update is cached, default step is check (not upgrade).
+  const initial = await invoke('adapter_deepseek.client_status');
+  assert.equal(initial.step, 'check');
+  assert.match(initial.label ?? '', /当前版本：0\.2\.2-rc\.5/);
+
+  // Checking finds the newer latest tag and morphs the action in place to upgrade.
   const checked = await invoke('adapter_deepseek.client_check');
+  assert.equal(checked.step, 'upgrade');
   assert.match(checked.label ?? '', /0\.2\.2-rc\.5 → 0\.3\.0-rc\.4/);
   assert.ok(client.seen.length > 0 && client.seen.every((url) => url === LATEST_URL), client.seen.join(', '));
 
@@ -59,10 +66,22 @@ test('offers an npm upgrade and reports updates from the latest tag only', async
   assert.equal(status.step, 'upgrade');
   assert.match(status.label ?? '', /npm install -g @deepseek-ai\/dsh@latest/);
 
+  // Once dsh is upgraded to latest, status returns cleanly to the default check step.
+  version = 'dsh 0.3.0-rc.4';
+  client.writeVersion();
+  const afterUpgrade = await invoke('adapter_deepseek.client_status');
+  assert.equal(afterUpgrade.step, 'check');
+  assert.match(afterUpgrade.label ?? '', /当前版本：0\.3\.0-rc\.4/);
+  assert.doesNotMatch(afterUpgrade.label ?? '', /发现新版本/);
+
   // A stable install is not nudged onto a release candidate, and a stable release is offered.
   version = 'dsh 0.2.0';
   client.writeVersion();
-  assert.match((await invoke('adapter_deepseek.client_check')).label ?? '', /已是最新/);
+  const stableCheck = await invoke('adapter_deepseek.client_check');
+  assert.equal(stableCheck.step, 'check');
+  assert.match(stableCheck.label ?? '', /已是最新/);
   latest = '0.4.0';
-  assert.match((await invoke('adapter_deepseek.client_check')).label ?? '', /0\.2\.0 → 0\.4\.0/);
+  const stableUpgrade = await invoke('adapter_deepseek.client_check');
+  assert.equal(stableUpgrade.step, 'upgrade');
+  assert.match(stableUpgrade.label ?? '', /0\.2\.0 → 0\.4\.0/);
 });
