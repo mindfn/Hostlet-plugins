@@ -7,6 +7,7 @@ import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, Rev
 import { originalApproval } from './src/approval.ts';
 import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
 import type { Repository } from './src/git.ts';
+import { principlesFor } from './src/principles.ts';
 import { worktreeOps } from './src/worktree-ops.ts';
 
 const requestName = 'review.request';
@@ -220,6 +221,9 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       worktreeOps(ctx, { home, ext,
         mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) });
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.note('session.init', { title: '协作开发主题的 5 条通用工程原则', when: '每段会话开头' });
+      ctx.hook('session.init', ({ topicId }) => principlesFor(topics.pluginEnabled(topicId, ext.id),
+        ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : undefined));
       ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
       ctx.effect(entry.op({
         name: requestName, about: '请一位跨系列成员复核候选提交。通过后可用于本地 Git 合入。',
