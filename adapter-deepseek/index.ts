@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   acpClientPlugin, createClientSetup, detectCommand, isUpdateAvailable, parseSemver,
-  type AcpRpcError, type ClientSetup, type ClientSetupController,
+  type AcpRpcError, type ClientSetup, type ClientSetupController, type ClientUpdateInfo,
 } from 'hostlet/adapter-kit';
 import type { ApiKey, Ctx, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
@@ -28,21 +28,23 @@ export const deepseekClientSetup: ClientSetup = {
   },
   upgrade({ source }) {
     const pkg = source?.kind === 'npm' ? (source.packageName ?? DSH_PACKAGE) : DSH_PACKAGE;
-    return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest` };
-  },
-  async checkUpdate({ currentVersion, signal }) {
-    const current = parseSemver(currentVersion);
-    if (!current) return undefined;
-    const response = await fetch(`${NPM_REGISTRY}/${encodeURIComponent(DSH_PACKAGE)}/latest`, {
-      headers: { accept: 'application/json' }, signal,
-    });
-    if (!response.ok) return undefined;
-    const payload = await response.json() as { version?: unknown };
-    const latest = typeof payload.version === 'string' ? parseSemver(payload.version)?.normalized : undefined;
-    if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
-    return { current: current.normalized, latest, releaseUrl: `https://www.npmjs.com/package/${DSH_PACKAGE}` };
+    return { command: ['npm', 'install', '-g', `${pkg}@latest`], summary: `npm install -g ${pkg}@latest`, latest: dshLatest };
   },
 };
+
+/** What `npm install -g @deepseek-ai/dsh@latest` installs: the npm `latest` tag only, never a newer prerelease tag. */
+async function dshLatest({ currentVersion, signal }: { currentVersion: string; signal: AbortSignal }): Promise<ClientUpdateInfo | undefined> {
+  const current = parseSemver(currentVersion);
+  if (!current) return undefined;
+  const response = await fetch(`${NPM_REGISTRY}/${encodeURIComponent(DSH_PACKAGE)}/latest`, {
+    headers: { accept: 'application/json' }, signal,
+  });
+  if (!response.ok) return undefined;
+  const payload = await response.json() as { version?: unknown };
+  const latest = typeof payload.version === 'string' ? parseSemver(payload.version)?.normalized : undefined;
+  if (!latest || !isUpdateAvailable(current.normalized, latest)) return undefined;
+  return { current: current.normalized, latest, releaseUrl: `https://www.npmjs.com/package/${DSH_PACKAGE}` };
+}
 
 /** Clears inherited DeepSeek auth variables when running inside an isolated managed account directory. */
 const CLEAN_ACCOUNT_ENV: NodeJS.ProcessEnv = {
