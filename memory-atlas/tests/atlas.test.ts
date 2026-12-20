@@ -55,6 +55,9 @@ const select = async (host: Host, id: string) => {
 const search = (host: Host, q: string, opts: Record<string, string> = {}) =>
   read<MemorySearchResult>(host, '/api/memory/search' + query({ q, ...opts }));
 
+const pdlEntry = (fragments: any, name: string) =>
+  Array.isArray(fragments) ? fragments.find((entry: { plugin?: string }) => entry.plugin === name) : fragments[name];
+
 async function assertCapabilities(host: Host, active: boolean) {
   const { groups, ops } = host.runtime.get('entry').ops();
   assert.equal(groups.some(({ name }) => name === 'memory_atlas'), active);
@@ -64,8 +67,8 @@ async function assertCapabilities(host: Host, active: boolean) {
   assert.deepEqual(atlasOps.filter(({ agent, tool }) => agent === true && tool).map(({ tool }) => tool?.name).sort(),
     active ? ['atlas_entity', 'atlas_event', 'atlas_profile'] : []);
   const fragments = await read(host, '/api/console/pdl');
-  assert.equal(Object.hasOwn(fragments, 'memory-atlas'), active);
-  assert.equal(Object.hasOwn(fragments, 'fts-tree'), !active);
+  assert.equal(Boolean(pdlEntry(fragments, 'memory-atlas')), active);
+  assert.equal(Boolean(pdlEntry(fragments, 'fts-tree')), !active);
   const skill = await request(host, '/api/skills/memory-atlas');
   assert.equal(skill.status, active ? 200 : 404);
   if (active) assert.match((await skill.json() as { text: string }).text, /baseVersion/);
@@ -140,7 +143,7 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.equal(status.plugin, 'memory-atlas');
     assert.equal(status.engineId, 'atlas');
     assert.deepEqual(status.modes.map(({ id }) => id), ['atlas', 'entity', 'timeline', 'lexical']);
-    const pdlIndex = (await read(host, '/api/console/pdl'))['memory-atlas'];
+    const pdlIndex = pdlEntry(await read(host, '/api/console/pdl'), 'memory-atlas');
     assert.equal(pdlIndex.topicViews[0].id, 'memory');
     assert.equal(pdlIndex.inserts, undefined);
     const pdl = await read(host, '/api/console/pdl/memory-atlas');
@@ -293,13 +296,13 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     assert.equal((await read(host, api + '/profiles?subject=Juno')).items[0].subjectName, 'Juno');
     assert.equal((await read(host, api + '/events?who=Silas')).items[0].whoName, 'Silas');
     assert.ok((await search(host, 'Juno', { mode: 'entity' })).hits.some(({ text }) => text.includes('Checks mirrors')));
-    const revision = (await read(host, '/api/console/pdl'))['memory-atlas'].revision;
+    const revision = pdlEntry(await read(host, '/api/console/pdl'), 'memory-atlas').revision;
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
     assert.equal((await request(host, '/api/console/pdl')).status, 404);
     assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
     await assertCapabilities(host, true);
-    assert.notEqual((await read(host, '/api/console/pdl'))['memory-atlas'].revision, revision);
+    assert.notEqual(pdlEntry(await read(host, '/api/console/pdl'), 'memory-atlas').revision, revision);
     // A topic artifact can be the evidence of an event.
     const fromDoc = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Keep the rollback probe',
       summary: 'The handbook keeps vega_probe for rollback', source: { topicId: topic.id, doc: 'artifacts/handbook.md' } })).record;
@@ -442,20 +445,98 @@ test('the built host loads the same external TypeScript plugin and preserves dur
   }
 });
 
+function mockResources(request: (method: string, path: string, body?: any) => Promise<any>) {
+  type Spec = { key?: (item: any) => string; read?: () => Promise<any[]> };
+  const resources = new Map<string, {
+    owner: string; spec: Spec; items: any[]; ready: boolean;
+    listeners: Set<(items: any[], change: any) => void>;
+    holds: Array<string | (() => boolean)>;
+  }>([
+    ['memory', {
+      owner: '', items: [], ready: false, listeners: new Set(), holds: [],
+      spec: { key: () => 'status', read: () => request('GET', '/api/memory').then((value) => [value]) },
+    }],
+    ['notes', {
+      owner: '', items: [], ready: false, listeners: new Set(), holds: [],
+      spec: { read: () => request('GET', '/api/notes?scope=all') },
+    }],
+  ]);
+  const keyOf = (spec: Spec, item: any) => spec.key ? spec.key(item) : item.id;
+  const resource = (name: string, spec?: Spec) => {
+    let entry = resources.get(name);
+    if (entry) {
+      if (spec && entry.owner !== 'memory-atlas') throw new Error('resource ' + name + ' is defined by ' + (entry.owner ? 'plugin ' + entry.owner : 'the console'));
+      if (spec) entry.spec = spec;
+    } else {
+      if (!spec) throw new Error('unknown resource: ' + name);
+      entry = { owner: 'memory-atlas', spec, items: [], ready: false, listeners: new Set(), holds: [] };
+      resources.set(name, entry);
+    }
+    const notify = (change: any) => {
+      for (const fn of entry!.listeners) fn(entry!.items, change);
+    };
+    return {
+      name,
+      ready: () => entry!.ready,
+      list: () => entry!.items,
+      get: (id: string) => entry!.items.find((item) => keyOf(entry!.spec, item) === id),
+      hold: (inUse: string | (() => boolean)) => { entry!.holds.push(inUse); return () => {}; },
+      on: (fn: (items: any[], change: any) => void) => {
+        entry!.listeners.add(fn);
+        if (entry!.ready || entry!.items.length) fn(entry!.items, { op: 'replace', items: entry!.items });
+        return () => { entry!.listeners.delete(fn); };
+      },
+      async load() {
+        if (entry!.ready) return;
+        const list = entry!.spec.read ? await entry!.spec.read() : [];
+        entry!.items = Array.isArray(list) ? list.slice() : [];
+        entry!.ready = true;
+        notify({ op: 'replace', items: entry!.items });
+      },
+    };
+  };
+  const emit = (name: string, change: { op: 'replace' | 'upsert' | 'remove'; items?: any[]; ids?: string[] }) => {
+    const entry = resources.get(name);
+    if (!entry) throw new Error('unknown resource: ' + name);
+    if (change.op === 'replace') {
+      entry.items = (change.items ?? []).slice();
+      entry.ready = true;
+    } else if (change.op === 'upsert') {
+      const incoming = new Map((change.items ?? []).map((item) => [keyOf(entry.spec, item), item]));
+      entry.items = entry.items.map((item) => {
+        const k = keyOf(entry.spec, item);
+        const next = incoming.get(k);
+        if (next) incoming.delete(k);
+        return next ?? item;
+      });
+      for (const item of incoming.values()) entry.items.push(item);
+      entry.ready = true;
+    } else if (change.op === 'remove') {
+      const gone = new Set(change.ids ?? []);
+      entry.items = entry.items.filter((item) => !gone.has(keyOf(entry.spec, item)));
+    }
+    for (const fn of entry.listeners) fn(entry.items, change);
+  };
+  return { resource, emit, resources };
+}
+
 test('the note editor opens immediately and a late usage result only updates its own dialog', async () => {
   const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
-  const note = { id: 'note_1', state: 'active', version: 1, tags: [], text: 'Original' };
+  const note = { id: 'note_1', state: 'active', version: 1, tags: [], text: 'Original', updatedAt: 100 };
   const pending = Promise.withResolvers<object>();
   let current: any;
+  const requestFn = async (_method: string, path: string) => path.startsWith('/api/notes') ? [note]
+    : path.endsWith('/consumption') ? pending.promise : { sync: { state: 'ready' }, modes: [] };
+  const { resource } = mockResources(requestFn);
   const view = panel({
     t: (key: string) => key, key: (name: string) => name, signal: new AbortController().signal, route: () => ({}), shown: () => true,
-    dialog: (spec: object) => { current = spec; }, dialogState: () => current, render() {},
+    dialog: (spec: object) => { current = spec; }, dialogState: () => current, render() {}, fail: (err: unknown) => { throw err; },
     syncDialog() { current.fields[1].value = 'Unsaved draft'; },
-    request: async (_method: string, path: string) => path.startsWith('/api/notes') ? [note]
-      : path.endsWith('/consumption') ? pending.promise : { sync: { state: 'ready' }, modes: [] },
+    resource,
+    request: requestFn,
   });
+  await view.update();
   await view.actions.tab({ v: 'notes' });
-  await view.events['memory.changed']();
   const first = view.actions.note(note);
   assert.equal(current.title, 'noteEdit');
   const closed = current;
@@ -468,6 +549,151 @@ test('the note editor opens immediately and a late usage result only updates its
   assert.equal(current.fields.at(-1).text, 'noteCountsnotePromote');
 });
 
+test('memory-atlas consumes memory and notes ui.resource pushes without memory.changed or redundant GETs', async () => {
+  const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  let shown = true, currentDialog: any;
+  const calls: Array<{ method: string; path: string; body?: any }> = [];
+  const called = () => calls.map((c) => `${c.method} ${c.path}`);
+  const resetCalls = () => { calls.length = 0; };
+  const makeStatus = (overrides: Record<string, any> = {}) => ({
+    plugin: 'memory-atlas', engineId: 'atlas', title: '认知图谱记忆', about: 'Atlas',
+    modes: [{ id: 'hybrid', label: '混合', about: '' }],
+    counts: { topic: 1, message: 2, note: 1, page: 0, file: 0 },
+    sync: { state: 'ready', syncedAt: 1000, rebuiltAt: 1000 },
+    engine: {
+      state: 'ready', label: '就绪', tone: 'ok', factsRevision: 1,
+      embed: { state: 'running', model: 'qwen', label: 'MLX', vectorized: 10, total: 20 },
+    },
+    ...overrides,
+  });
+  let currentStatus = makeStatus();
+  let overviewDocs = 4;
+  const values: Record<string, string> = { 'hl-mem-title': 'Edited', 'hl-mem-note': 'Body', 'hl-mem-tags': '', 'hl-mem-state': 'active' };
+  let patchConflict = false;
+  const topics: Record<string, Array<{ id: string; title: string; archivedAt: number | null }>> = {
+    top_live: [{ id: 'top_root', title: 'Hostlet', archivedAt: null }, { id: 'top_live', title: 'Atlas', archivedAt: null }],
+    top_old: [{ id: 'top_old', title: 'Archived', archivedAt: 123 }],
+  };
+  const requestFn = async (method: string, path: string, body?: any) => {
+    calls.push({ method, path, body });
+    if (path === '/api/memory') return currentStatus;
+    if (path === '/api/memory-atlas/overview') {
+      return { available: true, sync: currentStatus.sync, documents: overviewDocs, passages: 4, entities: 2, aliases: 0, profiles: 0, events: 0, indexBytes: 1024, edges: { byKind: {} }, missingSources: [], orphans: [] };
+    }
+    if (path.startsWith('/api/memory/search?')) return { by: 'hybrid', total: 1, hits: [] };
+    if (path === '/api/notes?scope=all') {
+      return [{ id: 'note_1', topicId: 'top_old', title: 'Archived note', text: 'A', tags: [], who: 'lang', version: 1, state: 'active', updatedAt: 100 }];
+    }
+    if (method === 'PATCH' && path.startsWith('/api/notes/')) {
+      return patchConflict ? { conflict: true, note: { version: 2 } } : { conflict: false, note: { version: 2 } };
+    }
+    if (method === 'DELETE' && path.startsWith('/api/notes/')) return { ok: true };
+    return {};
+  };
+  const { resource, emit, resources } = mockResources(requestFn);
+  const view = panel({
+    t: (k: string, ...args: unknown[]) => [k, ...args].join(':'),
+    key: (action: string) => 'plugin:memory-atlas/' + action,
+    signal: new AbortController().signal, shown: () => shown, render() {}, fail: (err: unknown) => { throw err; },
+    formatTime: (ms?: number) => ms ? 't:' + ms : '', isMessageDeleted: () => false, topicRef: () => true, line: (s: string) => s,
+    route: () => ({}), topic: () => undefined, topicById: () => undefined,
+    topicPath: (id: string) => topics[id] ?? [],
+    topicTitle: (id: string) => topics[id]?.at(-1)?.title,
+    search: { value: () => ({ q: 'atlas', conds: [] }), clear() {} },
+    val: (id: string) => values[id] ?? '',
+    dialog: (spec: any) => { currentDialog = spec; }, dialogState: () => currentDialog, syncDialog() {}, closeDialog() {},
+    resource,
+    request: requestFn,
+  });
+
+  assert.equal(Boolean(view.events?.['memory.changed']), false, 'legacy memory.changed listener must be removed');
+  assert.deepEqual(resources.get('memory')?.holds, ['memory']);
+  assert.deepEqual(resources.get('notes')?.holds, ['memory']);
+
+  await view.update();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(called(), ['GET /api/memory', 'GET /api/memory-atlas/overview']);
+  assert.match(view.models.view().embedSub, /10\/20/);
+
+  // Embed progress push updates view in place with ZERO HTTP requests.
+  resetCalls();
+  currentStatus = makeStatus({ engine: { ...currentStatus.engine, embed: { ...currentStatus.engine.embed, vectorized: 18 } } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(view.models.view().embedSub, /18\/20/);
+  assert.deepEqual(called(), [], 'embed progress push triggers zero HTTP requests');
+
+  // Counts change (even with unchanged syncedAt) refreshes overview & marks search stale without refetching /api/memory.
+  overviewDocs = 5;
+  currentStatus = makeStatus({ counts: { topic: 1, message: 3, note: 1, page: 0, file: 0 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
+
+  // Search tab refreshes active search when sync/counts push arrives without refetching /api/memory.
+  resetCalls();
+  await view.actions.tab({ v: 'search' });
+  await view.actions.memSearch();
+  assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
+  resetCalls();
+  currentStatus = makeStatus({ counts: { topic: 1, message: 4, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000, rebuiltAt: 1000 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
+
+  // Facts revision bump while hidden triggers zero HTTP requests, then refreshes overview on re-show without refetching /api/memory.
+  await view.actions.tab({ v: 'overview' });
+  resetCalls();
+  shown = false;
+  view.update();
+  currentStatus = makeStatus({ counts: { topic: 1, message: 4, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000, rebuiltAt: 1000 }, engine: { ...currentStatus.engine, factsRevision: 2 } });
+  emit('memory', { op: 'upsert', items: [currentStatus] });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(called(), [], 'hidden push triggers zero HTTP requests');
+  shown = true;
+  await view.update();
+  assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
+
+  // Notes tab reads once, derives topic path & editable from topicPath (without path/archived on NoteItem),
+  // then applies incremental upsert/remove pushes in sorted order with zero HTTP requests.
+  resetCalls();
+  await view.actions.tab({ v: 'notes' });
+  assert.deepEqual(called(), ['GET /api/notes?scope=all']);
+  assert.equal(view.models.view().notes[0].editable, false);
+  assert.match(view.models.view().notes[0].sub, /^Archived · lang/);
+  resetCalls();
+  emit('notes', { op: 'upsert', items: [{ id: 'note_2', topicId: 'top_live', title: 'Fresh', text: 'B', tags: [], who: 'lang', version: 1, state: 'active', updatedAt: 200 }] });
+  assert.deepEqual(view.models.view().notes.map((n: { title: string }) => n.title), ['Fresh', 'Archived note']);
+  assert.equal(view.models.view().notes[0].editable, true);
+  assert.match(view.models.view().notes[0].sub, /^Hostlet › Atlas · lang/);
+  emit('notes', { op: 'remove', ids: ['note_1'] });
+  assert.deepEqual(view.models.view().notes.map((n: { title: string }) => n.title), ['Fresh']);
+  assert.deepEqual(called(), [], 'notes push triggers zero HTTP requests');
+
+  // Switching to search refreshes once due to the earlier hidden factsRevision bump, then re-entering notes reuses live resource with zero GETs.
+  await view.actions.tab({ v: 'search' });
+  assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
+  resetCalls();
+  await view.actions.tab({ v: 'notes' });
+  await view.actions.tab({ v: 'search' });
+  await view.actions.tab({ v: 'notes' });
+  assert.deepEqual(called(), [], 'switching back to notes/search reuses pushed resources without redundant GETs');
+
+  // Note edit, conflict, and delete send ONLY the mutation HTTP call (no readNotes/readStatus refetch).
+  await view.actions.note({ id: 'note_2' });
+  resetCalls();
+  await currentDialog.on();
+  assert.deepEqual(called(), ['PATCH /api/notes/note_2']);
+  resetCalls();
+  patchConflict = true;
+  await assert.rejects(() => currentDialog.on(), /noteConflict:2/);
+  assert.deepEqual(called(), ['PATCH /api/notes/note_2']);
+  resetCalls();
+  view.actions.forget({ id: 'note_2' });
+  await currentDialog.on();
+  assert.deepEqual(called(), ['DELETE /api/notes/note_2']);
+});
+
 test('Atlas opens the supplied origin through the panel API and leaves unresolved records unlinked', async () => {
   const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
   const url = '#chat-top_book?source=section%20A';
@@ -476,13 +702,16 @@ test('Atlas opens the supplied origin through the panel API and leaves unresolve
     { id: 'resolved', text: 'With a section', source, origin: { url } },
     { id: 'missing', text: 'No original', source },
   ];
+  const requestFn = async () => ({ items, total: items.length });
+  const { resource } = mockResources(requestFn);
   const opened: string[] = [];
   const view = panel({
     t: (k: string) => k,
     key: (action: string) => 'plugin:memory-atlas/' + action,
-    signal: new AbortController().signal, shown: () => true, render() {},
+    signal: new AbortController().signal, shown: () => true, render() {}, fail: (err: unknown) => { throw err; },
     formatTime: () => '', isMessageDeleted: () => false, topicRef: () => true, line: (s: string) => s,
-    search: { value: () => ({ q: '', conds: [] }) }, request: async () => ({ items, total: items.length }),
+    search: { value: () => ({ q: '', conds: [] }) }, request: requestFn,
+    resource,
     route: () => ({ panelWide: true }), setPanelWide: (wide: boolean) => assert.equal(wide, false),
     closeDialog() {}, go: (address: string) => opened.push(address),
   });

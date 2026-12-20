@@ -105,7 +105,8 @@ export class Knowledge {
     const tags = note.tags.filter(tag => levels.includes(tag));
     const level = tags[0] ?? levels[0]!;
     const position = levels.indexOf(level);
-    const active = note.state === 'active' && !note.archived && !note.replacedBy && tags.length <= 1;
+    const archived = note.topicId ? this.ctx.get('topics').get(note.topicId)?.archivedAt != null : false;
+    const active = note.state === 'active' && !archived && !note.replacedBy && tags.length <= 1;
     const citedBy = citations.find(source => {
       const message = this.ctx.get('messages').get(source);
       return message && visibleTo(message.visibility, caller.member?.id) && citedIds(message.content).includes(id);

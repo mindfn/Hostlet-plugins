@@ -15,6 +15,8 @@ const dateTime = (at) => new Date(at - new Date(at).getTimezoneOffset() * 60_000
 const localDay = (day, end = false) => new Date(day + (end ? 'T23:59:59.999' : 'T00:00:00')).toISOString();
 const shortDate = (at) => new Date(at).toLocaleDateString();
 const indexReady = (status) => status?.available && status.sync?.state === 'ready';
+const countsEqual = (a, b) => a === b || (!!a && !!b
+  && a.topic === b.topic && a.message === b.message && a.note === b.note && a.page === b.page && a.file === b.file);
 const pageSize = 24;
 const graphWidth = 720, graphHeight = 520;
 const initialCamera = () => ({ zoom: 1, x: 0, y: 0 });
@@ -72,7 +74,7 @@ export default function (ui) {
   const actions = {}, changes = {};
   const entered = (key) => ui.val('atlas-edit-' + key);
   const lists = new Map(), offsets = new Map();
-  let tab = 'overview', serial = 0, statusRead = 0, notesRead = 0, visible = false, pending = false, error;
+  let tab = 'overview', serial = 0, visible = false, pending = false, tabDirty = false, error;
   let status, overview, notesList = [], found, submitted, mode, searchReq, searchRefresh = false, busyAction = false;
   let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false, retryable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
@@ -260,10 +262,15 @@ export default function (ui) {
     }));
     const degradedKeys = { broad: 'degradedBroad', busy: 'degradedBusy', connection: 'degradedConnection', author: 'degradedAuthor' };
     const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
-    const notes = (notesList || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => ({
-      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
-      sub: [x.path || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
-    }));
+    /* A note names its topic only by id: where it sits and whether it is archived come from the topics. */
+    const notes = (notesList || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => {
+      const path = x.topicId ? ui.topicPath(x.topicId) : [];
+      const place = path.map((topic) => topic.title).join(' › ') || (x.topicId ? ui.topicTitle?.(x.topicId) : '');
+      return {
+        key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: path.at(-1)?.archivedAt == null,
+        sub: [place || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
+      };
+    });
 
     const showOverview = tab === 'overview', showSearch = tab === 'search', showNotes = tab === 'notes';
     const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph';
@@ -352,14 +359,38 @@ export default function (ui) {
     return pickNode(next.focus);
   }
 
-  function readNotes() {
-    const read = ++notesRead;
-    return ui.request('GET', '/api/notes?scope=all').then((items) => {
-      if (read !== notesRead) return;
-      notesList = items;
-      ui.render();
-    });
-  }
+  /* The engine's status and the notes are console-defined resources; kept while the memory page shows them. */
+  const memoryList = ui.resource('memory');
+  memoryList.hold('memory');
+  memoryList.on((items) => {
+    const value = items[0];
+    if (!value) return;
+    const previous = status, oldMode = modeOf();
+    status = value;
+    if (value.sync.state === 'ready' && mode && !value.modes.some((entry) => entry.id === mode)) mode = undefined;
+    if (ui.shown('memory')) ui.render();
+    const indexChanged = previous?.sync.syncedAt !== value.sync.syncedAt
+      || previous?.sync.rebuiltAt !== value.sync.rebuiltAt
+      || previous?.engine?.factsRevision !== value.engine?.factsRevision
+      || previous?.sync.state !== value.sync.state
+      || !countsEqual(previous?.counts, value.counts);
+    if (oldMode !== modeOf() || indexChanged) searchRefresh = true;
+    if (!previous || indexChanged || tabDirty) {
+      if (ui.shown('memory')) {
+        tabDirty = false;
+        void refreshTab();
+      } else {
+        tabDirty = true;
+      }
+    }
+  });
+
+  const noteList = ui.resource('notes');
+  noteList.hold('memory');
+  noteList.on((items) => {
+    notesList = items.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id));
+    if (ui.shown('memory')) ui.render();
+  });
 
   function find(q) {
     submitted = q;
@@ -389,7 +420,7 @@ export default function (ui) {
       }
       return;
     }
-    if (tab === 'notes') return readNotes().catch(ui.fail);
+    if (tab === 'notes') return noteList.load().catch(ui.fail);
     const kind = tab, request = ++serial;
     pending = true;
     error = undefined;
@@ -420,22 +451,6 @@ export default function (ui) {
     } finally {
       if (request === serial) { pending = false; ui.render(); }
     }
-  }
-
-  function readStatus() {
-    const read = ++statusRead;
-    return ui.request('GET', '/api/memory').then((value) => {
-      if (read !== statusRead) return;
-      const previous = status, oldMode = modeOf();
-      status = value;
-      if (value.sync.state === 'ready' && mode && !value.modes.some((entry) => entry.id === mode)) mode = undefined;
-      ui.render();
-      const indexChanged = previous?.sync.syncedAt !== value.sync.syncedAt
-        || previous?.engine?.factsRevision !== value.engine?.factsRevision
-        || previous?.sync.state !== value.sync.state;
-      if (oldMode !== modeOf() || indexChanged) searchRefresh = true;
-      if (!previous || indexChanged) return refreshTab();
-    });
   }
 
   function bindNodeDrag(signal) {
@@ -579,10 +594,9 @@ export default function (ui) {
         const body = { text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map((s) => s.trim()).filter(Boolean) };
         if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
         else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
-        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) =>
-          Promise.all([readNotes(), readStatus()]).then(() => {
-            if (r.conflict) throw new Error(t('noteConflict', r.note.version));
-          }));
+        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) => {
+          if (r.conflict) throw new Error(t('noteConflict', r.note.version));   /* the stored note is pushed */
+        });
       },
     });
     if (!note || status?.sync.state !== 'ready') return;
@@ -597,7 +611,7 @@ export default function (ui) {
   actions.forget = (d) => {
     ui.dialog({
       title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true,
-      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)).then(() => Promise.all([readNotes(), readStatus()])),
+      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)),
     });
   };
   actions.filter = () => { offsets.set(tab, 0); return refreshTab(); };
@@ -715,39 +729,57 @@ export default function (ui) {
     ui.render();
     return ui.request('POST', '/api/memory/rebuild').then(() => {
       searchRefresh = true;
-      return readStatus();
+      return refreshTab();
     }).catch(ui.fail).finally(() => {
       busyAction = false;
       ui.render();
     });
   };
 
-  function changed(event) {
-    if (event?.indexed) searchRefresh = true;
-    if (ui.shown('memory')) return readStatus().catch(ui.fail);
-  }
-
   return {
     models: { view }, actions, changes,
-    events: { 'memory.changed': changed },
     update() {
       const shown = ui.shown('memory');
       if (!shown) {
-        if (visible) serial++;
+        if (visible) {
+          if (pending) { pending = false; tabDirty = true; }
+          serial++;
+        }
         visible = false;
         return;
       }
       if (!visible) {
         visible = true;
-        const url = new URL(location.href);
-        const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
-        if (legacy !== null) {
-          url.searchParams.delete('memory-atlas');
-          history.replaceState(history.state, '', url);
-          const mapped = legacy === 'health' ? 'overview' : legacy;
-          if (validTabs.has(mapped)) tab = mapped;
+        let tabSwitched = false;
+        if (typeof location !== 'undefined') {
+          const url = new URL(location.href);
+          const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
+          if (legacy !== null) {
+            url.searchParams.delete('memory-atlas');
+            history.replaceState(history.state, '', url);
+            const mapped = legacy === 'health' ? 'overview' : legacy;
+            if (validTabs.has(mapped) && mapped !== tab) {
+              tab = mapped;
+              tabSwitched = true;
+            }
+          }
         }
-        return readStatus().catch(ui.fail);
+        if (tab === 'graph' && !graphTab) {
+          graphTab = new AbortController();
+          bindNodeDrag(AbortSignal.any([ui.signal, graphTab.signal]));
+        }
+        const loads = [];
+        if (!memoryList.ready()) loads.push(memoryList.load().catch(ui.fail));
+        if (tab === 'notes' && !noteList.ready()) loads.push(noteList.load().catch(ui.fail));
+        if (loads.length) return Promise.all(loads);
+        const needsData = tabDirty || tabSwitched
+          || (tab === 'overview' && !overview && status?.sync.state === 'ready')
+          || (Object.hasOwn(records, tab) && !lists.has(tab))
+          || (tab === 'graph' && !graph && status?.sync.state === 'ready');
+        if (needsData) {
+          tabDirty = false;
+          return refreshTab();
+        }
       }
     },
     dispose() {
