@@ -138,12 +138,14 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
           branch: tree.branch ?? null, head: tree.head ?? null, action: 'kept', reasons,
           idleHours: instance ? idleHours(instance.gitdir) : null, instance,
         });
+        // Never removable here, so the costly checks below would only add reasons nobody acts on.
+        if (reasons.length) continue;
         if (!instance) { reasons.push('读不到 worktree 的 Git 目录'); continue; }
         const judged = await merged(repo.dir, repo.key, tree.head);
         found.at(-1)!.tips = judged.tips;
         if (judged.unreadable) reasons.push('无法读取 main 的当前提交');
         else if (!judged.merged) reasons.push('提交还没有合入 main');
-        reasons.push(...await unsaved(path, repo.dir, tree.locked));
+        reasons.push(...await unsaved(path, repo.dir, tree.locked)); // Bounded: unsaved folds per-file reasons.
         if (!only && (found.at(-1)!.idleHours ?? 0) < STALE_HOURS) reasons.push(`最近 ${STALE_HOURS} 小时内还在用`);
         if (owner) {
           const others = a2a.live(owner.topic.id).filter((turn) => turn.turnId !== exempt);

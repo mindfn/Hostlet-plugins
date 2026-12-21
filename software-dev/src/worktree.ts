@@ -107,19 +107,23 @@ export function linkDependencies(mainDir: string, worktree: string) {
 type Output = { status: number | null; stdout?: string | null; stderr?: string | null };
 
 /** Reasons the worktree holds work, from `git status --ignored` and `git ls-files -v` output. */
+const IGNORED_EXAMPLES = 3;
 function unsavedFrom(worktree: string, mainDir: string, locked: boolean, status: Output, flags: Output): string[] {
   const reasons: string[] = [];
   if (locked) reasons.push('已用 git worktree lock 锁定');
   if (status.status !== 0) return [...reasons, '无法读取工作区状态'];
-  let changed = false, dependencies = false;
+  let changed = false, dependencies = false, ignored = 0;
+  const examples: string[] = [];
   for (const entry of (status.stdout ?? '').split('\0')) {
     if (!entry) continue;
     if (!entry.startsWith('!! ')) { changed = true; continue; }
     const path = entry.slice(3).replace(/\/$/, '');
     // Ignored entries inside node_modules are judged together by the layout rule.
     if (path === 'node_modules' || path.startsWith('node_modules/')) dependencies = true;
-    else reasons.push('有被忽略的内容：' + path);
+    else if (++ignored <= IGNORED_EXAMPLES) examples.push(path);
   }
+  // One reason however many files: a large checkout lists hundreds of thousands of ignored files.
+  if (ignored) reasons.push('有被忽略的内容：' + examples.join('、') + (ignored > examples.length ? ` 等 ${ignored} 项` : ''));
   const bad = dependencies ? dependencyLayout(worktree, mainDir) : undefined;
   if (bad) reasons.push('依赖目录不是生成的链接布局：' + bad);
   if (changed) reasons.push('有未提交或未跟踪的改动');

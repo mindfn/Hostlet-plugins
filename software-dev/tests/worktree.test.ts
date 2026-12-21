@@ -75,6 +75,19 @@ test('unsaved work is found even when Git is told to hide it', async () => {
   assert.deepEqual(await unsaved(wt, r.dir, true), ['已用 git worktree lock 锁定']);
 });
 
+test('many ignored files fold into one reason with a count', async () => {
+  const r = fixtureRepo();
+  const wt = join(r.root, 'wt');
+  r.git('worktree', 'add', '-b', 'wt', wt, 'main');
+  linkDependencies(r.dir, wt);
+  const nested = join(wt, 'packages/app/node_modules/dep');
+  mkdirSync(nested, { recursive: true });
+  for (let i = 0; i < 5000; i++) writeFileSync(join(nested, `f${i}.log`), '');
+  const reasons = await unsaved(wt, r.dir, false);
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0]!, /^有被忽略的内容：packages\/app\/node_modules\/dep\/f\S+、\S+、\S+ 等 5000 项$/);
+});
+
 test('the merge helper names only worktrees the update brought into main', async () => {
   const r = fixtureRepo();
   const old = r.git('rev-parse', 'main');
@@ -300,6 +313,10 @@ test('direct sweep requires no approval card, enforces topic scope, and blocks o
   t.r.git('worktree', 'add', '-q', '-b', 'stray-wt', stray, 'main');
   await assert.rejects(t.sweep([stray], {}), /不在任何主题的 tmp\/ 下/);
   assert.equal(existsSync(stray), true);
+  // Inventory reports only where it is: no merge, content or protection checks for a worktree it never removes.
+  writeFileSync(join(stray, 'stray.log'), 'log\n');
+  const all = (await t.entry.invoke('worktree.list', {}, {}) as { items: { path: string; reasons: string[] }[] }).items;
+  assert.deepEqual(all.find((one) => one.path === realpathSync.native(stray))?.reasons, ['不在任何主题的 tmp/ 下（位置不合规，不会自动回收）']);
 
   // A member outside its own live turn gets no turn exemption while Ann's turn is running.
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' }) as Member;
