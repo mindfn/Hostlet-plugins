@@ -691,6 +691,7 @@ export class GitHubApiClient {
       conversationSince?: string | null;
       inlineCursor?: number;
       inlineSince?: string | null;
+      includeLatestOnClose?: boolean;
       tailOnly?: boolean;
       signal?: AbortSignal;
     } = {},
@@ -714,7 +715,7 @@ export class GitHubApiClient {
         sinceId: opts.conversationCursor ?? 0,
         sinceIso: opts.conversationSince ?? null,
         tailOnly: opts.tailOnly,
-        includeLatest: kind === 'issue' && snapshot.state === 'closed',
+        includeLatest: kind === 'issue' && snapshot.state === 'closed' && opts.includeLatestOnClose !== false,
         signal: opts.signal,
       },
     );

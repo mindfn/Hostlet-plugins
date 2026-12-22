@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { defaultGlobalIgnoreRules } from '../src/ignore.ts';
 import { fitByteBudget, mentionsAnyAccount, sanitizeExternalText } from '../src/model.ts';
 import { GitHubApiClient, GitHubApiError, type SubjectSnapshot } from '../src/github-api.ts';
+import { GitHubBoardService } from '../src/board.ts';
 import { GitHubStore } from '../src/store.ts';
 import { GitHubTracker, type TrackerDelivery } from '../src/tracker.ts';
 
@@ -146,7 +147,7 @@ test('tracker: single canonical binding per subject, dual cursors, structured in
   store.close();
 });
 
-test('tracker: ends tracking of an Issue past the close window and rejects binding closed/merged items', async () => {
+test('tracker: auto-ends tracking on open -> closed/merged transition and allows re-tracking closed/merged items for follow-up comments', async () => {
   const store = new GitHubStore(':memory:');
   store.upsertRepo({
     repo: 'acme/demo',
@@ -154,6 +155,11 @@ test('tracker: ends tracking of an Issue past the close window and rejects bindi
   });
   const sent: TopicNotification[] = [];
   let issueState: 'open' | 'closed' = 'open';
+  let issueClosedAt: number | null = null;
+  let issueComments: SubjectSnapshot['conversationComments'] = [];
+  let prComments: SubjectSnapshot['conversationComments'] = [];
+  let prInlineComments: SubjectSnapshot['inlineComments'] = [];
+  let prReviews: SubjectSnapshot['reviews'] = [];
   const fakeApi = {
     fetchSubjectSnapshot: async (_repo: string, kind: 'pr' | 'issue', number: number) => baseSnapshot({
       kind,
@@ -161,10 +167,13 @@ test('tracker: ends tracking of an Issue past the close window and rejects bindi
       subjectKey: `${kind}:acme/demo#${number}`,
       url: `https://github.com/acme/demo/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
       state: kind === 'pr' ? 'merged' : issueState,
-      closedAt: issueState === 'closed' ? Date.now() - 10 * 60_000 : null,
+      closedAt: kind === 'pr' ? Date.now() - 10 * 60_000 : issueClosedAt,
       headSha: kind === 'pr' ? 'aaaa1111' : null,
       ciStatus: kind === 'pr' ? 'pass' : 'unknown',
       ciFingerprint: kind === 'pr' ? 'aaaa1111:pass:0' : null,
+      conversationComments: kind === 'pr' ? prComments : issueComments,
+      inlineComments: kind === 'pr' ? prInlineComments : [],
+      reviews: kind === 'pr' ? prReviews : [],
     }),
     getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
   } as unknown as GitHubApiClient;
@@ -176,8 +185,10 @@ test('tracker: ends tracking of an Issue past the close window and rejects bindi
     delivery: { sendTopicMessage(input) { sent.push(input); }, notifyPaused() {} },
   });
 
+  // 1. Open Issue transitioning to closed still auto-ends and unbinds cleanly.
   const { binding } = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 15, topicId: 'top_repo' });
   issueState = 'closed';
+  issueClosedAt = Date.now() - 10 * 60_000;
   const closedRes = await tracker.pollOne(binding);
   assert.equal(closedRes.binding, null);
   assert.equal(closedRes.delivered, 1);
@@ -186,18 +197,117 @@ test('tracker: ends tracking of an Issue past the close window and rejects bindi
   assert.equal(sent.length, 1);
   assert.ok(sent[0]!.content.includes('已关闭'));
 
-  await assert.rejects(
-    () => tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 15, topicId: 'top_repo' }),
-    /已关闭（closed），无法开启跟踪/,
-  );
-  assert.equal(store.getTracking('issue:acme/demo#15'), null);
-
-  await assert.rejects(
-    () => tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 16, topicId: 'top_repo' }),
-    /已合并（merged），无法开启跟踪/,
-  );
-  assert.equal(store.getTracking('pr:acme/demo#16'), null);
+  // 2. Binding an already-merged PR succeeds with baseline.state='merged' and follows post-merge comments until manually unbound.
+  prComments = [{
+    id: 10, subjectKey: 'pr:acme/demo#16', repo: 'acme/demo', kind: 'pr', number: 16,
+    surface: 'conversation', author: 'mindfn', actorType: 'User', body: 'baseline comment',
+    url: 'https://github.com/acme/demo/pull/16#issuecomment-10',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
+  }];
+  const mergedBind = await tracker.bind({ repo: 'acme/demo', kind: 'pr', number: 16, topicId: 'top_post', memberId: '@pollux' });
+  assert.equal(mergedBind.created, true);
+  assert.equal(mergedBind.binding.baseline.state, 'merged');
+  assert.equal(mergedBind.binding.baseline.conversationCommentCursor, 10);
   assert.equal(store.getItem('pr:acme/demo#16')?.state, 'merged');
+
+  // Poll with no new comments -> stays active (does not auto-unbind).
+  const idleMergedPoll = await tracker.pollOne(mergedBind.binding);
+  assert.ok(idleMergedPoll.binding);
+  assert.equal(idleMergedPoll.delivered, 0);
+  assert.equal(store.getTracking('pr:acme/demo#16')?.baseline.state, 'merged');
+
+  // Post-merge comment + inline comment + non-empty COMMENTED review + self-echo comment (filtered).
+  prComments = [
+    ...prComments,
+    {
+      id: 11, subjectKey: 'pr:acme/demo#16', repo: 'acme/demo', kind: 'pr', number: 16,
+      surface: 'conversation', author: 'mindfn', actorType: 'User', body: 'my own follow-up',
+      url: 'https://github.com/acme/demo/pull/16#issuecomment-11',
+      path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
+    },
+    {
+      id: 12, subjectKey: 'pr:acme/demo#16', repo: 'acme/demo', kind: 'pr', number: 16,
+      surface: 'conversation', author: 'author2', actorType: 'User', body: 'Windows verification passed',
+      url: 'https://github.com/acme/demo/pull/16#issuecomment-12',
+      path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2100, updatedAt: 2100,
+    },
+  ];
+  prInlineComments = [{
+    id: 21, subjectKey: 'pr:acme/demo#16', repo: 'acme/demo', kind: 'pr', number: 16,
+    surface: 'inline', author: 'reviewer2', actorType: 'User', body: 'Post-merge follow-up note',
+    url: 'https://github.com/acme/demo/pull/16#discussion_r21',
+    path: 'src/acp.ts', line: 44, diffHunk: null, inReplyToId: null, reviewId: 30, reviewState: null, createdAt: 2200, updatedAt: 2200,
+  }];
+  prReviews = [{
+    id: 30, author: 'reviewer2', actorType: 'User', state: 'COMMENTED', body: 'Looks solid on Windows too',
+    commitId: 'aaaa1111', url: 'https://github.com/acme/demo/pull/16#pullrequestreview-30', submittedAt: 2200,
+  }];
+
+  const activeMergedPoll = await tracker.pollOne(idleMergedPoll.binding!);
+  assert.ok(activeMergedPoll.binding, 'merged PR tracking must remain active after delivering follow-up comments');
+  assert.equal(activeMergedPoll.delivered, 3);
+  assert.equal(activeMergedPoll.ignored, 1);
+  assert.equal(activeMergedPoll.binding.baseline.conversationCommentCursor, 12);
+  assert.equal(activeMergedPoll.binding.baseline.inlineCommentCursor, 21);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.topicId, 'top_post');
+  assert.equal(sent[1]!.memberId, '@pollux');
+  assert.doesNotMatch(sent[1]!.content, /跟踪自动结束/);
+  assert.equal(sent[1]!.parts.length, 3);
+
+  // Manual unbind cleanly stops post-merge tracking.
+  assert.equal(tracker.unbind('pr:acme/demo#16'), true);
+  assert.equal(store.getTracking('pr:acme/demo#16'), null);
+
+  // 3. Re-tracking a recently closed Issue skips the close grace window and delivers comments immediately;
+  //    if reopened and closed again, the open -> closed transition auto-ends normally.
+  issueState = 'closed';
+  issueClosedAt = Date.now() - 10_000; // within 2-minute window, but already closed at bind time
+  issueComments = [{
+    id: 100, subjectKey: 'issue:acme/demo#15', repo: 'acme/demo', kind: 'issue', number: 15,
+    surface: 'conversation', author: 'maintainer', actorType: 'User', body: 'closing note',
+    url: 'https://github.com/acme/demo/issues/15#issuecomment-100',
+    path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 1000, updatedAt: 1000,
+  }];
+  // Use immediate mode (disable digest repo rule) for direct delivery assertion.
+  store.upsertRepo({ repo: 'acme/demo', issueRule: { enabled: false, notifyMode: 'immediate' } });
+  const closedBind = await tracker.bind({ repo: 'acme/demo', kind: 'issue', number: 15, topicId: 'top_repo' });
+  assert.equal(closedBind.binding.baseline.state, 'closed');
+
+  issueComments = [
+    ...issueComments,
+    {
+      id: 101, subjectKey: 'issue:acme/demo#15', repo: 'acme/demo', kind: 'issue', number: 15,
+      surface: 'conversation', author: 'reporter', actorType: 'User', body: 'Regression still reproduces on 1.2.3',
+      url: 'https://github.com/acme/demo/issues/15#issuecomment-101',
+      path: null, line: null, diffHunk: null, inReplyToId: null, reviewId: null, reviewState: null, createdAt: 2000, updatedAt: 2000,
+    },
+  ];
+  const closedFollowPoll = await tracker.pollOne(closedBind.binding);
+  assert.ok(closedFollowPoll.binding, 'already-closed Issue must not enter grace wait or auto-unbind');
+  assert.equal(closedFollowPoll.delivered, 1);
+  assert.equal(closedFollowPoll.binding.baseline.conversationCommentCursor, 101);
+  assert.equal(sent.length, 3);
+  assert.ok(sent[2]!.parts.some((p) => p.type === 'excerpt' && p.text.includes('Regression still reproduces')));
+
+  // Reopen: baseline transitions closed -> open (not auto-ended).
+  issueState = 'open';
+  issueClosedAt = null;
+  const reopenPoll = await tracker.pollOne(closedFollowPoll.binding);
+  assert.ok(reopenPoll.binding);
+  assert.equal(reopenPoll.binding.baseline.state, 'open');
+  assert.equal(reopenPoll.delivered, 1);
+  assert.equal(sent.length, 4);
+  assert.match(sent[3]!.content, /状态变为 open（原 closed）/);
+
+  // Close again past grace window: open -> closed transition auto-ends normally.
+  issueState = 'closed';
+  issueClosedAt = Date.now() - 10 * 60_000;
+  const reclosePoll = await tracker.pollOne(reopenPoll.binding);
+  assert.equal(reclosePoll.binding, null);
+  assert.equal(store.getTracking('issue:acme/demo#15'), null);
+  assert.equal(sent.length, 5);
+  assert.match(sent[4]!.content, /已关闭（跟踪自动结束）/);
 
   store.close();
 });
@@ -857,6 +967,74 @@ test('tracker: concurrent unbind, rebind, reassignment, and ignoreSelf changes d
   assert.equal(sent[0]!.topicId, 'top_c');
   assert.equal(sent[0]!.memberId, '@mem_c');
 
+  store.close();
+});
+
+test('board: repo auto-track skips items that closed/merged before snapshot preparation', async () => {
+  const store = new GitHubStore(':memory:');
+  let syncCount = 0;
+  let newItemNotified = 0;
+  const fakeApi = {
+    getSelfLogin: async () => ({ login: 'mindfn', source: 'gh' as const }),
+    fetchRepoBoardItems: async () => {
+      syncCount++;
+      if (syncCount === 1) return { items: [], notModified: false };
+      return {
+        items: [{
+          repo: 'acme/demo',
+          kind: 'pr' as const,
+          number: 77,
+          subjectKey: 'pr:acme/demo#77',
+          title: 'Fast-merged PR',
+          body: '',
+          url: 'https://github.com/acme/demo/pull/77',
+          author: 'alice',
+          state: 'open' as const,
+          draft: false,
+          labels: [],
+          commentCount: 0,
+          createdAt: 1000,
+          updatedAt: 2000,
+        }],
+        notModified: false,
+      };
+    },
+    fetchSubjectSnapshot: async () => baseSnapshot({
+      kind: 'pr',
+      number: 77,
+      subjectKey: 'pr:acme/demo#77',
+      url: 'https://github.com/acme/demo/pull/77',
+      state: 'merged',
+    }),
+  } as unknown as GitHubApiClient;
+
+  const tracker = new GitHubTracker({
+    store,
+    api: fakeApi,
+    getDefaultIgnore: () => defaultGlobalIgnoreRules({}),
+    delivery: { sendTopicMessage() {}, notifyPaused() {} },
+  });
+  const board = new GitHubBoardService({
+    store,
+    api: fakeApi,
+    tracker,
+    callbacks: {
+      fallbackTopicId: () => 'top_hub',
+      createTopicForItem: () => 'top_created',
+      sendNewItemNotification: () => { newItemNotified++; },
+    },
+  });
+
+  store.upsertRepo({
+    repo: 'acme/demo',
+    prRule: { enabled: true, topicMode: 'linked_topic', topicId: 'top_pr', mentionMode: 'all' },
+  });
+  await board.syncRepo('acme/demo'); // baseline
+  const second = await board.syncRepo('acme/demo');
+  assert.equal(second.autoTracked, 0);
+  assert.equal(newItemNotified, 0);
+  assert.equal(store.getTracking('pr:acme/demo#77'), null);
+  assert.equal(store.getItem('pr:acme/demo#77')?.state, 'merged');
   store.close();
 });
 

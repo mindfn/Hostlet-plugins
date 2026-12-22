@@ -35,7 +35,7 @@ description: 在 Hostlet 提 GitHub Issue / PR 并自动跟踪，查看或登记
 
 在 GitHub「仓库」页的顶部设置面板中分别设置仓库扫描、已跟踪条目轮询与全局收件箱通知开关；在具体仓库编辑的「Issue 通知 / PR 通知」（`issueRule.sendInboxNotices` / `prRule.sendInboxNotices`）与单条 PR / Issue「编辑跟踪」（`github.item_update` 的 `sendInboxNotices`）中可分别覆写收件箱通知（优先级：「单条 PR / Issue > 仓库 Issue / PR 规则（启用时）> 全局默认」；跟踪出错暂停告警始终发送到收件箱）。用 `github.repos_list` 读回 `schedule`（仓库扫描）、`trackingSchedule`（跟踪轮询）与 `inboxNotices`（全局收件箱通知开关）。要立即检查已跟踪条目的动态，用 `github.sync` 传 `scope: "tracking"`。要单独刷新仓库看板和发现新条目，传 `scope: "repos"`。
 
-用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`；需要控制单条 PR / Issue 是否发到机主收件箱时传 `sendInboxNotices`（`true` 启用 / `false` 禁用 / `null` 继承当前默认策略：启用的仓库 Issue / PR 规则 > 全局默认）。默认开启的「忽略当前账号自身回声」（`defaultIgnoreSelf` / 仓库 `ignore.ignoreSelf`）也会静默过滤本人向跟踪 PR 推送的新提交（`head_changed`），他人推送以及 CI、合并冲突与合并/关闭等关键信号仍正常通知。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 手动收尾。PR 进入终态后会通知并注销跟踪。Issue 关闭后保留两分钟收尾窗口，窗口后的轮询带上此间的评论发出终态通知并注销。条目重开后可重新登记。
+用 `github.items_query` 按仓库、主状态或是否跟踪查列表。讨论刷屏时，给 `github.item_update` 传 `onlyMentioned: true`，有指定 GitHub 账号时同时传 `mentionAccounts`；需要控制单条 PR / Issue 是否发到机主收件箱时传 `sendInboxNotices`（`true` 启用 / `false` 禁用 / `null` 继承当前默认策略：启用的仓库 Issue / PR 规则 > 全局默认）。默认开启的「忽略当前账号自身回声」（`defaultIgnoreSelf` / 仓库 `ignore.ignoreSelf`）也会静默过滤本人向跟踪 PR 推送的新提交（`head_changed`），他人推送以及 CI、合并冲突与合并/关闭等关键信号仍正常通知。用 `topicId` 或 `memberId` 改派，用 `retry: true` 恢复暂停或退避的跟踪，用 `tracking: false` 手动收尾。开放中的 PR 进入终态后会通知并注销跟踪，开放中的 Issue 关闭后保留两分钟收尾窗口，窗口后的轮询带上此间的评论发出终态通知并注销。已合并或已关闭的 PR / Issue 也可直接用看板「登记 PR / Issue」或 `github.item_update` 重新开启跟踪以续跟后续评论与审查动态，因基线已处于终态不会自动注销，直到手动 `tracking: false` 取消（若期间重开后再次关闭或合并，则按同一转移规则自动收尾）。
 
 ## 操作速查
 

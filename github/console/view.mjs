@@ -349,7 +349,7 @@ export default function (ui) {
         const f = repoForm;
         const splitCsv = (v) => String(v || '').split(/[\s,]+/).filter(Boolean);
         const splitPat = (v) => String(v || '').split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
-        return hlSave(ui.request('POST', endpoint('repos'), {
+        return ui.save(ui.request('POST', endpoint('repos'), {
           repo: f.repo.trim(),
           issueRule: {
             enabled: f.iEn,
@@ -485,7 +485,7 @@ export default function (ui) {
           body.mentionAccounts = f.edOnlyMention ? f.edMentionAccts.split(/[\s,]+/).filter(Boolean) : null;
           body.autoReply = f.edAutoReply;
         }
-        return hlSave(ui.request('POST', endpoint('item'), body));
+        return ui.save(ui.request('POST', endpoint('item'), body));
       },
     });
   }
@@ -789,6 +789,7 @@ export default function (ui) {
       openRegisterDialog() {
         const topicId = HL.topic.id;
         const st = stateFor(topicId);
+        let regDialog = null;
         ui.dialog({
           title: t('addTrackItem'),
           ok: t('openTrackItem'),
@@ -799,12 +800,16 @@ export default function (ui) {
           }],
           on: async () => {
             const qs = new URLSearchParams({ url: val('gh-item-url').trim() });
-            const { item } = await ui.request('GET', endpoint('item?' + qs));
-            if (HL.topic?.id !== topicId || S.dialog) return;
+            const [{ item }] = await Promise.all([
+              ui.request('GET', endpoint('item?' + qs)),
+              HL_TOPIC_CATALOG ? Promise.resolve() : hlTopicCatalogRead(),
+            ]);
+            if (HL.topic?.id !== topicId || (S.dialog && S.dialog !== regDialog)) return;
             st.selected = item.subjectKey;
             openItemDialog(st, item, true);
           },
         });
+        regDialog = S.dialog;
       },
       editItemDialog({ subjectKey }) {
         const st = stateFor(HL.topic.id);

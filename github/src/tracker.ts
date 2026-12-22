@@ -305,18 +305,6 @@ export function formatDigestNotification(
   return { content: lines.join('\n'), parts };
 }
 
-export function terminalTrackingError(input: {
-  kind: ItemKind;
-  repo: string;
-  number: number;
-  state: 'closed' | 'merged';
-}): Error {
-  const kindLabel = input.kind === 'pr' ? 'PR' : 'Issue';
-  const stateLabel = input.state === 'merged' ? '已合并（merged）' : '已关闭（closed）';
-  const hint = input.state === 'merged' ? '' : '；若后续重新打开可再登记';
-  return new Error(`${kindLabel} ${input.repo}#${input.number} ${stateLabel}，无法开启跟踪${hint}。`);
-}
-
 export class GitHubTracker {
   private readonly store: GitHubStore;
   private readonly api: GitHubApiClient;
@@ -374,7 +362,7 @@ export class GitHubTracker {
     });
   }
 
-  async prepareOpenSnapshot(
+  async prepareSnapshot(
     repo: string,
     kind: ItemKind,
     number: number,
@@ -386,10 +374,6 @@ export class GitHubTracker {
       signal,
     });
     this.persistSnapshotToBoard(snapshot);
-    if (snapshot.state !== 'open') {
-      this.delivery.onChanged?.();
-      throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
-    }
     return snapshot;
   }
 
@@ -430,13 +414,9 @@ export class GitHubTracker {
       return { binding: updated, snapshot: null, created: false };
     }
 
-    const snapshot = input.snapshot ?? await this.prepareOpenSnapshot(repo, input.kind, input.number, input.signal);
+    const snapshot = input.snapshot ?? await this.prepareSnapshot(repo, input.kind, input.number, input.signal);
     if (input.snapshot) {
       this.persistSnapshotToBoard(snapshot);
-      if (snapshot.state !== 'open') {
-        this.delivery.onChanged?.();
-        throw terminalTrackingError({ kind: snapshot.kind, repo: snapshot.repo, number: snapshot.number, state: snapshot.state });
-      }
     }
 
     const createdAt = Math.max(now, this.lastBindCreatedAt + 1);
@@ -513,6 +493,7 @@ export class GitHubTracker {
         conversationSince: binding.baseline.conversationCommentSince,
         inlineCursor: binding.baseline.inlineCommentCursor,
         inlineSince: binding.baseline.inlineCommentSince,
+        includeLatestOnClose: binding.baseline.state === 'open',
         signal,
       });
       const selfLogin = await this.api.getSelfLogin(signal).then((r) => r.login).catch(() => null);
@@ -532,7 +513,8 @@ export class GitHubTracker {
         return { binding: current, delivered: 0, queuedDigest: 0, ignored: 0 };
       }
 
-      if (snapshot.kind === 'issue' && snapshot.state === 'closed' && snapshot.closedAt !== null) {
+      const transitionedToTerminal = current.baseline.state === 'open' && snapshot.state !== 'open';
+      if (transitionedToTerminal && snapshot.kind === 'issue' && snapshot.state === 'closed' && snapshot.closedAt !== null) {
         const finishAfter = snapshot.closedAt + ISSUE_CLOSE_GRACE_MS;
         if (snapshot.observedAt < finishAfter) {
           // Keep the cursor so the terminal message includes comments from both sides of the close.
@@ -578,8 +560,7 @@ export class GitHubTracker {
         deliverable.push(delta);
       }
 
-      const terminal = snapshot.state !== 'open';
-      if (terminal) {
+      if (transitionedToTerminal) {
         this.flushDigests({ force: true, subjectKey: current.subjectKey });
         const notifyEvents = deliverable.map((d) => ({
           summary: d.summary,

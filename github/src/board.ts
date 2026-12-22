@@ -67,7 +67,8 @@ export class GitHubBoardService {
       }
     }
 
-    const snapshot = await this.tracker.prepareOpenSnapshot(config.repo, summary.kind, summary.number, signal);
+    const snapshot = await this.tracker.prepareSnapshot(config.repo, summary.kind, summary.number, signal);
+    if (snapshot.state !== 'open') return false;
     if (this.store.getTracking(summary.subjectKey)) return false;
 
     const topicId = rule.topicMode === 'new_topic'

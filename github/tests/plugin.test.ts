@@ -461,19 +461,32 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     await update.run({ subjectKey: 'pr:acme/paged#42', tracking: true, topicId: 'top_1' }, caller);
     assert.deepEqual(await scopedKeys({ repo: 'acme/paged' }), ['pr:acme/paged#42']);
 
-    // 7. Reject tracking on merged/closed items without creating orphan topics or tracking rows.
-    const topicsBeforeReject = topicsMap.size;
-    await assert.rejects(
-      async () => update.run({ subjectKey: 'pr:acme/paged#1', tracking: true, createTopic: true }, caller),
-      /已合并（merged），无法开启跟踪/,
-    );
-    await assert.rejects(
-      async () => update.run({ subjectKey: 'pr:acme/paged#2', tracking: true, createTopic: true }, caller),
-      /已关闭（closed），无法开启跟踪/,
-    );
-    assert.equal(topicsMap.size, topicsBeforeReject);
-    const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
-    assert.equal(closedGet.item.tracking, null);
+    // 7. Merged and closed items can be tracked directly for follow-up discussion and manually unbound.
+    const mergedTracked = await update.run({ subjectKey: 'pr:acme/paged#1', tracking: true, topicId: 'top_1' }, caller) as {
+      item: { state: string; tracking: { topicId: string; baseline: { state: string } } | null };
+    };
+    assert.equal(mergedTracked.item.state, 'merged');
+    assert.equal(mergedTracked.item.tracking?.topicId, 'top_1');
+    assert.equal(mergedTracked.item.tracking?.baseline.state, 'merged');
+
+    const closedTracked = await update.run({ subjectKey: 'pr:acme/paged#2', tracking: true, topicId: 'top_1' }, caller) as {
+      item: { state: string; tracking: { topicId: string; baseline: { state: string } } | null };
+    };
+    assert.equal(closedTracked.item.state, 'closed');
+    assert.equal(closedTracked.item.tracking?.topicId, 'top_1');
+    assert.equal(closedTracked.item.tracking?.baseline.state, 'closed');
+
+    const closedGet = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as {
+      item: { tracking: { topicId: string; baseline: { state: string } } | null };
+    };
+    assert.equal(closedGet.item.tracking?.topicId, 'top_1');
+    assert.equal(closedGet.item.tracking?.baseline.state, 'closed');
+
+    // Manual unbind cleans up tracking on merged/closed items without side effects.
+    await update.run({ subjectKey: 'pr:acme/paged#1', tracking: false }, caller);
+    await update.run({ subjectKey: 'pr:acme/paged#2', tracking: false }, caller);
+    const closedAfterUnbind = await get.run({ subjectKey: 'pr:acme/paged#2' }, caller) as { item: { tracking: unknown } };
+    assert.equal(closedAfterUnbind.item.tracking, null);
 
     const create = ops.get('github.issue_create')!;
     assert.equal(create.agent, 'approve');

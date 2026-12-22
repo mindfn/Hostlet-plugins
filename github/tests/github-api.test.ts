@@ -134,6 +134,15 @@ test('github-api: a closed Issue pulls the latest comments within the pagination
   assert.deepEqual(pages, [1, 7, 8, 9, 10]);
   assert.equal(snapshot.conversationComments.at(-1)?.body, 'Final repair note');
   assert.equal(snapshot.closedAt, Date.parse('2026-12-06T11:00:00Z'));
+
+  // Continuing to follow an already-closed Issue keeps sequential incremental pagination instead of skipping pages.
+  pages.length = 0;
+  const followSnapshot = await api.fetchSubjectSnapshot('acme/demo', 'issue', 11, {
+    conversationCursor: 1,
+    includeLatestOnClose: false,
+  });
+  assert.deepEqual(pages, [1, 2, 3, 4, 5]);
+  assert.equal(followSnapshot.conversationComments[0]?.id, 2);
 });
 
 test('github-api: the repo list includes PR state, draft, author and discussion count and honors 304', async () => {

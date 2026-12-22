@@ -793,7 +793,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
             args.sendInboxNotices !== undefined;
           const existing = store.getTracking(key);
           const freshSnapshot = args.tracking !== false && wantsBind && !existing
-            ? await tracker.prepareOpenSnapshot(parsed.repo, parsed.kind, parsed.number)
+            ? await tracker.prepareSnapshot(parsed.repo, parsed.kind, parsed.number)
             : null;
           const item = store.getItem(key) ?? await board.refreshItemDetail(parsed.repo, parsed.kind, parsed.number);
 
