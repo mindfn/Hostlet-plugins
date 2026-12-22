@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
 import { test } from 'node:test';
-import { testHost } from '../../../hostlet/tests/helpers.ts';
+import { runSessionMcp, testHost } from '../../../hostlet/tests/helpers.ts';
 
 async function until(check: () => Promise<boolean>, what: string, timeoutMs = 10_000) {
   const end = Date.now() + timeoutMs;
@@ -61,7 +61,7 @@ test('members add directly, ask the owner to remove, and cannot clear', async (c
   const count = async () => (await entry.invoke(`${group}.notes`, { topicId: topic.id }) as { notes: unknown[] }).notes.length;
 
   // A member calls operations through the host's own MCP tools, as a running agent does.
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
   const hostInvoke = async (name: string, args: object) => {
     const res = await fetch(url!, {
