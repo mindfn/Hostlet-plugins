@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-test('native permission requests, geometry, unique windows, partial execution and cross-process lock release', { skip: process.platform !== 'darwin' }, async t => {
+test('native permissions, geometry, JPEG/PNG encoding, AX selector truncation, hit-test ancestry, after-hook and lock release', { skip: process.platform !== 'darwin' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-desktop-check-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'checks');
@@ -14,6 +14,10 @@ test('native permission requests, geometry, unique windows, partial execution an
   const run = (mode: string) => execFileSync(bin, [mode], { encoding: 'utf8' }).trim();
   run('permissions');
   run('geometry');
+  run('image');
+  run('selector');
+  run('hitcheck');
+  run('after');
   assert.match(run('partial'), /已完成 1\/2 步，第 2 步未完成.*失焦/);
   const holder = spawn(bin, ['hold']);
   t.after(() => holder.kill());
