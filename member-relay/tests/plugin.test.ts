@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
 import { test } from 'node:test';
-import { testHost, until } from '../../../hostlet/tests/helpers.ts';
+import { runSessionMcp, testHost, until } from '../../../hostlet/tests/helpers.ts';
 import type { Instance, InstanceContext } from '../../../hostlet/src/core/types.ts';
 
 const pkg = realpathSync(new URL('..', import.meta.url));
@@ -115,7 +115,7 @@ test('a member call goes to an approval card and runs only after the owner appro
   const turn = await sendFailing(t, piece);
   await entry.invoke('relay.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
 
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
   const hostInvoke = async (name: string, args: object) => {
     const res = await fetch(url!, {
@@ -147,7 +147,7 @@ test('a stale approval card cannot execute after the member configuration change
   const piece = { ann, topic };
   const turn = await sendFailing(t, piece);
   await entry.invoke('relay.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
-  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat();
+  const servers = await runSessionMcp(t.host.runtime, { topicId: topic.id, member: ann });
   const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
   const res = await fetch(url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers },

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { Ctx, MemorySearchResult } from 'hostlet/sdk';
+import { createPartsList, Phase, type Ctx, type McpServer, type Member, type MemorySearchResult } from 'hostlet/sdk';
 import { citedIds } from '../src/knowledge.ts';
 import { Ledger, revise } from '../src/ledger.ts';
 import type { Revision } from '../src/ledger.ts';
@@ -14,6 +14,20 @@ const repo = fileURLToPath(new URL('../', import.meta.url));
 const hostRepo = realpathSync(process.env.HOSTLET_REPO || join(repo, '..', '..', 'hostlet'));
 type Host = { runtime: Ctx['runtime']; url: string; problems: string[]; stop(): Promise<void> };
 const memoryOf = (host: Host) => host.runtime.implementations('memory')[0]!.value;
+
+async function sessionMcpServers(runtime: Ctx['runtime'], topicId: string, member: Member): Promise<McpServer[]> {
+  const topic = runtime.get('topics').get(topicId)!;
+  const mcpServers: McpServer[] = [];
+  await runtime.runPipeline(Phase.SESSION_MCP, {
+    topicId, topic, member, lang: runtime.has('i18n') ? runtime.get('i18n').lang() : 'zh',
+    systemPrompt: createPartsList(),
+    get mcpServers() { return mcpServers; },
+    addMcpServers(servers) { mcpServers.push(...servers); },
+    extraFingerprints: { prompt: [], tools: [], model: [], options: [] },
+    addFingerprint() {},
+  });
+  return mcpServers;
+}
 
 const api = '/api/memory-atlas';
 const request = async (host: Host, path: string, method = 'GET', body?: object) =>
@@ -128,7 +142,8 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
       { thread: evidence.id, replyTo: evidence.id });
     const dropped = publish('removedcorpusmarker');
     const person = runtime.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
-    const servers = async () => (await runtime.serial('session.mcp', { topicId: topic.id, member: person })).flat();
+    const servers = async () => sessionMcpServers(runtime, topic.id, person);
+    assert.ok((await servers()).some(({ name }) => name === 'hostlet'));
     assert.ok(!(await servers()).some(({ name }) => name === 'memory-atlas'));
     const file = join(topic.dir, 'artifacts', 'handbook.md');
     writeFileSync(file, '# Intro\nOther context\n\n## Rollback\nUse `vega_probe` to check Vega.\n');
@@ -340,7 +355,7 @@ test('Atlas counts member reads and lets a member review one note revision at a 
     await installPlugin(host);
     await select(host, 'atlas');
     const connect = async (who: typeof member) =>
-      (await rt.serial('session.mcp', { topicId, member: who })).flat().find(s => s.name === 'hostlet')!;
+      (await sessionMcpServers(rt, topicId, who)).find(s => s.name === 'hostlet')!;
     const primary = await connect(member);
     const secondary = await connect(other);
     const call = async (name: string, args: object, server = primary) => {
