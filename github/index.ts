@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { queryScope, type Caller, type ExternalPluginContext, type Home, type Op, type Plugin, type Schema, type Topic } from 'hostlet/sdk';
+import { Phase, queryScope, type Caller, type ExternalPluginContext, type Home, type Op, type Plugin, type Schema, type Topic } from 'hostlet/sdk';
 import {
   ALL_EVENT_KINDS,
   ITEM_STATES,
@@ -323,16 +323,23 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
       });
 
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
-      ctx.note?.('session.init', { title: '提 GitHub Issue / PR 优先用插件接口以自动开启跟踪', when: '每段会话开头' });
+      const githubSessionHint = (lang: string | undefined) => lang === 'en'
+        ? '- Prefer host_invoke github.issue_create / github.pr_create when opening GitHub issues or PRs (handles approval and auto-tracking); if created via gh, register tracking with github.item_update.'
+        : '- 提 GitHub Issue / PR 优先经 host_invoke 调 github.issue_create / github.pr_create（自带审批与自动 tracking）；如经 gh 创建，创建后用 github.item_update 补登记。';
       // Only when plugin:github is enabled and the member can actually call host_invoke in the hostlet tool group.
       const hostInvokeHere = (topicId: string) => !!ctx.when('tools')?.servers(topicId)
         .some(({ server, tools }) => server === HOST_INVOKE_SERVER && topics.uses(topicId, `tools:${server}`, true) && tools.some((tool) => tool.name === 'host_invoke'));
-      ctx.hook('session.init', ({ topicId }) => {
-        if (topics.uses?.(topicId, 'plugin:github', true) === false || !hostInvokeHere(topicId)) return undefined;
-        const en = ctx.runtime?.has?.('i18n') && ctx.get('i18n').lang() === 'en';
-        return en
-          ? '- Prefer host_invoke github.issue_create / github.pr_create when opening GitHub issues or PRs (handles approval and auto-tracking); if created via gh, register tracking with github.item_update.'
-          : '- 提 GitHub Issue / PR 优先经 host_invoke 调 github.issue_create / github.pr_create（自带审批与自动 tracking）；如经 gh 创建，创建后用 github.item_update 补登记。';
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        handle(sessionCtx) {
+          if (topics.uses?.(sessionCtx.topicId, 'plugin:github', true) === false || !hostInvokeHere(sessionCtx.topicId)) return;
+          sessionCtx.systemPrompt.append(githubSessionHint(sessionCtx.lang));
+        },
+        get: () => ({
+          title: '提 GitHub Issue / PR 优先用插件接口以自动开启跟踪',
+          when: '每段会话开头',
+          content: githubSessionHint(ctx.runtime?.has?.('i18n') ? ctx.get('i18n').lang() : undefined),
+        }),
       });
       ctx.effect(entry.group('github', 'GitHub PR/Issue 看板、创建 Issue / PR、单归属跟踪与仓库配置'));
 

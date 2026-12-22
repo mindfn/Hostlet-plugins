@@ -47,6 +47,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     let prPosts = 0;
     let archiveAfterCreate: Topic | null = null;
     const hooks = new Map<string, Array<(arg: unknown) => unknown>>();
+    const phaseHooks = new Map<string, Array<{ phase: string; handle(ctx: any): unknown; get(): { title: string; when?: string; content?: string } }>>();
     const disabledCaps = new Map<string, Set<string>>();
     const disableCap = (topicId: string, cap: string) => {
       const set = disabledCaps.get(topicId) ?? new Set<string>();
@@ -227,7 +228,12 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       },
       effect: (fn: () => void) => { disposers.push(fn); },
       on: () => () => {},
-      note: () => {},
+      use: (hook: { phase: string; handle(ctx: any): unknown; get(): { title: string; when?: string; content?: string } }) => {
+        const list = phaseHooks.get(hook.phase) ?? [];
+        list.push(hook);
+        phaseHooks.set(hook.phase, list);
+        return () => {};
+      },
       hook: (name: string, fn: (arg: unknown) => unknown) => {
         const list = hooks.get(name) ?? [];
         list.push(fn);
@@ -594,51 +600,58 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(createdDetailLoads, 0);
 
     // 9. session.init standing prompt hint respects plugin:github, tools:hostlet, host_invoke availability, and i18n language.
-    const sessionInitHooks = hooks.get('session.init') ?? [];
+    const sessionInitHooks = phaseHooks.get('session.init') ?? [];
     assert.equal(sessionInitHooks.length, 1);
+    const runSessionHint = (topicId: string) => {
+      const appended: string[] = [];
+      sessionInitHooks[0]!.handle({ topicId, lang: currentLang, systemPrompt: { append(text: string) { appended.push(text); } } });
+      return appended[0];
+    };
     assert.deepEqual(prProject.refs, [], 'hint does not require local repository refs');
-    const zhHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
+    const zhHint = runSessionHint(prProject.id)!;
     assert.match(zhHint, /github\.issue_create/);
     assert.match(zhHint, /github\.pr_create/);
     assert.match(zhHint, /github\.item_update/);
+    assert.equal(sessionInitHooks[0]!.get().content, zhHint);
     currentLang = 'en';
-    const enHint = sessionInitHooks[0]!({ topicId: prProject.id }) as string;
+    const enHint = runSessionHint(prProject.id)!;
     assert.match(enHint, /github\.issue_create/);
     assert.match(enHint, /github\.pr_create/);
     assert.match(enHint, /github\.item_update/);
+    assert.equal(sessionInitHooks[0]!.get().content, enHint);
     currentLang = 'zh';
 
     // Disabled plugin:github suppresses the hint.
     disableCap(prProject.id, 'plugin:github');
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    assert.equal(runSessionHint(prProject.id), undefined);
     enableCap(prProject.id, 'plugin:github');
 
     // Disabled tools:hostlet suppresses the hint even when host_invoke is registered.
     disableCap(prProject.id, 'tools:hostlet');
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    assert.equal(runSessionHint(prProject.id), undefined);
     enableCap(prProject.id, 'tools:hostlet');
 
     // Missing host_invoke in hostlet server (e.g., host-api disabled) suppresses the hint.
     toolServers = [
       { server: 'hostlet', url: 'http://127.0.0.1:0/mcp/hostlet', tools: [{ name: 'topic_read' }, { name: 'post_message' }] },
     ];
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    assert.equal(runSessionHint(prProject.id), undefined);
 
     // Another tool group exposing host_invoke does not satisfy the hostlet tool group gate.
     toolServers = [
       { server: 'other', url: 'http://127.0.0.1:0/mcp/other', tools: [{ name: 'host_invoke' }] },
     ];
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    assert.equal(runSessionHint(prProject.id), undefined);
 
     // Absent tools service suppresses the hint cleanly without throwing.
     toolServers = null;
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), undefined);
+    assert.equal(runSessionHint(prProject.id), undefined);
 
     // Restoring hostlet + host_invoke restores the hint.
     toolServers = [
       { server: 'hostlet', url: 'http://127.0.0.1:0/mcp/hostlet', tools: [{ name: 'host_invoke' }] },
     ];
-    assert.equal(sessionInitHooks[0]!({ topicId: prProject.id }), zhHint);
+    assert.equal(runSessionHint(prProject.id), zhHint);
 
     for (const d of disposers) d();
   } finally {
@@ -760,6 +773,7 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
         if (event === 'config.changed') configListeners.push(fn);
         return () => {};
       },
+      use: () => () => {},
       hook: () => () => {},
     } as unknown as Ctx;
 

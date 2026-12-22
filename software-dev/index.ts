@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
+import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, Phase, readJson, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
 import { originalApproval } from './src/approval.ts';
 import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
@@ -221,9 +221,18 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       worktreeOps(ctx, { home, ext,
         mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) });
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
-      ctx.note('session.init', { title: '协作开发主题的 5 条通用工程原则', when: '每段会话开头' });
-      ctx.hook('session.init', ({ topicId }) => principlesFor(topics.pluginEnabled(topicId, ext.id),
-        ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : undefined));
+      ctx.use({
+        phase: Phase.SESSION_INIT,
+        handle(sessionCtx) {
+          const text = principlesFor(topics.pluginEnabled(sessionCtx.topicId, ext.id), sessionCtx.lang);
+          if (text) sessionCtx.systemPrompt.append(text);
+        },
+        get: () => ({
+          title: '协作开发主题的 5 条通用工程原则',
+          when: '每段会话开头',
+          content: principlesFor(true, ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : undefined),
+        }),
+      });
       ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
       ctx.effect(entry.op({
         name: requestName, about: '请一位跨系列成员复核候选提交。通过后可用于本地 Git 合入。',
