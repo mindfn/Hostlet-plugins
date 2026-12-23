@@ -1,7 +1,8 @@
 // Installs this package into a throwaway host exactly as "Install from directory" does, then drives it with
 // a fixture adapter and fake keys only: no real accounts, logins or traffic.
 import assert from 'node:assert/strict';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { runSessionMcp, testHost, until } from '../../../hostlet/tests/helpers.ts';
 import type { Instance, InstanceContext } from '../../../hostlet/src/core/types.ts';
@@ -111,6 +112,20 @@ test('manual approved switch rotates the key, keeps the model, retries, never re
   assert.equal(after.options?.model, 'fixture-x', 'a compatible model survives the switch');
   await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).some((one) => one.status === 'completed'), 'retry completes');
   assert.equal(t.members.get(ann.id)!.key, key.id, 'nothing switches back');
+});
+
+test('a switch clears a model the new credential cannot confirm instead of keeping it', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  t.members.save({ id: ann.id, options: { model: 'incompatible-model', effort: 'high' } });
+  const turn = await sendFailing(t, { ann, topic });
+  await entry.invoke('relay.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  await entry.invoke('relay.switch_credential', { memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id });
+  const after = t.members.get(ann.id)!;
+  assert.equal(after.key, key.id);
+  assert.equal(after.options?.model, undefined, 'members.save merges options: the unconfirmed model is cleared with null');
+  assert.equal(after.options?.effort, 'high', 'sibling options survive the switch');
 });
 
 test('a member call goes to an approval card and runs only after the owner approves', async (ctx) => {
@@ -246,6 +261,24 @@ test('a failure while the member\'s own pool is free is left for people, whateve
   const health = t.host.runtime.get('memberHealth').status(ann.id, 'owner');
   assert.ok(health.failures.some((one) => one.replyId === turn.replyId), 'the failure stays for the owner');
 });
+test('no quota reading is unknown: a policy on quotaFull == false does not fire', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  // On its credential the fixture reports no windows at all.
+  t.members.save({ id: ann.id, key: key.id });
+  await entry.invoke('relay.policy_save', {
+    policies: [{
+      id: 'p1', enabled: true, dryRun: true, when: { path: 'issue.quotaFull', equals: false },
+      actions: [{ kind: 'handoff' }], guard: { memberIds: [ann.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
+    }],
+    grants: [],
+  });
+  await sendFailing(t, { ann, topic });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual((await readRuns(entry)).filter((one) => one.kind === 'dryrun'), [], 'null is neither full nor free');
+});
+
 const readRuns = async (entry: Entry) =>
   ((await entry.invoke('relay.runs', {})) as { runs: { kind: string; action?: string; target?: string; outcome?: string; dryRun?: boolean }[] }).runs;
 
@@ -284,6 +317,19 @@ test('a busy member is never switched mid-turn, and a consumed failure is no lon
     /失败不存在或已处理/,
     'a consumed failure is no longer valid input',
   );
+});
+
+test('an archived topic\'s work view goes quiet instead of failing every sync', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const { ann, topic } = await setup(t, entry);
+  await entry.invoke('relay.work', { topicId: topic.id });
+  t.topics.archive(topic.id);
+  t.members.save({ id: ann.id, name: 'Ann renamed' });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const log = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
+  assert.equal(log.includes('member-relay.work 同步失败'), false, 'the held scope syncs to an empty view');
+  await assert.rejects(entry.invoke('relay.work', { topicId: topic.id }), /已归档/, 'the read itself still refuses an archived topic');
 });
 
 test('relay.work lists visible failures for one topic only', async (ctx) => {

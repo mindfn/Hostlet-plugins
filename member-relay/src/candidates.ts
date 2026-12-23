@@ -20,9 +20,15 @@ export interface CandidateDeps {
   grants(memberId: string): Grant[];
 }
 
-/** Whether a window limiting `model` is used up and not yet reset. Another pool of the same account does not count. */
-export const quotaFull = (windows: readonly QuotaWindow[], model: string | null | undefined, now = Date.now()) =>
-  quotaWindowsFor(windows, model).some((window) => (window.usedPercent ?? 0) >= 100 && (window.resetsAt === undefined || window.resetsAt > now));
+/**
+ * Whether a window limiting `model` is used up and not yet reset; another pool of the same account does not count.
+ * `null` when none of those windows has a reading (no windows, or none with a percentage): unknown, not free.
+ */
+export function quotaFull(windows: readonly QuotaWindow[], model: string | null | undefined, now = Date.now()): boolean | null {
+  const read = quotaWindowsFor(windows, model).filter((window) => typeof window.usedPercent === 'number');
+  if (!read.length) return null;
+  return read.some((window) => window.usedPercent! >= 100 && (window.resetsAt === undefined || window.resetsAt > now));
+}
 
 const overlap = (a: readonly string[], b: readonly string[]) => a.some((one) => b.includes(one));
 

@@ -23,7 +23,7 @@ type Run = {
 };
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-/** Member relay: owner-approved credential rotation and handoff on account/provider failures (RFC 成员续借).
+/** Member relay: owner-approved credential rotation and handoff after failures, automatic only on a used-up quota pool (RFC 成员续借).
  *  Actions are individually callable operations; enabled policies merely call the same code paths. */
 export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
@@ -262,10 +262,10 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         const member = members.get(work.memberId);
         if (!member?.adapter || !member.enabled) throw new HttpError(409, '成员不存在或已停用');
         const { keyId, listed } = await pickCredential(resolved, input.keyId);
-        const options = { ...member.options };
-        if (input.model) options.model = input.model;
-        else {
-          const current = typeof options.model === 'string' ? options.model : undefined;
+        // members.save merges options by key: only the model is sent, and an unconfirmed one is cleared with null.
+        let model: string | null | undefined = input.model || undefined;
+        if (!model) {
+          const current = typeof member.options?.model === 'string' ? member.options.model : undefined;
           if (current) {
             let known = false;
             try {
@@ -273,7 +273,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
               const field = fields.find((one) => one.key === 'model');
               known = !!field && [...field.options ?? [], ...field.suggestions ?? []].some((one) => one.value === current);
             } catch { known = false; }
-            if (!known) delete options.model;
+            if (!known) model = null;
           }
         }
         // After the slow capability lookup the grant, member and failure must still stand, and the credential
@@ -283,7 +283,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
         if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
         check();
-        await entry.invoke('members.save', { id: member.id, key: keyId, options }, {});
+        await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
         switches.set(member.id, Date.now());
         saveSwitches();
         let outcome = '已换凭证';
@@ -355,7 +355,13 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
       }
       /* The console's work view is pushed per topic (one row: the whole view); anything it is built from syncs it. */
       const topicOf = (scope: string) => new URLSearchParams(scope).get('topicId') ?? '';
-      const workViews = push.scoped('member-relay.work', { list: async (scope) => [await workView(topicOf(scope))] });
+      // A topic deleted or archived after a console read it has no view: the scope stays quiet instead of failing each sync.
+      const workViews = push.scoped('member-relay.work', {
+        list: async (scope) => {
+          const topic = topics.get(topicOf(scope));
+          return topic && topic.deletedAt === null && topic.archivedAt === null ? [await workView(topic.id)] : [];
+        },
+      });
       ctx.on('members.changed', () => workViews.sync());
       ctx.on('plans.changed', ({ topicIds }) => workViews.sync((scope) => topicIds.includes(topicOf(scope))));
       ctx.on('topic.updated', ({ topic }) => workViews.sync((scope) => topicOf(scope) === topic.id));
@@ -363,7 +369,10 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         name: 'relay.work', about: '只读：列出一个主题里的失败、可接手成员与在做规划。',
         input: object({ topicId: text }, ['topicId']),
         http: ['GET', `${api}/work`],
-        run: async ({ topicId }: { topicId: string }) => (await workViews.read(queryScope({ topicId })))[0],
+        run: async ({ topicId }: { topicId: string }) => {
+          liveTopic(topicId);
+          return (await workViews.read(queryScope({ topicId })))[0];
+        },
       }));
 
       ctx.effect(entry.op({
@@ -523,7 +532,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           return {
             title: '转交成员工作',
             target: `${member?.name ?? raw.memberId} → ${to}`,
-            impact: raw.replyId ? `失败工作 ${String(raw.replyId)} 及其关联规划交由接手成员处理` : `在做规划 ${String(raw.planId)} 转派`,
+            impact: raw.replyId ? `失败工作 ${String(raw.replyId)} 交由接手成员在原楼处理` : `在做规划 ${String(raw.planId)} 转派`,
           };
         },
         async run(raw, caller) {
