@@ -394,8 +394,8 @@ test('family ordering: same family first; explicit review excludes the author fa
 test('the console fragment and the bundled skill are registered', async (ctx) => {
   const { t, entry } = await installed();
   ctx.after(() => t.close());
-  const index = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as Record<string, { topicViews?: { id: string }[] }>;
-  assert.deepEqual(index['member-relay']?.topicViews?.map((view) => view.id), ['member-relay.work']);
+  const index = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as { plugin: string; topicViews?: { id: string }[] }[];
+  assert.deepEqual(index.find((row) => row.plugin === 'member-relay')?.topicViews?.map((view) => view.id), ['member-relay.work']);
   const { skills } = await entry.invoke('skills.list', {}) as { skills: { name: string }[] };
   assert.ok(skills.map((one) => one.name).includes('member-relay'), 'the bundled skill is registered');
 });

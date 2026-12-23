@@ -122,7 +122,7 @@ ctx.effect(entry.op({
 把给成员看的使用说明放在 `skills/<name>/SKILL.md`，然后在 `start` 里登记：
 
 ```ts
-ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
 ```
 
 Skill 从人会怎么开口写起：先查什么，参数怎么推出来，调用之后怎么读结果、怎么回复。只有在缺少会改变目标或权限范围的信息时才追问。

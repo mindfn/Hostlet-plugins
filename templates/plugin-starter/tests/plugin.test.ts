@@ -99,8 +99,8 @@ test('members add directly, ask the owner to remove, and cannot clear', async (c
 test('the console fragment and the bundled skill are registered', async (ctx) => {
   const { t } = await installed();
   ctx.after(() => t.close());
-  const index = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as Record<string, { topicViews?: { id: string }[] }>;
-  assert.deepEqual(index[id]?.topicViews?.map((v) => v.id), ['starter.notes']);
+  const index = await (await fetch(`${t.host.url}/api/console/pdl`)).json() as { plugin: string; topicViews?: { id: string }[] }[];
+  assert.deepEqual(index.find((row) => row.plugin === id)?.topicViews?.map((v) => v.id), ['starter.notes']);
   const fragment = await (await fetch(`${t.host.url}/api/console/pdl/${id}`)).json() as { components?: { module?: string } };
   assert.match(fragment.components?.module ?? '', /VM\.plugin\('starter'/);
   const { skills } = await t.host.runtime.get('entry').invoke('skills.list', {}) as { skills: { name: string }[] };

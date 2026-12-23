@@ -322,7 +322,7 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         },
       });
 
-      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+      ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
       const githubSessionHint = (lang: string | undefined) => lang === 'en'
         ? '- Prefer host_invoke github.issue_create / github.pr_create when opening GitHub issues or PRs (handles approval and auto-tracking); if created via gh, register tracking with github.item_update.'
         : '- 提 GitHub Issue / PR 优先经 host_invoke 调 github.issue_create / github.pr_create（自带审批与自动 tracking）；如经 gh 创建，创建后用 github.item_update 补登记。';

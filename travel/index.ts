@@ -242,7 +242,7 @@ export default function travelPlugin(
       });
 
       // Expose bundled travel planning skill
-      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+      ctx.when('skills', (skills) => skills.registerDir(fileURLToPath(new URL('./skills', import.meta.url))));
 
       // Serve interactive map island page
       ctx.effect(entry.files('/travel-ui/', fileURLToPath(new URL('./web', import.meta.url))));

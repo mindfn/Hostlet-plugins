@@ -193,7 +193,7 @@ export default function computerUse(_home: Home, ext: ExternalPluginContext): Pl
         return { name, relPath: 'tmp/' + name, absPath: join(tmp, name) };
       }
 
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.effect(entry.group('computer_use', '查看 macOS 桌面，与机主审批后操作目标窗口'));
 
       ctx.effect(entry.op({

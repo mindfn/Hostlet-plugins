@@ -56,7 +56,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       const members = ctx.get('members');
       const host = { topics, members, messages: ctx.get('messages'), a2a: ctx.get('a2a'), config: ctx.get('config') };
       const allowProactivePush = ext.config.get('allowProactivePush') === true;
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
 
       const saved = ext.secrets.get('account');
       let binding: Binding | undefined;

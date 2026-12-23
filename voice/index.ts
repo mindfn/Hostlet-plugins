@@ -39,11 +39,11 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
       const manager = new VoiceManagement(config, members, local, native,
         () => entry.invoke('keys.list', {}) as Promise<{ id: string; protocol?: string }[]>);
       ctx.effect(() => local.close());
-      if (ext) ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      if (ext) ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
 
       async function resolveKey(id: string, provider: string) {
         if (!id) throw new HttpError(409, '请在语音设置中为所选服务商选择 API 密钥');
-        const resolved = opts.resolveKey ? await opts.resolveKey(id) : (await ctx.runtime.serial('key.resolve', { id }))[0];
+        const resolved = opts.resolveKey ? await opts.resolveKey(id) : await ctx.get('instances').resolveKey(id);
         if (!resolved || !('apiKey' in resolved) || vendorOf(resolved.protocol) !== vendorOf(provider)) {
           throw new HttpError(409, '所选密钥已移除或与服务商不匹配，请在语音设置中重新选择');
         }

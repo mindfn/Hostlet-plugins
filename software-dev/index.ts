@@ -197,8 +197,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         if (prepared.length !== ledger.prepared.length || intents.length !== ledger.intents.length) save({ ...ledger, prepared, intents });
       };
       if (!home.checkOnly) {
-        if (ctx.runtime.ready) recover();
-        else ctx.hook('host.ready', recover);
+        ctx.onReady(recover);
       }
 
       ctx.on('approval.requested', (event) => {
@@ -220,7 +219,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       });
       worktreeOps(ctx, { home, ext,
         mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) });
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.use({
         phase: Phase.SESSION_INIT,
         handle(sessionCtx) {

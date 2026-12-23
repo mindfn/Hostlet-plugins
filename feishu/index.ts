@@ -24,7 +24,7 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       const mode = config.mode === 'webhook' ? 'webhook' : 'websocket';
       let state = 'unconfigured';
       let bridge: Bridge | undefined;
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.effect(entry.group('feishu', '已绑定的飞书 / Lark 会话'));
       ctx.effect(entry.op({
         name: 'feishu.status', about: '查看连接状态和当前主题内的绑定、收发及失败计数',
