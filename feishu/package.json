@@ -3,7 +3,6 @@
   "version": "0.1.0-alpha.2",
   "description": "Bridge Feishu and Lark conversations to Hostlet topics",
   "type": "module",
-  "private": true,
   "license": "MIT",
   "engines": {
     "node": ">=24"
@@ -31,5 +30,14 @@
     "hostlet": "file:../../hostlet",
     "qrcode": "1.5.4",
     "typescript": "5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "feishu"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }

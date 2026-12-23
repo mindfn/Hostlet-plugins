@@ -8,19 +8,22 @@ Hostlet 的核心保持很小，场景能力都做成插件。插件只能通过
 
 ## 本地准备
 
+独立仓库编写外部插件时，可直接 `npm install -D hostlet` 获取 `hostlet/sdk` 与 `hostlet/adapter-kit` 类型。若在本仓库内联动宿主源码开发和测试，请将两个仓库放在同一个父目录下：
+
 ```sh
 git clone https://github.com/mindfn/hostlet.git
-git clone https://github.com/mindfn/hostlet-plugins.git
+git clone https://github.com/mindfn/Hostlet-plugins.git hostlet-plugins
 cd hostlet && npm ci && npm run build
 ```
 
-两个仓库必须放在同一个父目录下：插件的类型检查和测试会用 `../hostlet` 的源码与 SDK 类型。需要 Node.js 24 或更新版本。
+需要 Node.js 24 或更新版本。
 
 ## 改已有插件
 
 1. 在插件目录执行 `npm run typecheck` 和 `npm test`，确认都通过。
 2. 改了界面，就在隔离宿主上实际点一遍。在 hostlet 目录执行 `HOSTLET_PORT=4190 node bin/hostlet.js --home /tmp/hostlet-try`，再从目录安装你改过的插件。不要拿日常使用的宿主做实验。
 3. 改了行为，就同步改 `package.json` 和 `plugin.yaml` 里的版本号，并更新插件的 README。
+4. 官方插件发版：先在 npm 对应包的 **Trusted Publisher → GitHub Actions** 绑定 `mindfn` / `Hostlet-plugins` / `publish-plugin.yml` / 环境 `npm`（仅首次发版前绑一次，之后永久免 token），再推送 `<插件目录名>@<版本号>` 标签或在 GitHub Actions 手动运行 **Publish a plugin**，工作流会自动验证测试、通过 OIDC 发布到 npm 并刷新官方插件目录。
 
 ## 投稿新插件
 

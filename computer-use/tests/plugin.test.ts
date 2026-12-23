@@ -62,7 +62,7 @@ test('v0.2 schemas validate target selectors, waits, inspect, screenshot formats
 
 test('installed entry operations obey topic isolation, loosen:owner approval, JPEG/PNG screenshots and excerpt-isolated after delivery', { skip: process.platform !== 'darwin' }, async t => {
   const dir = testDirectory('computer-use-fixture-');
-  for (const file of ['index.ts', 'actions.ts', 'package.json', 'plugin.yaml', 'skills']) cpSync(file, join(dir, file), { recursive: true });
+  for (const file of ['index.ts', 'actions.ts', 'package.json', 'plugin.yaml', 'icon.svg', 'skills']) cpSync(file, join(dir, file), { recursive: true });
   mkdirSync(join(dir, 'bin'));
   cpSync('tests/fixture-desktop.mjs', join(dir, 'bin/desktop'));
   chmodSync(join(dir, 'bin/desktop'), 0o755);

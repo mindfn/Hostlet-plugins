@@ -1,7 +1,6 @@
 {
   "name": "@hostlet-plugins/weixin",
   "version": "0.1.0-alpha.2",
-  "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -29,5 +28,15 @@
     "@types/node": "^24.3.0",
     "@types/qrcode": "^1.5.5",
     "typescript": "^5.9.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "weixin"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }

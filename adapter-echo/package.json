@@ -1,15 +1,29 @@
 {
   "name": "@hostlet-plugins/adapter-echo",
   "version": "0.1.0-alpha.2",
-  "private": true,
   "license": "MIT",
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "README.md", "LICENSE"],
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ],
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
     "test": "node --conditions=source --test --test-timeout=30000 tests/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "adapter-echo"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }

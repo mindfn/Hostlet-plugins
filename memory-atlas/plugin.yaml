@@ -1,5 +1,6 @@
 pluginId: memory-atlas
 version: 0.1.0-alpha.11
+icon: icon.svg
 implements: [memory]
 console: console/
 name: 认知图谱记忆

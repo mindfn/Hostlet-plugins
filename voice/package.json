@@ -1,10 +1,9 @@
 {
   "name": "@hostlet-plugins/voice",
   "version": "0.1.0-alpha.6",
-  "private": true,
   "license": "MIT",
   "type": "module",
-  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts", "README.md"],
+  "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts", "README.md", "icon.svg"],
   "engines": {
     "node": ">=24"
   },
@@ -12,5 +11,14 @@
     "prepack": "node runtime/build-native.mjs",
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
     "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=30000 tests/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "voice"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": {
+    "url": "https://github.com/mindfn/Hostlet-plugins/issues"
   }
 }

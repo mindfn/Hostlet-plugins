@@ -1,0 +1,29 @@
+{
+  "name": "@hostlet-plugins/remote-access",
+  "version": "0.1.0-alpha.1",
+  "description": "Pair a phone with Hostlet over a LAN, a Cloudflare tunnel or your HTTPS server.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/Hostlet-plugins.git",
+    "directory": "remote-access"
+  },
+  "files": [
+    "plugin.yaml",
+    "icon.svg",
+    "*.ts",
+    "console",
+    "public",
+    "vendor",
+    "scripts",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
+    "test": "node --conditions=source --import ./tests/sdk-loader.mjs --test --test-timeout=60000 tests/*.test.ts"
+  }
+}
