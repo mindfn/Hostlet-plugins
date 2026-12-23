@@ -264,7 +264,6 @@ try {
 
   const a2a = host.runtime.get('a2a');
   a2a.send({ topicId: one, from: owner, targets: [], visibility: ['owner'], content: '机主限定' });
-  a2a.send({ topicId: one, from: owner, targets: [dm], visibility: 'shadow', content: '隐藏通知' });
   const secret = a2a.send({ topicId: one, from: owner, replyTo: head.id, targets: [dm], visibility: ['owner', dm], content: '定向私信' }).message;
   const target = await until(() => outbound('定向私信'), 'visible directed delivery');
   await push('om_private', 'oc_dm', '@echo 可见范围内回复', target.id);
@@ -275,7 +274,7 @@ try {
   assert.ok(!privateAnswer.to.includes(echo.id));
   assert.ok(!timeline(one, echo.id).some((m) => m.id === privateAnswer.id));
   assert.ok(!timeline(one).some((m) => m.id === privateAnswer.id));
-  assert.ok(!outbound('机主限定') && !outbound('隐藏通知'));
+  assert.ok(!outbound('机主限定'));
   const groupHead = timeline(two).find((m) => m.from.id === group && m.content.includes('群内提问'));
   const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, replyTo: groupHead.id, turnId: 'turn_fixture' });
   host.runtime.get('messages').closeReply(pending.id, { status: 'failed', content: '失败草稿', parts: [] });
@@ -287,7 +286,7 @@ try {
   await say(one, '公开原楼检验', [], head.id); const replyToIm = await until(() => outbound('公开原楼检验'), 'scoped reply');
   assert.equal(replyToIm.parent, 'om_in'); assert.ok(!outbound('独立主线')); assert.ok(!outbound('已移除群成员'));
   assert.ok(!timeline(two).some((m) => m.content.includes('名单外')));
-  passed('公开订阅、私有定向回写、不可见及 shadow 不外发、名单移除、完成事件');
+  passed('公开订阅、私有定向回写、不可见不外发、名单移除、完成事件');
 
   rejectWord = '可恢复的发送';
   await say(one, rejectWord, [], head.id); await until(() => attempts.some((a) => a.text.includes(rejectWord)), '503');

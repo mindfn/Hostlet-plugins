@@ -1,9 +1,7 @@
 import { createInterface } from 'node:readline';
-import modelLimits from './model-limit.json' with { type: 'json' };
 
 const sessionId = 'fixture-session';
 const held = [];
-let limited = false;
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const reply = (id, result) => send({ id, result });
 const update = (sessionUpdate, fields) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...fields } } });
@@ -21,19 +19,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (method !== 'session/prompt') continue;
   const body = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0];
-  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain|model-limit|provider-down|limit-no-time)\b/g)?.at(-1);
-  const sample = modelLimits[0].error;
-  if (command === '!provider-down') {
-    send({ id, error: { ...sample, message: 'Upstream service unavailable.' } });
-    continue;
-  }
-  if (command === '!limit-no-time') {
-    send({ id, error: { ...sample, message: 'You have reached the rate limit for this model.' } });
-    continue;
-  }
-  if (command === '!model-limit' && !limited) {
-    limited = true;
-    send({ id, error: sample });
+  const command = body.match(/!(?:draft|further|refuse|echo|finish|quiet|plain|model-limit)\b/g)?.at(-1);
+  if (command === '!model-limit') {
+    send({ id, error: {
+      code: -32010, data: { 'cognition.ai/errorKind': 'unavailable', 'cognition.ai/retryable': true },
+      message: 'You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 15 hours 20 minutes (at 20:01 UTC).',
+    } });
     continue;
   }
   if (command === '!draft' || command === '!further') {

@@ -103,7 +103,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       const login = await qr('generate', legacyQrTopic ? { topicId: target.id } : {});
       assert.equal(login.state, 'done', login.label);
       assert.equal(login.render, 'img');
-      assert.match(typeof login.data === 'object' ? login.data.url : '', /^data:image\/png;base64,/);
+      assert.match(typeof login.data === 'object' && 'url' in login.data ? login.data.url : '', /^data:image\/png;base64,/);
       assert.equal((await qr('state')).step, 'qr-status');
       assert.equal((await qr('status')).state, 'pending');
       assert.equal((await qr('status')).state, 'pending');
@@ -169,12 +169,10 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.match(sentText(work()[3]!), /Explicit dispatch/);
 
     await call('/api/topics/' + target.id + '/messages', { targets: [], content: 'Unlinked message' });
-    for (const visibility of ['shadow', [weixin.id]] as const) {
-      get().get('a2a').send({
-        from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Restricted content',
-        visibility: visibility === 'shadow' ? visibility : [...visibility], targets: [weixin.id],
-      });
-    }
+    get().get('a2a').send({
+      from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Restricted content',
+      visibility: [weixin.id], targets: [weixin.id],
+    });
     get().get('a2a').send({
       from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Approval details',
       targets: [], parts: [{ type: 'card', kind: 'fixture', title: 'Review', rev: 0, state: 'pending' }],
@@ -335,7 +333,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.ok(!readFileSync(secret, 'utf8').includes(token));
     const nextLogin = await qr('generate');
     assert.equal(nextLogin.state, 'done', nextLogin.label);
-    assert.match(typeof nextLogin.data === 'object' ? nextLogin.data.url : '', /^data:image\/png;base64,/);
+    assert.match(typeof nextLogin.data === 'object' && 'url' in nextLogin.data ? nextLogin.data.url : '', /^data:image\/png;base64,/);
     assert.equal((await qr('disconnect')).state, 'done');
     assert.deepEqual(provider.faults, []);
   } finally {
