@@ -397,6 +397,8 @@ test('a base that tracks node_modules gets no links', { timeout: 60_000 }, async
   assert.equal(readFileSync(join(made.path, 'node_modules/dep/index.js'), 'utf8'), 'module.exports = 1;\n');
 });
 
+/** Where the real command is: `lsof` is in /usr/sbin on macOS and in /usr/bin on Linux. */
+const realTool = (tool: string) => execFileSync('/usr/bin/which', [tool], { encoding: 'utf8' }).trim();
 /** Run `check` with a fake command first on PATH. */
 const withLsof = <T>(script: string, env: Record<string, string>, check: () => T | Promise<T>) => withTool('lsof', script, env, check);
 async function withTool<T>(tool: string, script: string, env: Record<string, string>, check: () => T | Promise<T>): Promise<T> {
@@ -445,8 +447,8 @@ test('the last look reads HEAD, merge state and turns after the slow checks', { 
   t.r.git('worktree', 'add', '--detach', detached, 'main');
   const mark = join(realpathSync(testDirectory('scan-')), 'scan');
   await assert.rejects(withLsof(
-    'if test -f "$SCAN"; then git -C "$TREE" commit -q --allow-empty -m late; else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"',
-    { SCAN: mark, TREE: detached }, () => t.sweep([detached])), /detached 停止：和核对时不是同一个 worktree 或提交已变/);
+    'if test -f "$SCAN"; then git -C "$TREE" commit -q --allow-empty -m late; else : > "$SCAN"; fi\nexec "$REAL" "$@"',
+    { SCAN: mark, TREE: detached, REAL: realTool('lsof') }, () => t.sweep([detached])), /detached 停止：和核对时不是同一个 worktree 或提交已变/);
   assert.equal(existsSync(detached), true);
 
   // A turn that starts while protection is being checked.
@@ -507,7 +509,7 @@ test('a repository that appears inside during the last process scan stops the re
   await assert.rejects(withLsof('if test -f "$SCAN"; then\n'
     + '  git -C "$INNER" init -q\n  git -C "$INNER" add -A\n'
     + '  git -C "$INNER" -c user.name=F -c user.email=f@example.invalid commit -q -m nested\n'
-    + 'else : > "$SCAN"; fi\nexec /usr/sbin/lsof "$@"', { SCAN: mark, INNER: inner }, () => t.sweep([made.path])),
+    + 'else : > "$SCAN"; fi\nexec "$REAL" "$@"', { SCAN: mark, INNER: inner, REAL: realTool('lsof') }, () => t.sweep([made.path])),
     /nested-late 停止：里面还有别的 Git 仓库/);
   assert.equal(existsSync(join(inner, '.git')), true);
 });
@@ -515,7 +517,7 @@ test('a repository that appears inside during the last process scan stops the re
 test('a create that Git refuses undoes nothing, even what a competing process made', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
-  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+  const realGit = realTool('git');
   // Another process creates the branch, or the whole worktree, between our checks and our `git worktree add`.
   const shim = 'if test "$#" -ge 8 && test "$1" = -C && test "$3" = worktree && test "$4" = add && test "$5" = -b; then\n'
     + '  if test "$MODE" = branch; then "$REAL" -C "$2" branch "$6" "$8"; else "$REAL" "$@"; fi\nfi\nexec "$REAL" "$@"';
@@ -772,7 +774,7 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   // Git cannot list worktrees right after the removal: the removal is still reported, the branch state as unknown.
   const flaky = await t.create('flaky');
   t.commitAndMerge(flaky.path, 'f.txt');
-  const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+  const realGit = realTool('git');
   const mark = join(realpathSync(testDirectory('flaky-')), 'removed');
   const flakyRes = await withTool('git', 'case " $* " in *" worktree remove "*) "$REAL" "$@"; s=$?; : > "$MARK"; exit $s;; esac\n'
     + 'if test -f "$MARK"; then case " $* " in *" worktree list "*) exit 1;; esac; fi\nexec "$REAL" "$@"', { REAL: realGit, MARK: mark }, () => t.sweep([flaky.path]));
@@ -790,8 +792,7 @@ const holdingShim = (tool: string, match: string) =>
 async function holding<T>(tool: string, match: string, during: (ready: () => Promise<void>, release: () => void) => Promise<T>, at = 1) {
   const dir = realpathSync(testDirectory('hold-'));
   const ready = join(dir, 'ready'), release = join(dir, 'release');
-  const real = execFileSync('/usr/bin/which', [tool === 'lsof' ? 'lsof' : 'git'], { encoding: 'utf8' }).trim();
-  return withTool(tool, holdingShim(tool, match), { COUNT: join(dir, 'count'), AT: String(at), READY: ready, RELEASE: release, REAL: tool === 'lsof' ? '/usr/sbin/lsof' : real },
+  return withTool(tool, holdingShim(tool, match), { COUNT: join(dir, 'count'), AT: String(at), READY: ready, RELEASE: release, REAL: realTool(tool) },
     () => during(() => until(() => existsSync(ready), tool + ' to be reached'), () => writeFileSync(release, '')));
 }
 
