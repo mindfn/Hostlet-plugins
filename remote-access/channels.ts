@@ -281,19 +281,17 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       tunnel: channel.id, 'credentials-file': file,
       ingress: [{ hostname: channel.hostname, service: nextTarget }, { service: 'http_status:404' }],
     } }]);
-    let fatalCloudflared = false;
+    // Keep only startChild's bounded 4 KB stderr tail so exit diagnosis checks recent lines, not old log chatter.
     const child = running = startChild('cloudflared', [...args(config), 'run', channel.id], {
       cwd: dir, onLine: () => {},
-      onStderrLine(line) {
-        if (CLOUDFLARED_FATAL.test(line)) fatalCloudflared = true;
-        return true;
-      },
     });
     gateway.publish('https://' + channel.hostname);
     armStable(child, gen);
     exitedWith(child, result => {
       const code = result.code ?? result.signal;
       const missingCred = !credentials(dir, channel.id);
+      const tail = result.stderr.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-10);
+      const fatalCloudflared = tail.some(line => CLOUDFLARED_FATAL.test(line));
       const permanent = missingCred || fatalCloudflared || code === 127;
       return {
         detail: missingCred
@@ -316,9 +314,6 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (deployInProgress()) throw new HttpError(409, '公网服务器还在部署，请稍候');
     assertActive();
     busy = true;
-    epoch += 1;
-    cancelRetry(true);
-    clearError();
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
@@ -336,12 +331,15 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       targetBind = nextBind;
       targetPort = nextPort;
       assertActive();
+      epoch += 1;
+      cancelRetry(true);
+      clearError();
       state.channel = channel;
       state.enabled = true;
       persist();
       launch(channel, nextTarget);
     } catch (cause) {
-      unlistenGateway();
+      if (!inUse()) unlistenGateway();
       setError(cause instanceof Error ? cause.message : '启动通道失败', diagnosticOf(cause, '启动通道失败'));
       log('remote-access', `Channel start failed: ${lastError.diagnostic}`);
       throw cause;

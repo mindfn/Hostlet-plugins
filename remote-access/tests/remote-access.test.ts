@@ -1456,11 +1456,11 @@ else if (step.stayUntil) {
   const unset = setLogWriter(line => { if (line.includes('[remote-access]')) logs.push(line); });
   const driver = channels(openHome(['--home', homeDir]), dir, gateway, () => {}, {
     delay: attempt => { attempts.push(attempt); return 45; },
-    stableMs: 120,
+    stableMs: 700,
   });
   t.after(async () => { unset(); await driver.stop(true); });
 
-  const waitUntil = async (fn: () => boolean, timeoutMs = 4000) => {
+  const waitUntil = async (fn: () => boolean, timeoutMs = 6000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       if (fn()) return;
@@ -1470,7 +1470,7 @@ else if (step.stayUntil) {
   };
 
   await driver.start({ kind: 'server' });
-  // Wait for 4th spawn (after 3 transient exits) to stay alive and pass the 120ms stability window.
+  // Wait for 4th spawn (after 3 transient exits) to stay alive and pass the 700ms stability window.
   await waitUntil(() => logs.some(line => line.includes('Channel reconnected after 3 attempts')));
   assert.deepEqual(attempts, [1, 2, 3]);
   assert.equal(listenCalls.length, 1, 'gateway stayed listening across all backoff retries');
@@ -1593,6 +1593,11 @@ setInterval(() => {}, 10000);
   assert.ok(driver.status().reconnecting, 'failed port switch keeps retry alive');
   assert.equal(unlistenCalls, 0);
 
+  // Direct API start(input) failing inside select() preserves the prior channel's backoff and gateway.
+  await assert.rejects(driver.start({ kind: 'lan', address: '192.0.2.99' }), { status: 409 });
+  assert.ok(driver.status().reconnecting, 'failed select() during start(input) keeps prior backoff alive');
+  assert.equal(unlistenCalls, 0);
+
   // Successful port switch rebinds, cancels retry, and launches on the new port immediately.
   failPort = 0;
   writeFileSync(modeFile, 'stay');
@@ -1654,18 +1659,29 @@ setInterval(() => {}, 10000);
   await wait(120);
   assert.equal(readFileSync(spawns, 'utf8').trim().split('\n').length, countAtStop);
 
-  // Cloudflare channel in backoff blocks remove() of its subdomain, skips Cloudflare API on immediate reconnect, and cleans up on unload.
+  // Cloudflare channel in backoff blocks remove() of its subdomain, skips Cloudflare API on immediate reconnect,
+  // checks only the exit stderr tail for fatal errors, and cleans up on unload.
   writeFileSync(join(bin, 'cloudflared'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.includes('run')) {
   fs.appendFileSync(${JSON.stringify(spawns)}, 'cf\\n');
-  if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'drop') process.exit(1);
+  const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+  if (mode === 'drop') process.exit(1);
+  if (mode === 'early-token-then-drop') {
+    process.stderr.write('INF refreshed token earlier in session\\n');
+    for (let i = 0; i < 12; i++) process.stderr.write('INF keepalive tick ' + i + '\\n');
+    process.exit(1);
+  }
+  if (mode === 'fatal') {
+    process.stderr.write('ERR Unauthorized: invalid tunnel credentials\\n');
+    process.exit(1);
+  }
   setInterval(() => {}, 10000);
 }
 `, { mode: 0o755 });
   nextDelay = 5000;
-  writeFileSync(modeFile, 'drop');
+  writeFileSync(modeFile, 'early-token-then-drop');
   await driver.start(reuse);
   await waitRetry();
   await assert.rejects(driver.remove({ hostname: 'pair.test' }), { status: 409 });
@@ -1674,6 +1690,16 @@ if (args.includes('run')) {
   await driver.start({});
   assert.equal(api.reads, readsBeforeImmediate, 'immediate reconnect skips Cloudflare select()/plan()');
   assert.equal(driver.status().active, true);
+
+  // Fatal credential/tunnel error in the exit stderr tail stops cloudflared retries while keeping enabled=true.
+  await driver.stop();
+  writeFileSync(modeFile, 'fatal');
+  await driver.start(reuse);
+  for (let i = 0; i < 60 && (driver.status().active || !driver.status().error); i++) await wait(20);
+  assert.equal(driver.status().active, false);
+  assert.equal(driver.status().reconnecting, undefined);
+  assert.match(driver.status().error, /自动重连已停止/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).enabled, true);
 
   // Unload during backoff leaves no dangling timer or spawn.
   await driver.stop();
