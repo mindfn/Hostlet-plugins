@@ -474,28 +474,22 @@ test('the built host loads the same external TypeScript plugin and preserves dur
   }
 });
 
-function mockResources(request: (method: string, path: string, body?: any) => Promise<any>) {
+function mockResources(_request: (method: string, path: string, body?: any) => Promise<any>) {
   type Spec = { key?: (item: any) => string; read?: () => Promise<any[]> };
   const resources = new Map<string, {
-    owner: string; spec: Spec; items: any[]; ready: boolean;
+    owner: string | null; spec: Spec; items: any[]; ready: boolean;
     listeners: Set<(items: any[], change: any) => void>;
     holds: Array<string | (() => boolean)>;
-  }>([
-    ['memory', {
-      owner: '', items: [], ready: false, listeners: new Set(), holds: [],
-      spec: { key: () => 'status', read: () => request('GET', '/api/memory').then((value) => [value]) },
-    }],
-    ['notes', {
-      owner: '', items: [], ready: false, listeners: new Set(), holds: [],
-      spec: { read: () => request('GET', '/api/notes?scope=all') },
-    }],
-  ]);
+  }>();
   const keyOf = (spec: Spec, item: any) => spec.key ? spec.key(item) : item.id;
   const resource = (name: string, spec?: Spec) => {
     let entry = resources.get(name);
     if (entry) {
-      if (spec && entry.owner !== 'memory-atlas') throw new Error('resource ' + name + ' is defined by ' + (entry.owner ? 'plugin ' + entry.owner : 'the console'));
-      if (spec) entry.spec = spec;
+      if (spec && entry.owner !== null && entry.owner !== 'memory-atlas') throw new Error('resource ' + name + ' is defined by ' + (entry.owner ? 'plugin ' + entry.owner : 'the console'));
+      if (spec) {
+        entry.owner = 'memory-atlas';
+        entry.spec = spec;
+      }
     } else {
       if (!spec) throw new Error('unknown resource: ' + name);
       entry = { owner: 'memory-atlas', spec, items: [], ready: false, listeners: new Set(), holds: [] };
