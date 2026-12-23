@@ -500,7 +500,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           return {
             title: '更换成员凭证',
             target: `${member?.name ?? raw.memberId} → ${raw.keyId ?? '（自动挑选）'}${raw.model ? '（模型 ' + String(raw.model) + '）' : ''}`,
-            impact: `对 ${member?.name ?? raw.memberId} 在全部主题的所有工作全局生效：旧账号会话结束，用新凭证开新会话，不自动切回${raw.retry ? '；并重试失败 ' + String(raw.replyId) : ''}`,
+            impact: `对 ${member?.name ?? raw.memberId} 在全部主题的所有工作全局生效：旧账号会话结束，用新凭证开新会话，不自动切回${raw.retry ? '；并重试失败 ' + String(raw.replyId) + '，以及该成员换之前其余待处理的失败' : ''}`,
             risk: '凭证一经更换即影响该成员的所有主题',
           };
         },
