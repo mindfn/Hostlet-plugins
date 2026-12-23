@@ -9,7 +9,7 @@ export default function (ui) {
   return {
     models: {
       notes() {
-        // Reads the `notes` request declared in pdl.json and keeps it fresh on `starter.changed`.
+        // Reads the `notes` request declared in pdl.json once; the host pushes the whole view again when it changes (`pushed`).
         const { notes, load } = VM.plugin('starter', { notes: 'notes' });
         return {
           loading: load === 'loading',

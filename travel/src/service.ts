@@ -568,11 +568,15 @@ export class TravelService {
       }
     }
 
-    if (recomputeAdjacent) {
-      for (const d of affectedDays) {
-        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+    try {
+      if (recomputeAdjacent) {
+        for (const d of affectedDays) {
+          await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+        }
       }
-    } else {
+    } finally {
+      /* The stop is written whatever the routes do (no formal day to recompute, a plan no longer active, a failure): the
+         board is told in every case. */
       this.onChanged?.(topicId);
     }
     return { stop: this.store.getStop(stop.id) ?? stop, bundle: this.requireBundle(topicId, trip.id) };
@@ -586,15 +590,20 @@ export class TravelService {
     this.store.removeStop(trip.id, stopId);
     this.syncAnchorStops(trip);
     const affectedDays = this.expandWithFollowingDays(trip.id, [prev.dayIndex]);
-    if (recomputeAdjacent) {
-      for (const d of affectedDays) {
-        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+    try {
+      if (recomputeAdjacent) {
+        for (const d of affectedDays) {
+          await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+        }
+      } else {
+        for (const d of affectedDays) {
+          const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+          this.store.deleteStaleAutoLegs(trip.id, d, keep);
+        }
       }
-    } else {
-      for (const d of affectedDays) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, d, keep);
-      }
+    } finally {
+      /* The stop is written whatever the routes do (no formal day to recompute, a plan no longer active, a failure): the
+         board is told in every case. */
       this.onChanged?.(topicId);
     }
     return this.requireBundle(topicId, trip.id);
@@ -611,15 +620,20 @@ export class TravelService {
     const { touchedDays } = this.store.reorderStops(trip.id, items);
     this.syncAnchorStops(trip);
     const affectedDays = this.expandWithFollowingDays(trip.id, touchedDays);
-    if (recompute) {
-      for (const d of affectedDays) {
-        await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+    try {
+      if (recompute) {
+        for (const d of affectedDays) {
+          await this.recomputeRoutes(topicId, { tripId: trip.id, dayIndex: d, refreshWeather: false });
+        }
+      } else {
+        for (const d of affectedDays) {
+          const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
+          this.store.deleteStaleAutoLegs(trip.id, d, keep);
+        }
       }
-    } else {
-      for (const d of affectedDays) {
-        const keep = new Set(this.computeExpectedPairsForDay(trip.id, d).map(([a, b]) => `${a.id}->${b.id}`));
-        this.store.deleteStaleAutoLegs(trip.id, d, keep);
-      }
+    } finally {
+      /* The stops are written whatever the routes do (no formal day to recompute, a plan no longer active, a failure): the
+         board is told in every case. */
       this.onChanged?.(topicId);
     }
     return this.requireBundle(topicId, trip.id);

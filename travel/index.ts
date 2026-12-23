@@ -414,7 +414,10 @@ export default function travelPlugin(
 
       // Console board & file downloads
       ctx.effect(
-        entry.route('GET', `${API}/board`, async ({ query }) => (await boardViews.read(queryScope(Object.fromEntries(query))))[0]),
+        // Only what the board is built from makes its scope: other query parameters would hold more copies of one board.
+        entry.route('GET', `${API}/board`, async ({ query }) => (await boardViews.read(queryScope({
+          topicId: query.get('topicId')?.trim(), tripId: query.get('tripId')?.trim(),
+        })))[0]),
       );
 
       ctx.effect(

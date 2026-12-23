@@ -47,8 +47,7 @@
       "path": "board",
       "pushed": "travel.board",
       "query": {
-        "topicId": "host:currentTopic.id",
-        "scope": "state.scope"
+        "topicId": "host:currentTopic.id"
       }
     }
   },

@@ -29,6 +29,7 @@ function createHarness(opts: {
   const listeners = new Map<string, ((payload: any) => void)[]>();
   const pushed: { event: string; payload: unknown }[] = [];
   const boardSyncs: string[] = [];
+  const boardScopes: string[] = [];
   let registeredPdl: any = null;
   const staticMounts: { prefix: string; dir: string }[] = [];
 
@@ -57,7 +58,7 @@ function createHarness(opts: {
       send: (event: string, payload: unknown) => { pushed.push({ event, payload }); },
       // A pushed view as the host keeps it: read through its list, and every sync noted.
       scoped: (name: string, spec: { list: (scope: string) => unknown[] | Promise<unknown[]> }) => ({
-        name, list: spec.list, read: async (scope: string) => spec.list(scope), sync: () => { boardSyncs.push(name); },
+        name, list: spec.list, read: async (scope: string) => { boardScopes.push(scope); return spec.list(scope); }, sync: () => { boardSyncs.push(name); },
         replace: async () => {}, upsert: () => {}, remove: () => {},
       }),
     },
@@ -100,6 +101,7 @@ function createHarness(opts: {
     skillDirs,
     pushed,
     boardSyncs,
+    boardScopes,
     emitEvent: (name: string, payload: any) => {
       for (const fn of listeners.get(name) ?? []) fn(payload);
     },
@@ -1842,11 +1844,38 @@ test('cross-topic trash/restore/purge syncs every pushed board, and the PDL boar
       'topic.purged must sync the boards',
     );
 
-    // 4. The PDL board is pushed per query (no re-read on events) and keeps state.scope in its query for the scope toggle
+    // 4. The PDL board is pushed per query (no re-read on events). Its query is only what the board is built from:
+    //    the current / all plans toggle is the page's own (the board carries both), so one topic is one pushed board.
     const boardReq = h.registeredPdl?.requests?.board;
     assert.equal(boardReq?.pushed, 'travel.board');
     assert.equal(boardReq?.invalidateOn, undefined);
-    assert.deepEqual(boardReq?.query, { topicId: 'host:currentTopic.id', scope: 'state.scope' });
+    assert.deepEqual(boardReq?.query, { topicId: 'host:currentTopic.id' });
+    h.boardScopes.length = 0;
+    await h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id, scope: 'all', rev: '3' }) });
+    assert.deepEqual(h.boardScopes, [`topicId=${h.topic.id}`], 'other query parameters do not make another scope');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a stop written with recomputeAdjacent syncs the board even when no formal day is recomputed', async () => {
+  const h = createHarness({});
+  const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
+  try {
+    const tripId = (await h.ops.get('travel.trip_upsert').run({
+      title: '筹备日同步', region: 'cn', primaryMode: 'transit', homeTimezone: 'Asia/Shanghai',
+      origin: { name: '深圳北站', city: '深圳', timezone: 'Asia/Shanghai' }, startDate: '2026-12-31', endDate: '2027-01-01',
+    }, caller)).trip.id;
+    h.boardSyncs.length = 0;
+    // A prep stop before the start date lands on dayIndex <= 0: there is no formal day to recompute.
+    const prep = (await h.ops.get('travel.stop_upsert').run({
+      tripId, date: '2026-12-20', kind: 'prep', name: '抢去程高铁票', startTime: '08:00', endTime: '08:30', recomputeAdjacent: true,
+    }, caller)).stop;
+    assert.ok(prep.dayIndex <= 0);
+    assert.ok(h.boardSyncs.includes('travel.board'), 'writing the stop syncs the board');
+    h.boardSyncs.length = 0;
+    await h.ops.get('travel.stop_remove').run({ tripId, stopId: prep.id, recomputeAdjacent: true }, caller);
+    assert.ok(h.boardSyncs.includes('travel.board'), 'removing the stop syncs the board');
   } finally {
     h.cleanup();
   }
