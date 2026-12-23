@@ -25,7 +25,7 @@ You are building an external plugin for Hostlet, a local multi-agent host. Follo
    - `agent: true` for safe member actions, `agent: 'approve'` (plus `approval()`) for destructive, costly or outward-facing ones, omit `agent` for owner-only ones;
    - validate input and throw `ArgsError` / `HttpError` with a short message.
 5. Store data under `home.path('data', ext.id, ...)`, never in `ext.dir`. Read settings at use time; if a setting is only read at start, reload on `config.changed` for `plugin:<id>`.
-6. Console: declare views in `console/pdl.json`, data reads in `requests`, logic in `console/view.mjs` (`models`, `actions`). After a write, `push.send('<id>.changed', …)` and list that event in `invalidateOn`.
+6. Console: declare views in `console/pdl.json`, data reads in `requests`, logic in `console/view.mjs` (`models`, `actions`). Give each request `pushed: "<id>.<view>"` and back it with `push.scoped('<id>.<view>', { list: (scope) => [view] })`: the read operation returns `(await scoped.read(queryScope(args)))[0]`, and every write calls `scoped.sync()`. Keep `list` free of side effects. Use `invalidateOn` (re-read the whole view on an event) only when the view cannot be pushed per query. The template's notes view shows the full pattern.
 7. Update `skills/<id>-notes/` (rename it) so members learn when and how to call the operations.
 8. Extend `tests/plugin.test.ts`: install into `testHost()`, call every operation as the owner and as a member, check permission levels and the console fragment.
 
