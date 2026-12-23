@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   HANDLED,
   HttpError,
+  queryScope,
   type Caller,
   type ConsoleFragment,
   type ExternalPluginContext,
@@ -183,27 +184,28 @@ export default function travelPlugin(
         amapMinIntervalMs: testOpts.amapMinIntervalMs,
       });
 
-      const publishChanged = (topicId: string) => {
-        push.send('travel.changed', { topicId });
-        push.send('travel.trips.changed', {});
-      };
+      /* The console's board is pushed per query (one row: the whole board, as GET board returns it). Whatever changes
+         what a board shows syncs every board a console holds, "All Trips" boards on other topics included; the console
+         reads only on (re)connect and never again after a write. */
+      const boardViews = push.scoped('travel.board', {
+        list: (scope) => {
+          const query = new URLSearchParams(scope);
+          return [service.buildBoardPayload(query.get('topicId')?.trim() || '', query.get('tripId')?.trim() || undefined)];
+        },
+      });
+      const publishChanged = () => boardViews.sync();
 
-      // Cross-topic visibility refresh: moving a topic (or its ancestor) to/from trash, renaming, or purging
-      // must invalidate "All Trips" boards open on OTHER topics, which topic-scoped `topic.updated` does not match.
+      // Moving a topic (or its ancestor) to or from the trash, renaming or purging it changes the "All Trips" boards
+      // open on other topics too.
       ctx.on('topic.updated', ({ topic, trashChanged }) => {
         const affected = new Set<string>([topic.id, ...(trashChanged ?? [])]);
-        for (const id of affected) {
-          if (store.listTripsByTopic(id).length > 0) {
-            push.send('travel.trips.changed', {});
-            return;
-          }
-        }
+        if ([...affected].some((id) => store.listTripsByTopic(id).length > 0)) publishChanged();
       });
       ctx.on('topic.purged', ({ topicIds }) => {
-        if (topicIds.some((id) => store.listTripsByTopic(id).length > 0)) {
-          push.send('travel.trips.changed', {});
-        }
+        if (topicIds.some((id) => store.listTripsByTopic(id).length > 0)) publishChanged();
       });
+      // The map keys are part of the board (what the console may load).
+      ctx.on('config.changed', ({ scope }) => { if (scope === `plugin:${ext?.id ?? 'travel'}`) publishChanged(); });
 
       const service = new TravelService({
         store,
@@ -412,11 +414,7 @@ export default function travelPlugin(
 
       // Console board & file downloads
       ctx.effect(
-        entry.route('GET', `${API}/board`, ({ query }) => {
-          const topicId = query.get('topicId')?.trim() || '';
-          const tripId = query.get('tripId')?.trim() || undefined;
-          return service.buildBoardPayload(topicId, tripId);
-        }),
+        entry.route('GET', `${API}/board`, async ({ query }) => (await boardViews.read(queryScope(Object.fromEntries(query))))[0]),
       );
 
       ctx.effect(

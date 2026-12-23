@@ -45,11 +45,10 @@
   "requests": {
     "board": {
       "path": "board",
-      "invalidateOn": ["travel.changed", "travel.trips.changed", "topic.updated", "topic.purged"],
+      "pushed": "travel.board",
       "query": {
         "topicId": "host:currentTopic.id",
-        "scope": "state.scope",
-        "rev": "state.boardRev"
+        "scope": "state.scope"
       }
     }
   },

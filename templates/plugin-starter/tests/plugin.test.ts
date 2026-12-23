@@ -41,6 +41,21 @@ test('the owner and members read and write notes in their own topic', async (ctx
   await assert.rejects(entry.invoke(`${group}.add`, { topicId: topic.id, text: '  ' }), /不能为空/);
 });
 
+test('the console view is pushed per query: read once, then every change brings the whole view again', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'pushed' });
+  const pushed: { op: string; scope?: string; items?: { notes: { text: string }[] }[] }[] = [];
+  ctx.after(t.watchPush(`${id}.notes`, (change) => pushed.push(change as (typeof pushed)[number])));
+  // The console reads the view once (its request is `pushed`), as GET notes?topicId=…
+  await entry.invoke(`${group}.notes`, { topicId: topic.id });
+  await entry.invoke(`${group}.add`, { topicId: topic.id, text: 'pushed note' });
+  await until(async () => pushed.some((change) => change.items?.[0]?.notes.some((n) => n.text === 'pushed note')), 'the pushed view');
+  const last = pushed.at(-1)!;
+  assert.equal(last.op, 'replace');
+  assert.equal(last.scope, `topicId=${topic.id}`, 'the scope is the query the console reads, as queryScope writes it');
+});
+
 test('settings apply on the next call and the oldest notes are dropped', async (ctx) => {
   const { t, entry } = await installed();
   ctx.after(() => t.close());

@@ -28,6 +28,7 @@ function createHarness(opts: {
   const skillDirs: string[] = [];
   const listeners = new Map<string, ((payload: any) => void)[]>();
   const pushed: { event: string; payload: unknown }[] = [];
+  const boardSyncs: string[] = [];
   let registeredPdl: any = null;
   const staticMounts: { prefix: string; dir: string }[] = [];
 
@@ -52,7 +53,14 @@ function createHarness(opts: {
     topics: {
       get: (id: string) => (id === topic.id ? topic : id === emptyTopic.id ? emptyTopic : undefined),
     },
-    push: { send: (event: string, payload: unknown) => { pushed.push({ event, payload }); } },
+    push: {
+      send: (event: string, payload: unknown) => { pushed.push({ event, payload }); },
+      // A pushed view as the host keeps it: read through its list, and every sync noted.
+      scoped: (name: string, spec: { list: (scope: string) => unknown[] | Promise<unknown[]> }) => ({
+        name, list: spec.list, read: async (scope: string) => spec.list(scope), sync: () => { boardSyncs.push(name); },
+        replace: async () => {}, upsert: () => {}, remove: () => {},
+      }),
+    },
     console: { register: (_name: string, fragment: any) => { registeredPdl = fragment; return () => {}; } },
     skills: { registerDir: (dir: string) => { skillDirs.push(dir); return () => {}; } },
   };
@@ -91,6 +99,7 @@ function createHarness(opts: {
     routes,
     skillDirs,
     pushed,
+    boardSyncs,
     emitEvent: (name: string, payload: any) => {
       for (const fn of listeners.get(name) ?? []) fn(payload);
     },
@@ -183,7 +192,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     assert.ok(existsSync(join(h.mountedStatic!.dir, 'map.html')));
 
     // 2. Empty topic board MUST NOT leak any API keys (neither server secret nor browser keys)
-    const emptyBoard = h.routes.get('GET /api/plugins/travel/board')!({
+    const emptyBoard = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.emptyTopic.id }),
     }) as any;
     assert.equal(emptyBoard.hasTrip, false);
@@ -299,7 +308,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     assert.match(md, /amapuri:\/\/workInAmap\/createWithToken\?token=huashan2027/);
 
     // 4. Board endpoint exposes ONLY browser JS keys, NEVER server secret googleMapsKey or amapJsSecret
-    const board = h.routes.get('GET /api/plugins/travel/board')!({
+    const board = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
     assert.equal(board.hasTrip, true);
@@ -436,7 +445,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
     fetchImpl: fakeFetch,
   });
   try {
-    const emptyB = hIncomplete.routes.get('GET /api/plugins/travel/board')!({
+    const emptyB = await hIncomplete.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: hIncomplete.emptyTopic.id }),
     }) as any;
     assert.equal(emptyB.mapConfig.hasAmapProxy, false);
@@ -532,7 +541,7 @@ test('origin & returnPoint anchor routing, FK integrity, cross-day move/reorder,
     assert.equal(rec.bundle.checklist.find((c: any) => c.id === 'weather')?.status, 'warn');
 
     // Verify mapData includes both origin and returnPoint
-    const board = h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
+    const board = await h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
     assert.equal(board.mapData.origin.name, '西安北站');
     assert.equal(board.mapData.returnPoint.name, '西安咸阳机场');
     assert.ok(board.mapData.stops.some((s: any) => s.kind === 'return' && s.name === '西安咸阳机场'));
@@ -793,7 +802,7 @@ test('round-trip returnPoint:null, cross-day reorder refreshes Day 2 opening leg
     assert.equal(returnStop?.name, '西安北站', 'returnPoint: null must materialize round-trip return anchor at origin');
     const returnLeg = afterRoundTrip.legs.find((l: any) => l.fromStopId === d2A.id && l.toStopId === returnStop.id);
     assert.ok(returnLeg && returnLeg.distanceMeters > 20_000, 'round-trip return leg must be computed');
-    const board = h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
+    const board = await h.routes.get('GET /api/plugins/travel/board')!({ query: new URLSearchParams({ topicId: h.topic.id }) }) as any;
     assert.equal(board.mapData.returnPoint.name, '西安北站');
 
     // 4. Rescheduling Day 1 from 2026-12-02 to 2027-04-01 invalidates stale weather snapshot!
@@ -1414,7 +1423,7 @@ test('trip_list includes owning topicTitle and trip_delete cascades days/stops/l
     const afterGet = await h.ops.get('travel.trip_get').run({}, caller);
     assert.equal(afterGet.exists, false);
 
-    const afterBoard = h.routes.get('GET /api/plugins/travel/board')!({
+    const afterBoard = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
     assert.equal(afterBoard.hasTrip, false);
@@ -1572,7 +1581,7 @@ test('trip_list and board trips exclude topics moved to trash (deletedAt !== nul
     const afterList = await h.ops.get('travel.trip_list').run({}, { topicId: h.emptyTopic.id, member: { id: 'mem_pollux' } });
     assert.equal(afterList.trips.length, 0, 'trashed topic must be excluded from trip_list');
 
-    const emptyBoard = h.routes.get('GET /api/plugins/travel/board')!({
+    const emptyBoard = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.emptyTopic.id }),
     }) as any;
     assert.equal(emptyBoard.trips.length, 0, 'trashed topic must be excluded from board All Trips list');
@@ -1783,7 +1792,7 @@ test('sync_phone partial write (ENOSPC) and mid-promote rename failure preserve 
   }
 });
 
-test('cross-topic trash/restore/purge emits global travel.trips.changed and PDL board refreshes on scope toggle', async () => {
+test('cross-topic trash/restore/purge syncs every pushed board, and the PDL board is pushed per query', async () => {
   const h = createHarness({});
   const caller = { topicId: h.topic.id, member: { id: 'mem_pollux' } };
   try {
@@ -1797,47 +1806,53 @@ test('cross-topic trash/restore/purge emits global travel.trips.changed and PDL 
       },
       caller,
     );
-    h.pushed.length = 0;
+    assert.ok(h.boardSyncs.includes('travel.board'), 'a write syncs the boards (they are not read again on events)');
+    h.boardSyncs.length = 0;
+    // The map keys are part of the board: a saved travel setting syncs it; another plugin's does not.
+    h.emitEvent('config.changed', { scope: 'plugin:other', key: 'x' });
+    assert.equal(h.boardSyncs.length, 0);
+    h.emitEvent('config.changed', { scope: 'plugin:travel', key: 'amapJsKey' });
+    assert.equal(h.boardSyncs.join(), 'travel.board');
+    h.boardSyncs.length = 0;
 
-    // 1. Direct topic trash emits global travel.trips.changed (no topicId so other topics' All Trips views invalidate)
+    // 1. Trashing a topic with a trip syncs every board a console holds (other topics' All Trips boards too)
     h.topic.deletedAt = Date.now();
     h.emitEvent('topic.updated', { topic: h.topic, trashChanged: [h.topic.id] });
     assert.ok(
-      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
-      'trashing a topic with a trip must emit global travel.trips.changed',
+      h.boardSyncs.includes('travel.board'),
+      'trashing a topic with a trip must sync the boards',
     );
 
     // 2. Parent topic trash with subtree trashChanged also triggers global refresh
-    h.pushed.length = 0;
+    h.boardSyncs.length = 0;
     h.emitEvent('topic.updated', {
       topic: { id: 'top_parent_folder', title: '父目录', deletedAt: Date.now() },
       trashChanged: ['top_parent_folder', h.topic.id],
     });
     assert.ok(
-      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
-      'subtree trashChanged must emit global travel.trips.changed',
+      h.boardSyncs.includes('travel.board'),
+      'subtree trashChanged must sync the boards',
     );
 
     // 3. Permanent purge triggers global refresh
-    h.pushed.length = 0;
+    h.boardSyncs.length = 0;
     h.emitEvent('topic.purged', { topicIds: [h.topic.id] });
     assert.ok(
-      h.pushed.some((p) => p.event === 'travel.trips.changed' && Object.keys(p.payload as any).length === 0),
-      'topic.purged must emit global travel.trips.changed',
+      h.boardSyncs.includes('travel.board'),
+      'topic.purged must sync the boards',
     );
 
-    // 4. PDL board declaration subscribes to travel.trips.changed & tracks state.scope for scope-switch refresh
+    // 4. The PDL board is pushed per query (no re-read on events) and keeps state.scope in its query for the scope toggle
     const boardReq = h.registeredPdl?.requests?.board;
-    assert.ok(boardReq?.invalidateOn?.includes('travel.trips.changed'));
-    assert.ok(boardReq?.invalidateOn?.includes('topic.purged'));
-    assert.equal(boardReq?.query?.scope, 'state.scope');
-    assert.equal(boardReq?.query?.rev, 'state.boardRev');
+    assert.equal(boardReq?.pushed, 'travel.board');
+    assert.equal(boardReq?.invalidateOn, undefined);
+    assert.deepEqual(boardReq?.query, { topicId: 'host:currentTopic.id', scope: 'state.scope' });
   } finally {
     h.cleanup();
   }
 });
 
-test('console view.mjs syncPhone shows discarded warning toast and bumps boardRev when response is discarded', async () => {
+test('console view.mjs syncPhone shows discarded warning toast when response is discarded', async () => {
   const viewPath = new URL('../console/view.mjs', import.meta.url).href;
   const viewMod = (await import(viewPath)).default;
   const g = globalThis as any;
@@ -1873,7 +1888,6 @@ test('console view.mjs syncPhone shows discarded warning toast and bumps boardRe
     assert.equal(toasts.length, 1);
     assert.match(toasts[0]!.msg, /已丢弃/);
     assert.equal(toasts[0]!.tone, 'warn');
-    assert.equal(g.S.plug.travel.top_ui_test.boardRev, 1);
 
     toasts.length = 0;
     mockResponse = { sync: { syncedAt: Date.now() } };
@@ -2180,7 +2194,7 @@ test('multi-plan per topic: isolated per-plan exports (no A/B overwrite), idempo
     assert.equal(readFileSync(join(h.topic.dir, 'artifacts/itinerary.md'), 'utf8'), '# LEGACY_0_1_ITINERARY');
 
     // Board returns BOTH plans in topicPlans and Plan B as active
-    const boardB = h.routes.get('GET /api/plugins/travel/board')!({
+    const boardB = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
     assert.equal(boardB.topicPlans.length, 2);
@@ -2205,7 +2219,7 @@ test('multi-plan per topic: isolated per-plan exports (no A/B overwrite), idempo
     assert.equal(delB1.deleted, true);
     const delB2 = await h.ops.get('travel.trip_delete').run({ tripId: planB.trip.id }, caller);
     assert.equal(delB2.deleted, false, 'retrying identical trip_delete must be a safe no-op');
-    const afterDelBoard = h.routes.get('GET /api/plugins/travel/board')!({
+    const afterDelBoard = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id }),
     }) as any;
     assert.equal(afterDelBoard.topicPlans.length, 1, 'Plan A MUST remain intact after retried Plan B delete');
@@ -2495,13 +2509,11 @@ test('console view.mjs binds writes to visible fallback plan, pins open dialogs,
       },
     };
     bindings.models.workbench();
-    const revBeforeSwitch = g.S.plug.travel.top_shared.boardRev || 0;
     g.render = () => {
       // Simulate Hostlet re-running workbench() synchronously with old board A before trip-activate completes
       bindings.models.workbench();
     };
     await bindings.changes.selectPlan({ target: { value: 'plan-b' } });
-    assert.equal(g.S.plug.travel.top_shared.boardRev, revBeforeSwitch + 1, 'selectPlan must bump boardRev after trip-activate resolves');
     assert.equal(calls.at(-1)?.path, '/api/plugins/travel/trip-activate');
     assert.equal(calls.at(-1)?.body.tripId, 'plan-b');
   } finally {
@@ -3357,7 +3369,7 @@ test('travel 0.3.0 r5 regressions: reschedule prunes obsolete auto legs before d
       caller,
     );
     await h.ops.get('travel.recompute_routes').run({ tripId: trip2Id, refreshWeather: false }, caller);
-    const board = h.routes.get('GET /api/plugins/travel/board')!({
+    const board = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id, tripId: trip2Id }),
     }) as any;
     assert.equal(board.hasTrip, true);
@@ -3441,7 +3453,7 @@ test('travel 0.3.0 r5 regressions: reschedule prunes obsolete auto legs before d
     }
     const directKml = readFileSync(join(h.topic.dir, directAfterSwap.sync.kmlFile), 'utf8');
     assert.ok(!/<name>甲游客中心 → 乙观景台 \(/.test(directKml), 'KML must not include obsolete backward manual leg');
-    const directBoard = h.routes.get('GET /api/plugins/travel/board')!({
+    const directBoard = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId: h.topic.id, tripId: trip3Id }),
     }) as any;
     assert.ok(!directBoard.mapData.legs.some((l: any) => l.id === manualRecord.id), 'mapData.legs must exclude backward manual leg');
@@ -3777,7 +3789,7 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
     assert.ok(!kmlBody.includes('备选：绕行西岳庙'), 'KML export must exclude candidate routes');
 
     // Board payload exposes draftMarkers & draftRoutes with converted wgs84 + gcj02 paths
-    const boardRes = h.routes.get('GET /api/plugins/travel/board')!({
+    const boardRes = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId, tripId }),
     }) as any;
     assert.equal(boardRes.mapData.draftMarkers.length, 2);
@@ -4130,7 +4142,7 @@ test('travel 0.4.0 r2 regressions: detour order & mode promotion, ambiguity guar
     assert.equal(updatedDraft.route.durationSeconds, undefined, 'stale durationSeconds MUST be cleared');
     assert.equal(updatedDraft.route.routeSummary, undefined, 'stale routeSummary MUST be cleared');
     assert.notEqual(updatedDraft.route.distanceMeters, 3800, 'distanceMeters MUST be refreshed for new endpoints');
-    const boardAfterEdit = h.routes.get('GET /api/plugins/travel/board')!({
+    const boardAfterEdit = await h.routes.get('GET /api/plugins/travel/board')!({
       query: new URLSearchParams({ topicId, tripId }),
     }) as any;
     const editedMapRoute = boardAfterEdit.mapData.draftRoutes.find((r: any) => r.id === editableDraft.route.id);

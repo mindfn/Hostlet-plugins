@@ -133,11 +133,11 @@ Skill 从人会怎么开口写起：先查什么，参数怎么推出来，调�
 
 - `ns` 和 `i18n`：文案命名空间。视图里用 `t:<ns>.<key>` 引用。
 - `topicViews`：可以放进主题主视图（`main`）或工作台面板（`panel`）的视图。
-- `requests`：GET 请求。路径相对于 `/api/plugins/<pluginId>/`。`query` 里可以用 `host:currentTopic.id` 等宿主数据；`invalidateOn` 列出的推送事件一到，就重新读取。
+- `requests`：GET 请求。路径相对于 `/api/plugins/<pluginId>/`。`query` 里可以用 `host:currentTopic.id` 等宿主数据。优先写 `pushed: "<id>.<视图>"`：控制台只读一次，之后宿主按这条查询把整份视图推过来，断线重连时再读（后端见下）。`invalidateOn` 是旧写法：列出的事件一到，开着的视图就整页重新读取，只在没法按查询推送时用。
 - `views`：视图由块组成，`vm` 指向 `view.mjs` 里的视图模型。
 - `inserts`：往宿主已有的锚点插入控件，比如在输入框附件按钮旁加一个按钮。
 
-`console/view.mjs` 默认导出 `function (ui)`，返回 `{ models, actions, changes, conditions, dispose }`。这些名字都绑定在 `plugin:<id>/` 命名空间下，视图里的 `vm`、按钮的 `act`、选择框的 `change`、显示条件 `when` 都用这个命名空间引用。视图模型里用 `VM.plugin('<id>', { data: '<请求名>' })` 读请求结果；写操作用 `ui.request(method, path, body)`，弹窗用 `ui.dialog({ title, fields, on })`。后端改了数据后，调用 `push.send('<id>.changed', ...)`，打开着的视图就会刷新。
+`console/view.mjs` 默认导出 `function (ui)`，返回 `{ models, actions, changes, conditions, dispose }`。这些名字都绑定在 `plugin:<id>/` 命名空间下，视图里的 `vm`、按钮的 `act`、选择框的 `change`、显示条件 `when` 都用这个命名空间引用。视图模型里用 `VM.plugin('<id>', { data: '<请求名>' })` 读请求结果；写操作用 `ui.request(method, path, body)`，弹窗用 `ui.dialog({ title, fields, on })`。后端把视图做成 `push.scoped('<id>.<视图>', { list: (scope) => [视图(scope 里的查询)] })`，读视图的 op 返回 `(await scoped.read(queryScope(args)))[0]`（`queryScope` 来自 `hostlet/sdk`，和控制台给请求算的范围一致）；改了数据就 `scoped.sync()`，开着这条查询的控制台就收到新的整份视图。`list` 每次同步都会跑，不要放有副作用的操作（例如顺手触发远程刷新）。模板 `templates/plugin-starter` 就是这样写的。
 
 界面写法有几条约定：
 

@@ -707,7 +707,6 @@ export default function (ui) {
         if (boundId) st.tripId = boundId;
         if (isCreate) st.savedMapView = null;
         st.scope = 'current';
-        st.boardRev = (st.boardRev || 0) + 1;
         render(true);
         if (typeof toast === 'function') toast(isCreate ? '已新建方案' : '方案已保存');
       },
@@ -881,7 +880,6 @@ export default function (ui) {
             st.selectedDraftRouteId = '';
             st.selectedStopId = '';
           }
-          st.boardRev = (st.boardRev || 0) + 1;
           if (opts.frameEl?.contentWindow) {
             opts.frameEl.contentWindow.postMessage({ type: 'travel-clear-draft' }, window.location.origin);
           }
@@ -906,7 +904,6 @@ export default function (ui) {
           recomputeAdjacent: !!coord,
         });
         if (res?.stop?.id) st.selectedStopId = res.stop.id;
-        st.boardRev = (st.boardRev || 0) + 1;
         if (opts.frameEl?.contentWindow) {
           opts.frameEl.contentWindow.postMessage({ type: 'travel-clear-draft' }, window.location.origin);
         }
@@ -959,7 +956,6 @@ export default function (ui) {
           st.selectedStopId = res.stop.id;
           st.expandedRouteStopId = res.stop.id;
         }
-        st.boardRev = (st.boardRev || 0) + 1;
         render(true);
         if (typeof toast === 'function') toast(`已将「${marker.name}」纳入 Day ${dayIndex}`);
       },
@@ -1005,7 +1001,6 @@ export default function (ui) {
         });
         st.selectedDraftRouteId = '';
         st.selectedDraftMarkerId = '';
-        st.boardRev = (st.boardRev || 0) + 1;
         render(true);
         const count = res?.addedStops?.length || 0;
         if (typeof toast === 'function') toast(`已将候选路线纳入 Day ${dayIndex}（新增 ${count} 站）`);
@@ -1084,7 +1079,6 @@ export default function (ui) {
           ...(references ? { references } : {}),
         });
         if (res?.stop?.id) st.scheduleStopId = res.stop.id;
-        st.boardRev = (st.boardRev || 0) + 1;
         render(true);
         if (typeof toast === 'function') toast(`已添加「${name}」`);
       },
@@ -1363,7 +1357,6 @@ export default function (ui) {
           st.selectedDraftRouteId = '';
           st.selectedStopId = '';
         }
-        st.boardRev = (st.boardRev || 0) + 1;
         frameEl?.contentWindow?.postMessage(
           { type: 'travel-clear-draft', keepSearch: Boolean(msg.fromSearch) },
           window.location.origin,
@@ -1389,7 +1382,6 @@ export default function (ui) {
           st.selectedDraftMarkerId = '';
           st.selectedDraftRouteId = '';
         }
-        st.boardRev = (st.boardRev || 0) + 1;
         frameEl?.contentWindow?.postMessage(
           { type: 'travel-clear-draft', keepSearch: Boolean(msg.fromSearch) },
           window.location.origin,
@@ -1462,7 +1454,6 @@ export default function (ui) {
         notes: nextNotes,
       });
       st.selectedStopId = stop.id;
-      st.boardRev = (st.boardRev || 0) + 1;
       frameEl?.contentWindow?.postMessage({ type: 'travel-inline-saved', stopId: stop.id }, window.location.origin);
       render(true);
       if (typeof toast === 'function') toast('已保存');
@@ -1475,7 +1466,6 @@ export default function (ui) {
       await postJson('stop-remove', { topicId, tripId, stopId: stop.id, recomputeAdjacent: stop.kind !== 'prep' });
       if (st.selectedStopId === stop.id) st.selectedStopId = '';
       if (st.scheduleStopId === stop.id) st.scheduleStopId = '';
-      st.boardRev = (st.boardRev || 0) + 1;
       render(true);
       if (typeof toast === 'function') toast('已删除');
     } else if (msg.type === 'removeDraftRoute' && typeof msg.routeId === 'string') {
@@ -2385,7 +2375,6 @@ export default function (ui) {
             cur.dayFilter = 'all';
             cur.savedMapView = null;
             clearCruiseState(targetTopicId, { notifyFrame: true });
-            cur.boardRev = (cur.boardRev || 0) + 1;
             render(true);
             if (typeof toast === 'function') toast(`已删除方案「${targetTitle}」`);
           },
@@ -2412,7 +2401,6 @@ export default function (ui) {
         const res = await postJson('sync-phone', { topicId, tripId });
         const st = stateFor(topicId);
         if (res?.discarded) {
-          st.boardRev = (st.boardRev || 0) + 1;
           render(true);
           if (typeof toast === 'function') toast('同步期间行程已变更，本次同步结果已丢弃，请刷新后重试', null, 'warn');
           return;
@@ -2841,7 +2829,6 @@ export default function (ui) {
         st.dayFilter = 'all';
         st.syncMapProvider = '';
         st.savedMapView = null;
-        st.boardRev = (st.boardRev || 0) + 1;
         render(true);
       },
       selectDayFallback(e) {

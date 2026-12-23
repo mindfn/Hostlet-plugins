@@ -35,7 +35,7 @@
   "requests": {
     "notes": {
       "path": "notes",
-      "invalidateOn": ["starter.changed"],
+      "pushed": "starter.notes",
       "query": { "topicId": "host:currentTopic.id" }
     }
   },

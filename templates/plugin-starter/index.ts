@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { ArgsError, HttpError, object, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
+import { ArgsError, HttpError, object, queryScope, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
 import { NoteStore } from './src/notes.ts';
 
 const text = { type: 'string' } as const;
@@ -36,8 +36,14 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!topic || topic.deletedAt !== null) throw new HttpError(404, '找不到这个主题');
         return topic;
       };
-      // Tell open consoles to read again. console/pdl.json lists this event in `invalidateOn`.
-      const changed = (topicId: string) => push.send(`${ext.id}.changed`, { topicId });
+      // What the console's notes view shows is pushed per query (console/pdl.json: `pushed`): the console reads it once,
+      // then the host pushes the whole view again to every console holding that query whenever it changes, instead of
+      // each console reading again on an event. Keep `list` free of side effects: it runs on every sync.
+      const notesView = (topicId: string) => ({ notes: store.list(topicId, order()), max: maxNotes() });
+      const views = push.scoped(`${ext.id}.notes`, { list: (scope) => [notesView(new URLSearchParams(scope).get('topicId') ?? '')] });
+      const changed = () => views.sync();
+      // Settings are part of the view (how many notes, in what order), so a saved change is pushed too.
+      ctx.on('config.changed', ({ scope }) => { if (scope === `plugin:${ext.id}`) changed(); });
 
       // Skills shipped in the package. Members of topics where this plugin is on see them.
       ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
@@ -49,9 +55,9 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
         name: `${group}.notes`, about: '列出当前主题的便签。',
         input: object({ topicId: text }, ['topicId']), topic: 'topicId',
         http: ['GET', `${api}/notes`], agent: true,
-        run({ topicId }) {
+        async run({ topicId }) {
           liveTopic(topicId);
-          return { notes: store.list(topicId, order()), max: maxNotes() };
+          return (await views.read(queryScope({ topicId })))[0]!;
         },
         text: ({ notes }: { notes: { text: string }[] }) => notes.length ? notes.map((n) => `- ${n.text}`).join('\n') : '（还没有便签）',
       }));
@@ -68,7 +74,7 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
           const suffix = signature();
           if (caller.member && suffix) body = `${body} ${suffix}`;
           const note = store.add(topicId, body, caller.member?.id ?? 'owner', maxNotes());
-          changed(topicId);
+          changed();
           return note;
         },
       }));
@@ -81,7 +87,7 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
         approval: ({ id }) => ({ title: '删除便签', target: id, impact: '从当前主题移除这条便签' }),
         run({ topicId, id }) {
           if (!store.remove(topicId, id)) throw new HttpError(404, '找不到这条便签');
-          changed(topicId);
+          changed();
           return { removed: id };
         },
       }));
@@ -93,7 +99,7 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
         http: ['POST', `${api}/notes/clear`],
         run({ topicId }) {
           const cleared = store.clear(topicId);
-          changed(topicId);
+          changed();
           return { cleared };
         },
       }));
