@@ -8,7 +8,10 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { accessKey } from '../access-key.ts';
+import { channels, defaultBackoffDelay } from '../channels.ts';
 import { createGateway } from '../gateway.ts';
+import { exitDiagnosis } from '../server.ts';
+import { openHome } from '../../../hostlet/src/core/home.ts';
 import { setLogWriter } from '../../../hostlet/src/core/util.ts';
 import { testDirectory, testHost } from '../../../hostlet/tests/helpers.ts';
 
@@ -1357,4 +1360,455 @@ else if (args.at(-1) === 'true') {
   // Mutating remote operations remain closed to members.
   await assert.rejects(entry.invoke('remote.server_deploy', { command: 'ssh box' }, { member, topicId }), { status: 403 });
   await assert.rejects(entry.invoke('remote.stop', {}, { member, topicId }), { status: 403 });
+});
+
+test('backoff delay grows exponentially to 60s with jitter and SSH exitDiagnosis separates transient from permanent failures', () => {
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6, 7, 8].map(n => defaultBackoffDelay(n, () => 0.5)),
+    [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000],
+  );
+  assert.equal(defaultBackoffDelay(1, () => 0), 1700);
+  assert.equal(defaultBackoffDelay(1, () => 1), 2300);
+  assert.equal(defaultBackoffDelay(6, () => 0), 51000);
+  assert.equal(defaultBackoffDelay(6, () => 1), 69000);
+
+  const drop = exitDiagnosis('', 255);
+  assert.equal(drop.permanent, false);
+  assert.match(drop.detail, /255/);
+
+  const portBusy = exitDiagnosis('Warning: remote port forwarding failed for listen port 24180\n', 255);
+  assert.equal(portBusy.permanent, false);
+  assert.match(portBusy.diagnostic, /远端端口转发/);
+
+  const auth = exitDiagnosis('root@203.0.113.42: Permission denied (publickey).\n', 255);
+  assert.equal(auth.permanent, true);
+  assert.match(auth.detail, /自动重连已停止/);
+  assert.match(auth.diagnostic, /认证被拒/);
+  assert.equal(auth.detail.includes('203.0.113.42'), false);
+  assert.equal(auth.diagnostic.includes('203.0.113.42'), false);
+
+  const hostKey = exitDiagnosis('Host key verification failed.\n', 255);
+  assert.equal(hostKey.permanent, true);
+  assert.match(hostKey.diagnostic, /主机密钥/);
+
+  const badConf = exitDiagnosis('/Users/x/.ssh/config line 3: Bad configuration option: badopt\n', 255);
+  assert.equal(badConf.permanent, true);
+
+  const missing = exitDiagnosis('ssh: not found\n', 127);
+  assert.equal(missing.permanent, true);
+});
+
+test('transient SSH disconnects retry with backoff without closing gateway, reset after stability, and deduplicate logs', integration, async t => {
+  const { home: homeDir, dir, bin } = await fixture(t);
+  const ctl = testDirectory('ssh-retry-');
+  const scriptFile = join(ctl, 'plan.json');
+  const logFile = join(ctl, 'spawns');
+  const killFlag = join(ctl, 'kill-stay');
+  // 1st run drops 255 (same error), 2nd drops 255 (same error -> no duplicate log),
+  // 3rd drops with port-forward error (diagnostic changed -> logs once),
+  // 4th stays alive until killFlag appears -> triggers stability reset, then drops -> attempt resets to 1,
+  // 5th stays alive.
+  writeFileSync(scriptFile, JSON.stringify([
+    { code: 255, stderr: 'Connection closed by remote host' },
+    { code: 255, stderr: 'Connection closed by remote host' },
+    { code: 255, stderr: 'Warning: remote port forwarding failed for listen port 24180' },
+    { stayUntil: killFlag, code: 255, stderr: 'Connection closed by remote host' },
+    { stay: true },
+  ]));
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const plan = JSON.parse(fs.readFileSync(${JSON.stringify(scriptFile)}, 'utf8'));
+const idx = fs.existsSync(${JSON.stringify(logFile)}) ? fs.readFileSync(${JSON.stringify(logFile)}, 'utf8').trim().split('\\n').filter(Boolean).length : 0;
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const step = plan[idx] || { stay: true };
+if (step.stay) { setInterval(() => {}, 10000); }
+else if (step.stayUntil) {
+  const timer = setInterval(() => {
+    if (fs.existsSync(step.stayUntil)) {
+      clearInterval(timer);
+      if (step.stderr) process.stderr.write(step.stderr + '\\n');
+      process.exit(step.code ?? 255);
+    }
+  }, 15);
+} else {
+  if (step.stderr) process.stderr.write(step.stderr + '\\n');
+  process.exit(step.code ?? 255);
+}
+`, { mode: 0o755 });
+
+  const serverCfg = { kind: 'server' as const, command: 'ssh box', hostname: 'demo.invalid', remotePort: 24180, managed: false };
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ port: 4180, enabled: false, server: serverCfg }));
+
+  const listenCalls: Array<{ port: number; bind?: string }> = [];
+  const publishCalls: Array<string | undefined> = [];
+  let unlistenCalls = 0;
+  const gateway = {
+    async listen(port: number, beforeSwitch?: () => void, bind = '127.0.0.1') {
+      listenCalls.push({ port, bind });
+      beforeSwitch?.();
+      return `http://${bind}:${port}`;
+    },
+    publish(origin?: string) { publishCalls.push(origin); },
+    unlisten() { unlistenCalls += 1; publishCalls.push(undefined); },
+  };
+  const attempts: number[] = [];
+  const logs: string[] = [];
+  const unset = setLogWriter(line => { if (line.includes('[remote-access]')) logs.push(line); });
+  const driver = channels(openHome(['--home', homeDir]), dir, gateway, () => {}, {
+    delay: attempt => { attempts.push(attempt); return 45; },
+    stableMs: 120,
+  });
+  t.after(async () => { unset(); await driver.stop(true); });
+
+  const waitUntil = async (fn: () => boolean, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await wait(20);
+    }
+    throw new Error('timed out waiting for condition');
+  };
+
+  await driver.start({ kind: 'server' });
+  // Wait for 4th spawn (after 3 transient exits) to stay alive and pass the 120ms stability window.
+  await waitUntil(() => logs.some(line => line.includes('Channel reconnected after 3 attempts')));
+  assert.deepEqual(attempts, [1, 2, 3]);
+  assert.equal(listenCalls.length, 1, 'gateway stayed listening across all backoff retries');
+  assert.equal(unlistenCalls, 0, 'transient disconnects never close the loopback listener');
+  assert.equal(driver.status().active, true);
+  assert.equal(driver.status().reconnecting, undefined);
+  assert.equal(driver.status().error, '');
+  // Logs: 1st disconnect logged once, 2nd identical disconnect suppressed, 3rd distinct diagnostic logged once, plus 1 reconnect line.
+  const exitLogs = logs.filter(line => line.includes('Channel exited (reconnecting'));
+  assert.equal(exitLogs.length, 2, `expected deduplicated exit logs, got: ${JSON.stringify(exitLogs)}`);
+  assert.match(exitLogs[0]!, /#1/);
+  assert.match(exitLogs[1]!, /#3.*远端端口转发/);
+  assert.ok(publishCalls.includes(undefined), 'origin is cleared while waiting to reconnect');
+  assert.equal(publishCalls.at(-1), 'https://demo.invalid');
+
+  // Drop the stabilized 4th process: attempt counter must reset back to 1 (not 4).
+  writeFileSync(killFlag, 'drop');
+  await waitUntil(() => attempts.length >= 4 && driver.status().active && driver.status().reconnecting === undefined);
+  assert.deepEqual(attempts, [1, 2, 3, 1]);
+  assert.equal(unlistenCalls, 0);
+});
+
+test('permanent SSH auth failure stops retrying, closes gateway, keeps enabled=true and never leaks raw stderr', integration, async t => {
+  const { home: homeDir, dir, bin } = await fixture(t);
+  const ctl = testDirectory('ssh-auth-');
+  const modeFile = join(ctl, 'mode');
+  const spawns = join(ctl, 'spawns');
+  writeFileSync(modeFile, 'auth');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(spawns)}, 'x\\n');
+if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'auth') {
+  process.stderr.write('root@203.0.113.42: Permission denied (publickey).\\n');
+  process.exit(255);
+}
+setInterval(() => {}, 10000);
+`, { mode: 0o755 });
+
+  const serverCfg = { kind: 'server' as const, command: 'ssh -i ~/.ssh/k root@203.0.113.42', hostname: 'demo.invalid', remotePort: 24180, managed: false };
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ port: 4180, enabled: false, server: serverCfg }));
+
+  let unlistenCalls = 0;
+  const gateway = {
+    async listen(port: number, beforeSwitch?: () => void, bind = '127.0.0.1') { beforeSwitch?.(); return `http://${bind}:${port}`; },
+    publish() {},
+    unlisten() { unlistenCalls += 1; },
+  };
+  const attempts: number[] = [];
+  const driver = channels(openHome(['--home', homeDir]), dir, gateway, () => {}, {
+    delay: attempt => { attempts.push(attempt); return 20; },
+  });
+  t.after(() => driver.stop(true));
+
+  await driver.start({ kind: 'server' });
+  for (let i = 0; i < 60 && driver.status().active; i++) await wait(20);
+  await wait(80);
+  assert.deepEqual(attempts, [], 'auth failure must not schedule retries');
+  assert.equal(driver.status().active, false);
+  assert.equal(driver.status().reconnecting, undefined);
+  assert.equal(unlistenCalls, 1, 'permanent failure closes gateway listener');
+  assert.match(driver.status().error, /自动重连已停止/);
+  assert.match(driver.memberStatus().error, /认证被拒/);
+  assert.equal(JSON.stringify(driver.memberStatus()).includes('203.0.113.42'), false);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).enabled, true, 'enabled stays true so fixing key lets restore or reconnect work');
+  assert.equal(readFileSync(spawns, 'utf8').trim().split('\n').length, 1);
+
+  // Once auth is fixed, calling start() (empty restore path) brings the tunnel back.
+  writeFileSync(modeFile, 'ok');
+  await driver.start();
+  assert.equal(driver.status().active, true);
+  assert.equal(driver.status().error, '');
+});
+
+test('backoff guards block mutating operations, support port switch, immediate reconnect, busy deferral, stop and unload', integration, async t => {
+  const { home: homeDir, dir, bin, api } = await fixture(t);
+  const ctl = testDirectory('ssh-guards-');
+  const modeFile = join(ctl, 'mode');
+  const spawns = join(ctl, 'spawns');
+  writeFileSync(modeFile, 'drop');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(spawns)}, process.argv.slice(2).join(' ') + '\\n');
+if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'drop') process.exit(255);
+setInterval(() => {}, 10000);
+`, { mode: 0o755 });
+
+  const serverCfg = { kind: 'server' as const, command: 'ssh box', hostname: 'demo.invalid', remotePort: 24180, managed: false };
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ port: 4180, enabled: false, server: serverCfg }));
+
+  let listenCalls = 0, unlistenCalls = 0, failPort = 0;
+  const gateway = {
+    async listen(port: number, beforeSwitch?: () => void, bind = '127.0.0.1') {
+      if (port === failPort) throw Object.assign(new Error('in use'), { code: 'EADDRINUSE' });
+      listenCalls += 1;
+      beforeSwitch?.();
+      return `http://${bind}:${port}`;
+    },
+    publish() {},
+    unlisten() { unlistenCalls += 1; },
+  };
+  let nextDelay = 5000;
+  const driver = channels(openHome(['--home', homeDir]), dir, gateway, () => {}, { delay: () => nextDelay });
+  t.after(() => driver.stop(true));
+
+  const waitRetry = async () => {
+    for (let i = 0; i < 60 && !driver.status().reconnecting; i++) await wait(20);
+    assert.ok(driver.status().reconnecting, 'expected channel to be in backoff');
+  };
+
+  await driver.start({ kind: 'server' });
+  await waitRetry();
+  // deploy / attach / undeploy are blocked while server channel is backing off.
+  assert.throws(() => driver.deploy('ssh other'), { status: 409 });
+  await assert.rejects(driver.attach({ command: 'ssh other', hostname: 'other.invalid', remotePort: 24181 }), { status: 409 });
+  await assert.rejects(driver.undeploy(), { status: 409 });
+
+  // Failed port switch preserves existing retry and gateway listener.
+  failPort = 4181;
+  await assert.rejects(driver.configure(4181), { status: 409 });
+  assert.ok(driver.status().reconnecting, 'failed port switch keeps retry alive');
+  assert.equal(unlistenCalls, 0);
+
+  // Successful port switch rebinds, cancels retry, and launches on the new port immediately.
+  failPort = 0;
+  writeFileSync(modeFile, 'stay');
+  const spawnsBeforePort = readFileSync(spawns, 'utf8').trim().split('\n').filter(Boolean).length;
+  await driver.configure(4182);
+  assert.equal(driver.status().active, true);
+  assert.equal(driver.status().reconnecting, undefined);
+  assert.equal(driver.status().port, 4182);
+  for (let i = 0; i < 60 && readFileSync(spawns, 'utf8').trim().split('\n').filter(Boolean).length <= spawnsBeforePort; i++) await wait(20);
+  assert.match(readFileSync(spawns, 'utf8').trim().split('\n').at(-1)!, /127\.0\.0\.1:24180:127\.0\.0\.1:4182/);
+
+  // Immediate reconnect via start({}) cancels long backoff and reuses existing gateway listener.
+  await driver.stop();
+  writeFileSync(modeFile, 'drop');
+  await driver.start({ kind: 'server' });
+  await waitRetry();
+  const listensBeforeImmediate = listenCalls;
+  writeFileSync(modeFile, 'stay');
+  await driver.start({});
+  assert.equal(listenCalls, listensBeforeImmediate, 'immediate reconnect reuses the bound loopback gateway');
+  assert.equal(driver.status().active, true);
+  assert.equal(driver.status().reconnecting, undefined);
+
+  // Timer firing while busy (an unrelated Cloudflare remove holds busy) defers cleanly without throwing.
+  await driver.stop();
+  nextDelay = 40;
+  writeFileSync(modeFile, 'drop');
+  await driver.start({ kind: 'server' });
+  await waitRetry();
+  const gate = Promise.withResolvers<void>();
+  api.extra.push({ id: 'rec-extra.test', name: 'extra.test', type: 'CNAME', content: '99999999-9999-4999-8999-999999999999.cfargotunnel.com' });
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'DELETE') await gate.promise;
+    return prevFetch(input, init);
+  }) as typeof fetch;
+  try {
+    writeFileSync(modeFile, 'stay');
+    const removing = driver.remove({ hostname: 'extra.test' });
+    await wait(90); // retry timer fires while busy === true and defers
+    assert.equal(driver.status().active, false);
+    assert.ok(driver.status().reconnecting);
+    gate.resolve();
+    await removing;
+  } finally { globalThis.fetch = prevFetch; }
+  for (let i = 0; i < 60 && !driver.status().active; i++) await wait(20);
+  assert.equal(driver.status().active, true, 'deferred retry launches once busy clears');
+
+  // Stop cancels backoff and disables channel; no more spawns happen.
+  await driver.stop();
+  nextDelay = 60;
+  writeFileSync(modeFile, 'drop');
+  await driver.start({ kind: 'server' });
+  await waitRetry();
+  const countAtStop = readFileSync(spawns, 'utf8').trim().split('\n').length;
+  await driver.stop();
+  assert.equal(driver.status().reconnecting, undefined);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).enabled, false);
+  await wait(120);
+  assert.equal(readFileSync(spawns, 'utf8').trim().split('\n').length, countAtStop);
+
+  // Cloudflare channel in backoff blocks remove() of its subdomain, skips Cloudflare API on immediate reconnect, and cleans up on unload.
+  writeFileSync(join(bin, 'cloudflared'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('run')) {
+  fs.appendFileSync(${JSON.stringify(spawns)}, 'cf\\n');
+  if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'drop') process.exit(1);
+  setInterval(() => {}, 10000);
+}
+`, { mode: 0o755 });
+  nextDelay = 5000;
+  writeFileSync(modeFile, 'drop');
+  await driver.start(reuse);
+  await waitRetry();
+  await assert.rejects(driver.remove({ hostname: 'pair.test' }), { status: 409 });
+  const readsBeforeImmediate = api.reads;
+  writeFileSync(modeFile, 'stay');
+  await driver.start({});
+  assert.equal(api.reads, readsBeforeImmediate, 'immediate reconnect skips Cloudflare select()/plan()');
+  assert.equal(driver.status().active, true);
+
+  // Unload during backoff leaves no dangling timer or spawn.
+  await driver.stop();
+  nextDelay = 50;
+  writeFileSync(modeFile, 'drop');
+  await driver.start(reuse);
+  await waitRetry();
+  const countBeforeUnload = readFileSync(spawns, 'utf8').trim().split('\n').length;
+  await driver.stop(true);
+  await wait(120);
+  assert.equal(readFileSync(spawns, 'utf8').trim().split('\n').length, countBeforeUnload);
+});
+
+test('console view renders reconnecting countdown, past-due wake fallback, immediate reconnect, and stop', async t => {
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => null } });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'document'); });
+  const view = (await import(new URL('../console/view.mjs', import.meta.url).href)).default;
+  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  const dialogs: Array<{ title?: string; text?: string; on: () => unknown }> = [];
+  let remoteStatus: Record<string, unknown> = {
+    channel: { kind: 'server', hostname: '203.0.113.42:8443', remotePort: 24180, managed: false },
+    active: false, busy: false, error: 'SSH 连接已断开（255）', port: 4180,
+    reconnecting: { attempt: 2, nextAt: Date.now() + 30_000 },
+    server: { command: 'ssh box', hostname: '203.0.113.42:8443', remotePort: 24180, managed: false },
+  };
+  let shown = true;
+  const page = view({
+    t: (key: string, ...args: unknown[]) => [key, ...args].join(':'),
+    shown: () => shown, signal: new AbortController().signal,
+    render() {}, drawSoon() {}, toast() {}, fail(error: unknown) { throw error; },
+    dialog(spec: { title?: string; text?: string; on: () => unknown }) { dialogs.push(spec); },
+    request(method: string, path: string, body?: unknown) {
+      requests.push({ method, path, body });
+      if (path === '/api/remote') return remoteStatus;
+      if (path === '/api/devices') return { devices: [] };
+      if (path === '/api/remote/lan') return { addresses: [{ name: 'en0', address: '192.168.1.2' }] };
+      return {};
+    },
+  });
+  await page.update();
+  const m1 = page.models.main();
+  assert.equal(m1.method, 'server');
+  assert.equal(m1.reconnecting, true);
+  assert.equal(m1.canStop, true);
+  assert.equal(m1.idle, false);
+  assert.match(m1.status, /^reconnectingAt:2:/);
+
+  // After macOS sleep, nextAt may already be in the past: show reconnectingSoon instead of a stale time.
+  remoteStatus = { ...remoteStatus, reconnecting: { attempt: 3, nextAt: Date.now() - 5_000 } };
+  await page.actions.refresh();
+  assert.equal(page.models.main().status, 'reconnectingSoon:3');
+
+  // Reconnect now posts empty {} so channels.start restores without select().
+  requests.length = 0;
+  await page.actions.reconnectNow();
+  assert.deepEqual(requests[0], { method: 'POST', path: '/api/remote/start', body: {} });
+
+  // Switching to LAN while reconnecting prompts with the current hostname and stops before starting LAN.
+  page.actions.method({ v: 'lan' });
+  assert.equal(page.models.main().idle, true);
+  page.actions.useLan({ address: '192.168.1.2' });
+  assert.match(dialogs.at(-1)!.text!, /203\.0\.113\.42:8443/);
+  requests.length = 0;
+  await dialogs.at(-1)!.on();
+  assert.deepEqual(requests.slice(0, 2), [
+    { method: 'POST', path: '/api/remote/stop', body: {} },
+    { method: 'POST', path: '/api/remote/start', body: { kind: 'lan', address: '192.168.1.2' } },
+  ]);
+
+  // Stop while reconnecting calls POST /api/remote/stop and leaving clears timers.
+  requests.length = 0;
+  page.actions.stop();
+  await dialogs.at(-1)!.on();
+  assert.deepEqual(requests[0], { method: 'POST', path: '/api/remote/stop', body: {} });
+  shown = false;
+  page.update();
+});
+
+test('installed plugin auto-reconnects after an SSH 255 drop and reports bounded reconnecting status to members', integration, async t => {
+  const { home, dir, bin, url } = await fixture(t);
+  const ctl = testDirectory('ssh-e2e-');
+  const spawns = join(ctl, 'spawns');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const count = fs.existsSync(${JSON.stringify(spawns)}) ? fs.readFileSync(${JSON.stringify(spawns)}, 'utf8').trim().split('\\n').filter(Boolean).length : 0;
+fs.appendFileSync(${JSON.stringify(spawns)}, 'run\\n');
+if (count === 0) {
+  process.stderr.write('ssh: Connection reset by peer\\n');
+  process.exit(255);
+}
+setInterval(() => {}, 10000);
+`, { mode: 0o755 });
+
+  const port = Number(new URL(url).port);
+  const serverCfg = { kind: 'server', command: 'ssh -i ~/.ssh/secret box', hostname: 'demo.invalid', remotePort: 24180, managed: false };
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ port, enabled: false, server: serverCfg }));
+
+  const f = await installedHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const entry = f.host.runtime.get('entry');
+  const member = f.members.save({ name: 'Monitor', handle: 'monitor', adapter: 'echo' });
+  const topicId = f.topics.create({ title: 'Remote' }).id;
+
+  assert.equal((await local.read(channel, 'POST', { kind: 'server' })).status, 200);
+
+  // Observe reconnecting state for both owner and member (without leaking SSH command).
+  let seenReconnecting = false;
+  for (let i = 0; i < 60; i++) {
+    const owner = (await local.read('/api/remote')).json() as { active: boolean; reconnecting?: { attempt: number; nextAt: number } };
+    if (owner.reconnecting) {
+      seenReconnecting = true;
+      assert.equal(owner.active, false);
+      assert.equal(owner.reconnecting.attempt, 1);
+      const memberView = await entry.invoke('remote.status', {}, { member, topicId }) as { active: boolean; reconnecting?: { attempt: number }; channel?: Record<string, unknown> };
+      assert.equal(memberView.active, false);
+      assert.equal(memberView.reconnecting?.attempt, 1);
+      assert.equal('command' in (memberView.channel ?? {}), false);
+      break;
+    }
+    await wait(30);
+  }
+  assert.equal(seenReconnecting, true, 'should enter reconnecting state after SSH 255 exit');
+
+  // Wait for default ~2s backoff to automatically relaunch SSH and restore the gateway origin.
+  let recovered = false;
+  for (let i = 0; i < 120; i++) {
+    const owner = (await local.read('/api/remote')).json() as { active: boolean; origin?: string; reconnecting?: unknown };
+    if (owner.active && !owner.reconnecting) {
+      recovered = true;
+      assert.equal(owner.origin, 'https://demo.invalid');
+      break;
+    }
+    await wait(50);
+  }
+  assert.equal(recovered, true, 'tunnel should recover automatically after default backoff');
+  assert.equal((await client(url, 'https://demo.invalid').read('/pair')).status, 200);
 });

@@ -74,9 +74,17 @@
      "actions": [
       {
        "type": "button",
+       "label": "t:remote-access.reconnectNow",
+       "act": "plugin:remote-access/reconnectNow",
+       "when": "$.reconnecting",
+       "disabled": "$.busy",
+       "icon": "refresh"
+      },
+      {
+       "type": "button",
        "label": "t:remote-access.stop",
        "act": "plugin:remote-access/stop",
-       "when": "$.active",
+       "when": "$.canStop",
        "disabled": "$.busy",
        "icon": "unlink",
        "iconOnly": true
@@ -675,6 +683,9 @@
    "status": "通道状态",
    "off": "未连接",
    "on": "进程已启动",
+   "reconnectNow": "立即重连",
+   "reconnectingAt": "正在重连（第 {0} 次，将于 {1} 重试）",
+   "reconnectingSoon": "正在重连（第 {0} 次，即将重试）",
    "address": "接入地址",
    "pair": "设备接入",
    "connectFirst": "连接通道后，可在这里生成二维码和配对码。",
@@ -789,6 +800,9 @@
    "status": "Tunnel status",
    "off": "Disconnected",
    "on": "Process started",
+   "reconnectNow": "Reconnect now",
+   "reconnectingAt": "Reconnecting (attempt {0}, retrying at {1})",
+   "reconnectingSoon": "Reconnecting (attempt {0}, retrying soon)",
    "address": "Address",
    "pair": "Pair a device",
    "connectFirst": "Connect a channel to generate a QR code and a pairing code.",

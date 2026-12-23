@@ -48,14 +48,68 @@ function withDiagnostic(error: HttpError, diagnostic: string): HttpError {
 export const diagnosticOf = (cause: unknown): string | undefined =>
   cause instanceof Error ? DIAGNOSTIC.get(cause) : undefined;
 
+const AUTH_DENIED = /Permission denied\b/i;
+const HOST_KEY_FAILED = /Host key verification failed/i;
+const BAD_CONFIG = /Bad configuration option|Can't open user config file/i;
+const PORT_FORWARD_FAILED = /remote port forwarding failed/i;
+
 function probeDiagnostic(reason: string, code: number | string | null): string {
-  if (/Permission denied \([^)]+\)\.?$/i.test(reason)) return 'SSH 认证被拒（请检查用户名、密钥、证书或 ssh-agent）';
-  if (/Host key verification failed/i.test(reason)) return 'SSH 主机密钥校验失败（请在本机终端核对主机指纹）';
+  if (/Permission denied \([^)]+\)\.?$/i.test(reason) || AUTH_DENIED.test(reason)) return 'SSH 认证被拒（请检查用户名、密钥、证书或 ssh-agent）';
+  if (HOST_KEY_FAILED.test(reason)) return 'SSH 主机密钥校验失败（请在本机终端核对主机指纹）';
   if (/Connection closed|Connection reset|Broken pipe/i.test(reason)) return 'SSH 连接被远端关闭';
   if (/Connection timed out|Operation timed out/i.test(reason)) return 'SSH 连接超时';
   if (/Could not resolve hostname/i.test(reason)) return '无法解析 SSH 目标主机';
   if (/Connection refused/i.test(reason)) return 'SSH 连接被拒绝';
   return 'SSH 连接失败（退出码 ' + (code ?? '未知') + '，请在本机终端运行同一条 SSH 命令排查）';
+}
+
+/** Classify an unexpected SSH forward exit into owner text, bounded diagnostic, and whether retrying is pointless. */
+export function exitDiagnosis(stderr: string, code: number | string | null): {
+  detail: string; diagnostic: string; permanent: boolean;
+} {
+  const lines = stderr.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const reason = lines.at(-1) ?? '';
+  const exit = code ?? '未知';
+  if (lines.some(line => AUTH_DENIED.test(line))) {
+    return {
+      detail: 'SSH 认证被拒，自动重连已停止。请检查用户名和 SSH 密钥或证书，修复后重新连接',
+      diagnostic: 'SSH 认证被拒（请检查用户名、密钥、证书或 ssh-agent）',
+      permanent: true,
+    };
+  }
+  if (lines.some(line => HOST_KEY_FAILED.test(line))) {
+    return {
+      detail: 'SSH 主机密钥校验失败，自动重连已停止。请在本机终端核对服务器主机指纹后重新连接',
+      diagnostic: 'SSH 主机密钥校验失败（请在本机终端核对主机指纹）',
+      permanent: true,
+    };
+  }
+  if (lines.some(line => BAD_CONFIG.test(line))) {
+    return {
+      detail: 'SSH 配置有误，自动重连已停止。请检查连接命令或本机 SSH 配置后重新连接',
+      diagnostic: 'SSH 配置有误（退出码 ' + exit + '）',
+      permanent: true,
+    };
+  }
+  if (code === 127) {
+    return {
+      detail: '未找到 ssh 命令，自动重连已停止。请检查本机 PATH 后重新连接',
+      diagnostic: '未找到 ssh 命令（退出码 127）',
+      permanent: true,
+    };
+  }
+  if (lines.some(line => PORT_FORWARD_FAILED.test(line))) {
+    return {
+      detail: 'SSH 远端端口转发暂未就绪（' + exit + '），旧连接可能尚未释放',
+      diagnostic: 'SSH 远端端口转发暂未就绪（退出码 ' + exit + '）',
+      permanent: false,
+    };
+  }
+  return {
+    detail: 'SSH 连接已断开（' + exit + '），请检查网络或服务器后重新连接',
+    diagnostic: reason ? probeDiagnostic(reason, code) : 'SSH 连接已断开（' + exit + '）',
+    permanent: false,
+  };
 }
 
 /** BatchMode suppresses prompts. Only give authentication advice when SSH reports an authentication failure. */
@@ -241,8 +295,10 @@ export async function undeploy(args: string[], cwd: string) {
 /** Keep a reverse forward from the server's loopback port to the local gateway. */
 export function forward(args: string[], cwd: string, port: number, target: string): Child {
   const { hostname: host, port: local } = new URL(target);
+  // Retaining a bounded stderr tail (startChild caps result.stderr at 4 KB) lets the supervisor distinguish
+  // permanent auth/host-key failures from transient disconnects without ever exposing raw lines to members.
   return startChild('ssh', [...options, '-N', '-T', '-o', 'ExitOnForwardFailure=yes',
-    '-R', '127.0.0.1:' + port + ':' + host + ':' + local, ...args], { cwd, env: {}, onLine: () => {} });
+    '-R', '127.0.0.1:' + port + ':' + host + ':' + local, ...args], { cwd, env: {}, onLine: () => {}, onStderrLine: () => false });
 }
 
 // Read-only look at an existing reverse proxy: which TCP ports listen, and the nginx / Caddy configuration as the

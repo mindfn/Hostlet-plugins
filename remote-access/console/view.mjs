@@ -1,7 +1,7 @@
 export default function (ui) {
   const t = ui.t;
   let status, list, pairing, visible = false, working = false;
-  let expiry, revision = 0;
+  let expiry, retryTick, revision = 0;
   let portDraft, keyDraft = '';
   // Cloudflare: authorized zones and existing tunnel hostnames, read only while its setup is open (not the connected method).
   let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
@@ -34,6 +34,15 @@ export default function (ui) {
     }
     ui.drawSoon();
   }
+  function clearRetryTick() {
+    clearTimeout(retryTick);
+    retryTick = undefined;
+  }
+  function syncRetryTick(next) {
+    clearRetryTick();
+    const wait = next?.reconnecting ? next.reconnecting.nextAt - Date.now() : 0;
+    if (wait > 0) retryTick = setTimeout(() => { retryTick = undefined; ui.drawSoon(); }, Math.min(wait + 50, 2_147_483_647));
+  }
   async function refresh() {
     if (ui.signal.aborted || !ui.shown('remote-access')) return;
     const reading = ++revision;
@@ -42,15 +51,18 @@ export default function (ui) {
       if (reading !== revision || ui.signal.aborted) return;
       if (next.origin !== status?.origin) closePair();
       if (next.port !== status?.port) portDraft = undefined;
-      // A channel that just started is what the page shows; another method can still be opened to look at it.
-      if (next.active && (!status?.active || kindOf(next) !== kindOf(status))) method = undefined;
+      const inUse = !!(next.active || next.reconnecting);
+      const wasInUse = !!(status?.active || status?.reconnecting);
+      // A channel that just started or entered backoff is what the page shows; another method can still be opened to look at it.
+      if (inUse && (!wasInUse || kindOf(next) !== kindOf(status))) method = undefined;
       const view = shownOf(next);
-      // Only a method whose setup is open reads its provider; the connected one shows its status instead.
-      const setup = !next.busy && !(next.active && view === kindOf(next));
-      if (setup && view === 'cloudflare' && (!cloud || (status?.active && !next.active))) void readCloud();
+      // Only a method whose setup is open reads its provider; the connected/reconnecting one shows its status instead.
+      const setup = !next.busy && !(inUse && view === kindOf(next));
+      if (setup && view === 'cloudflare' && (!cloud || (wasInUse && !inUse))) void readCloud();
       if (setup && view === 'lan' && !lan) void readLan();
       status = next;
       list = devices;
+      syncRetryTick(next);
       ui.render();
     } catch (error) {
       if (!ui.signal.aborted && reading === revision) ui.fail(error);
@@ -80,19 +92,28 @@ export default function (ui) {
     const busy = isBusy();
     const proxyReading = !!inspection;
     const active = !!status?.active;
+    const reconnecting = status?.reconnecting;
+    const canStop = active || !!reconnecting;
     const kind = kindOf(status);
     const shown = shownOf(status);
-    // A method's setup is open unless it is the one already connected.
-    const idle = !!status && !(active && shown === kind);
+    // A method's setup is open unless it is the one already connected or backing off to reconnect.
+    const idle = !!status && !(canStop && shown === kind);
     const cf = idle && shown === 'cloudflare';
     const ready = cf && cloud?.status === 'ready';
     const tunnels = ready ? cloud.tunnels : [];
     const deploying = status?.deploying, deployed = status?.server;
+    const statusLabel = !status || working || status.busy ? t('busy')
+      : active ? t('on')
+        : reconnecting
+          ? (reconnecting.nextAt > Date.now()
+            ? t('reconnectingAt', reconnecting.attempt, new Date(reconnecting.nextAt).toLocaleTimeString())
+            : t('reconnectingSoon', reconnecting.attempt))
+          : t('off');
     return {
       method: shown,
       methods: [['cloudflare', 'Cloudflare'], ['lan', t('lan')], ['server', t('server')]].map(([v, label]) =>
         ({ v, label, why: busy && v !== shown ? t('busy') : undefined })),
-      busy, active, idle, cf,
+      busy, active, reconnecting: !!reconnecting, canStop, idle, cf,
       lanShown: idle && shown === 'lan', lanReading: idle && shown === 'lan' && !lan,
       lanRows: (lan || []).map(a => ({ address: a.address, detail: a.name })), lanEmpty: !!lan && !lan.length,
       serverShown: idle && shown === 'server',
@@ -119,7 +140,7 @@ export default function (ui) {
         note: x.usable ? '' : t(x.hostname === x.zone ? 'apexNote' : 'foreignNote') })),
       hasTunnels: tunnels.length > 0,
       sub, subLabel: zone ? t('newSubIn', '.' + zone) : t('newSub'),
-      status: t(!status || working || status.busy ? 'busy' : !active ? 'off' : 'on'),
+      status: statusLabel,
       address: status?.origin, error: status?.error,
       rows: (list?.devices || []).map(d => ({
         id: d.id, name: d.name + (list.current === d.id ? t('here') : ''),
@@ -142,14 +163,15 @@ export default function (ui) {
     try { await ui.request(verb, '/api/remote/' + action, body); }
     finally { working = false; cloud = undefined; await refresh(); }
   }
-  // Connecting while another channel runs replaces it: say so once, then stop the old one and start the new one.
+  // Connecting while another channel runs or retries replaces it: say so once, then stop the old one and start the new one.
   function switching(text) {
-    if (!status?.active) return text;
-    return t('switchNote', status.origin || '') + text;
+    if (!status?.active && !status?.reconnecting) return text;
+    const current = status.origin || status.channel?.hostname || status.channel?.address || '';
+    return t('switchNote', current) + text;
   }
   async function begin(body) {
     if (working) return;
-    if (status?.active) {
+    if (status?.active || status?.reconnecting) {
       working = true;
       ui.drawSoon();
       try { await ui.request('POST', '/api/remote/stop', {}); }
@@ -177,7 +199,7 @@ export default function (ui) {
   }
   function choose(e) {
     method = e.v ?? e.target?.value;
-    const setup = !(status?.active && method === kindOf(status));
+    const setup = !((status?.active || status?.reconnecting) && method === kindOf(status));
     if (setup && method === 'lan') { lan = undefined; void readLan(); }
     if (setup && method === 'cloudflare' && !cloud) void readCloud();
     ui.drawSoon();
@@ -283,7 +305,7 @@ export default function (ui) {
     if (!/^\d+$/.test(v) || port < 1 || port > 65535) return ui.fail(t('badPort'));
     if (port === status?.port) return cancelPort();
     const on = () => configure('PUT', 'port', { port });
-    if (!status?.active) return on().catch(ui.fail);
+    if (!status?.active && !status?.reconnecting) return on().catch(ui.fail);
     cancelPort();
     ui.dialog({ title: t('port'), text: t('changePort'), ok: t('save'), on });
   }
@@ -328,6 +350,7 @@ export default function (ui) {
   function leave() {
     revision++;
     cloudRead++;
+    clearRetryTick();
     cancelKey();
     portDraft = cloud = lan = method = sshDraft = undefined;
     serverMode = 'deploy';
@@ -356,7 +379,8 @@ export default function (ui) {
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: choose, useLan, deploy, cancelSsh, undeploy, attach, inspectSsh: inspectProxy,
       serverMode: e => { serverMode = e.v ?? e.target?.value ?? serverMode; ui.drawSoon(); },
-      serverStart: () => status?.active
+      reconnectNow: () => channel('start', {}).catch(ui.fail),
+      serverStart: () => (status?.active || status?.reconnecting)
         ? ui.dialog({ title: t('connect'), text: switching(''), ok: t('connect'), on: () => begin({ kind: 'server' }) })
         : begin({ kind: 'server' })?.catch(ui.fail),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),

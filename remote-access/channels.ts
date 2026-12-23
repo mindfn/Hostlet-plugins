@@ -20,6 +20,28 @@ type Gateway = {
 type Selection = { kind?: 'named' | 'lan' | 'server'; hostname?: string; address?: string };
 // A channel without its own process (the LAN) still needs something to stop.
 type Running = Pick<Child, 'stop' | 'exited'>;
+type ExitResult = Awaited<Child['exited']>;
+type ExitDiagnosis = { detail: string; diagnostic: string; permanent: boolean };
+type Retry = { attempt: number; nextAt: number; timer: ReturnType<typeof setTimeout>; epoch: number };
+
+export interface BackoffOptions {
+  /** Return delay in ms before the given 1-based retry attempt. Defaults to 2s..60s exponential backoff with ±15% jitter. */
+  delay?: (attempt: number) => number;
+  /** How long a reconnected process must stay alive before resetting the backoff step to 0. Defaults to 60_000 ms. */
+  stableMs?: number;
+  /** Clock source for nextAt timestamps. Defaults to Date.now. */
+  now?: () => number;
+}
+
+const BASE_DELAY_MS = 2_000;
+const MAX_DELAY_MS = 60_000;
+const STABLE_MS = 60_000;
+const CLOUDFLARED_FATAL = /unauthoriz|invalid.*cred|failed to.*cred|tunnel.*not found|error.*token/i;
+
+export function defaultBackoffDelay(attempt: number, random = Math.random): number {
+  const base = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1));
+  return Math.max(100, Math.round(base * (0.85 + random() * 0.3)));
+}
 
 /** IPv4 addresses of this computer that another device on the same network can reach. */
 export function lanAddresses() {
@@ -29,7 +51,7 @@ export function lanAddresses() {
     .map(a => ({ name, address: a.address })));
 }
 
-export function channels(home: Home, dir: string, gateway: Gateway, changed: () => void) {
+export function channels(home: Home, dir: string, gateway: Gateway, changed: () => void, backoff: BackoffOptions = {}) {
   const stateFile = join(dir, 'channel.json');
   const config = join(dir, 'ingress.yml');
   const empty = join(dir, 'empty.yml');
@@ -37,8 +59,19 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   const port = () => state.port ?? 4180;
   const persist = () => writeDocuments(home, [{ path: stateFile, value: state, mode: 0o600 }]);
   const args = (file: string) => ['tunnel', '--config', file, '--no-autoupdate'];
+  const delayFn = backoff.delay ?? defaultBackoffDelay;
+  const stableMs = backoff.stableMs ?? STABLE_MS;
+  const nowFn = backoff.now ?? Date.now;
   let task: Child | undefined;
   let running: Running | undefined;
+  let target: string | undefined;
+  let targetBind: string | undefined;
+  let targetPort: number | undefined;
+  let retry: Retry | undefined;
+  let retryAttempt = 0;
+  let stableTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastLoggedDiagnostic = '';
+  let epoch = 0;
   let deploying: { step: string; error: string; diagnostic: string } | undefined;
   let deployAbort: AbortController | undefined;
   let busy = false;
@@ -46,6 +79,24 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   let lastError = { detail: '', diagnostic: '' };
   const setError = (detail: string, diagnostic = detail) => { lastError = { detail, diagnostic }; };
   const clearError = () => { lastError = { detail: '', diagnostic: '' }; };
+  const inUse = () => !!(running || retry);
+  function clearStable() {
+    if (stableTimer) { clearTimeout(stableTimer); stableTimer = undefined; }
+  }
+  function cancelRetry(resetAttempt = true) {
+    if (retry) { clearTimeout(retry.timer); retry = undefined; }
+    clearStable();
+    if (resetAttempt) {
+      retryAttempt = 0;
+      lastLoggedDiagnostic = '';
+    }
+  }
+  function unlistenGateway() {
+    gateway.unlisten();
+    target = undefined;
+    targetBind = undefined;
+    targetPort = undefined;
+  }
 
   const diagnosticOf = (cause: unknown, fallback: string) =>
     server.diagnosticOf(cause) ?? (cause instanceof HttpError ? cause.message : fallback);
@@ -117,12 +168,12 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     const domain = hostname(input.hostname);
     const named = () => state.channel?.kind === 'named' ? state.channel : undefined;
     if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
-    if (running && named()?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
+    if (inUse() && named()?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
     busy = true;
     try {
       const { id, cert, shared } = await unroute(dir, domain);
       if (named()?.hostname === domain) { state.channel = undefined; state.enabled = false; persist(); }
-      if (shared || (running && named()?.id === id)) return { tunnelDeleted: false };
+      if (shared || (inUse() && named()?.id === id)) return { tunnelDeleted: false };
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
       await command('删除隧道', cert, ['delete', '-f', id]);
@@ -133,17 +184,78 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   }
 
   const bind = (channel?: Channel) => channel?.kind === 'lan' ? channel.address : '127.0.0.1';
-  function exitedWith(child: Running, reason: (code: number | string | null) => string) {
+  function scheduleRetry(gen: number) {
+    const waitMs = Math.max(0, delayFn(retryAttempt));
+    const nextAt = nowFn() + waitMs;
+    const timer = setTimeout(() => {
+      if (retry?.timer !== timer) return;
+      retry = undefined;
+      if (disposed || epoch !== gen || !state.enabled || !state.channel || !target) {
+        if (!disposed) changed();
+        return;
+      }
+      if (busy) {
+        scheduleRetry(gen);
+        changed();
+        return;
+      }
+      try {
+        clearError();
+        launch(state.channel, target);
+      } catch (cause) {
+        unlistenGateway();
+        cancelRetry(true);
+        setError(cause instanceof Error ? cause.message : '重连通道失败', diagnosticOf(cause, '重连通道失败'));
+        log('remote-access', `Channel reconnect stopped: ${lastError.diagnostic}`);
+      }
+      changed();
+    }, waitMs);
+    timer.unref?.();
+    retry = { attempt: retryAttempt, nextAt, timer, epoch: gen };
+  }
+  function armStable(child: Running, gen: number) {
+    clearStable();
+    if (retryAttempt <= 0) return;
+    stableTimer = setTimeout(() => {
+      stableTimer = undefined;
+      if (disposed || running !== child || epoch !== gen) return;
+      const recovered = retryAttempt;
+      retryAttempt = 0;
+      lastLoggedDiagnostic = '';
+      clearError();
+      log('remote-access', `Channel reconnected after ${recovered} ${recovered === 1 ? 'attempt' : 'attempts'}`);
+      changed();
+    }, stableMs);
+    stableTimer.unref?.();
+  }
+  function exitedWith(child: Running, diagnose: (result: ExitResult) => ExitDiagnosis) {
+    const gen = epoch;
     void child.exited.then(result => {
       if (child !== running) return;
       running = undefined;
-      gateway.unlisten();
-      setError(reason(result.code ?? result.signal));
-      log('remote-access', `Channel exited: ${lastError.diagnostic}`);
+      clearStable();
+      const { detail, diagnostic, permanent } = diagnose(result);
+      setError(detail, diagnostic);
+      const canRetry = !permanent && !disposed && state.enabled && epoch === gen && !!state.channel && !!target;
+      if (!canRetry) {
+        unlistenGateway();
+        cancelRetry(true);
+        log('remote-access', `Channel exited: ${lastError.diagnostic}`);
+        changed();
+        return;
+      }
+      // Keep the loopback gateway bound while backing off; clear origin and active streams until the child is back.
+      gateway.publish();
+      retryAttempt += 1;
+      if (retryAttempt === 1 || diagnostic !== lastLoggedDiagnostic) {
+        lastLoggedDiagnostic = diagnostic;
+        log('remote-access', `Channel exited (reconnecting #${retryAttempt}): ${diagnostic}`);
+      }
+      scheduleRetry(gen);
       changed();
     });
   }
-  function launch(channel: Channel, target: string) {
+  function launch(channel: Channel, nextTarget: string) {
     assertActive();
     if (channel.kind === 'lan') {
       // Nothing to run: the gateway itself listens on the LAN address.
@@ -153,10 +265,12 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       gateway.publish(new URL('http://' + channel.address + ':' + port()).origin);
       return;
     }
+    const gen = epoch;
     if (channel.kind === 'server') {
-      const child = running = server.forward(server.sshCommand(channel.command), dir, channel.remotePort, target);
+      const child = running = server.forward(server.sshCommand(channel.command), dir, channel.remotePort, nextTarget);
       gateway.publish('https://' + channel.hostname);
-      exitedWith(child, code => 'SSH 连接已断开（' + code + '），请检查网络或服务器后重新连接');
+      armStable(child, gen);
+      exitedWith(child, result => server.exitDiagnosis(result.stderr, result.code ?? result.signal));
       return;
     }
     hostname(channel.hostname);
@@ -165,13 +279,36 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     // JSON is valid YAML. Use a private config, independent of any existing cloudflared service.
     writeDocuments(home, [{ path: config, mode: 0o600, value: {
       tunnel: channel.id, 'credentials-file': file,
-      ingress: [{ hostname: channel.hostname, service: target }, { service: 'http_status:404' }],
+      ingress: [{ hostname: channel.hostname, service: nextTarget }, { service: 'http_status:404' }],
     } }]);
+    let fatalCloudflared = false;
     const child = running = startChild('cloudflared', [...args(config), 'run', channel.id], {
-      cwd: dir, onLine: () => {}, onStderrLine: () => true,
+      cwd: dir, onLine: () => {},
+      onStderrLine(line) {
+        if (CLOUDFLARED_FATAL.test(line)) fatalCloudflared = true;
+        return true;
+      },
     });
     gateway.publish('https://' + channel.hostname);
-    exitedWith(child, code => 'cloudflared 已退出（' + code + '），请检查隧道凭据与网络后重新启动');
+    armStable(child, gen);
+    exitedWith(child, result => {
+      const code = result.code ?? result.signal;
+      const missingCred = !credentials(dir, channel.id);
+      const permanent = missingCred || fatalCloudflared || code === 127;
+      return {
+        detail: missingCred
+          ? '本机缺少该隧道的凭据文件，自动重连已停止'
+          : fatalCloudflared
+            ? 'cloudflared 凭据或隧道无效，自动重连已停止，请检查 Cloudflare 隧道状态后重新启动'
+            : 'cloudflared 已退出（' + (code ?? '未知') + '），请检查隧道凭据与网络后重新启动',
+        diagnostic: missingCred
+          ? '本机缺少该隧道的凭据文件'
+          : fatalCloudflared
+            ? 'cloudflared 凭据或隧道无效'
+            : 'cloudflared 已退出（' + (code ?? '未知') + '）',
+        permanent,
+      };
+    });
   }
 
   async function start(input?: Selection) {
@@ -179,22 +316,32 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     if (deployInProgress()) throw new HttpError(409, '公网服务器还在部署，请稍候');
     assertActive();
     busy = true;
+    epoch += 1;
+    cancelRetry(true);
     clearError();
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
+      // Empty `{}` from POST /api/remote/start (e.g. "Reconnect now") restores the saved channel without touching select().
+      const hasSelection = !!(input && (input.kind || input.hostname || input.address));
       // Restore from the saved channel, and its local credentials, even when a provider API is unavailable.
-      const channel = input ? await select(input) : state.channel;
+      const channel = hasSelection ? await select(input) : state.channel;
       if (!channel) throw new HttpError(409, '没有可恢复的通道');
       assertActive();
-      const target = await gateway.listen(port(), assertActive, bind(channel));
+      const nextBind = bind(channel);
+      const nextPort = port();
+      const reuseTarget = target && targetBind === nextBind && targetPort === nextPort ? target : undefined;
+      const nextTarget = reuseTarget ?? await gateway.listen(nextPort, assertActive, nextBind);
+      target = nextTarget;
+      targetBind = nextBind;
+      targetPort = nextPort;
       assertActive();
       state.channel = channel;
       state.enabled = true;
       persist();
-      launch(channel, target);
+      launch(channel, nextTarget);
     } catch (cause) {
-      gateway.unlisten();
+      unlistenGateway();
       setError(cause instanceof Error ? cause.message : '启动通道失败', diagnosticOf(cause, '启动通道失败'));
       log('remote-access', `Channel start failed: ${lastError.diagnostic}`);
       throw cause;
@@ -212,18 +359,24 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       writeDocuments(home, [{ path: stateFile, value: { ...state, port: next }, mode: 0o600 }]);
       state.port = next;
     };
-    if (!running || !state.channel) { save(); changed(); return; }
+    if (!inUse() || !state.channel) { save(); changed(); return; }
     busy = true;
     try {
-      const target = await gateway.listen(next, save, bind(state.channel));
+      const nextBind = bind(state.channel);
+      const nextTarget = await gateway.listen(next, save, nextBind);
+      target = nextTarget;
+      targetBind = nextBind;
+      targetPort = next;
+      epoch += 1;
+      cancelRetry(true);
       const previous = running;
       running = undefined;
       await previous?.stop();
       assertActive();
-      launch(state.channel, target);
       clearError();
+      launch(state.channel, nextTarget);
     } catch (cause) {
-      if (!running) gateway.unlisten();
+      if (!inUse()) unlistenGateway();
       const message = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
         ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
       setError(message);
@@ -236,7 +389,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   function deploy(line: string) {
     const args = server.sshCommand(line);
     if (busy || deploying && !deploying.error) throw new HttpError(409, '正在更改通道，请稍后再试');
-    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    if (inUse() && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
     assertActive();
     // ssh runs in the plugin's data directory, which a fresh install has not created yet.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -303,7 +456,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       throw new HttpError(400, '回环端口请填 1024–65535 之间的整数');
     }
     if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');
-    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    if (inUse() && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
     assertActive();
     busy = true;
     changed();
@@ -334,7 +487,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     const saved = state.server;
     if (!saved) return;
     if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');
-    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    if (inUse() && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
     assertActive();
     busy = true;
     try {
@@ -358,13 +511,20 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       deployAbort?.abort();
     }
     busy = true;
+    epoch += 1;
+    cancelRetry(true);
     const process = running;
     running = undefined;
-    if (unload) gateway.publish();
-    else gateway.unlisten();
+    if (unload) {
+      gateway.publish();
+      target = targetBind = targetPort = undefined;
+    } else {
+      unlistenGateway();
+    }
     try { await Promise.all([task?.stop(), process?.stop()]); }
     finally { busy = false; clearError(); if (!unload) changed(); }
   }
+  const reconnectingState = () => retry && { attempt: retry.attempt, nextAt: retry.nextAt };
   return {
     start, stop, overview, configure, remove,
     deploy, attach, inspect,
@@ -372,6 +532,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
     status: () => ({ channel: state.channel, active: !!running, busy, error: lastError.detail, port: port(),
+      reconnecting: reconnectingState(),
       server: state.server && { command: state.server.command, hostname: state.server.hostname,
         remotePort: state.server.remotePort, managed: state.server.managed !== false },
       deploying: deploying && { step: deploying.step, error: deploying.error } }),
@@ -391,6 +552,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       busy,
       error: lastError.diagnostic,
       port: port(),
+      reconnecting: reconnectingState(),
       server: state.server && {
         hostname: state.server.hostname,
         remotePort: state.server.remotePort,
