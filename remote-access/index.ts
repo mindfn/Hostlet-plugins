@@ -16,7 +16,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   caution: '关掉后会立刻停止当前远程通道（Cloudflare 隧道、局域网监听或公网服务器 SSH 转发），并断开所有已配对设备的连接；本机控制台与已保存的设备记录不受影响。',
   async start(ctx) {
     const entry = ctx.get('entry');
-    ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+    ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
     const dir = home.path('data', ext.id);
     const changed = (pairingEnded?: string, paired?: string) => ctx.get('push').send('remote.changed', { pairingEnded, paired });
     const key = accessKey(home, join(dir, 'access-key.json'));

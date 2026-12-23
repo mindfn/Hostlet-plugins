@@ -40,7 +40,7 @@ export default function plugin(home: Home, ext: ExternalPluginContext): Plugin {
       const changed = (topicId: string) => push.send(`${ext.id}.changed`, { topicId });
 
       // Skills shipped in the package. Members of topics where this plugin is on see them.
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
 
       ctx.effect(entry.group(group, '读写主题便签'));
 

@@ -13,7 +13,7 @@ import { createGateway } from '../gateway.ts';
 import { exitDiagnosis } from '../server.ts';
 import { openHome } from '../../../hostlet/src/core/home.ts';
 import { setLogWriter } from '../../../hostlet/src/core/util.ts';
-import { testDirectory, testHost } from '../../../hostlet/tests/helpers.ts';
+import { captureRegistrations, testDirectory, testHost } from '../../../hostlet/tests/helpers.ts';
 
 const source = { kind: 'local-directory', path: join(import.meta.dirname, '..') };
 async function installedHost(home: string) {
@@ -47,8 +47,8 @@ test('the offline archive starts with no channel and registers its skill only wh
   const { runtime } = f.host;
   const entry = runtime.get('entry');
   const name = 'remote-access';
-  const skill = async () => (await runtime.serial('skills.dirs', {}))
-    .flat().some(dir => existsSync(join(dir, name, 'SKILL.md')));
+  const { registered: dirs } = await captureRegistrations(runtime, 'skills', 'registerDir');
+  const skill = async () => (dirs.get(name) ?? []).some((dir) => existsSync(join(dir as string, name, 'SKILL.md')));
   const portActive = async () => (await entry.invoke('remote.status', {}, {}) as { active: boolean }).active;
   await entry.invoke('host.plugin_install', { source: { kind: 'local-archive', path: join(out, file) }, replace: true }, {});
   assert.equal(await portActive(), false);

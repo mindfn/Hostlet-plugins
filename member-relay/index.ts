@@ -74,7 +74,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         grants: grantsFor,
       });
 
-      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.effect(entry.group('relay', '成员续借：换凭证、转交与重试'));
 
       const liveTopic = (topicId: string) => {

@@ -46,7 +46,6 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     let issuePosts = 0;
     let prPosts = 0;
     let archiveAfterCreate: Topic | null = null;
-    const hooks = new Map<string, Array<(arg: unknown) => unknown>>();
     const phaseHooks = new Map<string, Array<{ phase: string; handle(ctx: any): unknown; get(): { title: string; when?: string; content?: string } }>>();
     const disabledCaps = new Map<string, Set<string>>();
     const disableCap = (topicId: string, cap: string) => {
@@ -232,12 +231,6 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         const list = phaseHooks.get(hook.phase) ?? [];
         list.push(hook);
         phaseHooks.set(hook.phase, list);
-        return () => {};
-      },
-      hook: (name: string, fn: (arg: unknown) => unknown) => {
-        const list = hooks.get(name) ?? [];
-        list.push(fn);
-        hooks.set(name, list);
         return () => {};
       },
     } as unknown as Ctx;
@@ -774,7 +767,6 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
         return () => {};
       },
       use: () => () => {},
-      hook: () => () => {},
     } as unknown as Ctx;
 
     const home = { path: (...parts: string[]) => join(dir, ...parts) } as unknown as Home;

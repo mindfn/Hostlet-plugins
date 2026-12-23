@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/remote-access",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Pair a phone with Hostlet over a LAN, a Cloudflare tunnel or your HTTPS server.",
   "license": "MIT",
   "type": "module",

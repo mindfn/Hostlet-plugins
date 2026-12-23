@@ -25,7 +25,7 @@ function createHarness(opts: {
 
   const ops = new Map<string, any>();
   const routes = new Map<string, (req: any) => unknown>();
-  const hooks = new Map<string, () => unknown>();
+  const skillDirs: string[] = [];
   const listeners = new Map<string, ((payload: any) => void)[]>();
   const pushed: { event: string; payload: unknown }[] = [];
   let registeredPdl: any = null;
@@ -54,6 +54,7 @@ function createHarness(opts: {
     },
     push: { send: (event: string, payload: unknown) => { pushed.push({ event, payload }); } },
     console: { register: (_name: string, fragment: any) => { registeredPdl = fragment; return () => {}; } },
+    skills: { registerDir: (dir: string) => { skillDirs.push(dir); return () => {}; } },
   };
 
   const ctx = {
@@ -70,7 +71,6 @@ function createHarness(opts: {
         if (cur) listeners.set(name, cur.filter((f) => f !== fn));
       };
     },
-    hook: (name: string, fn: () => unknown) => { hooks.set(name, fn); },
     runtime: { has: (n: string) => n in services },
   } as any;
 
@@ -89,7 +89,7 @@ function createHarness(opts: {
     emptyTopic,
     ops,
     routes,
-    hooks,
+    skillDirs,
     pushed,
     emitEvent: (name: string, payload: any) => {
       for (const fn of listeners.get(name) ?? []) fn(payload);
@@ -176,7 +176,7 @@ test('end-to-end trip lifecycle: Huashan New Year itinerary, phone sync files, G
 
   try {
     // 1. Verify bundled skill and PDL registration
-    const skillDir = h.hooks.get('skills.dirs')?.() as string;
+    const [skillDir] = h.skillDirs;
     assert.ok(skillDir && existsSync(join(skillDir, 'travel', 'SKILL.md')));
     assert.equal(h.registeredPdl?.topicViews?.[0]?.id, 'travel.plan');
     assert.equal(h.mountedStatic?.prefix, '/travel-ui/');
@@ -5332,11 +5332,11 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
   }
 });
 
-test('bundled skills.dirs exposes both travel and travel-research skills with valid Hostlet frontmatter and guardrails', () => {
+test('the bundled skills directory exposes both travel and travel-research skills with valid Hostlet frontmatter and guardrails', () => {
   const h = createHarness({});
   try {
-    const skillDir = h.hooks.get('skills.dirs')?.() as string;
-    assert.ok(skillDir && existsSync(skillDir), 'skills.dirs hook should return an existing directory');
+    const [skillDir] = h.skillDirs;
+    assert.ok(skillDir && existsSync(skillDir), 'the registered skills directory should exist');
 
     // Mirror Hostlet skills plugin frontmatter extraction (single-line name/description fields)
     const parseFrontmatter = (text: string) => {

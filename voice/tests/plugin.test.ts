@@ -28,6 +28,7 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
   const roster = [{ id: 'm1', kind: 'agent', name: 'Clay', handle: 'claude', enabled: true },
     { id: 'm2', kind: 'agent', name: 'Vela', handle: 'astra', enabled: true }];
   const services: Record<string, any> = {
+    instances: { resolveKey: async (id: string) => keys.get(id) },
     entry: {
       op: (d: any) => { ops.set(d.name, d); return () => {}; },
       route: (m: string, p: string, h: Handler) => { routes.set(`${m} ${p}`, h); return () => {}; },
@@ -59,10 +60,8 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
     get: (n: string) => services[n],
     effect: () => {},
     on: () => {},
-    hook: () => {},
-    runtime: { has: () => false, serial: async (hook: string, { id }: { id: string }) => {
-      assert.equal(hook, 'key.resolve'); return [keys.get(id)];
-    } },
+    when: () => () => {},
+    runtime: { has: () => false },
   } as any;
   const plugin = voicePlugin(home, ext, { fetch: fetchImpl, exec });
   (plugin.start as any)(ctx);
