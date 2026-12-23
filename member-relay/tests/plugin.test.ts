@@ -114,6 +114,25 @@ test('manual approved switch rotates the key, keeps the model, retries, never re
   assert.equal(t.members.get(ann.id)!.key, key.id, 'nothing switches back');
 });
 
+test('a switch with retry also retries the member\'s other pending failures from before it', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  const other = t.topics.create({ title: 'another topic' });
+  failuresLeft = 2;
+  const turn = await sendFailing(t, { ann, topic });
+  await sendFailing(t, { ann, topic: other });
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length, 2, 'one used-up pool, two topics');
+  await entry.invoke('relay.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'notify' }], false) });
+  const result = await entry.invoke('relay.switch_credential', {
+    memberId: ann.id, topicId: topic.id, replyId: turn.replyId, turnId: turn.id, keyId: key.id, retry: true,
+  }) as { outcome: string };
+  assert.match(result.outcome, /另重试 1 条/);
+  for (const one of [topic, other])
+    await until(() => t.a2a.turns(one.id, { memberId: ann.id }).some((item) => item.status === 'completed'), 'retry completes in ' + one.title);
+  await until(() => t.host.runtime.get('memberHealth').status(ann.id, 'owner').failures.length === 0, 'no failure left behind');
+});
+
 test('a switch clears a model the new credential cannot confirm instead of keeping it', async (ctx) => {
   const { t, entry } = await installed();
   ctx.after(() => t.close());

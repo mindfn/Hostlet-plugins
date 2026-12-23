@@ -51,7 +51,7 @@
 |---|---|
 | `relay.policy_save` | 整组替换策略与授权（`agent: approve`，`loosen: owner`）。批准后插件以机主身份执行 |
 | `relay.candidates` | 只读：现算一件工作可换的授权凭证、可接手的成员及排序理由 |
-| `relay.switch_credential` | 换凭证（可指定 `keyId`/`model`），可选 `retry` 原位重试；没有失败时不可 retry |
+| `relay.switch_credential` | 换凭证（可指定 `keyId`/`model`），可选 `retry` 原位重试：这条失败连同该成员换之前其余待处理的失败一起重试；没有失败时不可 retry |
 | `relay.handoff` | 失败工作（`replyId`+`turnId`）或在做规划（`planId`）转交 |
 | `relay.policies` / `relay.runs` | 只读：策略摘要（成员看不到凭证引用）与最近执行记录 |
 | `relay.work` | 只读（机主）：一个主题里未处理的失败、可接手成员与在做规划 |

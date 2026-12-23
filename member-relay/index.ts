@@ -283,6 +283,10 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
         if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
         check();
+        // Every failure still pending before the switch ran on the old credential: one used-up pool usually fails the
+        // member in several topics at once, and the switch is global, so they are all retried together (lang, A in
+        // #chat-top_mwu4u4gr9c822e5d/msg_mxzthfvw9656c880).
+        const before = health().status(member.id, OWNER_ID).failures.map(({ replyId, turnId }) => ({ replyId, turnId }));
         await entry.invoke('members.save', { id: member.id, key: keyId, ...(model !== undefined ? { options: { model } } : {}) }, {});
         switches.set(member.id, Date.now());
         saveSwitches();
@@ -290,11 +294,14 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         if (input.retry && resolved.failure) {
           // A switch already committed: a failing or skipped retry is a partial result the owner must see,
           // never a fallthrough into another write.
+          const own = resolved.failure.replyId;
+          const attempts = [resolved.failure, ...before.filter((one) => one.replyId !== own)];
           try {
-            const retried = await entry.invoke('member_health.retry', {
-              memberId: member.id, attempts: [{ replyId: resolved.failure.replyId, turnId: resolved.failure.turnId }],
-            }, {}) as { started: string[]; queued: string[]; skipped: { replyId: string; reason: string }[] };
-            outcome = retried.started.length ? '已换凭证并重试' : retried.queued.length ? '已换凭证，重试排队' : '已换凭证，但重试未生效';
+            const retried = await entry.invoke('member_health.retry', { memberId: member.id, attempts }, {}) as
+              { started: string[]; queued: string[]; skipped: { replyId: string; reason: string }[] };
+            outcome = retried.started.includes(own) ? '已换凭证并重试' : retried.queued.includes(own) ? '已换凭证，重试排队' : '已换凭证，但重试未生效';
+            const others = [...retried.started, ...retried.queued].filter((id) => id !== own).length;
+            if (others) outcome += `，另重试 ${others} 条之前的失败`;
           } catch {
             outcome = '已换凭证，但重试出错';
           }
