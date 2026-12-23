@@ -33,9 +33,19 @@ export class BridgeStore {
       'CREATE INDEX IF NOT EXISTS outbound_due ON outbound(state,due);' +
       'CREATE TABLE IF NOT EXISTS sent(member TEXT, host TEXT, part INTEGER, external TEXT NOT NULL, PRIMARY KEY(member,host,part), UNIQUE(member,external));' +
       'CREATE INDEX IF NOT EXISTS sent_external ON sent(external);' +
-      'CREATE TABLE IF NOT EXISTS binding_settings(member TEXT PRIMARY KEY, topic TEXT NOT NULL);'
+      'CREATE TABLE IF NOT EXISTS binding_settings(member TEXT PRIMARY KEY, topic TEXT NOT NULL);' +
+      'CREATE TABLE IF NOT EXISTS last_pushed(member TEXT PRIMARY KEY, topic TEXT NOT NULL, message TEXT NOT NULL);'
     );
   }
+  /** The latest Hostlet message sent to this chat in its current topic: what an unquoted reply there answers. */
+  lastPushed(member: string, topic: string) {
+    const row = this.db.prepare('SELECT topic, message FROM last_pushed WHERE member=?').get(member) as { topic: string; message: string } | undefined;
+    return row?.topic === topic ? row.message : undefined;
+  }
+  pushed(member: string, topic: string, message: string) {
+    this.db.prepare('INSERT INTO last_pushed(member,topic,message) VALUES(?,?,?) ON CONFLICT(member) DO UPDATE SET topic=excluded.topic, message=excluded.message').run(member, topic, message);
+  }
+  forgetPushed(member: string) { this.db.prepare('DELETE FROM last_pushed WHERE member=?').run(member); }
   close() { this.db.close(); }
 
   // Only the binding table authorizes a manual conversation to receive from a topic.
@@ -102,7 +112,12 @@ export class BridgeStore {
 
   enqueue(member: string, topic: string, host: string, text: string, credential?: string) {
     this.db.prepare('INSERT INTO outbound(member,topic,host,text,credential) VALUES(?,?,?,?,?) ' +
-      'ON CONFLICT(member,host) DO UPDATE SET credential=COALESCE(outbound.credential,excluded.credential)').run(member, topic, host, text, credential ?? null);
+      'ON CONFLICT(member,host) DO UPDATE SET credential=COALESCE(outbound.credential,excluded.credential), ' +
+      "state=CASE WHEN outbound.state='signing' THEN 'queued' ELSE outbound.state END").run(member, topic, host, text, credential ?? null);
+  }
+  /** Keep firstTry and the provider's deduplication deadline if a retry resumes after signing. */
+  holdForSigners(row: OutgoingRow) {
+    this.db.prepare("UPDATE outbound SET state='signing', text='', error=NULL WHERE member=? AND host=? AND state='queued'").run(row.member, row.host);
   }
   next(now: number) {
     return this.db.prepare("SELECT * FROM outbound WHERE state='queued' AND due<=? ORDER BY rowid LIMIT 1").get(now) as OutgoingRow | undefined;

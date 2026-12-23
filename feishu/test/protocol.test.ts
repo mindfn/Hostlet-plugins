@@ -97,4 +97,3 @@ test('binding identity survives renaming and secret rotation, and separates regi
   assert.throws(() => bindingsFrom([route, route]), /绑定一次/);
   assert.equal(domain('lark'), 'https://open.larksuite.com');
 });
-

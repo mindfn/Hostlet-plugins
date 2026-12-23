@@ -20,7 +20,7 @@ export default function feishu(home: Home, ext: ExternalPluginContext): Plugin {
       const bindings = bindingsFrom(config.bindings ?? []);
       const scanned = readScannedApp(ext.secrets.get('registeredApp'));
       if (scanned) bindings.push({ topicId: scanned.topicId, name: scanned.region === 'lark' ? 'Lark 单聊' : '飞书单聊',
-        recipient: { type: 'open_id', id: scanned.openId } });
+        recipient: { type: 'open_id', id: scanned.openId }, owner: true });
       const mode = config.mode === 'webhook' ? 'webhook' : 'websocket';
       let state = 'unconfigured';
       let bridge: Bridge | undefined;

@@ -4,8 +4,9 @@ import {
   ApiError, FEISHU_FILE_MAX_BYTES, FEISHU_IMAGE_MAX_BYTES, inboundText, inferFeishuFileType, namespace, parseMessage,
   type Account, type Binding, type FeishuApi, type Inbound, type InboundMedia,
 } from './feishu.ts';
+import { approvalSummary, awaitingSigners, isApproval, isOwnerApproval } from '../../shared/im-cards.mts';
 import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
-import { TopicRouter } from '../../shared/im-routing.mts';
+import { discardedRepliesNotice, TopicRouter } from '../../shared/im-routing.mts';
 import type { BridgeStore, IncomingRow, OutgoingRow } from './store.ts';
 
 type Route = { binding: Binding; member: PluginMember; router: TopicRouter; tail: Promise<void> };
@@ -38,6 +39,7 @@ export class Bridge {
   private readonly store: BridgeStore;
   private readonly api: FeishuApi;
   private readonly allowProactivePush: boolean;
+  private readonly appId: string;
   private readonly byChat = new Map<string, Route>();
   private readonly byMember = new Map<string, Route>();
   private readonly direct?: Route;
@@ -46,7 +48,7 @@ export class Bridge {
   private running?: Promise<void>;
 
   constructor(ctx: Ctx, store: BridgeStore, api: FeishuApi, account: Account, bindings: Binding[], allowProactivePush: boolean) {
-    this.ctx = ctx; this.store = store; this.api = api;
+    this.ctx = ctx; this.store = store; this.api = api; this.appId = account.appId;
     this.allowProactivePush = allowProactivePush;
     const host = { topics: ctx.get('topics'), a2a: ctx.get('a2a'), members: ctx.get('members'), config: ctx.get('config') };
     const profiles = [...host.members.list(), ...host.members.people()];
@@ -63,13 +65,16 @@ export class Bridge {
       const member = host.members.register(ctx, {
         namespace: ns, name, handle, color: { primary: '#176b85' },
         needsHandling: true, suggest: false,
+        // Only the scanned owner's own single chat is the owner's own words; hand-filled chats and groups are not.
+        ...(binding.owner && { ownerAlias: true as const }),
         receive: ({ message, credential }) => this.queue(route, message, credential),
       });
       const profile = host.members.get(member.id)!;
       handles.set(profile.handle, member.id);
       names.set(profile.name, member.id);
       const state = store.routes.open(member.id, binding.topicId);
-      const discard = (oldTopic: string) => store.discard(member.id, oldTopic);
+      // A new topic starts with nothing pushed: an unquoted reply there answers nothing until something is sent.
+      const discard = (oldTopic: string) => { store.forgetPushed(member.id); return store.discard(member.id, oldTopic); };
       const router = new TopicRouter(host, member.id, state, discard);
       const route: Route = { binding, member, router, tail: Promise.resolve() };
       if (binding.recipient.type === 'chat_id' && binding.topicId) {
@@ -83,8 +88,7 @@ export class Bridge {
           const result = router.select(topicId, (notice) => this.notify(route, notice));
           // The owner can configure a group before its member is admitted to the destination.
           if (!result.ok && state.activeTopicId !== topicId) state.select(topicId, (old) => {
-            const oldTitle = old && host.topics.get(old)?.title;
-            const dropped = old ? '「' + (oldTitle || old) + '」中未送达的 ' + discard(old) + ' 条回信已丢弃。' : '';
+            const dropped = old ? discardedRepliesNotice(host.topics.get(old)?.title || old, discard(old)) : '';
             this.notify(route, '设置的当前主题不可用。' + dropped);
           });
         });
@@ -132,6 +136,9 @@ export class Bridge {
     if (!this.active(route, message.topicId) || !published(message) || message.from.kind !== 'member' ||
         this.byMember.has(message.from.id)) return false;
     if (!isPublic(message) && !(Array.isArray(message.visibility) && message.visibility.includes(memberId))) return false;
+    // Neither a direct mention nor an IM-origin thread can bypass the owner and signing checks.
+    if (message.parts.some(isApproval)) return this.allowProactivePush && !!route.binding.owner &&
+      message.parts.every((part) => !isApproval(part) || isOwnerApproval(part));
     if (this.allowProactivePush && credential && message.to.includes(memberId)) return true;
     const head = message.thread && this.reader(route).get(message.thread);
     return !!head && !head.deletedAt && head.topicId === message.topicId && head.thread === null && head.from.id === memberId;
@@ -206,8 +213,12 @@ export class Bridge {
       return;
     }
     if (anchor && anchor.topic !== currentTopic.id) return;
-    const currentSource = anchor && this.reader(route).get(anchor.host);
-    if (anchor && (!currentSource || currentSource.topicId !== currentTopic.id)) return;
+    const quotedSource = anchor && this.reader(route).get(anchor.host);
+    if (anchor && (!quotedSource || quotedSource.topicId !== currentTopic.id)) return;
+    // No quote: the reply answers the latest message pushed to this chat in this topic.
+    const latest = !input.parent ? this.store.lastPushed(member.id, currentTopic.id) : undefined;
+    const pushedSource = latest ? this.reader(route).get(latest) : undefined;
+    const currentSource = quotedSource || (pushedSource?.topicId === currentTopic.id ? pushedSource : undefined);
     const body = [text, ...fallbacks].filter(Boolean).join('\n');
     const content = input.group ? [body, '（飞书群成员 ' + input.sender + '）'].filter(Boolean).join('\n\n') : body;
     if (!content && !attachments.length) return;
@@ -235,7 +246,8 @@ export class Bridge {
   private queue(route: Route, message: Message, credential?: string) {
     if (!this.canForward(route, message, credential)) return;
     const author = this.ctx.get('members').get(message.from.id)?.name ?? message.from.id;
-    const text = message.content.trim() ? author + '\n' + message.content : '';
+    // Resolve approvals from the current card at delivery. Never persist the host's full card text.
+    const text = !message.parts.some(isApproval) && message.content.trim() ? author + '\n' + message.content : '';
     this.store.enqueue(route.member.id, message.topicId, message.id, text, credential);
     this.wake();
   }
@@ -269,7 +281,8 @@ export class Bridge {
     const source = control ? undefined : this.source(route, row);
     // Settings-managed replies must still belong to the configured context, including after an upgrade.
     if (control ? row.topic !== this.controlTopic(route) : !source) {
-      this.store.finish(row, 'skipped');
+      if (!control && this.reader(route).get(row.host)?.parts.some(awaitingSigners)) this.store.holdForSigners(row);
+      else this.store.finish(row, 'skipped');
       return;
     }
     const now = Date.now();
@@ -291,8 +304,11 @@ export class Bridge {
   }
 
   private async deliver(route: Route, source: Message | undefined, row: OutgoingRow) {
+    // This also replaces full-text snapshots left in the outbox by older versions.
+    const card = source?.parts.find(isOwnerApproval);
+    const text = card ? approvalSummary(card, this.ctx.get('members').get(card.by)?.name ?? card.by) : row.text;
     const parts: OutboundPart[] = [
-      ...(row.text.trim() ? chunks(row.text).map((text): OutboundPart => ({ kind: 'text', text })) : []),
+      ...(text.trim() ? chunks(text).map((text): OutboundPart => ({ kind: 'text', text })) : []),
       ...(source?.attachments.map((path): OutboundPart => ({ kind: 'attachment', path })) ?? []),
     ];
     const parent = (source?.replyTo && this.store.external(row.member, source.replyTo))
@@ -333,6 +349,8 @@ export class Bridge {
       this.store.savePart(row, i, id);
     }
     this.store.finish(row, 'sent');
+    // The latest message this chat was shown in its topic: an unquoted reply answers it.
+    if (source) this.store.pushed(row.member, source.topicId, source.id);
   }
 
   conversations() {

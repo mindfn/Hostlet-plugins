@@ -4,7 +4,8 @@ import { fetchBoundedBytes, MediaSizeError, sniffImageExt } from '../../shared/i
 export type Region = 'feishu' | 'lark';
 export type Account = { region: Region; appId: string; appSecret: string };
 export type Recipient = { type: 'chat_id' | 'open_id'; id: string };
-export type Binding = { recipient: Recipient; topicId?: string; name: string };
+/** `owner`: the single chat of the person who scanned the app into this host (verified), not a hand-filled id. */
+export type Binding = { recipient: Recipient; topicId?: string; name: string; owner?: true };
 export const domain = (region: Region) => region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 export const FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const FEISHU_FILE_MAX_BYTES = 30 * 1024 * 1024;

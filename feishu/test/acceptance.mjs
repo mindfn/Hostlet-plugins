@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { RegistrationFixture, qrAppId, qrSecret, scanner } from './registration-fixture.mjs';
+import { signingCards } from '../../shared/test-im-cards.mts';
 import { installEchoAdapter } from '../../shared/test-echo.mjs';
 
 const require = createRequire(import.meta.url);
@@ -276,7 +277,7 @@ try {
   assert.ok(!timeline(one).some((m) => m.id === privateAnswer.id));
   assert.ok(!outbound('机主限定') && !outbound('隐藏通知'));
   const groupHead = timeline(two).find((m) => m.from.id === group && m.content.includes('群内提问'));
-  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, thread: groupHead.id, turnId: 'turn_fixture', read: [] });
+  const pending = host.runtime.get('messages').openReply({ topicId: two, memberId: echo.id, replyTo: groupHead.id, turnId: 'turn_fixture' });
   host.runtime.get('messages').closeReply(pending.id, { status: 'failed', content: '失败草稿', parts: [] });
   host.runtime.get('messages').reopenReply(pending.id, 'retry_fixture');
   host.runtime.get('messages').closeReply(pending.id, { status: 'completed', content: '重试完成', parts: [] });
@@ -475,13 +476,74 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
+    // Only the scanned single chat is declared as the owner's own; hand-filled chats and groups are not.
+    assert.ok(host.runtime.get('members').ownerAliases().includes(memberId));
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
-    const message = timeline(topicId).find((m) => m.content === text);
+    const message = await until(() => timeline(topicId).find((m) => m.content === text), 'scanner message');
     assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
     const followup = region + ' 引用回信';
-    await say(topicId, followup, [memberId], message.id);
+    const followMessage = (await say(topicId, followup, [memberId], message.id)).message;
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
+    await delay(200);
+    // Without a Feishu quote, a reply answers the latest message pushed to this chat in this topic.
+    const unquoted = region + ' 不带引用的回复';
+    await sendFrame(event('om_' + region + '_plain', chat, unquoted));
+    const plainReply = await until(() => timeline(topicId).find((m) => m.content === unquoted), 'unquoted reply');
+    assert.equal(plainReply.replyTo, followMessage.id);
+    const echoMember = host.runtime.get('members').list().find((m) => m.adapter === 'echo');
+    // The latest pushed is a pending approval card: an unquoted yes answers it, and the owner's words settle it once.
+    const entry = host.runtime.get('entry'), membersService = host.runtime.get('members');
+    const requester = membersService.list().find((m) => m.adapter === 'echo') ?? membersService.save({ name: 'Echo ' + region, handle: 'echo-' + region, adapter: 'echo' });
+    const target = membersService.save({ name: 'Target ' + region, handle: 'target-' + region, adapter: 'echo' });
+    const cursor = attempts.length;
+    const signing = signingCards(host.runtime.get('cards'), topicId, requester.id, target.id);
+    const reviews = () => attempts.slice(cursor).filter((m) => m.text.includes('会签验收'));
+    const asked = String(await entry.say('members.save', { id: target.id, options: { effort: 'high' } }, { member: requester, topicId, why: '验收' }));
+    const cardId = asked.match(/msg_[a-z0-9]+/)[0];
+    const summary = await until(() => attempts.slice(cursor).find((m) => m.text.includes('修改成员设置')), 'approval card pushed to the chat');
+    assert.ok(summary.text.startsWith('【审批】' + requester.name + ' 提请：修改成员设置'));
+    assert.match(summary.text, /理由：验收/);
+    assert.match(summary.text, /回复「可以」批准，「不行」拒绝/);
+    assert.doesNotMatch(summary.text, /JSON|[{}]|effort|cards\.answer|values/);
+    await delay(200);
+    assert.equal(reviews().length, 0);
+    // Both regions use this topic and the same short answer. Only accept a new message from this chat.
+    const original = host.runtime.get('cards').get(cardId);
+    const yes = '可以';
+    await sendFrame(event('om_' + region + '_yes', chat, yes));
+    const yesReply = await until(() => timeline(topicId).find((m) =>
+      m.seq > original.seq && m.from.id === memberId && m.content === yes), 'owner yes');
+    assert.equal(yesReply.replyTo, cardId);
+    // An ordinary message replied to answers no card; the reply to the card answers it as the owner.
+    const rev = original.parts[0].rev;
+    await assert.rejects(entry.say('cards.answer', { id: cardId, rev, approved: true, on: plainReply.id }, { member: requester, topicId }), /不是直接回复这张卡/);
+    assert.match(String(await entry.say('cards.answer', { id: cardId, rev, approved: true, on: yesReply.id }, { member: requester, topicId })), /已按机主原话批准/);
+    await until(() => membersService.get(target.id).options?.effort === 'high', 'approved change applied');
+    signing.block();
+    await until(() => reviews().length >= 2, 'blocked reviews reach the owner');
+    assert.equal(reviews().length, 2);
+    for (const review of reviews()) {
+      assert.match(review.text, /会签验收\n目标：候选提交\n会签已停止，待你裁决/);
+      assert.doesNotMatch(review.text, /JSON|payload|cards\.answer|values/);
+    }
+    const named = reviews().find((m) => m.text.includes('提请：会签验收'));
+    const quoted = await until(() => sent.find((m) => m.uuid === named.uuid), 'first review receipt');
+    await sendFrame(event('om_' + region + '_no', chat, '不行', quoted.id));
+    const no = await until(() => timeline(topicId).find((m) =>
+      m.seq > yesReply.seq && m.from.id === memberId && m.content === '不行'), 'owner rejection');
+    assert.equal(no.replyTo, signing.ids[0]);
+    const blocked = host.runtime.get('cards').get(no.replyTo).parts[0];
+    assert.match(String(await entry.say('cards.answer', { id: no.replyTo, rev: blocked.rev, approved: false, on: no.id },
+      { member: requester, topicId })), /已按机主原话拒绝/);
+    passed(region + ' 成员会签期间不推送，阻断后推送摘要，机主短回复批准和引用拒绝均关联原卡');
+    // After switching topics, nothing has been pushed there yet: a reply answers nothing.
+    const elsewhere = host.runtime.get('topics').create({ title: region + ' 切换后的主题' });
+    assert.equal((await http('/api/plugins/feishu/route/select', { conversation: memberId, topicId: elsewhere.id })).state, 'done');
+    const fresh = region + ' 切换后第一句';
+    await sendFrame(event('om_' + region + '_fresh', chat, fresh));
+    const freshReply = await until(() => timeline(elsewhere.id).find((m) => m.content === fresh), 'reply after switching');
+    assert.equal(freshReply.replyTo, null);
 
     await afterConfigReload(() => qr('disconnect'));
     assert.equal((await status()).state, 'unconfigured');
@@ -556,9 +618,9 @@ async function verifyDynamicRouting() {
   assert.equal(await active(dm), old);
   assert.ok(!timeline(old).some((message) => message.content === search));
   const selection = '/use 1';
-  await command('om_route_switch', selection, /原私聊」中未送达的 2 条回信已丢弃/);
+  const receipt = await command('om_route_switch', selection, /^已切到/);
+  assert.equal(receipt, '已切到「路由验收 › 切换目标」。原主题「路由验收 › 原私聊」中 2 条未送达的回信已丢弃。');
   assert.equal(await active(dm), next);
-  const notices = sent.filter((m) => m.text.includes('未送达的 2 条')).length;
   await incoming('om_route_switch', scanChat, selection);
   rejectWord = undefined;
   await host.stop(); host = undefined; await start();
@@ -571,7 +633,7 @@ async function verifyDynamicRouting() {
   await say(old, '旧主题后续公开发言');
   await say(next, '只回到新主题单聊', [], timeline(next).find((m) => m.content === '/未知命令').id);
   assert.equal((await until(() => outbound('只回到新主题单聊'), '当前主题出站')).parent, 'om_route_plain');
-  assert.equal(sent.filter((m) => m.text.includes('未送达的 2 条')).length, notices);
+  assert.equal(sent.filter((m) => m.chat === scanner && m.text === receipt).length, 1);
   assert.ok(!outbound('模拟旧主题投递失败') && !outbound('旧主题后续公开发言'));
   passed('搜索主题并按编号切换、命令去重、旧主题两条待发事务清除、重启后选择保留、旧引用隔离和未知命令投主线');
 
@@ -580,7 +642,7 @@ async function verifyDynamicRouting() {
   assert.match(unavailable, /最近活跃的主题/);
   assert.ok(!unavailable.includes(next) && !unavailable.includes(forbidden));
   assert.ok(!timeline(next).some((m) => m.content.includes('归档后拒收')));
-  await command('om_route_by_id', '/use ' + old, /已切到「路由验收 › 原私聊」/);
+  await command('om_route_by_id', '/use ' + old, /^已切到「路由验收 › 原私聊」$/);
   await incoming('om_route_archived', scanChat, '归档后拒收的来信');
   assert.ok(!timeline(old).some((m) => m.content.includes('归档后拒收')));
   const denied = await select(dm, forbidden);
@@ -597,9 +659,10 @@ async function verifyDynamicRouting() {
   assert.ok(!removed.includes(created));
   topics().remove(created);
   await command('om_route_deleted', '/where', /当前主题不可用/);
+  const beforeRestore = sent.length;
   const restored = await select(dm, old);
   assert.equal(restored.state, 'done');
-  await until(() => sent.some((m) => m.chat === scanner && m.text.includes('私聊创建的路由主题') && m.text.startsWith('已切到「路由验收 › 原私聊」')), '设置切换后的 IM 通知');
+  await until(() => sent.slice(beforeRestore).some((m) => m.chat === scanner && m.text === '已切到「路由验收 › 原私聊」'), '设置切换后只通知目标主题');
   const config = host.runtime.get('config');
   const previousDefault = config.get('settings', 'a2a.defaultMember');
   await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': echo.id } }, 'PUT');
@@ -701,6 +764,20 @@ async function verifyDynamicRouting() {
     assert.ok(!timeline(topic).some((m) => /^\/(where|topics|use|new|help|members)\b|^当前主题不可用|^已切到/.test(m.content)));
   }
   passed('群内点名和绑定表权限、设置中按会话切换、IM 命令与答复均未进入主题');
+
+  // A binding table can name a destination before the member is admitted.
+  const groupMessage = timeline(groupTopic).find((m) => m.from.id === group && m.content.includes('群聊仍按表接入'));
+  rejectWord = '群聊切换前未送达的回信';
+  await say(groupTopic, rejectWord, [], groupMessage.id);
+  await until(() => attempts.some((m) => m.text.includes(rejectWord)), '群聊回信等待重试');
+  const beforeChange = sent.length;
+  await configure({ bindings: JSON.stringify(rows.map((row) => ({ ...row, topicId: forbidden }))) });
+  const notice = (chat) => sent.slice(beforeChange).find((m) => m.chat === chat && m.text.startsWith('设置的当前主题不可用。'));
+  assert.equal((await until(() => notice(rows[0].chatId), '手填单聊无待发回信')).text, '设置的当前主题不可用。');
+  assert.equal((await until(() => notice(rows[1].chatId), '手填群聊丢弃一条回信')).text,
+    '设置的当前主题不可用。原主题「原群聊」中 1 条未送达的回信已丢弃。');
+  rejectWord = undefined;
+  passed('绑定表目标不可用时，只有实际丢弃回信的会话报告原主题和条数');
 }
 
 async function verifyAttachments() {

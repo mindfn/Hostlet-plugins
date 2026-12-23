@@ -8,6 +8,7 @@ interface Pending { id: string; floor: string | null; control: string | null; re
 type SendResult = { state: 'sent'; providerId?: string } | { state: 'failed'; reason: string };
 const OUTBOX_CLOSED = 1;
 const OUTBOX_SENT = 2;
+const OUTBOX_SIGNING = 3;
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -27,6 +28,9 @@ export class Store {
         );
         CREATE TABLE IF NOT EXISTS inbound (
           provider_id TEXT PRIMARY KEY, floor TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS last_pushed (
+          slot INTEGER PRIMARY KEY CHECK (slot = 1), topic TEXT NOT NULL, message TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS inbound_floor ON inbound (floor);
         CREATE TABLE IF NOT EXISTS outbox (
@@ -52,7 +56,7 @@ export class Store {
       `);
       if (this.db.prepare('SELECT session FROM state WHERE slot = 1').get()?.session !== sessionId) {
         this.transaction(() => {
-          this.db.exec('DELETE FROM inbound; DELETE FROM outbox_parts; DELETE FROM outbox; DELETE FROM state');
+          this.db.exec('DELETE FROM inbound; DELETE FROM outbox_parts; DELETE FROM outbox; DELETE FROM last_pushed; DELETE FROM state');
           this.db.prepare('INSERT INTO state (slot, session) VALUES (1, ?)').run(sessionId);
         });
       }
@@ -77,6 +81,20 @@ export class Store {
   session() {
     return this.db.prepare('SELECT cursor, context_token AS context FROM state WHERE slot = 1').get() as
       { cursor: string; context: string | null };
+  }
+
+  /** The latest Hostlet message sent to this chat in its current topic: what an unquoted reply there answers. */
+  lastPushed(topicId: string): string | undefined {
+    const row = this.db.prepare('SELECT topic, message FROM last_pushed WHERE slot = 1').get() as { topic: string; message: string } | undefined;
+    return row?.topic === topicId ? row.message : undefined;
+  }
+
+  pushed(topicId: string, messageId: string) {
+    this.db.prepare('INSERT INTO last_pushed (slot, topic, message) VALUES (1, ?, ?) ON CONFLICT(slot) DO UPDATE SET topic = excluded.topic, message = excluded.message').run(topicId, messageId);
+  }
+
+  forgetPushed() {
+    this.db.prepare('DELETE FROM last_pushed').run();
   }
 
   advance(cursor: string) {
@@ -111,8 +129,13 @@ export class Store {
   }
 
   queue(id: string, floor: string | null, credential?: string) {
-    this.db.prepare('INSERT INTO outbox (id, floor, credential) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING')
-      .run(id, floor, credential ?? null);
+    this.db.prepare('INSERT INTO outbox (id, floor, credential) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET done = 0 WHERE done = ?')
+      .run(id, floor, credential ?? null, OUTBOX_SIGNING);
+  }
+
+  /** Keep retry history until the same card comes back for the owner to decide. */
+  holdForSigners(id: string) {
+    this.db.prepare('UPDATE outbox SET done = ? WHERE id = ? AND done = 0').run(OUTBOX_SIGNING, id);
   }
 
   /** Enqueue a direct WeChat response inside the caller's route or inbound transaction. */
