@@ -1,12 +1,12 @@
 pluginId: member-relay
-version: 0.1.2
+version: 0.2.0
 hostlet: '>=0.1.0-alpha.9'
 name: "成员续借"
 description:
-  default: 成员因账号额度或服务商故障失败时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
+  default: 成员回合失败且所用额度池已满时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
   translations:
-    zh: 成员因账号额度或服务商故障失败时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
-    en: When a member fails on account quota or provider errors, rotate to owner-authorized credentials, hand off to a healthy member or retry, per owner-approved policies; each action is also callable on its own.
+    zh: 成员回合失败且所用额度池已满时，按机主批准的策略换用已授权凭证、转交健康成员或重试；动作也可由人或成员单独调用。
+    en: When a member's turn fails while its quota pool is used up, rotate to owner-authorized credentials, hand off to a healthy member or retry, per owner-approved policies; each action is also callable on its own.
 # Directory holding pdl.json and the view module.
 console: console
 # Policies scope themselves with explicit guards: there is no per-topic on/off.

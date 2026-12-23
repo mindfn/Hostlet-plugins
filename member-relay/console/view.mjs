@@ -68,7 +68,7 @@ export default function (ui) {
             failures.push({
               key: member.memberId + '/' + failure.replyId,
               title: member.name,
-              sub: (failure.failure === 'account' ? '账号' : '服务商') + ' · ' + failure.replyId,
+              sub: (failure.reason ? failure.reason.slice(0, 80) + ' · ' : '') + failure.replyId,
               work: { memberId: member.memberId, replyId: failure.replyId, turnId: failure.turnId },
             });
           }

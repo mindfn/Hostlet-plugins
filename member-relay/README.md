@@ -1,10 +1,10 @@
 # member-relay 成员续借
 
-成员因为账号额度用完（account）或服务商、模型故障（provider）失败时，按**机主批准的策略**自动或手动执行三件事之一：换一把已授权的凭证、把工作转交给健康成员、原位重试。设计见 RFC《成员续借》。
+成员回合失败后，可以手动或按**机主批准的策略**自动执行三件事之一：换一把已授权的凭证、把工作转交给健康成员、原位重试。失败本身不分原因，自动策略只看成员当前所用模型的额度池是否已满（`issue.quotaFull`），不读报错原文。设计见 RFC《成员续借》。
 
 ## 安装
 
-在控制台「插件」面板里按目录安装（Install from directory，需机主批准），或由机主调 `host.plugin_install`（`source: { kind: 'local-directory', path }`）。依赖宿主 SDK 的 `memberHealth.status` 接口。
+在控制台「插件」面板里按目录安装（Install from directory，需机主批准），或由机主调 `host.plugin_install`（`source: { kind: 'local-directory', path }`）。依赖宿主 SDK 的 `memberHealth.status` 与 `quotaWindowsFor`（额度窗口按模型分池）。
 
 安装后没有默认启用的策略：必须用 `relay.policy_save` 整组提交并由机主在审批卡上批准才开始工作。
 
@@ -24,8 +24,8 @@
 ```jsonc
 {
   "policies": [{
-    "id": "ann-account", "enabled": true, "dryRun": false,
-    "when": { "path": "issue.failure", "equals": "account" },
+    "id": "ann-quota", "enabled": true, "dryRun": false,
+    "when": { "path": "issue.quotaFull", "equals": true },
     "actions": [
       { "kind": "switch_credential", "retry": true },
       { "kind": "handoff", "preferMemberIds": ["mem_…"] },
@@ -40,6 +40,8 @@
   }]
 }
 ```
+
+策略条件可读 `member.id`、`member.adapter`、`issue.quotaFull`（失败成员所用模型的额度池此刻是否已满；读不到额度时为 `null`）、`issue.reason`（失败原文，仅供展示，不要据此判断原因）、`issue.topicId`、`topic.id`。每次处理只在有策略覆盖时读一次该成员的额度。
 
 动作按顺序尝试：前一个生效就不再做后面的；什么都不生效落到最后一个（通常是 `notify`）。`guard` 必须至少限定成员、客户端或主题之一才能启用。
 
@@ -56,7 +58,7 @@
 
 ## 候选排序
 
-接手成员：先 `preferMemberIds`，再同模型系列（`models` 服务的系列有交集），再按编号。复核场景相反：排除作者全部系列，作者不明不自动转交。接手者必须能看到工作的全部出处（原楼、线程、上下文、关联规划源头），看不到私密出处的一律排除。凭证候选：仅授权引用，排除当前凭证、额度已满（本地快照，不探测）、未登录或未验证隔离的托管账号；账号类失败时还跳过与失败成员共用同一把凭证的候选。
+接手成员：先 `preferMemberIds`，再同模型系列（`models` 服务的系列有交集），再按编号。复核场景相反：排除作者全部系列，作者不明不自动转交。接手者必须能看到工作的全部出处（原楼、线程、上下文、关联规划源头），看不到私密出处的一律排除。凭证候选：仅授权引用，排除当前凭证、成员所用模型的池已满（本地快照，不探测）、未登录或未验证隔离的托管账号。接手成员同样按各自模型的池排除额度已满者，所以与失败成员同账号、但跑在另一个池上的成员仍可接手。
 
 ## 数据
 

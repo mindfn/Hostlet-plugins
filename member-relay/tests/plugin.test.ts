@@ -10,9 +10,14 @@ const pkg = realpathSync(new URL('..', import.meta.url));
 const owner = { kind: 'member', id: 'owner' } as const;
 type T = Awaited<ReturnType<typeof testHost>>;
 
-// A no-network fixture client: a turn carrying `!fail` ends once as an account failure, everything else
-// answers OK. `options` is overridden because echo's would look outward; append is refused.
+// A no-network fixture client: a turn carrying `!fail` fails once, everything else answers OK. `options` is
+// overridden because echo's would look outward; append is refused. Its local login has two pools: A (fixture-x,
+// and any member without a model) is used up, B (fixture-y) is free. A credential's own account is free.
 let failuresLeft = 1;
+const fixtureQuota = async (ctx?: { key?: unknown }) => ctx?.key ? [] : [
+  { label: 'A', usedPercent: 100, models: ['fixture-x'] },
+  { label: 'B', usedPercent: 10, models: ['fixture-y'] },
+];
 const fixtureOpen = (ctx: InstanceContext): Instance => ({
   async start() { return 'session-' + Math.random().toString(36).slice(2); },
   send(input) {
@@ -23,7 +28,7 @@ const fixtureOpen = (ctx: InstanceContext): Instance => ({
       if (!fail) ctx.emit({ type: 'text', turn: input.turnId, delta: 'OK' });
       ctx.emit({
         type: 'turn_end', turn: input.turnId, outcome: fail ? 'failed' : 'completed',
-        ...(fail ? { error: 'fixture account exhausted', failure: 'account' as const } : {}),
+        ...(fail ? { error: 'fixture call failed' } : {}),
       });
     }, pace);
   },
@@ -44,6 +49,7 @@ async function installed() {
     append: false,
     options: async () => [{ key: 'model', kind: 'string', label: 'Model', options: [{ value: 'fixture-x', label: 'Fixture X' }] }],
     open: fixtureOpen,
+    quota: fixtureQuota,
   } as never);
   await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: pkg } });
   const plugins = await entry.invoke('host.plugins', {}) as { name: string; state: string }[];
@@ -64,7 +70,7 @@ type Piece = { ann: { id: string }; topic: { id: string } };
 const bundle = (memberId: string, keyId: string, actions: object[], enabled = true, dryRun = false) => ({
   policies: [{
     id: 'p1', enabled, dryRun,
-    when: { path: 'issue.failure', equals: 'account' },
+    when: { path: 'issue.quotaFull', equals: true },
     actions,
     guard: { memberIds: [memberId], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
   }],
@@ -171,11 +177,13 @@ test('automatic policy: switch then handoff fallthrough lands on the only health
   const { t, entry } = await installed();
   ctx.after(() => t.close());
   const { ann, bob, topic } = await setup(t, entry);
+  // Bob runs on the free pool of the same login: Ann's used-up pool does not rule him out.
+  t.members.save({ id: bob.id, options: { model: 'fixture-y' } });
   // No grants at all: the switch action has nothing authorized and must fall through to handoff.
   await entry.invoke('relay.policy_save', {
     policies: [{
       id: 'p1', enabled: true, dryRun: false,
-      when: { path: 'issue.failure', equals: 'account' },
+      when: { path: 'issue.quotaFull', equals: true },
       actions: [{ kind: 'switch_credential' }, { kind: 'handoff' }],
       guard: { memberIds: [ann.id], maxAttemptsPerReply: 2, cooldownSeconds: 1 },
     }],
@@ -225,6 +233,18 @@ test('dryRun records suggestions without mutating; disabled policy stays inert',
   await sendFailing(t, { ann: ann2, topic: topic2 }, false);
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.notEqual(t.members.get(ann2.id)!.key, key2.id, 'a disabled policy stays inert');
+});
+test('a failure while the member\'s own pool is free is left for people, whatever another pool shows', async (ctx) => {
+  const { t, entry } = await installed();
+  ctx.after(() => t.close());
+  const { key, ann, topic } = await setup(t, entry);
+  t.members.save({ id: ann.id, options: { model: 'fixture-y' } });
+  await entry.invoke('relay.policy_save', { ...bundle(ann.id, key.id, [{ kind: 'switch_credential' }, { kind: 'handoff' }], true, true) });
+  const turn = await sendFailing(t, { ann, topic });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual((await readRuns(entry)).filter((one) => one.kind === 'dryrun'), [], 'pool A being full does not match quotaFull');
+  const health = t.host.runtime.get('memberHealth').status(ann.id, 'owner');
+  assert.ok(health.failures.some((one) => one.replyId === turn.replyId), 'the failure stays for the owner');
 });
 const readRuns = async (entry: Entry) =>
   ((await entry.invoke('relay.runs', {})) as { runs: { kind: string; action?: string; target?: string; outcome?: string; dryRun?: boolean }[] }).runs;

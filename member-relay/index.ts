@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import {
   ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, queryScope, readJson, writeJson,
 } from 'hostlet/sdk';
-import type { Caller, ExternalPluginContext, Home, Member, Plugin } from 'hostlet/sdk';
-import { candidates } from './src/candidates.ts';
+import type { Caller, ExternalPluginContext, Home, Member, Plugin, QuotaWindow } from 'hostlet/sdk';
+import { candidates, quotaFull } from './src/candidates.ts';
 import type { CandidateDeps } from './src/candidates.ts';
 import { bundleDigest, readBundle } from './src/policy.ts';
 import type { Action, Bundle, Filter, Grant, Policy, Work } from './src/policy.ts';
@@ -241,14 +241,14 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
       }
 
       async function pickCredential(resolved: Resolved, explicitKeyId: string | undefined) {
-        const found = await candidates(deps(), resolved.work, {}, OWNER_ID, resolved.sourceIds);
+        const found = await candidates(deps(), resolved.work, {}, resolved.sourceIds);
         const keyId = explicitKeyId ?? found.credentials[0]?.keyId;
         if (!keyId) throw new ArgsError('没有可换的授权凭证；授权范围不明时只能转交或通知');
         if (!found.credentials.some((one) => one.keyId === keyId)) throw new ArgsError('这把凭证不在当前授权的候选里');
         return { keyId, listed: found.credentials.map((one) => one.keyId) };
       }
       async function pickMember(resolved: Resolved, filter: Filter, explicitTo: string | undefined) {
-        const found = await candidates(deps(), resolved.work, filter, OWNER_ID, resolved.sourceIds);
+        const found = await candidates(deps(), resolved.work, filter, resolved.sourceIds);
         const to = explicitTo ?? found.members[0]?.memberId;
         if (!to) throw new ArgsError('没有可接手且看得到出处的健康成员');
         if (!found.members.some((one) => one.memberId === to)) throw new ArgsError('这个成员不在当前可接手的候选里');
@@ -279,7 +279,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         // After the slow capability lookup the grant, member and failure must still stand, and the credential
         // must still be an eligible candidate — a revocation during the wait cancels everything.
         check();
-        const stillEligible = (await candidates(deps(), resolved.work, {}, OWNER_ID, resolved.sourceIds)).credentials.some((one) => one.keyId === keyId);
+        const stillEligible = (await candidates(deps(), resolved.work, {}, resolved.sourceIds)).credentials.some((one) => one.keyId === keyId);
         if (!stillEligible) throw new HttpError(409, '候选已变化，请重新挑选');
         if (busy(member.id)) throw new HttpError(409, '这个成员正在工作，换凭证会打断它');
         check();
@@ -344,7 +344,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
               memberId: member.id, name: member.name,
               failures: health().status(member.id, OWNER_ID).failures
                 .filter((one) => one.topicId === topicId)
-                .map((one) => ({ replyId: one.replyId, turnId: one.turnId, failure: one.failure })),
+                .map((one) => ({ replyId: one.replyId, turnId: one.turnId, reason: one.reason })),
             }))
             .filter((one) => one.failures.length),
           available: members.list()
@@ -376,7 +376,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           const viewerId = caller.member?.id ?? OWNER_ID;
           const resolved = await resolveWork(work, viewerId, { allowBare: true, caller });
           if (resolved.bound) return { credentials: [], members: [] };
-          const found = await candidates(deps(), resolved.work, filter, viewerId, resolved.sourceIds);
+          const found = await candidates(deps(), resolved.work, filter, resolved.sourceIds);
           pinPreview(caller, work, filter, found);
           return found;
         },
@@ -559,7 +559,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           const key = [work.replyId, work.turnId, policy.id, action.kind].join('|');
           if (drySeen.has(key)) return 'done';
           drySeen.add(key);
-          const preview = await candidates(deps(), work, action.kind === 'handoff' ? action as Filter : {}, OWNER_ID, resolved.sourceIds);
+          const preview = await candidates(deps(), work, action.kind === 'handoff' ? action as Filter : {}, resolved.sourceIds);
           // An explicit keyId that is not currently eligible is never silently substituted with another.
           const target = action.kind === 'handoff'
             ? preview.members[0]?.memberId
@@ -680,16 +680,24 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         const member = members.get(memberId);
         if (!member?.adapter || !member.enabled) return;
         const status = health().status(memberId, OWNER_ID);
+        // Failures carry no cause: whether the member's own pool is used up is read from its quota (one read per pass,
+        // only once a policy is in scope), never from its error text. No reading is unknown, which quotaFull == true misses.
+        let full: Promise<boolean | null> | undefined;
+        const poolFull = () => full ??= (entry.invoke('keys.quota', { name: member.adapter, member: member.id }, {}) as Promise<QuotaWindow[]>)
+          .then((windows) => quotaFull(windows, models()?.effectiveModel(member.id)), () => null);
         for (const failure of status.failures) {
           if (stopped || active() !== approved) return;
           const work: Work = { memberId, topicId: failure.topicId, replyId: failure.replyId, turnId: failure.turnId };
-          for (const policy of approved.bundle.policies) {
-            if (!policy.enabled || !inScope(policy, member, failure.topicId)) continue;
+          const policies = approved.bundle.policies.filter((policy) => policy.enabled && inScope(policy, member, failure.topicId));
+          if (!policies.length) continue;
+          const quotaFullNow = await poolFull();
+          if (stopped || active() !== approved) return;
+          for (const policy of policies) {
             let matched = false;
             try {
               matched = evaluateCondition({
                 member: { id: member.id, adapter: member.adapter },
-                issue: { failure: failure.failure, reason: failure.reason, topicId: failure.topicId },
+                issue: { quotaFull: quotaFullNow, reason: failure.reason, topicId: failure.topicId },
                 topic: { id: failure.topicId },
               }, policy.when);
             } catch { matched = false; }

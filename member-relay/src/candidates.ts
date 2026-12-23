@@ -1,5 +1,5 @@
-import { OWNER_ID } from 'hostlet/sdk';
-import type { Entry, Member, ModelsService } from 'hostlet/sdk';
+import { OWNER_ID, quotaWindowsFor } from 'hostlet/sdk';
+import type { Entry, Member, ModelsService, QuotaWindow } from 'hostlet/sdk';
 import type { Filter, Grant, Work } from './policy.ts';
 
 type Members = {
@@ -15,14 +15,14 @@ export interface CandidateDeps {
   instances: { adapters(): { name: string; adapter: { protocols?: string[]; account?: unknown } }[] };
   a2a: { worksIn(topicId: string, memberId: string): boolean };
   messages: { forMember(id: string): { get(id: string): unknown } };
-  memberHealth: { status(memberId: string, viewerId: string): { state: string; failures: { replyId?: string; failure?: string }[] } };
+  memberHealth: { status(memberId: string, viewerId: string): { state: string } };
   models?: ModelsService;
   grants(memberId: string): Grant[];
 }
 
-type QuotaState = { windows?: { usedPercent?: number | null; resetsAt?: number | null }[] };
-const full = (state: QuotaState, now: number) =>
-  (state.windows ?? []).some((window) => (window.usedPercent ?? 0) >= 100 && (window.resetsAt === undefined || window.resetsAt === null || window.resetsAt > now));
+/** Whether a window limiting `model` is used up and not yet reset. Another pool of the same account does not count. */
+export const quotaFull = (windows: readonly QuotaWindow[], model: string | null | undefined, now = Date.now()) =>
+  quotaWindowsFor(windows, model).some((window) => (window.usedPercent ?? 0) >= 100 && (window.resetsAt === undefined || window.resetsAt > now));
 
 const overlap = (a: readonly string[], b: readonly string[]) => a.some((one) => b.includes(one));
 
@@ -31,7 +31,7 @@ const overlap = (a: readonly string[], b: readonly string[]) => a.some((one) => 
  * owner-granted, provider-permitted references take part; managed accounts must be logged in and have
  * explicitly verified isolation. Nothing secret is read and nothing is probed (local quota snapshots only).
  */
-export async function candidates(deps: CandidateDeps, work: Work, filter: Filter, viewerId: string, sourceIds: readonly string[] = []) {
+export async function candidates(deps: CandidateDeps, work: Work, filter: Filter, sourceIds: readonly string[] = []) {
   const { entry, members, instances, a2a, messages, memberHealth, models } = deps;
   const member = members.get(work.memberId);
   const credentials: { keyId: string; reason: string }[] = [];
@@ -39,6 +39,7 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
   if (!member?.adapter) return { credentials, members: picks };
   const adapterEntry = instances.adapters().find((one) => one.name === member.adapter);
   const now = Date.now();
+  const modelOf = (id: string) => models?.effectiveModel(id);
 
   // Credentials: explicit grants for this member only, resolved against the current key list. With no grants
   // the key service is never consulted, and when it is unavailable handoff candidates still come back.
@@ -68,8 +69,8 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
       if (!item.protocol || !adapterEntry?.adapter.protocols?.includes(item.protocol)) continue;
     }
     try {
-      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: grant.keyId }) as QuotaState;
-      if (full(quota, now)) continue;
+      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: grant.keyId }) as { windows: QuotaWindow[] };
+      if (quotaFull(quota.windows, modelOf(member.id), now)) continue;
     } catch { /* no reading yet: the window facts are unknown, not exhausted */ }
     credentials.push({ keyId: grant.keyId, reason: '机主已授权此工作' });
   }
@@ -82,13 +83,9 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
     ? (models ? models.familiesOf(models.effectiveModel(work.authorId, work.authorTurnId)) : [])
     : undefined;
   const eligible: { id: string; sameFamily: boolean }[] = [];
-  // On an account failure the key the source was running on is explicitly failed: a candidate sharing it is not healthy ground.
-  const accountDown = work.replyId
-    && memberHealth.status(member.id, viewerId).failures.some((one) => one.replyId === work.replyId && one.failure === 'account');
   for (const candidate of members.list()) {
     if (candidate.id === member.id || candidate.kind !== 'agent' || !candidate.enabled || !candidate.adapter) continue;
     if (!instances.adapters().some((one) => one.name === candidate.adapter)) continue;
-    if (accountDown && member.key && candidate.key === member.key) continue;
     if (!members.canReceive(candidate.id) || !members.acceptsDelivery(candidate.id)) continue;
     if (!a2a.worksIn(work.topicId, candidate.id)) continue;
     if (filter.sameAdapter && candidate.adapter !== member.adapter) continue;
@@ -96,8 +93,9 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
     if (work.replyId && !messages.forMember(candidate.id).get(work.replyId)) continue;
     if (!sourceIds.every((id) => messages.forMember(candidate.id).get(id))) continue;
     try {
-      const quota = await entry.invoke('keys.quota_state', { name: candidate.adapter, member: candidate.id }) as QuotaState;
-      if (full(quota, now)) continue;
+      // A candidate on the failed member's account is out exactly when its own model's pool is full.
+      const quota = await entry.invoke('keys.quota_state', { name: candidate.adapter, member: candidate.id }) as { windows: QuotaWindow[] };
+      if (quotaFull(quota.windows, modelOf(candidate.id), now)) continue;
     } catch { /* unknown is not exhausted */ }
     const theirs = familiesOf(candidate.id);
     if (filter.excludeFamilies?.length && overlap(theirs, filter.excludeFamilies)) continue;
