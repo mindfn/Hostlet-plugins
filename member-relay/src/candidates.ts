@@ -68,7 +68,7 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
       if (!item.protocol || !adapterEntry?.adapter.protocols?.includes(item.protocol)) continue;
     }
     try {
-      const quota = await entry.invoke('members.adapter_quota_state', { name: member.adapter, key: grant.keyId }) as QuotaState;
+      const quota = await entry.invoke('keys.quota_state', { name: member.adapter, key: grant.keyId }) as QuotaState;
       if (full(quota, now)) continue;
     } catch { /* no reading yet: the window facts are unknown, not exhausted */ }
     credentials.push({ keyId: grant.keyId, reason: '机主已授权此工作' });
@@ -96,7 +96,7 @@ export async function candidates(deps: CandidateDeps, work: Work, filter: Filter
     if (work.replyId && !messages.forMember(candidate.id).get(work.replyId)) continue;
     if (!sourceIds.every((id) => messages.forMember(candidate.id).get(id))) continue;
     try {
-      const quota = await entry.invoke('members.adapter_quota_state', { name: candidate.adapter, member: candidate.id }) as QuotaState;
+      const quota = await entry.invoke('keys.quota_state', { name: candidate.adapter, member: candidate.id }) as QuotaState;
       if (full(quota, now)) continue;
     } catch { /* unknown is not exhausted */ }
     const theirs = familiesOf(candidate.id);

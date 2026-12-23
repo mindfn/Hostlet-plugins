@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
-  ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, readJson, writeJson,
+  ArgsError, describeCondition, evaluateCondition, HttpError, object, OWNER_ID, queryScope, readJson, writeJson,
 } from 'hostlet/sdk';
 import type { Caller, ExternalPluginContext, Home, Member, Plugin } from 'hostlet/sdk';
 import { candidates } from './src/candidates.ts';
@@ -42,6 +42,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         return service;
       };
       const notices = ctx.get('notices');
+      const push = ctx.get('push');
       const models = () => ctx.when('models');
       const api = `/api/plugins/${ext.id}`;
       const dir = home.path('data', ext.id);
@@ -152,7 +153,6 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           ...(work.planId ? { planId: work.planId } : {}),
         };
         const resolved: Resolved = { work: trusted, sourceIds: [] };
-        const planIds: string[] = [];
         if (work.replyId && work.turnId) {
           const visible = health().status(work.memberId, viewerId).failures
             .some((one) => one.topicId === work.topicId && one.replyId === work.replyId && one.turnId === work.turnId);
@@ -161,17 +161,13 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           if (!reply) throw new HttpError(404, '看不到这条失败消息');
           const turn = a2a.turns(work.topicId, { turnId: work.turnId })[0];
           if (!turn) throw new HttpError(404, '找不到这次尝试');
-          const related = ctx.when('plans')?.affectedWork(turn, reply) ?? [];
+          // The failure's own floor is the work: a handoff goes there and the new member claims any plan from it.
           sourceIds.add(work.replyId);
           const replyShape = reply as { thread?: string; replyTo?: string; read?: string[] };
           if (replyShape.thread) sourceIds.add(replyShape.thread);
           if (replyShape.replyTo) sourceIds.add(replyShape.replyTo);
           const trace = (turn as { trace?: { delivered?: string[]; read?: string[] } }).trace;
           for (const id of trace?.delivered ?? trace?.read ?? replyShape.read ?? []) sourceIds.add(id);
-          for (const plan of related) {
-            if (plan.sourceMessageId) sourceIds.add(plan.sourceMessageId);
-            planIds.push(plan.id);
-          }
           resolved.failure = { replyId: work.replyId, turnId: work.turnId };
         } else if (work.planId) {
           const plan = await entry.invoke('plans.get', { id: work.planId }, {}) as {
@@ -182,7 +178,6 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           if (plan.assignee !== work.memberId) throw new HttpError(409, '规划不在该成员手上');
           const source = plan.from?.message?.split('/')[1];
           if (source) sourceIds.add(source);
-          planIds.push(work.planId);
           resolved.plan = { id: work.planId };
         } else if (!opts.allowBare) throw new ArgsError('指定 replyId+turnId（失败）或 planId（在做规划）');
 
@@ -208,7 +203,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
           for (;;) {
             const page = review.list({ ...(after ? { after } : {}), limit: 100 });
             const row = page.items.find((one) => one.reviewer === work.memberId && one.topicId === work.topicId && one.status === 'pending'
-              && (resolved.sourceIds.includes(one.card) || (one.plan && planIds.includes(one.plan))
+              && (resolved.sourceIds.includes(one.card) || (one.plan !== undefined && one.plan === resolved.plan?.id)
                 || (one.source?.message && resolved.sourceIds.includes(one.source.message.split('/')[1] ?? ''))));
             if (row) {
               resolved.work = {
@@ -335,33 +330,40 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
       }
 
       // ---- read-only operations ----
+      async function workView(topicId: string) {
+        liveTopic(topicId);
+        const plans = ctx.when('plans')
+          ? (await entry.invoke('plans.list', { topic: topicId }, {}) as { id: string; title: string; state: string; assignee?: string; at?: string; topicId?: string; suspended?: boolean }[])
+              .filter((plan) => plan.state === 'doing' && !plan.suspended && (plan.at ?? plan.topicId) === topicId && plan.assignee)
+              .map((plan) => ({ planId: plan.id, title: plan.title, memberId: plan.assignee! }))
+          : [];
+        return {
+          members: members.list()
+            .filter((member) => member.kind === 'agent' && a2a.worksIn(topicId, member.id))
+            .map((member) => ({
+              memberId: member.id, name: member.name,
+              failures: health().status(member.id, OWNER_ID).failures
+                .filter((one) => one.topicId === topicId)
+                .map((one) => ({ replyId: one.replyId, turnId: one.turnId, failure: one.failure })),
+            }))
+            .filter((one) => one.failures.length),
+          available: members.list()
+            .filter((member) => member.kind === 'agent' && member.enabled && a2a.worksIn(topicId, member.id))
+            .map((member) => ({ memberId: member.id, name: member.name })),
+          plans,
+        };
+      }
+      /* The console's work view is pushed per topic (one row: the whole view); anything it is built from syncs it. */
+      const topicOf = (scope: string) => new URLSearchParams(scope).get('topicId') ?? '';
+      const workViews = push.scoped('member-relay.work', { list: async (scope) => [await workView(topicOf(scope))] });
+      ctx.on('members.changed', () => workViews.sync());
+      ctx.on('plans.changed', ({ topicIds }) => workViews.sync((scope) => topicIds.includes(topicOf(scope))));
+      ctx.on('topic.updated', ({ topic }) => workViews.sync((scope) => topicOf(scope) === topic.id));
       ctx.effect(entry.op({
         name: 'relay.work', about: '只读：列出一个主题里的失败、可接手成员与在做规划。',
         input: object({ topicId: text }, ['topicId']),
         http: ['GET', `${api}/work`],
-        async run({ topicId }: { topicId: string }) {
-          liveTopic(topicId);
-          const plans = ctx.when('plans')
-            ? (await entry.invoke('plans.list', { topic: topicId }, {}) as { id: string; title: string; state: string; assignee?: string; at?: string; topicId?: string; suspended?: boolean }[])
-                .filter((plan) => plan.state === 'doing' && !plan.suspended && (plan.at ?? plan.topicId) === topicId && plan.assignee)
-                .map((plan) => ({ planId: plan.id, title: plan.title, memberId: plan.assignee! }))
-            : [];
-          return {
-            members: members.list()
-              .filter((member) => member.kind === 'agent' && a2a.worksIn(topicId, member.id))
-              .map((member) => ({
-                memberId: member.id, name: member.name,
-                failures: health().status(member.id, OWNER_ID).failures
-                  .filter((one) => one.topicId === topicId)
-                  .map((one) => ({ replyId: one.replyId, turnId: one.turnId, failure: one.failure })),
-              }))
-              .filter((one) => one.failures.length),
-            available: members.list()
-              .filter((member) => member.kind === 'agent' && member.enabled && a2a.worksIn(topicId, member.id))
-              .map((member) => ({ memberId: member.id, name: member.name })),
-            plans,
-          };
-        },
+        run: async ({ topicId }: { topicId: string }) => (await workViews.read(queryScope({ topicId })))[0],
       }));
 
       ctx.effect(entry.op({
@@ -715,6 +717,7 @@ export default function memberRelayPlugin(home: Home, ext: ExternalPluginContext
         }
       }
       ctx.when('memberHealth', () => ctx.on('memberHealth.changed', ({ memberId }) => {
+        workViews.sync();
         pending.add(memberId);
         if (!running.has(memberId)) void drain(memberId);
       }));

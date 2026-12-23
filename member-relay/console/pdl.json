@@ -64,14 +64,10 @@
   "requests": {
     "work": {
       "path": "work",
+      "pushed": "member-relay.work",
       "query": {
         "topicId": "host:currentTopic.id"
-      },
-      "invalidateOn": [
-        "memberHealth.changed",
-        "members.changed",
-        "plans.changed"
-      ]
+      }
     }
   },
   "views": {
