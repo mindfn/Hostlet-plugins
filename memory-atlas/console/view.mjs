@@ -388,8 +388,11 @@ export default function (ui) {
 
   ui.signal.addEventListener('abort', cancelCorpusRefresh, { once: true });
 
-  /* The engine's status and the notes are console-defined resources; kept while the memory page shows them. */
-  const memoryList = ui.resource('memory');
+  /* The engine's status and the notes, owned by the active memory plugin and released when it unloads. */
+  const memoryList = ui.resource('memory', {
+    key: () => 'status',
+    read: () => ui.request('GET', '/api/memory').then((status) => [status]),
+  });
   memoryList.hold('memory');
   memoryList.on((items) => {
     const value = items[0];
@@ -423,7 +426,9 @@ export default function (ui) {
     }
   });
 
-  const noteList = ui.resource('notes');
+  const noteList = ui.resource('notes', {
+    read: () => ui.request('GET', '/api/notes?scope=all'),
+  });
   noteList.hold('memory');
   noteList.on((items) => {
     notesList = items.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id));
