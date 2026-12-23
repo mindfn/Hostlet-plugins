@@ -9,7 +9,6 @@ import { inspect } from 'node:util';
 import type { QuotaWindow } from 'hostlet/sdk';
 import { mention, testHost, until } from '../../../hostlet/tests/helpers.ts';
 import { devinQuota, devinQuotaWindows, parseDevinCredentials } from '../quota.ts';
-import modelLimits from './model-limit.json' with { type: 'json' };
 
 const pkg = realpathSync(new URL('..', import.meta.url));
 const userStatusPath = '/exa.seat_management_pb.SeatManagementService/GetUserStatus';
@@ -146,56 +145,19 @@ test('multiple appends separate interrupted drafts even without an echoed user m
   }
 });
 
-test('a registered Devin adapter retries a model rate limit at its recorded UTC reset', async (t) => {
-  const { h } = await installedHost(t);
-  const reset = Date.parse(modelLimits[0]!.reset);
-  t.mock.timers.enable({ apis: ['Date'], now: reset - 1500 });
-  try {
-    const script = realpathSync(new URL('./turn-client.mjs', import.meta.url));
-    const member = h.members.save({ name: 'Rate limited', adapter: 'devin', options: { command: `"${process.execPath}" "${script}"` } });
-    const topic = h.topics.create({ title: 'Model rate limit' }).id;
-    h.say(topic, mention(member.handle) + '\n!model-limit');
-    await t.waitFor(() => assert.ok(h.a2a.turns(topic)[0]?.endedAt), { interval: 10, timeout: 5000 });
-    const turn = h.a2a.turns(topic)[0]!;
-    assert.equal(turn.status, 'failed');
-    assert.equal(turn.failure, 'account');
-    assert.equal(turn.retryAt, reset);
-    assert.equal(h.host.runtime.get('recovery').waiting(turn.replyId, turn.id), true);
-
-    t.mock.timers.tick(1499);
-    assert.equal(h.a2a.turns(topic).length, 1);
-    t.mock.timers.tick(1);
-    await t.waitFor(() => assert.ok(h.a2a.turns(topic).some((row) => row.status === 'completed')), { interval: 10, timeout: 6000 });
-
-    const turns = h.a2a.turns(topic);
-    assert.equal(turns.length, 2);
-    const retried = turns.find((row) => row.status === 'completed')!;
-    assert.equal(retried.replyId, turn.replyId);
-    assert.notEqual(retried.id, turn.id);
-    assert.ok(retried.startedAt >= reset, `${retried.startedAt} >= ${reset}`);
-    assert.equal(h.host.runtime.get('recovery').waiting(turn.replyId, turn.id), false);
-    const reply = h.messages.get(turn.replyId)!;
-    assert.equal(reply.status, 'completed');
-    assert.equal(reply.content, 'An English answer.\n\n第二段 [link](/part%20one).');
-  } finally {
-    t.mock.timers.reset();
-  }
-});
-
-test('a registered Devin adapter does not schedule ordinary provider failures or model limits without a usable reset', async (t) => {
+test('a model rate limit fails the turn with the text Devin gave, and the session stays usable', async (t) => {
   const { h } = await installedHost(t);
   const script = realpathSync(new URL('./turn-client.mjs', import.meta.url));
-  const member = h.members.save({ name: 'Failure kinds', adapter: 'devin', options: { command: `"${process.execPath}" "${script}"` } });
-  for (const [command, failure] of [['!provider-down', 'provider'], ['!limit-no-time', 'account']] as const) {
-    const topic = h.topics.create({ title: command }).id;
-    h.say(topic, mention(member.handle) + '\n' + command);
-    await until(() => !!h.a2a.turns(topic)[0]?.endedAt, command + ' to settle');
-    const turn = h.a2a.turns(topic)[0]!;
-    assert.equal(turn.status, 'failed');
-    assert.equal(turn.failure, failure);
-    assert.equal(turn.retryAt, undefined);
-    assert.equal(h.host.runtime.get('recovery').waiting(turn.replyId, turn.id), false);
-  }
+  const member = h.members.save({ name: 'Rate limited', adapter: 'devin', options: { command: `"${process.execPath}" "${script}"` } });
+  const topic = h.topics.create({ title: 'Model rate limit' }).id;
+  h.say(topic, mention(member.handle) + '\n!model-limit');
+  await until(() => !!h.a2a.turns(topic)[0]?.endedAt, 'the limited turn to settle');
+  const turn = h.a2a.turns(topic)[0]!;
+  assert.equal(turn.status, 'failed');
+  assert.match(turn.error ?? '', /You have reached the rate limit for this model\..*at 20:01 UTC/);
+  assert.equal(turn.failure, undefined);
+  h.say(topic, mention(member.handle) + '\n!plain');
+  await until(() => h.a2a.turns(topic).some((row) => row.status === 'completed'), 'the next turn to complete');
 });
 
 test('devinQuotaWindows reads Devin Max weekly quota and hides the daily window', () => {
@@ -497,7 +459,7 @@ test('external adapter-devin registers capabilities, exposes isolated managed ac
   assert.match(upstreamError, /HTTP 500/);
   assert.ok(!upstreamError.includes('error-secret'));
 
-  assert.deepEqual(await entry.invoke('members.adapter_quota', { name: 'devin', member: '@' + northMember.handle }), windows['north-secret']);
+  assert.deepEqual(await entry.invoke('keys.quota', { name: 'devin', member: '@' + northMember.handle }), windows['north-secret']);
 
   await entry.invoke('host.plugin_uninstall', { name: 'adapter-devin' });
   const afterPlugins = await entry.invoke('host.plugins', {}) as { name: string; external?: boolean }[];

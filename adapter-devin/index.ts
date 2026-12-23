@@ -1,33 +1,9 @@
 import { join } from 'node:path';
 import { acpClientPlugin, catalogOutput, windowTokens } from 'hostlet/adapter-kit';
-import type { AcpClient, AcpRpcError } from 'hostlet/adapter-kit';
 import { devinQuota } from './quota.ts';
 import * as sdk from 'hostlet/sdk';
 
 const inProcess = ['--process-model', 'in-process'];
-
-const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const modelReset = /^ Please try again later or switch to a different model\. Your limit will reset in [^().\r\n]+ \(at (?:([A-Z][a-z]{2}) ([1-9]|[12]\d|3[01]) )?([01]\d|2[0-3]):([0-5]\d) UTC\)\.(?: \(trace ID: [\da-f]+\))?$/;
-const modelLimit = 'You have reached the rate limit for this model.';
-
-function modelLimitDetail(error?: AcpRpcError): string | undefined {
-  if (error?.code !== -32010 || error.data?.['cognition.ai/errorKind'] !== 'unavailable'
-    || error.data['cognition.ai/retryable'] !== true || !error.message?.startsWith(modelLimit)) return;
-  return error.message.slice(modelLimit.length);
-}
-
-export const devinRetryAt: NonNullable<AcpClient['retryAt']> = (error, now) => {
-  const match = modelReset.exec(modelLimitDetail(error) ?? '');
-  if (!match) return;
-  // Devin includes the month and day when this short window ends on the next UTC date.
-  const date = new Date(now);
-  if (match[1] && (months[date.getUTCMonth()] !== match[1] || date.getUTCDate() !== Number(match[2]))) {
-    date.setUTCDate(date.getUTCDate() + 1);
-    if (months[date.getUTCMonth()] !== match[1] || date.getUTCDate() !== Number(match[2])) return;
-  }
-  const at = date.setUTCHours(Number(match[3]), Number(match[4]), 0, 0);
-  return at > now ? at : undefined;
-};
 
 function accountConfigArgs(env: NodeJS.ProcessEnv): string[] {
   return env.XDG_DATA_HOME ? ['--config', join(env.XDG_DATA_HOME, '..', 'config', 'devin', 'config.json')] : [];
@@ -108,12 +84,6 @@ export const devinAdapterPlugin = acpClientPlugin(
         return `这个会话在别的进程里开着${pid ? `（pid ${pid}）` : ''}，先把那边关掉再接`;
       }
     },
-    failure(data, error) {
-      const kind = data['cognition.ai/errorKind'];
-      if (kind === 'resource_exhausted' || kind === 'permission_denied') return 'account';
-      if (kind === 'unavailable') return modelLimitDetail(error) === undefined ? 'provider' : 'account';
-    },
-    retryAt: devinRetryAt,
     tokenFromMeta(meta, field) {
       return meta[`cognition.ai/${field}`];
     },
