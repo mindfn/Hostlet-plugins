@@ -1908,12 +1908,15 @@ test('console view.mjs syncPhone shows discarded warning toast when response is 
 
   try {
     let mockResponse: any = { discarded: true };
+    const steps: string[] = [];
     const bindings = viewMod({
-      request: async () => mockResponse,
+      render: () => { steps.push('render'); },
+      request: async () => { steps.push('request'); return mockResponse; },
       dialog: () => {},
     });
 
     await bindings.actions.syncPhone();
+    assert.deepEqual(steps, ['render', 'request', 'render'], 'a write redraws this plugin when it starts and when it ends');
     assert.equal(toasts.length, 1);
     assert.match(toasts[0]!.msg, /已丢弃/);
     assert.equal(toasts[0]!.tone, 'warn');
@@ -2304,6 +2307,7 @@ test('console view.mjs 0.2.0 bridges travel-map/v1 messages, requires explicit o
   try {
     const bindings = viewMod({
       signal: ac.signal,
+      render: () => g.render(true),
       request: async (method: string, path: string, body: any) => {
         calls.push({ method, path, body });
         if (path.endsWith('/search-poi')) {
@@ -2405,6 +2409,7 @@ test('console view.mjs binds writes to visible fallback plan, pins open dialogs,
     let createSeq = 0;
     const bindings = viewMod({
       signal: ac.signal,
+      render: () => g.render(true),
       request: async (method: string, path: string, body: any) => {
         calls.push({ method, path, body });
         if (path.endsWith('/trip')) {
@@ -2665,6 +2670,7 @@ test('travel 0.3.0: non-consecutive pre-trip prep date, safe external references
     try {
       const bindings = viewMod({
         signal: ac.signal,
+        render: () => g.render(true),
         request: async (method: string, path: string, body: any) => {
           calls.push({ method, path, body });
           return { ok: true };
@@ -2839,6 +2845,7 @@ test('travel 0.3.0 review regressions: prep keeps return anchor, atomic stop val
     try {
       const bindings = viewMod({
         signal: ac.signal,
+        render: () => g.render(true),
         request: async (method: string, path: string, body: any) => {
           calls.push({ method, path, body });
           return { ok: true, deleted: true, stop: { id: 'stop_d3' } };
@@ -3597,6 +3604,7 @@ test('travel 0.3.1 UX: wide zoomable 24h timeline with staggered readable short 
 
     const bindings = viewMod({
       signal: new AbortController().signal,
+      render: () => g.render(true),
       request: async () => ({}),
       dialog: () => {},
     });
@@ -3924,6 +3932,7 @@ test('travel 0.4.0: map candidate pre-markers, temporary routes, route visibilit
 
       const bindings = viewMod({
         signal: new AbortController().signal,
+        render: () => g.render(true),
         request: async () => ({ ok: true }),
         dialog: (d: any) => openedDlgs.push(d),
       });
@@ -4716,6 +4725,7 @@ test('travel 0.4.1: inline schedule bar labels, dynamic shortLabel persistence/v
       };
       const ui = {
         signal: new AbortController().signal,
+        render: () => g.render(true),
         request: async (_method: string, path: string, body: any) => {
           posted.push({ path, body });
           return { stop: { id: 'st_new' } };
@@ -5035,6 +5045,7 @@ test('travel 0.1.0-alpha.2: viewport-first POI search with progressive expansion
 
       const ctrl = viewMod({
         signal: new AbortController().signal,
+        render: () => g.render(true),
         request: async (method: string, path: string, body: any) => {
           reqs.push({ method, path, body });
           if (path.endsWith('/search-poi')) {
@@ -5306,6 +5317,7 @@ test('travel 0.1.0-alpha.2 route dedupe, preserve-zoom focus, safe image upload/
       };
       const ctrl = viewMod({
         signal: new AbortController().signal,
+        render: () => g.render(true),
         request: async (method: string, path: string, body: any) => {
           reqs.push({ method, path, body });
           if (path.endsWith('/upload-image')) return { url: uploaded.url, markdown: uploaded.markdown };
@@ -5596,7 +5608,7 @@ test('travel 0.1.0-alpha.5: schedule timeline collapses contiguous empty hour co
         pending: false,
       }),
     };
-    const ctrl = viewMod({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    const ctrl = viewMod({ signal: new AbortController().signal, render: () => g.render(true), request: async () => ({}), dialog: () => {} });
     assert.equal(ctrl.models.workbench().scheduleProps.collapseEmptyHours, true);
     assert.deepEqual(ctrl.models.workbench().scheduleProps.expandedHourBands, []);
 
@@ -5889,6 +5901,7 @@ test('travel 0.1.0-alpha.8: full-bleed map HUD, main-loop auto-focus, non-destru
     const bindings = registerTravelView({
       toast() {},
       confirm: async () => true,
+      render: () => g.render(true),
       request: async () => ({}),
     });
     assert.ok(bindings, 'view.mjs registered');
@@ -6420,7 +6433,7 @@ test('travel 0.1.0-alpha.9: full-height timeline CSS, unified topHeader, eye vis
       ctrl.models.workbench();
     };
 
-    ctrl = registerTravelView({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    ctrl = registerTravelView({ signal: new AbortController().signal, render: () => g.render(true), request: async () => ({}), dialog: () => {} });
     ctrl.models.workbench();
     assert.ok((elListeners.wheel || []).length > 0, '.tr-tl-main registers wheel listener for trackpad pinch / Ctrl+wheel zoom');
 
@@ -6615,7 +6628,7 @@ test('travel 0.1.0-alpha.9 regressions: 50x Ctrl+wheel zero drift with async scr
       ctrl.models.workbench();
     };
 
-    ctrl = registerTravelView({ signal: new AbortController().signal, request: async () => ({}), dialog: () => {} });
+    ctrl = registerTravelView({ signal: new AbortController().signal, render: () => g.render(true), request: async () => ({}), dialog: () => {} });
     ctrl.models.workbench();
     flushAsyncScroll();
 

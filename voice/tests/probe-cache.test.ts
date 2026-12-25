@@ -458,10 +458,10 @@ test('plugin startup skips native probes when configured for cloud/off and warms
   }
 });
 
-test('console view coalesces repeated refresh clicks during loading and decouples mic click from /state', async () => {
+test('console view redraws itself, coalesces repeated refresh clicks during loading and decouples mic click from /state', async () => {
   const { default: mountView } = await import(new URL('../console/view.mjs', import.meta.url).href);
   const g = globalThis as Record<string, any>;
-  const keys = ['S', 'HL', 'HU', 'render', 'toast', 'hlComposerDraft', 'document', 'navigator'];
+  const keys = ['S', 'HL', 'HU', 'toast', 'hlComposerDraft', 'document', 'navigator'];
   const saved = new Map<string, PropertyDescriptor | undefined>(keys.map(k => [k, Object.getOwnPropertyDescriptor(g, k)]));
   const setGlobal = (k: string, value: unknown) => Object.defineProperty(g, k, { value, configurable: true, writable: true });
 
@@ -484,12 +484,11 @@ test('console view coalesces repeated refresh clicks during loading and decouple
     device: 'darwin / arm64',
   };
   const ac = new AbortController();
-  let micDeniedCalls = 0;
+  let micDeniedCalls = 0, renders = 0;
 
   setGlobal('S', { route: 'chat' });
   setGlobal('HL', { topic: { id: 'top_1' }, members: [] });
   setGlobal('HU', { floor: null, quote: '' });
-  setGlobal('render', () => {});
   setGlobal('toast', () => {});
   setGlobal('hlComposerDraft', () => ({ draft: { sending: false } }));
   setGlobal('document', {
@@ -514,6 +513,7 @@ test('console view coalesces repeated refresh clicks during loading and decouple
     shown: () => true,
     signal: ac.signal,
     fail: () => {},
+    render: () => { renders++; },
     refreshDraftPreview: () => {},
     addDraftAttachment: () => {},
     request(method: string, path: string) {
@@ -530,6 +530,8 @@ test('console view coalesces repeated refresh clicks during loading and decouple
     // Let initial boot refreshState() settle so enabled.asr becomes true.
     await sleep(10);
     assert.deepEqual(requests, ['GET /api/plugins/voice/state']);
+    assert.equal(view.conditions.asrOn(), true);
+    assert.equal(renders, 1, 'the buttons follow the services once /state is read');
 
     // Opening the panel starts one non-fresh dashboard load.
     view.update();
@@ -548,6 +550,9 @@ test('console view coalesces repeated refresh clicks during loading and decouple
     // Finish the non-fresh read -> exactly one fresh request fires, and clicking again while fresh is in flight coalesces.
     pending.get('GET /api/plugins/voice/dashboard')!.shift()!.resolve(sampleBoard);
     await sleep(10);
+    assert.equal(renders, 2, 'the panel shows what it read');
+    view.actions.tab({ v: 'terms' });
+    assert.equal(renders, 3, 'the panel shows the picked tab');
     assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard?fresh=true').length, 1);
 
     const extraClick = view.actions.refresh({});

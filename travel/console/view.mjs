@@ -391,7 +391,7 @@ export default function (ui) {
   async function postJson(path, body) {
     busy = true;
     lastError = '';
-    render(true);
+    ui.render();
     try {
       const res = await ui.request('POST', api(path), body);
       return res;
@@ -401,7 +401,7 @@ export default function (ui) {
       throw err;
     } finally {
       busy = false;
-      render(true);
+      ui.render();
     }
   }
 

@@ -53,7 +53,7 @@ export default function (ui) {
     const changed = enabled.asr !== next.asr || enabled.tts !== next.tts;
     enabled = next;
     if (!next.asr) cancelCapture();
-    if (changed) render(true);
+    if (changed) ui.render();
   }
   async function refreshState() {
     const revision = ++stateRevision;
@@ -76,7 +76,7 @@ export default function (ui) {
       reading = undefined;
       readingFresh = false;
       if (!ui.signal.aborted) {
-        render(true);
+        ui.render();
         if (shown() && board?.local.some(m => m.busy)) timer = setTimeout(() => refresh(), 1000);
       }
     });
@@ -530,7 +530,7 @@ export default function (ui) {
         (capture?.phase === 'recording' ? finish() : record(field)).catch(ui.fail);
       },
       readAloud({ mid }) { manual(mid); },
-      tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
+      tab({ v }) { if (v && v !== tab) { tab = v; ui.render(); } },
       refresh: () => refresh(true), memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure: args => configure(args).catch(ui.fail), editTerm,
       addKey() { dismissConfiguration?.(); A.hlGo({ a: '#keys' }); },
       toggle({ service: id }) {
