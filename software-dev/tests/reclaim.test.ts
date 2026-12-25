@@ -303,8 +303,11 @@ test('what a starting host cannot give back stays recorded and untouched until i
   rmSync(join(cut.aside, 'tracked.txt'));
   t.r.git('worktree', 'add', '-q', '--detach', taken.path, 'main');
   rmSync(lost.aside, { recursive: true });
-  const elsewhere = join(realpathSync(testDirectory('away-')), basename(drifted.aside), '.git') + '\n';
-  writeFileSync(join(drifted.gitdir, 'gitdir'), elsewhere);
+  // Git is told of a folder that is there, in the topic's own tmp/, and is no worktree.
+  const astray = join(t.tmp, 'astray');
+  mkdirSync(astray);
+  const register = (one: Left, at: string) => writeFileSync(join(one.gitdir, 'gitdir'), join(at, '.git') + '\n');
+  register(drifted, astray);
   const recorded = () => (JSON.parse(readFileSync(t.file, 'utf8')) as Left[]).map((one) => one.aside);
   const notices = () => t.host.runtime.get('notices').list().filter((one) => one.key?.startsWith('software-dev:worktrees:left:'));
 
@@ -322,17 +325,35 @@ test('what a starting host cannot give back stays recorded and untouched until i
   const who = { member: t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }) as Member, topicId: t.topic.id };
   const files = () => [cut, taken, drifted].map((one) => [readdirSync(one.aside).sort().join(), readFileSync(join(one.gitdir, 'gitdir'), 'utf8')]);
   const before = files();
-  const { items } = await entry.invoke('worktree.list', {}, who) as { items: { path: string; action: string; reasons: string[] }[] };
-  for (const one of [cut, taken, lost]) {
-    const seen = items.find((item) => item.path === one.aside)!;
-    assert.equal(seen.action, 'kept');
-    assert.match(seen.reasons.join(), /^回收中断，没能恢复原名/);
+  // Each is listed where it was left, wherever Git has it registered: with its topic, by name, and for the owner.
+  const head = t.r.git('rev-parse', 'main'), repo = t.r.dir;
+  type Listed = { path: string; topic: string | null; repo: string; branch: string | null; head: string | null; action: string; reasons: string[] };
+  const list = async (args: object, from: object = who) => (await entry.invoke('worktree.list', args, from) as { items: Listed[] }).items;
+  const byPath = (a: { path: string }, b: { path: string }) => a.path < b.path ? -1 : 1;
+  const left = stay.map((one) => ({ path: one.aside, topic: t.topic.id, repo, branch: null, head, action: 'kept' })).sort(byPath);
+  for (const [args, from] of [[{}, who], [{ paths: stay.map((one) => one.aside) }, who], [{ scope: 'all' }, {}]] as const) {
+    const items = await list(args, from);
+    const seen = items.filter((item) => stay.some((one) => one.aside === item.path)).sort(byPath);
+    assert.deepEqual(seen.map(({ path, topic, repo, branch, head, action }) => ({ path, topic, repo, branch, head, action })), left);
+    for (const item of seen) assert.match(item.reasons.join(), /^回收中断，没能恢复原名[^；]+$/);
+    assert.equal(items.some((item) => item.path === astray), false, 'and not where Git thinks it is');
   }
+  const elsewhere = { ...who, topicId: t.topics.create({ title: '别的主题', refs: [{ path: t.r.dir }] }).id };
+  assert.deepEqual(await list({}, elsewhere), []);
+  assert.deepEqual((await list({ paths: [drifted.aside] }, elsewhere)).map((item) => [item.topic, item.reasons]), [[null, ['不是本主题引用仓库里的 worktree']]]);
   for (const one of stay) await assert.rejects(entry.invoke('worktree.sweep', { paths: [one.aside] }, who), /没能恢复原名/);
   const create = (name: string) => entry.invoke('worktree.create', { dir: t.r.dir, name }, who) as Promise<{ path: string }>;
   for (const name of ['cut', 'drifted']) await assert.rejects(create(name), new RegExp(`tmp/${name} 原来的 worktree 回收中断`));
   // A name nothing can come home to is free, and what is at `taken` now is a worktree like any other.
   assert.equal((await create('lost')).path, lost.path);
+  // Even when Git has the lost one registered there too: the new one is listed as what it is.
+  t.r.at(lost.path, 'commit', '-q', '--allow-empty', '-m', 'new');
+  register(lost, lost.path);
+  const [fresh] = await list({ paths: [lost.path] });
+  assert.deepEqual([fresh!.branch, fresh!.head], ['lost', t.r.at(lost.path, 'rev-parse', 'HEAD')]);
+  assert.doesNotMatch(fresh!.reasons.join(), /回收中断/);
+  assert.match((await list({ paths: [lost.aside] }))[0]!.reasons.join(), /^回收中断/);
+  register(lost, lost.aside);
   const old = (Date.now() - 48 * 3_600_000) / 1000;
   for (const gitdir of [...stay.map((one) => one.gitdir), ...[taken, fine].map((one) => gitDirs(one.path)!.gitdir)]) {
     for (const file of ['index', 'logs/HEAD']) utimesSync(join(gitdir, file), old, old);
@@ -344,7 +365,7 @@ test('what a starting host cannot give back stays recorded and untouched until i
 
   // Seen to by hand, the next start finds them settled, forgets them and takes its notices back.
   t.r.at(cut.aside, 'checkout', '-q', '--', 'tracked.txt');
-  writeFileSync(join(drifted.gitdir, 'gitdir'), join(drifted.aside, '.git') + '\n');
+  register(drifted, drifted.aside);
   t.r.git('worktree', 'prune');
   await entry.invoke('host.plugin_reload', { name: 'software-dev' });
   await until(() => !recorded().length && !notices().length, 'everything to be settled');

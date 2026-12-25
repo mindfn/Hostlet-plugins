@@ -4,7 +4,7 @@ import { basename, join, relative } from 'node:path';
 import { address, ArgsError, HttpError, log as say, object, readJson, topicPathResource, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { originalApproval } from './approval.ts';
-import { ancestor, branchRef, commitOf, git, gitDirs, publishedAt, repository, within } from './git.ts';
+import { ancestor, branchRef, commitOf, git, gitDirs, headAt, publishedAt, repository, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { asideFor, exists, registeredAt, setAside, settle } from './isolate.ts';
 import type { Aside } from './isolate.ts';
@@ -173,24 +173,30 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
     const scope = topicId ? all.filter((place) => place.topic.id === topicId) : all;
     if (topicId && !scope.length) throw new HttpError(404, '找不到这个主题，或它已归档');
     const wanted = only && new Set(only.map((path) => real(path) ?? path));
-    const keys = wanted && new Set([...wanted].map((path) => leavingAt(path)?.repo ?? gitDirs(path)?.common));
+    const keys = wanted && new Set([...wanted].map((path) => gitDirs(path)?.common));
     const found: Found[] = [];
+    // Where Git has those set aside registered, which may no longer be where they are.
+    const registered = new Set([...asides.values()].map((one) => attempt(() => registeredAt(one.gitdir))));
     for (const repo of repositories(scope).values()) {
       if (keys && !keys.has(repo.key)) continue;
       let trees;
       try { trees = await worktrees(repo.dir); } catch { continue; }
       for (const tree of trees) {
         if (tree.main || tree.bare) continue;
-        const at = real(tree.path) ?? tree.path, leaving = asides.get(at), path = called(at);
-        if (!(leaving || exists(at)) || (wanted && !wanted.has(path))) continue;
+        const path = real(tree.path) ?? tree.path;
+        if (!exists(path) || asides.has(path) || (wanted && !wanted.has(path))) continue;
         const owner = all.find((place) => within(place.tmp, path) && path !== place.tmp);
         if (topicId && owner?.topic.id !== topicId) continue;
         if (found.some((one) => one.path === path)) continue;
+        const instance = instanceOf(path);
+        if (registered.has(path)) {
+          // Git lists the registration, not what is at its path: only what is there now belongs here.
+          const here = instance && headAt(instance.gitdir, instance.common);
+          if (!here || here.head !== tree.head || here.branch !== tree.branch) continue;
+        }
         const reasons: string[] = [];
         if (!owner) reasons.push('不在任何主题的 tmp/ 下（位置不合规，不会自动回收）');
         else if (!owner.repos.has(repo.key)) reasons.push('归属主题没有引用这个仓库');
-        if (leaving) reasons.push(stateOf(leaving));
-        const instance = instanceOf(at);
         found.push({
           path, topic: owner?.topic.id ?? null, repo: repo.dir, mainDir: repo.dir, repoKey: repo.key,
           branch: tree.branch ?? null, head: tree.head ?? null, action: 'kept', reasons,
@@ -214,6 +220,17 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
       }
     }
     for (const one of found.filter((item) => !item.reasons.length)) one.reasons.push(...occupied(await inUse(one.path)));
+    // What is set aside is known by its record, wherever Git has it registered. Last, so that what other operations
+    // set aside meanwhile is among it.
+    for (const one of asides.values()) {
+      const path = nameOf(one);
+      if ((topicId && one.topic !== topicId) || (wanted && !wanted.has(path)) || found.some((item) => item.path === path)) continue;
+      const repo = attempt(() => repository(one.repo))?.dir ?? '', at = headAt(one.gitdir, one.repo);
+      found.push({
+        path, topic: one.topic, repo, mainDir: repo, repoKey: one.repo, branch: at?.branch ?? null, head: at?.head ?? null,
+        action: 'kept', reasons: [stateOf(one)], idleHours: at ? idleHours(one.gitdir) : null,
+      });
+    }
     for (const one of found) one.action = one.reasons.length ? 'kept' : 'removable';
     if (wanted) {
       for (const path of wanted) {
