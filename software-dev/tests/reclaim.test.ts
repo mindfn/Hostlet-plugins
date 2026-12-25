@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Member } from 'hostlet/sdk';
 import { testDirectory, until } from '../../../hostlet/tests/helpers.ts';
 import { gitDirs } from '../src/git.ts';
 import { asideFor, setAside } from '../src/isolate.ts';
+import type { Aside } from '../src/isolate.ts';
 import { linkDependencies } from '../src/worktree.ts';
 import { devHost, installDev } from './dev-host.ts';
 import { a2a, fixtureHost, fixtureRepo, holding, hook, realTool, withLsof, withTool } from './worktree-host.ts';
 
 const ASIDE = '.reclaiming-';
+type Left = Aside & { repo: string; topic: string };
 type Host = Awaited<ReturnType<typeof fixtureHost>>;
 const tmpOf = (t: Host) => join(realpathSync.native(t.topic.dir), 'tmp');
 /** Where a worktree is while it is set aside. */
@@ -162,7 +164,7 @@ test('a worktree Git has begun to delete, or whose name was taken, stays where i
   const t = await quiet(suite);
   const cut = await t.create('cut');
   await assert.rejects(withTool('git', 'case " $* " in *" worktree remove "*) for last; do :; done; /bin/rm "$last/tracked.txt"; kill -9 $$;; esac\nexec "$REAL" "$@"',
-    { REAL: realTool('git') }, () => t.sweep([cut.path])), /cut 停止：[\s\S]*可能已删除一部分，剩下的在 \S+\/cut\.reclaiming-[0-9a-f]{12}/);
+    { REAL: realTool('git') }, () => t.sweep([cut.path])), /cut 停止：[\s\S]*可能已删除一部分[\s\S]*请检查后处理：\S+\/cut\.reclaiming-[0-9a-f]{12}/);
   assert.equal(existsSync(cut.path), false);
   const cutAside = asideOf(cut.path);
 
@@ -175,10 +177,38 @@ test('a worktree Git has begun to delete, or whose name was taken, stays where i
     writeFileSync(join(asideOf(taken.path), 'draft.log'), 'draft\n');
     release();
     return pending;
-  }), /taken 停止：有被忽略的内容：draft.log；没能恢复原名（原路径已被占用），worktree 现在在 \S+\/taken\.reclaiming-[0-9a-f]{12}/);
+  }), /taken 停止：有被忽略的内容：draft.log；回收中断，没能恢复原名（原路径已被占用），请检查后处理：\S+\/taken\.reclaiming-[0-9a-f]{12}/);
   assert.equal(readFileSync(join(taken.path, 'theirs.txt'), 'utf8'), 'theirs\n');
   const takenAside = asideOf(taken.path);
   assert.equal(t.r.at(takenAside, 'rev-parse', '--abbrev-ref', 'HEAD'), 'taken');
+
+  // Git told, during the checks, that it is somewhere else: not removed, not moved, and the registration left alone.
+  const strayed = await t.create('strayed');
+  const away = realpathSync(testDirectory('away-'));
+  await assert.rejects(holding('git', ASIDE, async (ready, release) => {
+    const pending = t.sweep([strayed.path]);
+    await ready();
+    const aside = asideOf(strayed.path);
+    writeFileSync(join(gitDirs(aside)!.gitdir, 'gitdir'), join(away, basename(aside), '.git') + '\n');
+    release();
+    return pending;
+  }), /strayed 停止：核对期间 worktree 已变；回收中断，没能恢复原名（Git 登记指向 \S+\/away-/);
+  const strayedAside = asideOf(strayed.path), strayedGit = join(gitDirs(strayedAside)!.gitdir, 'gitdir');
+  assert.equal(readFileSync(strayedGit, 'utf8').trim(), join(away, basename(strayedAside), '.git'));
+  assert.equal(t.r.at(strayedAside, 'status', '--porcelain'), '');
+  writeFileSync(strayedGit, join(strayedAside, '.git') + '\n');
+
+  // Told at once, and out of reach until someone has seen to it: neither they nor the name one is to have back.
+  const notice = (aside: string) => t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:left:${aside}`);
+  assert.match(notice(cutAside)!.text, /可能已删除一部分/);
+  assert.match(notice(takenAside)!.text, /原路径已被占用/);
+  for (const aside of [cutAside, takenAside]) {
+    const [seen] = await t.list([aside]);
+    assert.deepEqual([seen!.action, seen!.reasons.length, seen!.path], ['kept', 1, aside]);
+    assert.match(seen!.reasons[0]!, /没能恢复原名/);
+    await assert.rejects(t.sweep([aside]), /没有回收任何 worktree：[\s\S]*没能恢复原名/);
+  }
+  await assert.rejects(t.entry.invoke('worktree.create', { dir: t.r.dir, name: 'cut', branch: 'cut-2' }, t.caller), /tmp\/cut 原来的 worktree 回收中断/);
 
   // Reloading the plugin looks again: the one whose name is free and whole goes home, the other is reported.
   rmSync(taken.path, { recursive: true });
@@ -187,10 +217,12 @@ test('a worktree Git has begun to delete, or whose name was taken, stays where i
   await until(() => !existsSync(takenAside), 'the set-aside name to go');
   assert.equal(readFileSync(join(taken.path, 'draft.log'), 'utf8'), 'draft\n');
   assert.equal(readFileSync(join(gitDirs(taken.path)!.gitdir, 'gitdir'), 'utf8').trim(), join(taken.path, '.git'));
-  const left = () => t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:left:${cutAside}`);
-  await until(() => !!left(), 'a notice about what could not come home');
-  assert.match(left()!.text, /可能已删除一部分/);
+  await until(() => !notice(takenAside), 'its notice to be withdrawn');
+  await until(() => existsSync(strayed.path) && !notice(strayedAside), 'the one registered right again to come home');
+  await until(() => !!notice(cutAside), 'the other to stay reported');
   assert.equal(existsSync(cutAside), true);
+  const records = JSON.parse(readFileSync(join(t.home, 'data/software-dev/reclaiming.json'), 'utf8')) as { aside: string }[];
+  assert.deepEqual(records.map((one) => one.aside), [cutAside]);
 });
 
 test('stopping the plugin waits for the removal under way, up to its receipt, and starts no more', { timeout: 60_000 }, async (suite) => {
@@ -228,7 +260,7 @@ async function interrupted(suite: TestContext, names: string[]) {
     r.git('worktree', 'add', '-q', '--detach', path, 'main');
     linkDependencies(r.dir, path);
     const one = asideFor(path, gitDirs(path)!.gitdir);
-    setAside(one, path);
+    setAside(one);
     return { ...one, repo: realpathSync.native(join(r.dir, '.git')), topic: topic.id };
   };
   const left = names.map((name) => cut(join(tmp, name)));
@@ -263,6 +295,60 @@ test('a starting host gives back what the last run had set aside, and nothing el
   assert.equal(items[0]!.action, 'removable', items[0]!.reasons.join());
   assert.equal(existsSync(theirs.aside), true);
   assert.equal(existsSync(theirs.path), false);
+});
+
+test('what a starting host cannot give back stays recorded and untouched until it is settled', { timeout: 90_000 }, async (suite) => {
+  const t = await interrupted(suite, ['cut', 'taken', 'lost', 'drifted', 'fine']);
+  const [cut, taken, lost, drifted, fine] = t.left as [Left, Left, Left, Left, Left];
+  rmSync(join(cut.aside, 'tracked.txt'));
+  t.r.git('worktree', 'add', '-q', '--detach', taken.path, 'main');
+  rmSync(lost.aside, { recursive: true });
+  const elsewhere = join(realpathSync(testDirectory('away-')), basename(drifted.aside), '.git') + '\n';
+  writeFileSync(join(drifted.gitdir, 'gitdir'), elsewhere);
+  const recorded = () => (JSON.parse(readFileSync(t.file, 'utf8')) as Left[]).map((one) => one.aside);
+  const notices = () => t.host.runtime.get('notices').list().filter((one) => one.key?.startsWith('software-dev:worktrees:left:'));
+
+  await installDev(t);
+  // One that cannot be given back does not keep the others from it.
+  await until(() => existsSync(fine.path) && recorded().length === 4, 'the last to come home');
+  const stay = [cut, taken, lost, drifted];
+  assert.deepEqual(recorded(), stay.map((one) => one.aside));
+  for (const [one, why] of [[cut, /可能已删除一部分/], [taken, /原路径已被占用/], [lost, /目录已不在，Git 登记还在/], [drifted, /Git 登记指向 /]] as const) {
+    assert.match(notices().find((notice) => notice.key!.endsWith(one.aside))!.text, why);
+  }
+
+  // The same run of the host leaves them alone, however it is asked.
+  const entry = t.host.runtime.get('entry');
+  const who = { member: t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }) as Member, topicId: t.topic.id };
+  const files = () => [cut, taken, drifted].map((one) => [readdirSync(one.aside).sort().join(), readFileSync(join(one.gitdir, 'gitdir'), 'utf8')]);
+  const before = files();
+  const { items } = await entry.invoke('worktree.list', {}, who) as { items: { path: string; action: string; reasons: string[] }[] };
+  for (const one of [cut, taken, lost]) {
+    const seen = items.find((item) => item.path === one.aside)!;
+    assert.equal(seen.action, 'kept');
+    assert.match(seen.reasons.join(), /^回收中断，没能恢复原名/);
+  }
+  for (const one of stay) await assert.rejects(entry.invoke('worktree.sweep', { paths: [one.aside] }, who), /没能恢复原名/);
+  const create = (name: string) => entry.invoke('worktree.create', { dir: t.r.dir, name }, who) as Promise<{ path: string }>;
+  for (const name of ['cut', 'drifted']) await assert.rejects(create(name), new RegExp(`tmp/${name} 原来的 worktree 回收中断`));
+  // A name nothing can come home to is free, and what is at `taken` now is a worktree like any other.
+  assert.equal((await create('lost')).path, lost.path);
+  const old = (Date.now() - 48 * 3_600_000) / 1000;
+  for (const gitdir of [...stay.map((one) => one.gitdir), ...[taken, fine].map((one) => gitDirs(one.path)!.gitdir)]) {
+    for (const file of ['index', 'logs/HEAD']) utimesSync(join(gitdir, file), old, old);
+  }
+  const { removed, failures } = await entry.invoke('worktree.reclaim', {}) as { removed: string[]; failures: string[] };
+  assert.deepEqual([removed.sort(), failures], [[fine.path, taken.path], []]);
+  assert.deepEqual(files(), before);
+  assert.deepEqual(recorded(), stay.map((one) => one.aside));
+
+  // Seen to by hand, the next start finds them settled, forgets them and takes its notices back.
+  t.r.at(cut.aside, 'checkout', '-q', '--', 'tracked.txt');
+  writeFileSync(join(drifted.gitdir, 'gitdir'), join(drifted.aside, '.git') + '\n');
+  t.r.git('worktree', 'prune');
+  await entry.invoke('host.plugin_reload', { name: 'software-dev' });
+  await until(() => !recorded().length && !notices().length, 'everything to be settled');
+  for (const one of [cut, taken, drifted]) assert.equal(t.r.at(one.path, 'status', '--porcelain'), '', one.path);
 });
 
 test('what was set aside comes home whatever has become of its topic and references', { timeout: 60_000 }, async (suite) => {

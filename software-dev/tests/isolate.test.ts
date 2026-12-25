@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { testDirectory } from '../../../hostlet/tests/helpers.ts';
 import { gitDirs, publishedAt, refAt, repository } from '../src/git.ts';
-import { asideFor, putBack, setAside, settle } from '../src/isolate.ts';
+import { asideFor, setAside, settle } from '../src/isolate.ts';
 import type { Aside } from '../src/isolate.ts';
 import { dependencyLayout, linkDependencies, unsaved, worktrees } from '../src/worktree.ts';
 import { fixtureRepo } from './worktree-host.ts';
@@ -24,7 +24,7 @@ function fixture() {
 }
 const moveAside = ({ path, gitdir }: { path: string; gitdir: string }) => {
   const one = asideFor(path, gitdir);
-  setAside(one, path);
+  setAside(one);
   return one;
 };
 
@@ -38,60 +38,101 @@ test('a worktree set aside is still the same worktree to Git, whether registered
     assert.equal(existsSync(path), false);
     assert.ok((await r.listed()).includes(one.aside), 'Git lists it where it is now');
     assert.equal(r.at(one.aside, 'status', '--porcelain'), '');
-    putBack(one);
+    assert.equal(await settle(one), 'home');
     assert.equal(r.registered(gitdir), before);
     // And Git removes it there as it would at home.
-    r.git('worktree', 'remove', moveAside({ path, gitdir }).aside);
-    assert.equal(existsSync(gitdir), false);
+    const gone = moveAside({ path, gitdir });
+    r.git('worktree', 'remove', gone.aside);
+    assert.equal(await settle(gone), 'removed');
   }
   assert.deepEqual(await r.listed(), []);
 });
 
-test('a worktree that cannot be moved, or whose registration names something else, stays registered as it was', () => {
+test('a worktree that cannot be moved stays as it was', async () => {
   const r = fixture();
   const { path, gitdir } = r.add('stays');
-  const before = r.registered(gitdir);
+  const before = r.registered(gitdir), one = asideFor(path, gitdir);
   chmodSync(r.root, 0o500);
-  try { assert.throws(() => moveAside({ path, gitdir }), /EACCES|EPERM/); } finally { chmodSync(r.root, 0o700); }
+  try { assert.throws(() => setAside(one), /EACCES|EPERM/); } finally { chmodSync(r.root, 0o700); }
+  assert.equal(await settle(one), 'home');
   assert.equal(r.registered(gitdir), before);
   assert.equal(r.at(path, 'status', '--porcelain'), '');
-  writeFileSync(join(gitdir, 'gitdir'), join(r.root, 'elsewhere', '.git') + '\n');
-  assert.throws(() => moveAside({ path, gitdir }), /对不上/);
-  assert.equal(existsSync(path), true);
+  // Back in its place but not in Git's books: not done yet, and the next try has only that to do.
+  setAside(one);
+  chmodSync(gitdir, 0o500);
+  try { await assert.rejects(settle(one), /目录已在原处，Git 登记没能改回：EACCES/); } finally { chmodSync(gitdir, 0o700); }
+  assert.deepEqual([existsSync(path), r.registered(gitdir)], [true, join(one.aside, '.git')]);
+  assert.equal(await settle(one), 'home');
+  assert.equal(r.registered(gitdir), before);
 });
 
-test('a worktree is never put back over what has taken its name', () => {
+test('a worktree Git has registered anywhere else is neither moved away nor back, and its registration is left alone', async () => {
+  const r = fixture();
+  const away = realpathSync(testDirectory('away-'));
+  for (const [name, ...config] of [['absolute'], ['relative', '-c', 'worktree.useRelativePaths=true']] as [string, ...string[]][]) {
+    const { path, gitdir } = r.add(name, ...config);
+    const drift = (to: string) => writeFileSync(join(gitdir, 'gitdir'), (name === 'relative' ? relative(gitdir, to) : to) + '\n');
+    const refused = async (folder: string, what: () => unknown) => {
+      // Another name, and the same name under another parent.
+      for (const to of [join(r.root, 'elsewhere', '.git'), join(away, basename(folder), '.git')]) {
+        drift(to);
+        const written = r.registered(gitdir);
+        await assert.rejects(async () => what(), (error: Error) => error.message === 'Git 登记指向 ' + join(to, '..'));
+        assert.equal(r.registered(gitdir), written);
+        assert.equal(r.at(folder, 'rev-parse', '--abbrev-ref', 'HEAD'), name, 'the folder is where it was');
+      }
+      drift(join(folder, '.git'));
+    };
+    await refused(path, () => moveAside({ path, gitdir }));
+    const one = moveAside({ path, gitdir });
+    await refused(one.aside, () => settle(one));
+    await refused(one.aside, () => settle(one, true));
+    assert.equal(await settle(one), 'home');
+    assert.equal(r.at(path, 'status', '--porcelain'), '');
+  }
+});
+
+test('a registration written through a link to the same folder is the same registration', async () => {
+  const r = fixture();
+  const { path, gitdir } = r.add('through');
+  const link = join(realpathSync(testDirectory('link-')), 'root');
+  symlinkSync(r.root, link);
+  writeFileSync(join(gitdir, 'gitdir'), join(link, 'through', '.git') + '\n');
+  const one = moveAside({ path, gitdir });
+  assert.equal(r.registered(gitdir), join(link, basename(one.aside), '.git'));
+  assert.equal(await settle(one), 'home');
+  assert.equal(r.registered(gitdir), join(link, 'through', '.git'));
+});
+
+test('a worktree is never put back over what has taken its name', async () => {
   const r = fixture();
   // A name that looks like ours is a name like any other.
   const { path, gitdir } = r.add('taken.reclaiming-0123456789ab');
   const one = moveAside({ path, gitdir });
   mkdirSync(path);
-  assert.throws(() => putBack(one), /原路径已被占用/);
+  await assert.rejects(settle(one), /原路径已被占用/);
   assert.equal(r.at(one.aside, 'status', '--porcelain'), '', 'still a working worktree where it is');
   rmSync(path, { recursive: true });
-  // Reclaimed again from there, it still goes home by its own name.
-  const again = asideFor(path, gitdir);
-  setAside(again, one.aside);
-  putBack(again);
+  assert.equal(await settle(one), 'home');
   assert.equal(r.registered(gitdir), join(path, '.git'));
 });
 
 test('whenever the process dies, the next start finds the worktree and gives it its name back', async () => {
   const r = fixture();
-  const at = async (name: string, stop: (one: Aside) => void) => {
+  const at = async (name: string, stop: (one: Aside) => unknown) => {
     const { path, gitdir } = r.add(name);
     writeFileSync(join(path, 'draft.md'), 'draft\n');
     const one = moveAside({ path, gitdir });
     assert.equal(r.registered(gitdir), join(one.aside, '.git'), name);
-    stop(one);
-    await settle(one);
+    await stop(one);
+    assert.equal(await settle(one), 'home', name);
     assert.equal(readFileSync(join(path, 'draft.md'), 'utf8'), 'draft\n', name);
     assert.equal(r.registered(gitdir), join(path, '.git'), name);
-    await settle(one);
+    assert.equal(await settle(one), 'home', name);
     assert.equal(r.at(path, 'status', '--porcelain'), '?? draft.md', name + ', and again');
   };
   // Not even the registration was written.
-  await at('noted', (one) => putBack(one));
+  await at('noted', (one) => settle(one));
   // The registration was written, the folder not yet moved; or the folder was back, the registration not yet.
   await at('named', ({ path, aside }) => renameSync(aside, path));
   await at('moved', () => {});
@@ -104,19 +145,58 @@ test('what an interrupted removal had begun to delete stays where it is', async 
   rmSync(join(aside, 'tracked.txt'));
   await assert.rejects(settle(one), /可能已删除一部分/);
   assert.equal(existsSync(begun.path), false);
-  // Its own pointer already gone: nothing says this folder is that worktree.
+  // Its own pointer already gone: nothing says this folder is that worktree, whoever thinks it was not touched.
   r.at(aside, 'checkout', '-q', '--', 'tracked.txt');
   rmSync(join(aside, '.git'));
-  await assert.rejects(settle(one), /可能已删除一部分/);
-  // The whole folder gone, and a new worktree at the old path: that one has a registration of its own.
-  rmSync(aside, { recursive: true });
-  const fresh = join(r.root, 'begun');
-  r.git('worktree', 'add', '-q', '--detach', fresh, 'main');
-  const own = gitDirs(fresh)!.gitdir;
-  assert.notEqual(own, begun.gitdir);
-  await settle(one);
-  assert.equal(r.registered(own), join(fresh, '.git'));
-  assert.equal(r.registered(begun.gitdir), join(aside, '.git'));
+  for (const intact of [false, true]) await assert.rejects(settle(one, intact), /可能已删除一部分/);
+  assert.equal(existsSync(begun.path), false);
+});
+
+test('a worktree is given up as done only when it is certainly home or certainly gone', async () => {
+  const r = fixture();
+  // The folder gone and the registration not: Git was cut short, or someone else deleted it.
+  const lost = r.add('lost'), one = moveAside(lost);
+  rmSync(one.aside, { recursive: true });
+  await assert.rejects(settle(one), /目录已不在，Git 登记还在，指向 \S+\/lost\.reclaiming-/);
+  // Nor is a new worktree at the old path that one: it has a registration of its own.
+  r.git('worktree', 'add', '-q', '--detach', lost.path, 'main');
+  const own = gitDirs(lost.path)!.gitdir;
+  assert.notEqual(own, lost.gitdir);
+  await assert.rejects(settle(one), /目录已不在，Git 登记还在/);
+  assert.equal(r.registered(own), join(lost.path, '.git'));
+  assert.equal(r.registered(lost.gitdir), join(one.aside, '.git'));
+  // Nor when the registration names the new one too.
+  writeFileSync(join(lost.gitdir, 'gitdir'), join(lost.path, '.git') + '\n');
+  await assert.rejects(settle(one), /目录已不在，Git 登记还在，指向 \S+\/lost$/);
+  writeFileSync(join(lost.gitdir, 'gitdir'), join(one.aside, '.git') + '\n');
+  r.git('worktree', 'prune');
+  assert.equal(await settle(one), 'removed');
+
+  // The registration gone and the folder not, under either name.
+  const orphan = r.add('orphan'), two = moveAside(orphan);
+  rmSync(orphan.gitdir, { recursive: true });
+  await assert.rejects(settle(two), /Git 登记已不在，目录还留着/);
+  renameSync(two.aside, orphan.path);
+  await assert.rejects(settle(two), /Git 登记已不在，目录还留着/);
+  // Something else at that path is not it.
+  rmSync(orphan.path, { recursive: true });
+  mkdirSync(orphan.path);
+  assert.equal(await settle(two), 'removed');
+
+  // A registration nobody can read says nothing.
+  const dark = r.add('dark'), three = moveAside(dark);
+  rmSync(join(dark.gitdir, 'gitdir'));
+  mkdirSync(join(dark.gitdir, 'gitdir'));
+  await assert.rejects(settle(three), /EISDIR/);
+  assert.equal(existsSync(three.aside), true);
+  assert.equal(existsSync(dark.path), false);
+
+  // Moved by hand since, with Git: the worktree and its registration agree, so there is nothing left to do.
+  const moved = r.add('moved'), four = moveAside(moved);
+  const chosen = join(r.root, 'chosen');
+  r.git('worktree', 'move', four.aside, chosen);
+  assert.equal(await settle(four), 'home');
+  assert.equal(r.registered(moved.gitdir), join(chosen, '.git'));
 });
 
 test('links to the worktree\'s own packages are judged where it is now, and may not lead out of it', async () => {

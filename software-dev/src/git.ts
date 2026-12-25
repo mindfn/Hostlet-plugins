@@ -112,12 +112,17 @@ const readOrAbsent = (path: string): string | null | undefined => {
   try { return readFileSync(path, 'utf8'); } catch { return undefined; }
 };
 
+/** Where the `.git` file at a worktree's root points, whether or not anything is there. */
+export const pointerOf = (worktree: string) => {
+  const pointer = readText(join(worktree, '.git'))?.match(/^gitdir: (.+)$/m)?.[1]?.trim();
+  return pointer && resolve(worktree, pointer);
+};
 /** The worktree's admin folder and the repository's common folder, read from the `.git` file at its root. */
 export function gitDirs(worktree: string): { gitdir: string; common: string } | undefined {
-  const pointer = readText(join(worktree, '.git'))?.match(/^gitdir: (.+)$/m)?.[1]?.trim();
+  const pointer = pointerOf(worktree);
   if (!pointer) return undefined;
   try {
-    const gitdir = realpathSync.native(resolve(worktree, pointer));
+    const gitdir = realpathSync.native(pointer);
     const commondir = readOrAbsent(join(gitdir, 'commondir'));
     if (commondir === undefined) return undefined;
     const common = realpathSync.native(resolve(gitdir, (commondir ?? '.').trim()));
