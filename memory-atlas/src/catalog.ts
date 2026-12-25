@@ -72,7 +72,9 @@ export class Catalog extends Directory {
     }
     for (const item of seeds) {
       if (this.entities.has(item.id)) continue;
-      const known = [item.name, ...item.aliases].map((name) => curatedNames.get(item.type + ':' + normalized(name))).find(Boolean);
+      const known = item.state === 'active'
+        ? [item.name, ...item.aliases].map((name) => curatedNames.get(item.type + ':' + normalized(name))).find(Boolean)
+        : undefined;
       if (known) {
         this.redirects.set(item.id, known);
         const target = this.entities.get(known)!;

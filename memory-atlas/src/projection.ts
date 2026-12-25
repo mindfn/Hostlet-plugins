@@ -10,7 +10,9 @@ export function seeds(doc: MemoryDoc) {
   const result = doc.tags.map((tag) => seed('concept', tag, tag));
   if (doc.kind === 'topic') result.push(seed('project', doc.topicId!, doc.title));
   if (doc.kind === 'file') result.push(seed('artifact', doc.id, doc.title, [doc.origin.doc!]));
-  if ((doc.kind === 'message' || doc.kind === 'note') && doc.who) result.push(unregisteredPerson(doc.who));
+  if ((doc.kind === 'message' || doc.kind === 'note') && doc.who && doc.who !== doc.meta?.authorId) {
+    result.push(unregisteredPerson(doc.who));
+  }
   const spellings = new Set<string>();
   for (const match of doc.text.matchAll(/(?<!\x60)\x60([\p{L}][\p{L}\p{N}._/-]{2,79})\x60(?!\x60)/gu)) {
     spellings.add(match[1]!);
@@ -67,15 +69,13 @@ export class SeedIndex {
     return changed;
   }
 
-  build({ people, entities, profiles, events }: Facts, previous?: Catalog) {
+  build({ people, entities }: Facts, previous?: Catalog) {
     const known = new Set(people.flatMap((item) => [item.name, ...item.aliases]).map(normalized));
     const automatic = new Map(people.map((item) => [item.id, item]));
     const add = (item: EntityView) => {
       if (item.type !== 'person' || !known.has(normalized(item.name))) automatic.set(item.id, item);
     };
     for (const key of [...this.entries.keys()].sort()) add(this.entries.get(key)!);
-    for (const { subject, state } of profiles) if (state === 'active' && !subject.startsWith('ae_')) add(unregisteredPerson(subject));
-    for (const { who, state } of events) if (state === 'active' && !who.startsWith('ae_')) add(unregisteredPerson(who));
     return new Catalog([...automatic.values()], entities, previous);
   }
 

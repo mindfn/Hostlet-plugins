@@ -73,7 +73,7 @@ export const SCHEMA = `
   CREATE INDEX item_vectors_model ON item_vectors(model);
 
   CREATE TABLE counts (key TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
-  INSERT INTO counts VALUES ('documents',0),('passages',0),('mentions',0),('about',0),
+  INSERT INTO counts VALUES ('documents',0),('passages',0),('mentions',0),
     ('parent',0),('thread',0),('chat_link',0),('topic_ref',0);
   CREATE TRIGGER item_parts AFTER UPDATE OF parts ON items WHEN new.family='corpus' BEGIN
     UPDATE counts SET n=n+new.parts-old.parts WHERE key='passages';

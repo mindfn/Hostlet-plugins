@@ -3,22 +3,26 @@ import type { MemoryDoc, MemoryOrigin, NoteSource } from 'hostlet/sdk';
 import type { Revision } from './ledger.ts';
 
 export const entityTypes = ['person', 'project', 'concept', 'tool', 'artifact'] as const;
-export const dimensions = ['taste', 'principle', 'fact', 'habit'] as const;
-export const eventKinds = ['decision', 'correction', 'milestone', 'preference'] as const;
-export const edgeKinds = ['parent', 'topic_ref', 'thread', 'chat_link', 'mentions', 'about'] as const;
+export const edgeKinds = ['parent', 'topic_ref', 'thread', 'chat_link', 'mentions'] as const;
 export type EntityType = typeof entityTypes[number];
-export type Dimension = typeof dimensions[number];
-export type EventKind = typeof eventKinds[number];
 export type EdgeKind = typeof edgeKinds[number];
 export type Source = NoteSource & { topicId: string };
 export type Entity = Revision & { name: string; type: EntityType; aliases: string[]; summary: string; mergedInto?: string };
 export type EntityView = Entity & { automatic: boolean };
-export type Profile = Revision & { subject: string; dimension: Dimension; text: string; source: Source; reason?: string };
-export type TimelineEvent = Revision & { kind: EventKind; title: string; summary: string; who: string; entities: string[]; at: number; source: Source; reason?: string };
-export type Family = 'corpus' | 'profile' | 'event';
+export type Family = 'corpus';
 export type Passage = { heading: string; line: number; endLine: number; body: string; tokens: string[] };
 export type Edge = { source: string; target: string; kind: EdgeKind };
 export type Mention = { docId: string; entityId: string; line: number; endLine: number; heading?: string; excerpt: string; source: MemoryOrigin };
+export type TopicSummary = { topicId: string; title: string; path: string[]; summary: string; url: string; archived: boolean; lastActiveAt: number };
+export type EntityNotesScope = 'global' | 'topic' | 'all';
+export type EntityNote = {
+  id: string; topicId: string | null; topicPath: string[]; title: string; excerpt: string;
+  tags: string[]; who: string; version: number; createdAt: number; updatedAt: number; url?: string;
+};
+export type EntityNotesPage = {
+  global: { total: number; items: EntityNote[] };
+  topic: { total: number; items: EntityNote[] };
+};
 
 const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
 const identifiers = /[\w.-]+\/[^\s/\x60<>"#?\[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
@@ -90,7 +94,8 @@ export function structural(doc: MemoryDoc): Edge[] {
 }
 
 export function seed(type: EntityType, key: string, name: string, aliases: string[] = []): EntityView {
-  return { id: entityId(type, key), type, name, aliases: uniqueNames(aliases), summary: '', version: 0, state: 'active', createdAt: 0, updatedAt: 0, automatic: true };
+  const filtered = uniqueNames(aliases).filter((alias) => normalized(alias) !== normalized(name));
+  return { id: entityId(type, key), type, name, aliases: filtered, summary: '', version: 0, state: 'active', createdAt: 0, updatedAt: 0, automatic: true };
 }
 
 export const unregisteredPerson = (name: string) => seed('person', 'name:' + name, name);

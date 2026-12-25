@@ -40,7 +40,8 @@
         { "type": "view", "id": "atlas.overview", "data": "@", "when": "$.showOverview" },
         { "type": "view", "id": "atlas.search", "data": "@", "when": "$.showSearch" },
         { "type": "view", "id": "atlas.notes", "data": "@", "when": "$.showNotes" },
-        { "type": "view", "id": "atlas.records", "data": "@", "when": "$.showRecords" },
+        { "type": "view", "id": "atlas.people", "data": "@", "when": "$.showPeople" },
+        { "type": "view", "id": "atlas.entities", "data": "@", "when": "$.showEntities" },
         { "type": "view", "id": "atlas.graph", "data": "@", "when": "$.showGraph" }
       ]
     },
@@ -183,22 +184,170 @@
         }
       ]
     },
-    "atlas.records": {
+    "atlas.people": {
+      "bare": true,
+      "blocks": [
+        {
+          "type": "split",
+          "picked": "$.personPicked",
+          "back": { "act": "plugin:memory-atlas/clearPerson", "label": "t:atlasPanel.backToPeople" },
+          "left": [
+            {
+              "type": "toolbar",
+              "items": [
+                { "type": "component", "use": "labelSearch", "props": "$.peopleSearch" }
+              ]
+            },
+            { "type": "text", "variant": "meta", "text": "t:atlasPanel.loadingPeople", "when": "$.peopleLoading" },
+            {
+              "type": "list",
+              "id": "atlas-list-people",
+              "from": "$.peopleRows",
+              "row": "atlas.personRow",
+              "scroll": true,
+              "empty": "t:atlasPanel.noPeople",
+              "when": "$.peopleLoaded"
+            },
+            {
+              "type": "toolbar",
+              "when": "$.peoplePages",
+              "items": [
+                { "type": "text", "variant": "meta", "text": "$.peoplePages" },
+                { "type": "grow" },
+                { "type": "button", "label": "t:atlasPanel.prevPage", "act": "plugin:memory-atlas/page", "args": { "v": "-1" }, "disabled": "$.peopleFirstPage" },
+                { "type": "button", "label": "t:atlasPanel.nextPage", "act": "plugin:memory-atlas/page", "args": { "v": "1" }, "disabled": "$.peopleLastPage" }
+              ]
+            }
+          ],
+          "right": [
+            { "type": "empty", "text": "t:atlasPanel.pickPersonHint", "when": "!$.personPicked" },
+            { "type": "view", "id": "atlas.personDetail", "data": "$.personView", "when": "$.personPicked" }
+          ]
+        }
+      ]
+    },
+    "atlas.personDetail": {
+      "bare": true,
+      "blocks": [
+        {
+          "type": "head",
+          "variant": "detail",
+          "title": "$.title",
+          "sub": "$.meta",
+          "actions": [
+            { "type": "button", "label": "t:atlasPanel.focusGraph", "icon": "jump", "act": "plugin:memory-atlas/focusEntity", "args": { "id": "$.id" }, "when": "$.canFocus" },
+            { "type": "button", "label": "t:atlasPanel.manageAliases", "icon": "pen", "act": "plugin:memory-atlas/openEntityTab", "args": { "name": "$.title" } }
+          ]
+        },
+        { "type": "text", "variant": "meta", "text": "t:atlasPanel.loadingPersonDetail", "when": "$.pending" },
+        { "type": "markdown", "text": "$.summary", "when": "$.summary" },
+        {
+          "type": "section",
+          "title": "t:atlasPanel.personTopics",
+          "when": "$.hasTopics",
+          "blocks": [
+            {
+              "type": "each",
+              "from": "$.topicSummaries",
+              "itemKey": "topicId",
+              "blocks": [
+                {
+                  "type": "box",
+                  "variant": "card",
+                  "blocks": [
+                    {
+                      "type": "label",
+                      "text": "@title",
+                      "action": { "type": "button", "label": "t:atlasPanel.openSource", "icon": "jump", "act": "plugin:memory-atlas/openSource", "args": { "address": "@url" }, "when": "@url" }
+                    },
+                    { "type": "text", "variant": "meta", "text": "@sub", "when": "@sub" },
+                    { "type": "markdown", "text": "@summary", "when": "@summary" },
+                    { "type": "text", "variant": "meta", "text": "t:atlasPanel.noTopicSummary", "when": "!@summary" }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "title": "$.globalNotesTitle",
+          "when": "$.ready",
+          "blocks": [
+            {
+              "type": "list",
+              "id": "$.globalListId",
+              "from": "$.globalNotes",
+              "row": "atlas.evidenceRow",
+              "expand": "many",
+              "empty": "t:atlasPanel.noGlobalNotes"
+            },
+            {
+              "type": "toolbar",
+              "when": "$.hasMoreGlobal",
+              "items": [
+                { "type": "button", "label": "t:atlasPanel.loadMoreGlobal", "act": "plugin:memory-atlas/morePersonNotes", "args": { "scope": "global" }, "disabled": "$.loadingMore" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "disclosure",
+          "key": "$.topicNotesKey",
+          "title": "t:atlasPanel.topicNotes",
+          "count": "$.topicNotesTotal",
+          "when": "$.hasTopicNotes",
+          "blocks": [
+            {
+              "type": "list",
+              "id": "$.topicListId",
+              "from": "$.topicNotes",
+              "row": "atlas.evidenceRow",
+              "expand": "many"
+            },
+            {
+              "type": "toolbar",
+              "when": "$.hasMoreTopic",
+              "items": [
+                { "type": "button", "label": "t:atlasPanel.loadMoreTopic", "act": "plugin:memory-atlas/morePersonNotes", "args": { "scope": "topic" }, "disabled": "$.loadingMore" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "disclosure",
+          "key": "$.mentionsKey",
+          "title": "t:atlasPanel.mentionsTitle",
+          "count": "$.mentionsCount",
+          "when": "$.hasMentions",
+          "blocks": [
+            {
+              "type": "list",
+              "id": "$.mentionsListId",
+              "from": "$.mentions",
+              "row": "atlas.evidenceRow",
+              "expand": "many"
+            }
+          ]
+        }
+      ]
+    },
+    "atlas.entities": {
       "bare": true,
       "blocks": [
         { "type": "toolbar", "items": [
           { "type": "component", "use": "labelSearch", "props": "$.search" },
           { "type": "grow" },
-          { "type": "button", "label": "$.addLabel", "icon": "plus", "act": "plugin:memory-atlas/edit" }
+          { "type": "button", "label": "t:atlasPanel.addEntity", "icon": "plus", "act": "plugin:memory-atlas/edit" }
         ] },
-        { "type": "text", "variant": "meta", "text": "正在读取记录", "when": "$.loading" },
-        { "type": "list", "id": "$.listId", "groups": "$.groups", "row": "atlas.record", "expand": "many", "scroll": true,
-          "empty": "当前筛选没有记录。", "when": "$.recordsLoaded" },
+        { "type": "text", "variant": "meta", "text": "t:atlasPanel.loadingRecords", "when": "$.loading" },
+        { "type": "list", "id": "atlas-list-entities", "groups": "$.groups", "row": "atlas.record", "expand": "many", "scroll": true,
+          "empty": "t:atlasPanel.noRecords", "when": "$.recordsLoaded" },
         { "type": "toolbar", "when": "$.pages", "items": [
           { "type": "text", "variant": "meta", "text": "$.pages" },
           { "type": "grow" },
-          { "type": "button", "label": "上一页", "act": "plugin:memory-atlas/page", "args": { "v": "-1" }, "disabled": "$.firstPage" },
-          { "type": "button", "label": "下一页", "act": "plugin:memory-atlas/page", "args": { "v": "1" }, "disabled": "$.lastPage" }
+          { "type": "button", "label": "t:atlasPanel.prevPage", "act": "plugin:memory-atlas/page", "args": { "v": "-1" }, "disabled": "$.firstPage" },
+          { "type": "button", "label": "t:atlasPanel.nextPage", "act": "plugin:memory-atlas/page", "args": { "v": "1" }, "disabled": "$.lastPage" }
         ] }
       ]
     },
@@ -249,11 +398,14 @@
     }
   },
   "rows": {
+    "atlas.personRow": {
+      "layout": "two", "key": "@id", "title": "@title", "sub": "@sub", "cur": "@cur",
+      "act": "plugin:memory-atlas/pickPerson", "args": { "id": "@id" }
+    },
     "atlas.record": {
       "layout": "two", "key": "@id", "title": "@title", "sub": "@sub",
       "acts": [
-        { "label": "打开出处", "icon": "jump", "act": "plugin:memory-atlas/openSource", "args": { "address": "@address" }, "when": "@address" },
-        { "label": "提及与关联记录", "icon": "search", "act": "plugin:memory-atlas/entityDetail", "args": { "id": "@id" }, "when": "@entity" },
+        { "label": "提及与关联记录", "icon": "search", "act": "plugin:memory-atlas/entityDetail", "args": { "id": "@id" } },
         { "label": "编辑", "icon": "pen", "act": "plugin:memory-atlas/edit", "args": { "id": "@id" }, "when": "@editable" },
         { "label": "合并", "icon": "link", "act": "plugin:memory-atlas/merge", "args": { "id": "@id" }, "when": "@mergeable" },
         { "label": "退役", "icon": "archive", "act": "plugin:memory-atlas/retire", "args": { "id": "@id" }, "when": "@editable" }
@@ -272,10 +424,13 @@
   "i18n": {
     "zh": {
       "memoryTitle": "记忆",
-      "memoryAbout": "认知混合检索、人物画像、实体别名、事件时间线、知识图谱与笔记",
+      "memoryAbout": "认知混合检索、笔记、人物视图、实体别名与知识图谱",
       "tabOverview": "概览",
       "tabSearch": "找一找",
       "tabNotes": "笔记",
+      "tabPeople": "人物",
+      "tabEntities": "实体与别名",
+      "tabGraph": "知识图谱",
       "indexSection": "索引与状态",
       "graphStatsSection": "图谱与知识",
       "relationsSection": "关系分布",
@@ -290,6 +445,26 @@
       "syncReady": "索引已同步",
       "syncError": "同步失败",
       "loading": "正在读取…",
+      "loadingPeople": "正在读取人物列表",
+      "loadingPersonDetail": "正在读取人物信息…",
+      "loadingRecords": "正在读取记录",
+      "noPeople": "没有符合条件的人物。",
+      "noRecords": "当前筛选没有记录。",
+      "pickPersonHint": "选择一位人物查看专属主题摘要与聚合笔记。",
+      "backToPeople": "返回人物列表",
+      "focusGraph": "在图谱中聚焦",
+      "manageAliases": "维护别名",
+      "personTopics": "专属主题摘要",
+      "noTopicSummary": "该主题暂无摘要。",
+      "globalNotesTitle": "全局笔记 · {0}",
+      "noGlobalNotes": "暂无全局笔记。",
+      "topicNotes": "主题笔记",
+      "mentionsTitle": "文档提及",
+      "loadMoreGlobal": "加载更多全局笔记",
+      "loadMoreTopic": "加载更多主题笔记",
+      "addEntity": "登记实体",
+      "prevPage": "上一页",
+      "nextPage": "下一页",
       "cntTopic": "{0} 个主题",
       "cntMessage": "{0} 条消息",
       "cntNote": "{0} 条笔记",
@@ -297,7 +472,7 @@
       "cntFile": "{0} 份文件",
       "cntTotal": "共 {0} 条 · {1}",
       "cntIndexedDiff": "（已索引 {0}/{1}）",
-      "searchPlaceholder": "消息、文件、画像或笔记",
+      "searchPlaceholder": "消息、文件、摘要或笔记",
       "searchMode": "检索模式",
       "kindLabel": "类型",
       "sinceLabel": "起始时间",
@@ -361,10 +536,13 @@
     },
     "en": {
       "memoryTitle": "Memory",
-      "memoryAbout": "Cognitive hybrid search, profiles, entities, events, knowledge graph, and notes",
+      "memoryAbout": "Cognitive hybrid search, notes, people view, entity aliases, and knowledge graph",
       "tabOverview": "Overview",
       "tabSearch": "Search",
       "tabNotes": "Notes",
+      "tabPeople": "People",
+      "tabEntities": "Entities",
+      "tabGraph": "Graph",
       "indexSection": "Index & status",
       "graphStatsSection": "Graph & knowledge",
       "relationsSection": "Relations",
@@ -379,6 +557,26 @@
       "syncReady": "Index synced",
       "syncError": "Sync failed",
       "loading": "Loading…",
+      "loadingPeople": "Loading people",
+      "loadingPersonDetail": "Loading person details…",
+      "loadingRecords": "Loading records",
+      "noPeople": "No matching people.",
+      "noRecords": "No matching records.",
+      "pickPersonHint": "Select a person to view dedicated topic summaries and aggregated notes.",
+      "backToPeople": "Back to people",
+      "focusGraph": "Focus in graph",
+      "manageAliases": "Manage aliases",
+      "personTopics": "Dedicated topic summaries",
+      "noTopicSummary": "No summary yet for this topic.",
+      "globalNotesTitle": "Global notes · {0}",
+      "noGlobalNotes": "No global notes yet.",
+      "topicNotes": "Topic notes",
+      "mentionsTitle": "Document mentions",
+      "loadMoreGlobal": "Load more global notes",
+      "loadMoreTopic": "Load more topic notes",
+      "addEntity": "Add entity",
+      "prevPage": "Previous",
+      "nextPage": "Next",
       "cntTopic": "{0} topics",
       "cntMessage": "{0} messages",
       "cntNote": "{0} notes",
@@ -386,7 +584,7 @@
       "cntFile": "{0} files",
       "cntTotal": "{0} total · {1}",
       "cntIndexedDiff": " (indexed {0}/{1})",
-      "searchPlaceholder": "Messages, files, profiles, or notes",
+      "searchPlaceholder": "Messages, files, summaries, or notes",
       "searchMode": "Search mode",
       "kindLabel": "Type",
       "sinceLabel": "Since",

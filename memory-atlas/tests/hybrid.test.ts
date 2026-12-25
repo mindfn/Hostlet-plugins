@@ -6,10 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
-import { whereOf, type Ctx, type MemoryDoc, type RankedDoc } from 'hostlet/sdk';
+import { type MemoryDoc, type RankedDoc } from 'hostlet/sdk';
 import type { EmbedStatus, VectorProvider } from '../src/embedding-service.ts';
 import { AtlasIndex } from '../src/indexer.ts';
-import { Knowledge } from '../src/knowledge.ts';
 import { applyMMR, buildProgressiveFtsQueries, hasCJKCharacters, KIND_HALF_LIVES, recencyFactor } from '../src/search.ts';
 import type { Facts } from '../src/store.ts';
 import { normalizeVector } from '../src/vector-store.ts';
@@ -108,7 +107,7 @@ test('MMR dedup activates at >= 3 * limit and diversifies near-duplicate candida
 
 test('hybrid RRF fuses BM25 + semantic vectors with CJK boost, degrades when model stops, and guards stale versions', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-hybrid-'));
-  const facts: Facts = { people: [], entities: [], profiles: [], events: [] };
+  const facts: Facts = { people: [], entities: [] };
   const encode = (text: string) => {
     if (/猫粮|喂食|cat food|feeding/i.test(text)) return [1, 0, 0, 0];
     if (/备份|快照|backup|snapshot/i.test(text)) return [0, 1, 0, 0];
@@ -194,59 +193,6 @@ test('hybrid RRF fuses BM25 + semantic vectors with CJK boost, degrades when mod
   }
 });
 
-test('Knowledge resolves default source from caller.messageId without a2a and prioritizes explicit source', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'atlas-caller-'));
-  const docs = new Map<string, MemoryDoc>([
-    ['msg_trigger', message('msg_trigger', 'trigger evidence')],
-    ['msg_explicit', message('msg_explicit', 'explicit evidence')],
-  ]);
-  const fakeMemory = {
-    get: async (id: string) => {
-      const doc = docs.get(id);
-      return doc ? { ...doc, where: whereOf({ ...doc, url: '' }) } : undefined;
-    },
-    status: async () => ({ plugin: 'memory-atlas', engineId: 'atlas', title: 'Atlas', about: '', modes: [], sync: { state: 'ready' as const }, counts: { topic: 0, message: 2, note: 0, page: 0, file: 0 } }),
-  };
-  const fakeCtx = {
-    get(service: string) {
-      if (service === 'a2a') throw new Error('Atlas must not depend on a2a');
-      if (service === 'members') return { list: () => [], owner: () => ({ id: 'owner', name: 'Owner' }) };
-      throw new Error('unexpected service ' + service);
-    },
-  } as unknown as Ctx;
-
-  const knowledge = new Knowledge(fakeCtx, dir, fakeMemory);
-  try {
-    await knowledge.index.open({ dir, changed() {} });
-    await knowledge.index.rebuild(stream([...docs.values()]));
-
-    // Default source falls back to caller.topicId + caller.messageId
-    const auto = await knowledge.saveProfile(
-      { subject: 'Aster', dimension: 'principle', text: 'Use caller.messageId' },
-      { topicId: 'top_h', messageId: 'msg_trigger' } as never,
-    );
-    assert.equal(auto.conflict, false);
-    assert.deepEqual(auto.record.source, { topicId: 'top_h', messageId: 'msg_trigger' });
-
-    // Explicit source always takes priority over caller.messageId
-    const explicit = await knowledge.saveEvent(
-      { kind: 'decision', title: 'Explicit wins', summary: 'Explicit source wins', source: { topicId: 'top_h', messageId: 'msg_explicit' } },
-      { topicId: 'top_h', messageId: 'msg_trigger' } as never,
-    );
-    assert.equal(explicit.conflict, false);
-    assert.deepEqual(explicit.record.source, { topicId: 'top_h', messageId: 'msg_explicit' });
-
-    // Missing both explicit source and caller.messageId rejects cleanly
-    await assert.rejects(
-      knowledge.saveProfile({ subject: 'Aster', dimension: 'fact', text: 'No source' }, { topicId: 'top_h' } as never),
-      /有效出处/,
-    );
-  } finally {
-    await knowledge.index.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('Atlas exposes and withdraws model preview/configure routes along with active plugin lifecycle', async () => {
   const repo = fileURLToPath(new URL('../', import.meta.url));
   const hostRepo = realpathSync(process.env.HOSTLET_REPO || join(repo, '..', '..', 'hostlet'));
@@ -293,25 +239,23 @@ test('Atlas exposes and withdraws model preview/configure routes along with acti
   }
 });
 
-test('recencyFactor applies Clowder KIND_HALF_LIVES T/(T+days): message=14, note/facts=none, others=45', () => {
+test('recencyFactor applies Clowder KIND_HALF_LIVES T/(T+days): message=14, note=none, others=45', () => {
   const now = Date.UTC(2026, 11, 15, 14, 0, 0);
   const DAY = 86_400_000;
   assert.equal(KIND_HALF_LIVES.message, 14);
   assert.equal(KIND_HALF_LIVES.note, null);
   assert.equal(KIND_HALF_LIVES.file, 45);
 
-  assert.ok(Math.abs(recencyFactor('corpus', 'message', now - 14 * DAY, now) - 0.5) < 1e-9);
-  assert.ok(Math.abs(recencyFactor('corpus', 'message', now - 3 * DAY, now) - 14 / 17) < 1e-9);
-  assert.equal(recencyFactor('corpus', 'note', now - 120 * DAY, now), 1.0);
-  assert.equal(recencyFactor('profile', 'message', now - 120 * DAY, now), 1.0);
-  assert.equal(recencyFactor('event', 'message', now - 120 * DAY, now), 1.0);
-  assert.ok(Math.abs(recencyFactor('corpus', 'file', now - 45 * DAY, now) - 0.5) < 1e-9);
-  assert.ok(Math.abs(recencyFactor('corpus', 'page', now - 45 * DAY, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(recencyFactor('message', now - 14 * DAY, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(recencyFactor('message', now - 3 * DAY, now) - 14 / 17) < 1e-9);
+  assert.equal(recencyFactor('note', now - 120 * DAY, now), 1.0);
+  assert.ok(Math.abs(recencyFactor('file', now - 45 * DAY, now) - 0.5) < 1e-9);
+  assert.ok(Math.abs(recencyFactor('page', now - 45 * DAY, now) - 0.5) < 1e-9);
 });
 
 test('active-note separate recall + coverage gate + recency passes positive and negative cases', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-note-rank-'));
-  const facts: Facts = { people: [], entities: [], profiles: [], events: [] };
+  const facts: Facts = { people: [], entities: [] };
   const now = Date.now();
   const DAY = 86_400_000;
   const makeDoc = (id: string, kind: MemoryDoc['kind'], text: string, ageDays: number, extra: Partial<MemoryDoc> = {}): MemoryDoc => ({
@@ -419,8 +363,6 @@ test('entity leg hydrates active notes separately even after >32 newer chat ment
       createdAt: now - 10_000,
       updatedAt: now - 10_000,
     }],
-    profiles: [],
-    events: [],
   };
   const makeDoc = (id: string, kind: MemoryDoc['kind'], text: string, createdAt: number, extra: Partial<MemoryDoc> = {}): MemoryDoc => ({
     id,

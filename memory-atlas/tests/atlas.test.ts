@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -76,10 +76,10 @@ async function assertCapabilities(host: Host, active: boolean) {
   const { groups, ops } = host.runtime.get('entry').ops();
   assert.equal(groups.some(({ name }) => name === 'memory_atlas'), active);
   const atlasOps = ops.filter(({ name }) => name.startsWith('memory_atlas.'));
-  assert.equal(atlasOps.length, active ? 19 : 0);
+  assert.equal(atlasOps.length, active ? 11 : 0);
   assert.equal(atlasOps.some(op => op.name === 'memory_atlas.consumption' && op.agent === true), active);
   assert.deepEqual(atlasOps.filter(({ agent, tool }) => agent === true && tool).map(({ tool }) => tool?.name).sort(),
-    active ? ['atlas_entity', 'atlas_event', 'atlas_profile'] : []);
+    active ? ['atlas_entity'] : []);
   const fragments = await read(host, '/api/console/pdl');
   assert.equal(Boolean(pdlEntry(fragments, 'memory-atlas')), active);
   assert.equal(Boolean(pdlEntry(fragments, 'fts-tree')), !active);
@@ -99,26 +99,26 @@ async function hostAt(home: string, compiled = false): Promise<Host> {
   return host;
 }
 
-test('facts keep their latest versions and history across compaction', () => {
+test('entities ledger keeps latest versions and history across compaction', () => {
   const home = mkdtempSync(join(tmpdir(), 'atlas-ledger-'));
   try {
-    const ledger = new Ledger<Revision & { text: string }>(home, 'events', 350);
+    const ledger = new Ledger<Revision & { text: string }>(home, 'entities', 350);
     let current: Revision | undefined;
     for (let version = 1; version <= 7; version++) {
-      current = revise(current, 'atlas_event_one', version === 7 ? 'retired' : 'active');
+      current = revise(current, 'ae_one', version === 7 ? 'retired' : 'active');
       ledger.append({ ...current, text: 'version ' + version + 'x'.repeat(90) });
     }
-    assert.ok(readdirSync(home).some((name) => /^events\.archive-.+\.jsonl$/.test(name)));
-    assert.equal(readFileSync(join(home, 'events.jsonl'), 'utf8').trim().split('\n').length, 1);
-    const reopened = new Ledger<Revision>(home, 'events');
-    assert.equal(reopened.latest.get('atlas_event_one')?.state, 'retired');
-    assert.deepEqual(reopened.history('atlas_event_one').map(({ version }) => version), [1, 2, 3, 4, 5, 6, 7]);
+    assert.ok(readdirSync(home).some((name) => /^entities\.archive-.+\.jsonl$/.test(name)));
+    assert.equal(readFileSync(join(home, 'entities.jsonl'), 'utf8').trim().split('\n').length, 1);
+    const reopened = new Ledger<Revision>(home, 'entities');
+    assert.equal(reopened.latest.get('ae_one')?.state, 'retired');
+    assert.deepEqual(reopened.history('ae_one').map(({ version }) => version), [1, 2, 3, 4, 5, 6, 7]);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('external Atlas scopes its capabilities to activation and anchors recall to original evidence after switching back', async () => {
+test('external Atlas scopes its capabilities to activation, retires legacy ledgers, and preserves entities across switching back', async () => {
   const home = mkdtempSync(join(tmpdir(), 'atlas-host-'));
   const host = await hostAt(home);
   try {
@@ -138,7 +138,7 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
       messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content, ...more });
     const reference = publish('Initial plan', { topicId: referred.id });
     const evidence = publish('Vega uses the mirror. The formal decision is documented here.');
-    const eventSource = publish('Vega rollout chosen after a vega_probe run. #chat-' + referred.id + '/' + reference.id,
+    const followUp = publish('Vega rollout chosen after a vega_probe run. #chat-' + referred.id + '/' + reference.id,
       { thread: evidence.id, replyTo: evidence.id });
     const dropped = publish('removedcorpusmarker');
     const person = runtime.get('members').save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
@@ -151,6 +151,9 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
 
     await select(host, 'atlas');
     await assertCapabilities(host, true);
+    // Legacy profile and event HTTP endpoints are removed.
+    assert.equal((await request(host, api + '/profiles')).status, 404);
+    assert.equal((await request(host, api + '/events')).status, 404);
     const page = await request(host, '/memory-ui/atlas/');
     assert.equal(page.status, 200);
     assert.match(await page.text(), /location\.replace\('\/\?memory-atlas=.*#memory/);
@@ -178,24 +181,10 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     const beforeRegistration = await factsRevision();
     const original = (await read(host, api + '/entities', 'POST', { name: 'Vega', type: 'tool', aliases: ['VegaRelay'] })).record;
     const target = (await read(host, api + '/entities', 'POST', { name: 'Relay engine', type: 'tool', aliases: ['HubEngine'] })).record;
-    const src = { topicId: topic.id, messageId: evidence.id };
-    const profile = (await read(host, api + '/profiles', 'POST', { dimension: 'principle', subject: 'Mira', text: 'Prefer the stable relay', source: src })).record;
-    assert.equal(profile.version, 1);
-    assert.equal(await factsRevision(), beforeRegistration + 3);
-    const invalid = await request(host, api + '/profiles', 'POST', { dimension: 'fact', subject: 'Mira', text: 'Unbound', source: { topicId: referred.id, messageId: evidence.id } });
-    assert.equal(invalid.status, 400);
-    const fresh = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'Prefer the stable relay with reversible releases' });
-    assert.equal(fresh.record.version, 2);
-    const conflict = await read(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 1, text: 'stale value' });
-    assert.deepEqual(conflict, { conflict: true, record: fresh.record });
-    assert.equal(await factsRevision(), beforeRegistration + 4);
+    assert.equal(await factsRevision(), beforeRegistration + 2);
+    const conflict = await read(host, api + '/entities/' + target.id, 'PATCH', { baseVersion: 99, summary: 'stale' });
+    assert.equal(conflict.conflict, true);
 
-    const at = Date.parse('2026-11-18T12:00:00Z');
-    const record = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Use the stable relay',
-      summary: 'Vega rollout follows the stable relay', entities: ['VegaRelay'], at, source: { topicId: topic.id, messageId: eventSource.id } })).record;
-    assert.equal((await read(host, api + '/events' + query({ since: '2026-11-18', until: '2026-11-18', who: 'Mira', entity: 'Vega', kind: 'decision', topicId: topic.id }))).items[0].id, record.id);
-    assert.equal((await read(host, api + '/events?until=2026-11-17')).total, 0);
-    assert.equal((await read(host, api + '/events?kind=milestone')).total, 0);
     const beforeMerge = await read(host, api + '/entities' + query({ id: original.id }));
     assert.ok(beforeMerge.mentions.some((p: { docId: string }) => p.docId === evidence.id));
     await read(host, api + '/entities/merge', 'POST', { id: original.id, targetId: target.id });
@@ -206,32 +195,23 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     const targetEntity = await read(host, api + '/entities' + query({ id: target.id }));
     assert.ok(targetEntity.aliases.includes('VegaRelay'));
     assert.ok(targetEntity.mentions.some((p: { docId: string }) => p.docId === evidence.id));
-    const filteredTimeline = await read(host, api + '/events?kind=milestone&includeFilters=true');
-    assert.equal(filteredTimeline.total, 0);
-    assert.deepEqual(filteredTimeline.filters.topicIds, [topic.id]);
-    assert.ok(filteredTimeline.filters.entities.some((choice: { id: string; label: string; sub: string }) =>
-      choice.id === target.id && choice.label === target.name && choice.sub.includes('VegaRelay')));
 
     const aliases = await search(host, 'VegaRelay', { mode: 'entity' });
-    assert.equal(aliases.hits[0]?.id, eventSource.id);
-    assert.match(aliases.hits[0]!.text, /认知事件.*Use the stable relay/);
+    assert.ok(aliases.hits.some((hit) => hit.id === followUp.id || hit.id === evidence.id));
     assert.equal((await search(host, 'VegaRelay', { mode: 'lexical' })).total, 0);
-    const recall = await search(host, 'Mira');
-    assert.ok(recall.hits.some(({ text }) => /人物画像.*Prefer the stable relay/s.test(text)));
-    assert.ok(recall.hits.some(({ text }) => /认知事件.*Vega rollout/s.test(text)));
     assert.equal((await memoryOf(host).get(evidence.id))?.text, evidence.content);
-    assert.equal((await search(host, record.id)).hits[0]?.id, eventSource.id);
-    assert.ok((await search(host, '*', { mode: 'timeline', limit: '20' })).hits.some((hit) => hit.text.includes('认知事件')));
+    assert.ok((await search(host, '*', { mode: 'timeline', limit: '20' })).hits.length > 0);
     const stats = await read(host, api + '/overview');
-    assert.equal(stats.profiles, 1);
-    assert.equal(stats.events, 1);
-    assert.equal(stats.missingSources.length, 0);
+    assert.equal('profiles' in stats, false);
+    assert.equal('events' in stats, false);
+    assert.equal('missingSources' in stats, false);
+    assert.equal('about' in stats.edges.byKind, false);
     assert.ok(stats.documents > 6 && stats.passages >= stats.documents);
     for (const n of Object.values(stats.edges.byKind) as number[]) assert.ok(n > 0, JSON.stringify(stats.edges));
     const graph = await read(host, api + '/graph' + query({ focus: 'VegaRelay', depth: '2', limit: '30' }));
     assert.equal(graph.focus, target.id);
-    assert.ok(graph.nodes.some((n: { id: string }) => n.id === record.id));
-    assert.ok(graph.edges.some((e: { kind: string }) => e.kind === 'about'));
+    assert.ok(graph.nodes.some((n: { id: string }) => n.id === evidence.id));
+    assert.equal(graph.edges.some((e: { kind: string }) => e.kind === 'about'), false);
 
     const mcp = await servers();
     const rpcRequest = (name: string, method: string, params: object) => {
@@ -245,28 +225,19 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
       return (await res.json() as { result: any }).result;
     };
     const tool = (name: string, args: object) => rpc('memory-atlas', 'tools/call', { name, arguments: args });
-    assert.deepEqual((await rpc('memory-atlas', 'tools/list', {})).tools.map(({ name }: { name: string }) => name).sort(), ['atlas_entity', 'atlas_event', 'atlas_profile']);
+    assert.deepEqual((await rpc('memory-atlas', 'tools/list', {})).tools.map(({ name }: { name: string }) => name).sort(), ['atlas_entity']);
     assert.match((await tool('atlas_entity', { action: 'get', name: 'VegaRelay' })).content[0].text, /Relay engine/);
-    assert.match((await tool('atlas_profile', { action: 'list', subject: 'Mira' })).content[0].text, /reversible releases/);
-    assert.match((await tool('atlas_event', { action: 'list', entity: 'VegaRelay' })).content[0].text, /Use the stable relay/);
-    assert.equal((await tool('atlas_event', { action: 'add', kind: 'unknown' })).isError, true);
-    assert.equal((await tool('atlas_profile', { action: 'add', subject: 'Mira', dimension: 'taste', text: 'Needs a citation' })).isError, true);
-    const answer = await rpc('hostlet', 'tools/call', { name: 'memory_search', arguments: { query: 'Mira' } });
-    assert.match(answer.content[0].text, /人物画像/);
-    assert.match(answer.content[0].text, /认知事件/);
 
-    const facts = () => ['entities', 'profiles', 'events'].map((name) =>
-      readFileSync(join(home, 'data', 'memory-atlas', name + '.jsonl'), 'utf8'));
-    const stored = facts();
+    const entityFile = () => readFileSync(join(home, 'data', 'memory-atlas', 'entities.jsonl'), 'utf8');
+    const stored = entityFile();
     await select(host, 'fts-tree');
     await assertCapabilities(host, false);
     assert.ok(!(await servers()).some(({ name }) => name === 'memory-atlas'));
     assert.equal((await request(host, api + '/overview')).status, 404);
-    assert.equal((await request(host, api + '/profiles/' + profile.id, 'PATCH', { baseVersion: 2, text: 'stale browser' })).status, 404);
     assert.equal((await rpcRequest('memory-atlas', 'tools/call', {
-      name: 'atlas_event', arguments: { action: 'retire', id: record.id, baseVersion: 1 },
+      name: 'atlas_entity', arguments: { action: 'list' },
     })).status, 404);
-    assert.deepEqual(facts(), stored);
+    assert.equal(entityFile(), stored);
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
     await assertCapabilities(host, false);
@@ -277,9 +248,8 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     await select(host, 'atlas');
     await assertCapabilities(host, true);
     assert.ok((await servers()).some(({ name }) => name === 'memory-atlas'));
-    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].title, 'Use the stable relay');
     assert.equal((await read(host, api + '/entities' + query({ id: original.id }))).mergedInto, target.id);
-    assert.deepEqual(facts(), stored);
+    assert.equal(entityFile(), stored);
     assert.equal((await search(host, 'removedcorpusmarker', { mode: 'lexical' })).total, 0);
     const after = await search(host, 'updatedcorpusmarker', { mode: 'lexical' });
     assert.deepEqual(new Set(after.hits.map(({ kind }) => kind)), new Set(['file', 'message', 'note']));
@@ -293,35 +263,181 @@ test('external Atlas scopes its capabilities to activation and anchors recall to
     for (let i = 0; i < after.hits.length; i++) {
       assert.ok(Math.abs((rebuilt.hits[i]!.score ?? 0) - (after.hits[i]!.score ?? 0)) < 1e-4);
     }
-    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
     assert.equal(existsSync(join(home, 'plugins', 'memory', 'atlas-store')), false);
     const db = new DatabaseSync(join(home, 'data', 'memory-atlas', 'index', 'index.db'), { readOnly: true });
-    assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE family <> 'corpus'").get()?.n, 2);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE family <> 'corpus'").get()?.n, 0);
     db.close();
-    assert.ok(readFileSync(join(home, 'data', 'memory-atlas', 'profiles.jsonl'), 'utf8').includes('reversible releases'));
     await read(host, '/api/plugins/memory-atlas/update', 'POST');
     await waitReady(host, 'atlas');
-    await search(host, 'Mira');
-    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
-    const visitor = (await read(host, api + '/profiles', 'POST', { subject: 'Juno', dimension: 'habit', text: 'Uses mirrors', source: src })).record;
-    await read(host, api + '/profiles/' + visitor.id, 'PATCH', { baseVersion: 1, subject: 'Juno', text: 'Checks mirrors' });
-    const guest = (await read(host, api + '/events', 'POST', { who: 'Silas', kind: 'decision', title: 'Review first', summary: 'A guest decision', source: src })).record;
-    await read(host, api + '/events/' + guest.id, 'PATCH', { baseVersion: 1, who: 'Silas', title: 'Review twice' });
-    await memoryOf(host).rebuild();
-    assert.equal((await read(host, api + '/profiles?subject=Juno')).items[0].subjectName, 'Juno');
-    assert.equal((await read(host, api + '/events?who=Silas')).items[0].whoName, 'Silas');
-    assert.ok((await search(host, 'Juno', { mode: 'entity' })).hits.some(({ text }) => text.includes('Checks mirrors')));
+    assert.equal((await read(host, api + '/entities' + query({ id: target.id }))).name, 'Relay engine');
     const revision = pdlEntry(await read(host, '/api/console/pdl'), 'memory-atlas').revision;
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'disable' });
     assert.equal((await request(host, '/api/console/pdl')).status, 404);
-    assert.equal((await read(host, api + '/profiles?id=' + profile.id)).items[0].version, 2);
+    assert.equal((await read(host, api + '/entities' + query({ id: target.id }))).name, 'Relay engine');
     await read(host, '/api/plugins/console/switch', 'POST', { action: 'enable' });
     await assertCapabilities(host, true);
     assert.notEqual(pdlEntry(await read(host, '/api/console/pdl'), 'memory-atlas').revision, revision);
-    // A topic artifact can be the evidence of an event.
-    const fromDoc = (await read(host, api + '/events', 'POST', { kind: 'decision', who: 'Mira', title: 'Keep the rollback probe',
-      summary: 'The handbook keeps vega_probe for rollback', source: { topicId: topic.id, doc: 'artifacts/handbook.md' } })).record;
-    assert.equal(fromDoc.source.doc, 'artifacts/handbook.md');
+  } finally {
+    await host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Atlas filters system plugin fake people and bare deleted IDs, and aggregates person notes and dedicated topic summaries', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'atlas-people-'));
+  const host = await hostAt(home);
+  try {
+    const rt = host.runtime;
+    const members = rt.get('members');
+    const topics = rt.get('topics');
+    const messages = rt.get('messages');
+    const notes = rt.get('notes');
+
+    // Configure owner, real agent, deleted member, non-persona utility plugin, external friend persona, and group persona.
+    members.setOwner({ name: 'LangOwner', handle: 'lang' });
+    const agent = members.save({ name: 'Mira', handle: 'mira', adapter: 'echo' });
+    const deleted = members.save({ name: 'GhostAgent', handle: 'ghost', adapter: 'echo' });
+    let sysPlugin!: ReturnType<typeof members.register>;
+    let friendPersona!: ReturnType<typeof members.register>;
+    let groupPersona!: ReturnType<typeof members.register>;
+    await rt.load({
+      name: 'test-people-ext',
+      start(ctx) {
+        const reg = ctx.get('members');
+        sysPlugin = reg.register(ctx, { namespace: 'sys-utility', name: 'SystemBot', handle: 'sysbot' });
+        friendPersona = reg.register(ctx, { namespace: 'ext-friend', name: 'Landy（外部好友）', handle: 'cf_landy', persona: true });
+        groupPersona = reg.register(ctx, { namespace: 'ext-group', name: '猫猫群（外部群）', handle: 'cg_cats', persona: true });
+      },
+    });
+
+    const devTopic = topics.create({ title: 'Dev Topic', defaultMember: '@' + agent.handle, summary: 'Agent project summary.' });
+    const friendTopic = topics.create({ title: '好友 · Landy', defaultMember: friendPersona.id, summary: 'Landy prefers concise design notes and dark mode.' });
+    const groupTopic = topics.create({ title: '猫猫群 · 观察局', defaultMember: groupPersona.id, summary: 'Group chat rules.' });
+
+    // System utility plugin, deleted member, and friend messages.
+    messages.publish({ topicId: devTopic.id, from: sysPlugin.sender, content: 'Background job finished.' });
+    messages.publish({ topicId: devTopic.id, from: { kind: 'member', id: deleted.id }, content: 'Before deletion.' });
+    messages.publish({ topicId: friendTopic.id, from: friendPersona.sender, content: 'Hello from Landy.' });
+    members.remove(deleted.id);
+
+    // Notes testing alias match (title, tags, body), global vs topic separation, retired exclusion, and onlyAuthor exclusion.
+    const ownerGlobalByTitle = notes.add({
+      topicId: null, who: 'Mira', authorId: agent.id, title: 'LangOwner 缩写习惯', tags: ['偏好'],
+      text: '首次出现英文缩写须给全称与中文译文。',
+    });
+    const ownerGlobalByTag = notes.add({
+      topicId: null, who: 'Mira', authorId: agent.id, title: '排版规则', tags: ['lang', '排版'],
+      text: '长文优先给要点清单。',
+    });
+    const ownerTopicDecision = notes.add({
+      topicId: devTopic.id, who: 'Mira', authorId: agent.id, title: '评审拍板',
+      text: 'LangOwner 同意先落一页纸方案再改代码。',
+    });
+    const miraOnlyAuthorNote = notes.add({
+      topicId: devTopic.id, who: 'Mira', authorId: agent.id, title: '网络超时的排查记录',
+      text: '把重试超时调整为 5 秒，正文和标题均未提及作者名。',
+    });
+    const miraActualMentionNote = notes.add({
+      topicId: null, who: 'LangOwner', authorId: 'owner', title: 'Mira 分工',
+      text: 'Mira 负责检索回归。',
+    });
+    const friendGlobalNote = notes.add({
+      topicId: null, who: 'Mira', authorId: agent.id, title: '协作约定',
+      text: 'LysanderSu 偏好先看 diff 再开会。',
+    });
+    const friendRetiredNote = notes.add({
+      topicId: null, who: 'Mira', authorId: agent.id, title: '过期记录',
+      text: 'Landy 旧约定已作废。',
+    });
+    notes.update(friendRetiredNote.id, { state: 'retired' });
+
+    await installPlugin(host);
+    await select(host, 'atlas');
+
+    // Register curated Landy entity merging external persona + GitHub alias.
+    const landy = (await read(host, api + '/entities', 'POST', {
+      name: 'Landy', type: 'person', aliases: ['LysanderSu', 'Landy（外部好友）', 'cf_landy'], summary: 'External collaborator',
+    })).record;
+
+    // 1. Fake system plugin & deleted bare mem_* member MUST NOT appear in active OR retired person lists.
+    const activePeople = await read(host, api + '/entities?type=person&limit=100');
+    const retiredPeople = await read(host, api + '/entities?type=person&state=retired&limit=100');
+    const namesOf = (res: { items: { name: string }[] }) => res.items.map((x) => x.name);
+    assert.ok(namesOf(activePeople).includes('LangOwner'), 'owner from members.people() must be an active person');
+    assert.ok(namesOf(activePeople).includes('Mira'));
+    assert.ok(namesOf(activePeople).includes('Landy'));
+    assert.ok(namesOf(activePeople).includes('猫猫群（外部群）'), 'persona=true plugin member remains active unless retired');
+    assert.equal(namesOf(activePeople).includes('SystemBot'), false, 'non-persona plugin must not appear in active people');
+    assert.equal(namesOf(retiredPeople).includes('SystemBot'), false, 'retired automatic system plugin must not clutter retired list');
+    assert.equal(namesOf(activePeople).some((name) => name.startsWith('mem_')), false, 'deleted bare mem_* ID must not appear');
+    // Built-in host utility plugins (approval, plans, etc.) are also filtered out.
+    assert.equal(namesOf(activePeople).includes('审批'), false);
+    assert.equal(namesOf(activePeople).includes('规划'), false);
+    // listEntities must NOT pay for person detail fields.
+    assert.equal('notes' in activePeople.items[0], false);
+    assert.equal('topicSummaries' in activePeople.items[0], false);
+
+    // 2. Owner detail: global notes (title + tag matches) and topic notes separated cleanly with independent pagination.
+    const ownerEntry = activePeople.items.find((x: { name: string }) => x.name === 'LangOwner');
+    const ownerDetail = await read(host, api + '/entities' + query({ id: ownerEntry.id, limit: '2', notesLimit: '1', notesOffset: '0', notesScope: 'all' }));
+    assert.deepEqual(ownerDetail.topicSummaries, []);
+    assert.equal(ownerDetail.notes.global.total, 2);
+    assert.equal(ownerDetail.notes.global.items.length, 1);
+    assert.equal(ownerDetail.notes.topic.total, 1);
+    assert.equal(ownerDetail.notes.topic.items[0].id, ownerTopicDecision.id);
+    const ownerPage2 = await read(host, api + '/entities' + query({ id: ownerEntry.id, notesLimit: '1', notesOffset: '1', notesScope: 'global' }));
+    assert.deepEqual(
+      new Set([ownerDetail.notes.global.items[0].id, ownerPage2.notes.global.items[0].id]),
+      new Set([ownerGlobalByTitle.id, ownerGlobalByTag.id]),
+    );
+    assert.equal(ownerPage2.notes.topic.total, 1);
+    assert.deepEqual(ownerPage2.notes.topic.items, []);
+
+    // 3. Mira (workspace agent): excludes onlyAuthor note AND excludes normal devTopic where Mira is defaultMember!
+    const miraEntry = activePeople.items.find((x: { name: string }) => x.name === 'Mira');
+    const miraDetail = await read(host, api + '/entities' + query({ id: miraEntry.id }));
+    assert.deepEqual(miraDetail.topicSummaries, [], 'workspace agent dev topic must not appear as external persona summary');
+    assert.deepEqual(miraDetail.notes.global.items.map((n: { id: string }) => n.id), [miraActualMentionNote.id]);
+    assert.equal(miraDetail.notes.topic.items.some((n: { id: string }) => n.id === miraOnlyAuthorNote.id), false, 'onlyAuthor note must be excluded');
+
+    // 4. Landy (merged external friend): aggregates 1v1 topic summary + alias-matched active global note, excludes retired note & group topic.
+    const landyDetail = await read(host, api + '/entities' + query({ id: landy.id }));
+    assert.equal(landyDetail.topicSummaries.length, 1);
+    assert.equal(landyDetail.topicSummaries[0].topicId, friendTopic.id);
+    assert.match(landyDetail.topicSummaries[0].summary, /dark mode/);
+    assert.deepEqual(landyDetail.notes.global.items.map((n: { id: string }) => n.id), [friendGlobalNote.id]);
+    assert.equal(landyDetail.notes.topic.total, 0);
+
+    // 5. Group persona gets only its own group topic summary, and retiring it removes it from active people.
+    const groupEntry = activePeople.items.find((x: { name: string }) => x.name === '猫猫群（外部群）');
+    const groupDetail = await read(host, api + '/entities' + query({ id: groupEntry.id }));
+    assert.deepEqual(groupDetail.topicSummaries.map((s: { topicId: string }) => s.topicId), [groupTopic.id]);
+    await read(host, api + '/entities/' + groupEntry.id, 'PATCH', { state: 'retired', baseVersion: 0 });
+    const afterRetire = await read(host, api + '/entities?type=person&limit=100');
+    assert.equal(namesOf(afterRetire).includes('猫猫群（外部群）'), false);
+
+    // 6. MCP atlas_entity(get) defaults to notesScope='global' while reporting topic.total, and respects explicit notesScope='topic'.
+    const mcp = await sessionMcpServers(rt, devTopic.id, agent);
+    const server = mcp.find((entry) => entry.name === 'memory-atlas')!;
+    const callEntity = async (args: object) => {
+      const res = await fetch(server.url!, {
+        method: 'POST',
+        headers: { ...server.headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'atlas_entity', arguments: args } }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json() as { result: { content: { text: string }[] } };
+      return JSON.parse(body.result.content[0]!.text);
+    };
+    const mcpOwnerDefault = await callEntity({ action: 'get', name: 'LangOwner' });
+    assert.equal(mcpOwnerDefault.notes.global.total, 2);
+    assert.equal(mcpOwnerDefault.notes.global.items.length, 2);
+    assert.equal(mcpOwnerDefault.notes.topic.total, 1);
+    assert.deepEqual(mcpOwnerDefault.notes.topic.items, [], 'MCP default must omit topic note items');
+    const mcpOwnerTopic = await callEntity({ action: 'get', name: 'LangOwner', notesScope: 'topic' });
+    assert.equal(mcpOwnerTopic.notes.topic.items.length, 1);
+    assert.equal(mcpOwnerTopic.notes.topic.items[0].id, ownerTopicDecision.id);
+    assert.deepEqual(mcpOwnerTopic.notes.global.items, []);
   } finally {
     await host.stop();
     rmSync(home, { recursive: true, force: true });
@@ -447,7 +563,7 @@ test('Atlas counts member reads and lets a member review one note revision at a 
   }
 });
 
-test('the built host loads the same external TypeScript plugin and preserves durable facts after restart', async () => {
+test('the built host loads the same external TypeScript plugin and preserves durable entities after restart', async () => {
   const home = mkdtempSync(join(tmpdir(), 'atlas-package-'));
   const first = await hostAt(home, true);
   let record: { id: string };
@@ -455,17 +571,17 @@ test('the built host loads the same external TypeScript plugin and preserves dur
     await installPlugin(first);
     await select(first, 'atlas');
     const made = await read(first, '/api/topics', 'POST', { title: 'Packaged host', summary: 'Confirmed the next release.' });
-    record = (await read(first, api + '/events', 'POST', { kind: 'decision', title: 'Release', summary: 'Confirmed', source: { topicId: made.id, doc: 'summary.md' } })).record;
+    record = (await read(first, api + '/entities', 'POST', { name: 'NextRelease', type: 'concept', aliases: ['ReleaseCandidate'], summary: 'Tracked release' })).record;
+    assert.ok(made.id);
   } finally {
     await first.stop();
   }
   const reopened = await hostAt(home, true);
   try {
     assert.equal((await waitReady(reopened, 'atlas')).engineId, 'atlas');
-    const hit = (await search(reopened, 'Release', { mode: 'timeline' })).hits[0]!;
     await assertCapabilities(reopened, true);
-    assert.equal((await read(reopened, api + '/events')).items[0].id, record.id);
-    assert.match(hit.text, /认知事件/);
+    assert.equal((await read(reopened, api + '/entities?id=' + record.id)).name, 'NextRelease');
+    const hit = (await search(reopened, 'Confirmed', { mode: 'timeline' })).hits[0]!;
     assert.match(hit.id, /^page:top_.*:summary$/);
     assert.match((await memoryOf(reopened).get(hit.id))!.text, /Confirmed the next release/);
   } finally {
@@ -603,7 +719,7 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
     calls.push({ method, path, body });
     if (path === '/api/memory') return currentStatus;
     if (path === '/api/memory-atlas/overview') {
-      return { available: true, sync: currentStatus.sync, documents: overviewDocs, passages: 4, entities: 2, aliases: 0, profiles: 0, events: 0, indexBytes: 1024, edges: { byKind: {} }, missingSources: [], orphans: [] };
+      return { available: true, sync: currentStatus.sync, documents: overviewDocs, passages: 4, entities: 2, aliases: 0, indexBytes: 1024, edges: { byKind: {} }, orphans: [] };
     }
     if (path.startsWith('/api/memory/search?')) return { by: 'hybrid', total: 1, hits: [] };
     if (path === '/api/notes?scope=all') {
@@ -640,7 +756,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   assert.deepEqual(called(), ['GET /api/memory', 'GET /api/memory-atlas/overview']);
   assert.match(view.models.view().embedSub, /10\/20/);
 
-  // Embed progress push updates view in place with ZERO HTTP requests (even after 15s).
   resetCalls();
   currentStatus = makeStatus({ engine: { ...currentStatus.engine, embed: { ...currentStatus.engine.embed, vectorized: 18 } } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
@@ -649,8 +764,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   assert.match(view.models.view().embedSub, /18\/20/);
   assert.deepEqual(called(), [], 'embed progress push triggers zero HTTP requests');
 
-  // Burst of syncedAt/counts pushes updates countsText immediately, triggers ZERO immediate GETs (<200ms),
-  // respects the 1s quiet window after the last push, and coalesces into ONE overview GET after >=10s.
   overviewDocs = 8;
   for (let i = 0; i < 4; i++) {
     currentStatus = makeStatus({ counts: { topic: 1, message: 3 + i, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 2000 + i * 2000, rebuiltAt: 1000 } });
@@ -660,7 +773,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
     assert.deepEqual(called(), [], `corpus push #${i} must not trigger immediate overview GET`);
     t.mock.timers.tick(2_000);
   }
-  // Push again at t=9.5s (only 500ms before the 10s mark): quiet window defers fire until t=10.5s.
   t.mock.timers.tick(1_500);
   currentStatus = makeStatus({ counts: { topic: 1, message: 7, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 11_500, rebuiltAt: 1000 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
@@ -671,23 +783,19 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
 
-  // Immediate triggers: sync.state transition, rebuiltAt bump, and factsRevision bump refresh immediately and cancel pending throttle.
   resetCalls();
   currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 12_000, rebuiltAt: 1000 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
   await flush();
   assert.deepEqual(called(), []);
-  // rebuiltAt change cancels pending throttled refresh and refreshes immediately.
   currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 12_500, rebuiltAt: 12_500 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
   await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
   resetCalls();
-  // Advancing past 10s after immediate refresh fires nothing extra (pending timer was cancelled).
   t.mock.timers.tick(12_000);
   await flush();
   assert.deepEqual(called(), []);
-  // sync.state transition syncing -> ready refreshes immediately.
   currentStatus = makeStatus({ counts: { topic: 1, message: 8, note: 1, page: 0, file: 0 }, sync: { state: 'syncing', syncedAt: 12_500, rebuiltAt: 12_500 } });
   emit('memory', { op: 'upsert', items: [currentStatus] });
   await flush();
@@ -697,7 +805,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
 
-  // Search tab coalesces corpus-only pushes via the same trailing throttle (0 immediate GET, 1 GET after 10s).
   resetCalls();
   await view.actions.tab({ v: 'search' });
   await view.actions.memSearch();
@@ -711,7 +818,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   await flush();
   assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
 
-  // Pending throttled refresh is cancelled on hide (0 GETs while hidden even after 15s), then refreshes once on re-show.
   await view.actions.tab({ v: 'overview' });
   resetCalls();
   currentStatus = makeStatus({ counts: { topic: 1, message: 10, note: 1, page: 0, file: 0 }, sync: { state: 'ready', syncedAt: 15_000, rebuiltAt: 12_500 } });
@@ -730,8 +836,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   await flush();
   assert.deepEqual(called(), ['GET /api/memory-atlas/overview']);
 
-  // Notes tab reads once, derives topic path & editable from topicPath (without path/archived on NoteItem),
-  // then applies incremental upsert/remove pushes in sorted order with zero HTTP requests.
   resetCalls();
   await view.actions.tab({ v: 'notes' });
   assert.deepEqual(called(), ['GET /api/notes?scope=all']);
@@ -746,7 +850,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   assert.deepEqual(view.models.view().notes.map((n: { title: string }) => n.title), ['Fresh']);
   assert.deepEqual(called(), [], 'notes push triggers zero HTTP requests');
 
-  // Switching to search refreshes once due to the earlier hidden factsRevision bump, then re-entering notes reuses live resource with zero GETs.
   await view.actions.tab({ v: 'search' });
   assert.deepEqual(called(), ['GET /api/memory/search?q=atlas']);
   resetCalls();
@@ -755,7 +858,6 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   await view.actions.tab({ v: 'notes' });
   assert.deepEqual(called(), [], 'switching back to notes/search reuses pushed resources without redundant GETs');
 
-  // Note edit, conflict, and delete send ONLY the mutation HTTP call (no readNotes/readStatus refetch).
   await view.actions.note({ id: 'note_2' });
   resetCalls();
   await currentDialog.on();
@@ -771,79 +873,167 @@ test('memory-atlas consumes memory and notes ui.resource pushes without memory.c
   view.dispose();
 });
 
-test('Atlas opens the supplied origin through the panel API and leaves unresolved records unlinked', async () => {
+test('Atlas panel exposes 6 tabs, renders read-only people split view, paginates person notes, and opens sources', async () => {
   const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
-  const url = '#chat-top_book?source=section%20A';
-  const source = { topicId: 'top_book', doc: 'artifacts/book.md' };
-  const items = [
-    { id: 'resolved', text: 'With a section', source, origin: { url } },
-    { id: 'missing', text: 'No original', source },
+  const url = '#chat-top_friend?source=summary';
+  const peopleItems = [
+    { id: 'ae_landy', name: 'Landy', type: 'person', aliases: ['LysanderSu'], summary: 'Collaborator', state: 'active', version: 1, automatic: false },
   ];
-  const requestFn = async () => ({ items, total: items.length });
+  const requestFn = async (_method: string, path: string) => {
+    if (path.includes('id=ae_landy') && path.includes('notesScope=topic')) {
+      return {
+        id: 'ae_landy', name: 'Landy', type: 'person', aliases: ['LysanderSu'], summary: 'Collaborator', state: 'active',
+        notes: {
+          global: { total: 1, items: [] },
+          topic: { total: 2, items: [{ id: 'note_t2', topicId: 'top_dev', topicPath: ['Dev'], title: 'Second topic note', excerpt: 'B', tags: [], who: 'Clay', version: 1, updatedAt: 200, url: '#chat-top_dev' }] },
+        },
+      };
+    }
+    if (path.includes('id=ae_landy')) {
+      return {
+        id: 'ae_landy', name: 'Landy', type: 'person', aliases: ['LysanderSu'], summary: 'Collaborator', state: 'active',
+        topicSummaries: [{ topicId: 'top_friend', title: '好友 · Landy', path: ['好友互联', '好友 · Landy'], summary: 'Prefers concise diffs.', url, archived: false, lastActiveAt: 300 }],
+        notes: {
+          global: { total: 1, items: [{ id: 'note_g1', topicId: null, topicPath: [], title: 'Global pref', excerpt: 'A', tags: ['偏好'], who: 'Wasat', version: 1, updatedAt: 300 }] },
+          topic: { total: 2, items: [{ id: 'note_t1', topicId: 'top_dev', topicPath: ['Dev'], title: 'First topic note', excerpt: 'T1', tags: [], who: 'Clay', version: 1, updatedAt: 250, url: '#chat-top_dev' }] },
+        },
+        mentions: [],
+      };
+    }
+    return { items: peopleItems, total: peopleItems.length };
+  };
   const { resource } = mockResources(requestFn);
   const opened: string[] = [];
   const view = panel({
-    t: (k: string) => k,
+    t: (k: string, ...args: unknown[]) => args.length ? k + ':' + args.join(',') : k,
     key: (action: string) => 'plugin:memory-atlas/' + action,
     signal: new AbortController().signal, shown: () => true, render() {}, fail: (err: unknown) => { throw err; },
-    formatTime: () => '', isMessageDeleted: () => false, topicRef: () => true, line: (s: string) => s,
-    search: { value: () => ({ q: '', conds: [] }) }, request: requestFn,
+    formatTime: (ms?: number) => ms ? 't:' + ms : '', isMessageDeleted: () => false, topicRef: () => true, line: (s: string) => s,
+    search: { value: () => ({ q: '', conds: [] }), clear() {} }, request: requestFn,
     resource,
     route: () => ({ panelWide: true }), setPanelWide: (wide: boolean) => assert.equal(wide, false),
     closeDialog() {}, go: (address: string) => opened.push(address),
   });
-  await view.actions.tab({ v: 'profiles' });
-  const model = view.models.view();
-  assert.deepEqual(model.tabs.map((x: { v: string }) => x.v), ['overview', 'search', 'notes', 'profiles', 'entities', 'events', 'graph']);
-  const [resolved, missing] = model.groups[0].items;
-  assert.equal(missing.address, undefined);
-  view.actions.openSource(resolved);
+  await view.actions.tab({ v: 'people' });
+  let model = view.models.view();
+  assert.deepEqual(model.tabs.map((x: { v: string }) => x.v), ['overview', 'search', 'notes', 'people', 'entities', 'graph']);
+  assert.equal(model.personPicked, false);
+  await view.actions.pickPerson({ id: 'ae_landy' });
+  model = view.models.view();
+  assert.equal(model.personPicked, true);
+  assert.equal(model.personView.topicSummaries.length, 1);
+  assert.equal(model.personView.globalNotes.length, 1);
+  assert.equal(model.personView.globalNotes[0].address, undefined);
+  assert.equal(model.personView.topicNotesTotal, 2);
+  assert.equal(model.personView.hasMoreTopic, true);
+  await view.actions.morePersonNotes({ scope: 'topic' });
+  model = view.models.view();
+  assert.equal(model.personView.topicNotes.length, 2);
+  assert.equal(model.personView.hasMoreTopic, false);
+  view.actions.openSource({ address: model.personView.topicSummaries[0].url });
   assert.deepEqual(opened, [url]);
+  view.actions.clearPerson();
+  assert.equal(view.models.view().personPicked, false);
+  view.dispose();
 });
 
-test('only declared originals anchor facts, including sections, after removal and rebuild', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'atlas-originals-'));
-  const host = await hostAt(home);
-  try {
-    const topic = host.runtime.get('topics').create({ title: 'Manual', summary: 'Separate summary' });
-    const book = join(topic.dir, 'artifacts', 'chapter.md');
-    writeFileSync(book, '# Intro\n\n## Part A\nEvidence\n');
-    const store = join(home, 'data', 'memory-atlas');
-    mkdirSync(store, { recursive: true });
-    const missing = ['unknown.md', 'files/chapter.md', 'artifacts/absent.md'].map((doc, i) => ({
-      id: 'atlas_profile_missing' + i, version: 1, createdAt: 1, updatedAt: 1, state: 'active', subject: 'Reader',
-      dimension: 'fact', text: 'Unresolved evidence', source: { topicId: topic.id, doc },
-    }));
-    writeFileSync(join(store, 'profiles.jsonl'), missing.map((item) => JSON.stringify(item) + '\n').join(''));
-    await installPlugin(host);
-    await select(host, 'atlas');
-    const overview = () => read(host, api + '/overview');
-    const add = (doc: string) => ({ kind: 'decision', who: 'Reader', title: 'Read this', summary: 'Tracking evidence', source: { topicId: topic.id, doc } });
-    for (const item of missing) {
-      assert.equal((await search(host, item.id)).total, 0);
-      assert.equal((await request(host, api + '/events', 'POST', add(item.source.doc))).status, 400);
+test('person notes stay expanded across a background corpus refresh', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  const { default: panel } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  const all = Array.from({ length: 45 }, (_, i) => ({
+    id: 'note_' + i, topicId: 'top_dev', topicPath: ['Dev'], title: 'N' + i, excerpt: 'x',
+    tags: [], who: 'Clay', version: 1, updatedAt: 1000 - i, url: '#chat-top_dev',
+  }));
+  const st = (n: number) => ({
+    plugin: 'memory-atlas', engineId: 'atlas', title: 'A', about: '', modes: [{ id: 'atlas', label: '', about: '' }],
+    counts: { topic: 1, message: n, note: 1, page: 0, file: 0 },
+    sync: { state: 'ready', syncedAt: 1000 + n, rebuiltAt: 1000 },
+    engine: { state: 'ready', factsRevision: 1 },
+  });
+  const requestFn = async (_m: string, path: string): Promise<any> => {
+    if (path === '/api/memory') return st(1);
+    if (path.includes('id=ae_dex')) {
+      const p = new URL('http://x' + path).searchParams;
+      const off = Number(p.get('notesOffset')), lim = Number(p.get('notesLimit'));
+      return {
+        id: 'ae_dex', name: 'Dex', type: 'person', aliases: [], summary: '', state: 'active', topicSummaries: [], mentions: [],
+        notes: { global: { total: 0, items: [] }, topic: { total: 45, items: all.slice(off, off + lim) } },
+      };
     }
-    assert.equal((await overview()).missingSources.length, 3);
-    const { record } = await read(host, api + '/events', 'POST', add('artifacts/chapter.md §Part A L3–L4'));
-    const summary = (await read(host, api + '/events', 'POST', add('summary.md'))).record;
-    const original = (await search(host, record.id)).hits[0]!;
-    assert.equal(original.where.heading, 'Part A');
-    assert.equal(original.where.resource, 'res:topic/' + topic.id + '/artifacts/chapter.md');
-    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].origin.url, original.where.url);
-    assert.equal((await search(host, summary.id)).hits[0]?.where.resource, 'res:topic/' + topic.id + '/summary.md');
-    rmSync(book);
-    assert.equal((await overview()).missingSources.length, 4);
-    await memoryOf(host).rebuild();
-    assert.equal((await search(host, record.id)).total, 0);
-    assert.equal((await search(host, summary.id)).total, 1);
-    assert.equal((await read(host, api + '/events?id=' + record.id)).items[0].origin, undefined);
-    host.runtime.get('topics').setSummary(topic.id, '');
-    await memoryOf(host).rebuild();
-    assert.equal((await search(host, summary.id)).total, 0);
-    assert.equal((await overview()).missingSources.length, 5);
-    assert.equal((await read(host, api + '/events')).total, 2);
+    if (path.includes('/entities')) {
+      return { items: [{ id: 'ae_dex', name: 'Dex', type: 'person', aliases: [], summary: '', state: 'active', version: 1 }], total: 1 };
+    }
+    return { available: true, sync: { state: 'ready' }, edges: { byKind: {} }, orphans: [] };
+  };
+  const { resource, emit } = mockResources(requestFn);
+  const view = panel({
+    t: (k: string, ...a: unknown[]) => [k, ...a].join(':'), key: (a: string) => a,
+    signal: new AbortController().signal, shown: () => true, render() {}, fail: (e: unknown) => { throw e; },
+    formatTime: () => '', line: (s: string) => s, topicPath: () => [], topicTitle: () => '',
+    isMessageDeleted: () => false, topicRef: () => true,
+    search: { value: () => ({ q: '', conds: [] }), clear() {} }, request: requestFn, resource,
+    route: () => ({}), setPanelWide() {}, closeDialog() {}, go() {},
+  });
+  await view.update();
+  await flush();
+  await view.actions.tab({ v: 'people' });
+  await view.actions.pickPerson({ id: 'ae_dex' });
+  await view.actions.morePersonNotes({ scope: 'topic' });
+  await view.actions.morePersonNotes({ scope: 'topic' });
+  const before = view.models.view().personView.topicNotes.length;
+  assert.equal(before, 45);
+  emit('memory', { op: 'upsert', items: [st(2)] });
+  t.mock.timers.tick(12_000);
+  await flush();
+  assert.equal(view.models.view().personView.topicNotes.length, before);
+  view.dispose();
+});
+
+test('retiring non-persona system plugin people in-place clears their mentions while preserving item_vectors', async () => {
+  const { AtlasIndex } = await import('../src/indexer.ts');
+  const { seed } = await import('../src/model.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'atlas-inplace-retire-'));
+  const sysSeed = seed('person', 'background', '后台任务', ['background', '@background']);
+  let facts = { people: [sysSeed], entities: [] as any[] };
+  const doc = {
+    id: 'msg_bg_1', kind: 'message' as const, topicId: 'top_a', topicPath: [], title: '', text: '后台任务 执行完毕',
+    who: '后台任务', createdAt: 100, updatedAt: 100, state: 'active' as const, tags: [], fingerprint: 'fp1',
+    origin: { topicId: 'top_a', messageId: 'msg_bg_1', url: '#msg_bg_1' }, meta: { authorId: 'background' },
+  };
+  const index = new AtlasIndex(() => facts);
+  try {
+    await index.open({ dir, changed() {} });
+    await index.rebuild((async function* () { yield doc; })());
+    assert.equal((await index.mentions(sysSeed.id, 10)).length, 1);
+    // Insert a stored vector row directly to verify in-place upgrade does not rebuild or wipe vectors.
+    await index.close();
+    const db = new DatabaseSync(join(dir, 'index.db'));
+    try {
+      const vec = Buffer.from(new Float32Array([1, 0, 0, 0]).buffer);
+      db.prepare('INSERT INTO item_vectors (item, model, fingerprint, dim, vector) VALUES (?,?,?,?,?)')
+        .run('msg_bg_1', 'stub-model', 'fp1', 4, vec);
+    } finally {
+      db.close();
+    }
+    // Reopen with the system plugin marked retired (matching alpha.13 Knowledge facts).
+    facts = { people: [{ ...sysSeed, state: 'retired' }], entities: [] };
+    await index.open({ dir, changed() {} });
+    assert.equal(index.needsRebuild(), false);
+    assert.equal(index.catalog().resolve('后台任务', 'person'), undefined);
+    assert.equal((await index.mentions(sysSeed.id, 10)).length, 0);
+    const verify = new DatabaseSync(join(dir, 'index.db'), { readOnly: true });
+    try {
+      assert.equal(verify.prepare('SELECT count(*) AS n FROM item_vectors').get()?.n, 1, 'vectors must survive intact');
+      const mentionsCount = verify.prepare("SELECT n FROM counts WHERE key='mentions'").get()?.n;
+      const mentionsRecount = verify.prepare('SELECT count(*) AS n FROM entity_mentions WHERE first_hit=1').get()?.n;
+      assert.equal(mentionsCount, mentionsRecount);
+      assert.equal(mentionsRecount, 0);
+    } finally {
+      verify.close();
+    }
   } finally {
-    await host.stop();
-    rmSync(home, { recursive: true, force: true });
+    await index.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

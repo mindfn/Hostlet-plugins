@@ -1,10 +1,10 @@
 import { rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import type { MemoryDoc, MemorySearchFilters, MemoryOrigin, resolveSource } from 'hostlet/sdk';
+import type { MemoryDoc, MemorySearchFilters, MemoryOrigin } from 'hostlet/sdk';
 import type { Catalog } from './catalog.ts';
 import { appendConsumption, attachConsumption, consumption, type ConsumptionEvent } from './consumption.ts';
-import { edgeKinds, matchesOrigin, passages, structural, words } from './model.ts';
-import type { EdgeKind, Entity, EntityView, Family, Profile, TimelineEvent } from './model.ts';
+import { edgeKinds, passages, structural, words } from './model.ts';
+import type { EdgeKind, Entity, EntityNotesScope, EntityView, Family } from './model.ts';
 import { type Anchors, changedBindings, Postings, SeedIndex, seeds } from './projection.ts';
 import { immediate, publishDocuments, publishEntityMentions, recoverEntityMentionProjections } from './entity/publish-entity-mentions.ts';
 import { sourceRevision } from './entity/entity-mention-generation-fence.ts';
@@ -14,28 +14,14 @@ import type { IndexRow, SearchVectorQuery } from './search.ts';
 import { countVectors, pendingVectors, saveVectors } from './vector-store.ts';
 import type { VectorEntry } from './vector-store.ts';
 
-type Target = ReturnType<typeof resolveSource>;
-export type Facts = { people: EntityView[]; entities: Entity[]; profiles: Profile[]; events: TimelineEvent[] };
+export type Facts = { people: EntityView[]; entities: Entity[] };
 type Item = { id: string; family: Family; doc: MemoryDoc };
 type Positioned = { id: number; item: string; body: string; tokens: string; heading: string; line: number; endLine: number };
-export type GraphNode = { id: string; kind: 'entity' | 'document' | 'profile' | 'event'; type: string; label: string; text: string; source?: MemoryOrigin };
-export type Snapshot = Facts & { sources: Map<string, Target> };
-
-function factItem(record: Profile | TimelineEvent, original: MemoryDoc | undefined, catalog: Catalog, target: Target): Item | undefined {
-  if (!target) return;
-  if (!matchesOrigin(original, target.origin)) return;
-  const profile = 'subject' in record;
-  const family = profile ? 'profile' : 'event';
-  const person = profile ? record.subject : record.who;
-  const subject = catalog.resolve(person, 'person')?.name ?? person;
-  const title = profile ? '人物画像 · ' + subject + ' · ' + record.dimension : '认知事件 · ' + record.title;
-  const body = profile ? record.text : record.summary;
-  return { id: record.id, family, doc: {
-    ...original, origin: target.origin, fingerprint: record.id + ':' + record.version, state: record.state, title, who: subject,
-    text: title + '\n' + body, createdAt: profile ? record.createdAt : record.at, updatedAt: record.updatedAt,
-    meta: { source: record.source },
-  } };
-}
+export type GraphNode = { id: string; kind: 'entity' | 'document'; type: string; label: string; text: string; source?: MemoryOrigin };
+export type EntityNoteRow = {
+  id: string; topicId: string | null; topicPath: string[]; title: string; text: string;
+  tags: string[]; who: string; version: number; createdAt: number; updatedAt: number; origin: MemoryOrigin;
+};
 
 const VERSION = 4;
 // Membership is already indexed by items.topic_id. Keep it out of the generic
@@ -45,19 +31,18 @@ const membership = `SELECT id AS source, 'topic:' || topic_id AS target, 'belong
     AND (kind IN ('note','file','message') OR id='page:' || topic_id || ':works')`;
 const topicKey = (id: string) => id.replace(/^page:(top_[\w-]+):summary$/, 'topic:$1');
 const hubKeys = (id: string) => id.startsWith('topic:') ? [id, 'page:' + id.slice(6) + ':summary'] : [id];
-const encoded = (facts: Snapshot) => JSON.stringify({ ...facts, sources: [...facts.sources] });
+const encoded = (facts: Facts) => JSON.stringify(facts);
 
 export class Store {
   private db!: DatabaseSync;
   private readDb?: DatabaseSync;
   private filename = '';
-  private facts!: Snapshot;
+  private facts!: Facts;
   private catalog!: Catalog;
   private sent?: Catalog;
   private totals = { entities: 0, automatic: 0, aliases: 0 };
   private registry!: SeedIndex;
   private anchors!: Anchors;
-  private readonly origins = new Map<string, MemoryOrigin>();
   private ready = false;
 
   private connect() {
@@ -88,7 +73,7 @@ export class Store {
     return this.db;
   }
 
-  async open(filename: string, facts: Snapshot) {
+  async open(filename: string, facts: Facts) {
     this.filename = filename;
     this.connect();
     this.ready = this.db.prepare('PRAGMA user_version').get()?.user_version === VERSION;
@@ -108,13 +93,9 @@ export class Store {
 
   private restore() {
     const row = this.db.prepare('SELECT snapshot FROM facts').get()!;
-    const data = JSON.parse(String(row.snapshot));
-    this.facts = { ...data, sources: new Map(data.sources) };
+    const { people, entities } = JSON.parse(String(row.snapshot)) as Facts;
+    this.facts = { people, entities };
     this.prepareProjection();
-    this.origins.clear();
-    for (const { id, doc } of this.db.prepare("SELECT id,doc FROM items WHERE family<>'corpus'").iterate()) {
-      this.origins.set(String(id), JSON.parse(String(doc)).origin);
-    }
   }
 
   private prepareProjection() {
@@ -138,7 +119,6 @@ export class Store {
     rmSync(this.filename + '-shm', { force: true });
     this.connect();
     this.db.exec(SCHEMA);
-    this.origins.clear();
   }
 
   load(docs: MemoryDoc[]) {
@@ -148,14 +128,13 @@ export class Store {
     });
   }
 
-  async finish(facts: Snapshot) {
+  async finish(facts: Facts) {
     this.facts = facts;
     this.prepareProjection();
     const scope = { entityIds: [...this.catalog.entities.keys()], docAnchors: [] };
     await publishEntityMentions(this.db, this.filename, { kind: 'rebuild', facts }, scope,
       sourceRevision(this.db), () => {
         this.saveFacts();
-        this.projectFacts();
         this.db.exec('PRAGMA user_version=' + VERSION);
       });
     this.ready = true;
@@ -178,14 +157,12 @@ export class Store {
     const tokenText = (raw: string) => words(raw).join(' ');
     for (const { id, family, doc } of items) {
       const metadata = tokenText([...doc.topicPath, ...doc.tags, doc.who, doc.origin.doc ?? ''].join(' '));
-      const parts = passages(family === 'corpus' ? doc : { ...doc, kind: 'note' });
+      const parts = passages(doc);
       put.run(id, family, doc.kind, doc.topicId, doc.state, doc.createdAt, doc.fingerprint, JSON.stringify(doc), parts.length);
-      if (family === 'corpus') {
-        for (const entry of seeds(doc)) {
-          contribute.run(id, entry.id, entry.type, entry.name, entry.aliases[0] ?? null);
-        }
-        if (doc.state === 'active') for (const edge of structural(doc)) link.run(id, edge.target, edge.kind, edge.target);
+      for (const entry of seeds(doc)) {
+        contribute.run(id, entry.id, entry.type, entry.name, entry.aliases[0] ?? null);
       }
+      if (doc.state === 'active') for (const edge of structural(doc)) link.run(id, edge.target, edge.kind, edge.target);
       for (const part of parts) {
         const row = passage.run(id, part.heading, part.line, part.endLine, part.body, part.tokens.join(' '));
         const digest = part.heading || part.body.split(/[。！!？?\n]/, 1)[0]?.slice(0, 256) || doc.title;
@@ -206,7 +183,7 @@ export class Store {
     return this.remove(rows.map(({ id }) => String(id)));
   }
 
-  private async edit(ids: Set<string>, docs: MemoryDoc[], facts?: Snapshot) {
+  private async edit(ids: Set<string>, docs: MemoryDoc[], facts?: Facts) {
     if (!ids.size && !facts) return;
     const db = this.db;
     const revision = sourceRevision(db);
@@ -223,7 +200,6 @@ export class Store {
         this.catalog = catalog;
         this.anchors = anchors;
         if (ids.size) this.refreshDocuments(ids, docs, generation);
-        this.projectFacts(changed ? undefined : ids);
       };
       const docAnchors = [...ids];
       if (bindings.length) {
@@ -278,44 +254,9 @@ export class Store {
     this.db.prepare('INSERT INTO facts VALUES (?)').run(encoded(this.facts));
   }
 
-  async updateFacts(facts: Snapshot) {
+  async updateFacts(facts: Facts) {
     if (!this.ready || encoded(facts) === encoded(this.facts)) return;
     await this.edit(new Set(), [], facts);
-  }
-
-  private projectFacts(changed?: Set<string>) {
-    const db = this.db;
-    const records = [...this.facts.profiles, ...this.facts.events];
-    if (!changed) {
-      const current = new Set(records.map((record) => record.id));
-      for (const key of this.origins.keys()) if (!current.has(key)) {
-        db.prepare("DELETE FROM items WHERE id=? AND family<>'corpus'").run(key);
-        this.origins.delete(key);
-      }
-    }
-    for (const record of records) {
-      const target = this.facts.sources.get(record.id);
-      if (changed && (!target || !changed.has(target.id))) continue;
-      const row = target && db.prepare("SELECT doc FROM items WHERE id=? AND family='corpus'").get(target.id);
-      const item = factItem(record, row && JSON.parse(String(row.doc)), this.catalog, target);
-      const previous = db.prepare("SELECT doc FROM items WHERE id=? AND family<>'corpus'").get(record.id);
-      if (previous?.doc !== JSON.stringify(item?.doc)) {
-        if (previous) db.prepare('DELETE FROM items WHERE id=?').run(record.id);
-        if (item) this.write([item]);
-      }
-      if (!item) { this.origins.delete(record.id); continue; }
-      this.origins.set(record.id, item.doc.origin);
-      const targets = new Set<string>();
-      const names = 'subject' in record ? [record.subject] : [record.who, ...record.entities];
-      if (record.state === 'active') for (const [i, name] of names.entries()) {
-        const entity = this.catalog.resolve(name, i ? undefined : 'person');
-        if (entity) targets.add(entity.id);
-      }
-      for (const { target } of db.prepare('SELECT target FROM relations WHERE source=?').all(record.id)) {
-        if (!targets.delete(String(target))) db.prepare('DELETE FROM relations WHERE source=? AND target=?').run(record.id, String(target));
-      }
-      for (const id of targets) db.prepare("INSERT INTO relations VALUES (?,?,'about',1)").run(record.id, id);
-    }
   }
 
   pendingVectors(model: string, limit: number) {
@@ -355,6 +296,84 @@ export class Store {
     });
   }
 
+  entityNotes(id: string, opts: { limit: number; offset: number; scope: EntityNotesScope }): {
+    global: { total: number; items: EntityNoteRow[] };
+    topic: { total: number; items: EntityNoteRow[] };
+  } {
+    const entity = this.catalog.get(id);
+    if (!entity || entity.state !== 'active') {
+      return { global: { total: 0, items: [] }, topic: { total: 0, items: [] } };
+    }
+    const exactMap = new Map<string, string[]>();
+    const queries = new Set<string>();
+    for (const label of [entity.name, ...entity.aliases]) {
+      const exact = words(label, false);
+      if (!exact.length) continue;
+      const key = exact.join(' ');
+      if (!exactMap.has(key)) exactMap.set(key, exact);
+      queries.add('body : "' + key.replaceAll('"', '""') + '"');
+      const searchable = words(label, true);
+      if (searchable.length) {
+        queries.add('{title tree_meta} : "' + searchable.join(' ').replaceAll('"', '""') + '"');
+      }
+    }
+    const phrases = [...exactMap.values()];
+    if (!phrases.length) return { global: { total: 0, items: [] }, topic: { total: 0, items: [] } };
+
+    const find = this.reader().prepare(`
+      SELECT DISTINCT m.id, m.doc
+      FROM words JOIN passages p ON p.id = words.rowid JOIN items m ON m.id = p.item
+      WHERE words MATCH ? AND m.family = 'corpus' AND m.kind = 'note' AND m.state = 'active'
+    `);
+    const hasPhrase = (tokens: string[], phrase: string[]) =>
+      tokens.some((token, i) => token === phrase[0] && phrase.every((word, j) => tokens[i + j] === word));
+    const matchesDoc = (doc: MemoryDoc) => {
+      const fields = [doc.title, doc.text, ...doc.tags].filter(Boolean).map((raw) => words(raw, false));
+      return fields.some((tokens) => phrases.some((phrase) => hasPhrase(tokens, phrase)));
+    };
+
+    const matched = new Map<string, MemoryDoc>();
+    const checked = new Set<string>();
+    for (const query of queries) {
+      for (const row of find.iterate(query) as Iterable<{ id: string; doc: string }>) {
+        if (checked.has(row.id)) continue;
+        checked.add(row.id);
+        const doc = JSON.parse(row.doc) as MemoryDoc;
+        if (matchesDoc(doc)) matched.set(row.id, doc);
+      }
+    }
+
+    const globalNotes: EntityNoteRow[] = [];
+    const topicNotes: EntityNoteRow[] = [];
+    for (const doc of matched.values()) {
+      const row: EntityNoteRow = {
+        id: doc.id,
+        topicId: doc.topicId,
+        topicPath: doc.topicPath,
+        title: doc.title,
+        text: doc.text,
+        tags: doc.tags,
+        who: doc.who,
+        version: doc.version ?? 1,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        origin: doc.origin,
+      };
+      if (doc.topicId === null) globalNotes.push(row);
+      else topicNotes.push(row);
+    }
+    const byRecent = (a: EntityNoteRow, b: EntityNoteRow) =>
+      b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id);
+    globalNotes.sort(byRecent);
+    topicNotes.sort(byRecent);
+    const start = Math.max(0, opts.offset);
+    const end = start + Math.max(1, opts.limit);
+    return {
+      global: { total: globalNotes.length, items: opts.scope === 'topic' ? [] : globalNotes.slice(start, end) },
+      topic: { total: topicNotes.length, items: opts.scope === 'global' ? [] : topicNotes.slice(start, end) },
+    };
+  }
+
   snapshot() {
     if (!this.ready) return;
     const patch = this.sent !== this.catalog ? this.catalog.patch(this.sent) : undefined;
@@ -368,19 +387,17 @@ export class Store {
         aliases: active.reduce((sum, entity) => sum + entity.aliases.length, 0),
       };
     }
-    return { patch, origins: this.origins, stats: {
+    return { patch, stats: {
       available: true, documents: counts.documents!, passages: counts.passages!,
       ...this.totals,
-      profiles: this.facts.profiles.filter(({ state }) => state === 'active').length,
-      events: this.facts.events.filter(({ state }) => state === 'active').length,
       edges: { total: Object.values(byKind).reduce((sum, n) => sum + n, 0), byKind },
       indexBytes: statSync(this.filename).size,
     } };
   }
 
   orphans() {
-    const related = this.reader().prepare("SELECT 1 FROM entity_mentions WHERE entity=? UNION ALL SELECT 1 FROM relations WHERE target=? AND kind='about' LIMIT 1");
-    return [...this.catalog.entities.values()].filter(({ id, state }) => state === 'active' && !related.get(id, id))
+    const related = this.reader().prepare('SELECT 1 FROM entity_mentions WHERE entity=? LIMIT 1');
+    return [...this.catalog.entities.values()].filter(({ id, state }) => state === 'active' && !related.get(id))
       .map(({ id, name }) => ({ id, name }));
   }
 
@@ -394,7 +411,7 @@ export class Store {
       const row = ((summary && get.get(summary, 'active')) || get.get(id, 'active')) as IndexRow | undefined;
       if (!row) return undefined;
       const doc = JSON.parse(row.doc) as MemoryDoc;
-      return { id: row.id, kind: row.family === 'corpus' ? 'document' : row.family, type: doc.kind,
+      return { id: row.id, kind: 'document', type: doc.kind,
         label: row.id === summary ? (doc.topicPath.at(-1) ?? doc.title) + ' · 摘要'
           : doc.title || doc.text.slice(0, 55).replace(/\s+/g, ' '),
         text: doc.text.slice(0, 240), source: doc.origin };

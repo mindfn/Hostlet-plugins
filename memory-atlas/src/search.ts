@@ -28,7 +28,7 @@ const NOTE_MIN_REL_COVERAGE = 0.6;
 const NOTE_NN_MIN_REL_SIM = 0.85;
 
 // Clowder consumption-prior.ts KIND_HALF_LIVES:
-// chat messages decay with T=14d (thread), notes & Atlas facts never decay (null), others T=45d.
+// chat messages decay with T=14d (thread), notes never decay (null), others T=45d.
 export const KIND_HALF_LIVES: Record<string, number | null> = {
   message: 14,
   note: null,
@@ -38,8 +38,7 @@ export const KIND_HALF_LIVES: Record<string, number | null> = {
 };
 export const DEFAULT_HALF_LIFE_DAYS = 45;
 
-export function recencyFactor(family: Family, kind: string | undefined, createdAt: number, now = Date.now()): number {
-  if (family !== 'corpus') return 1.0;
+export function recencyFactor(kind: string | undefined, createdAt: number, now = Date.now()): number {
   const halfLife = kind && Object.hasOwn(KIND_HALF_LIVES, kind) ? KIND_HALF_LIVES[kind]! : DEFAULT_HALF_LIFE_DAYS;
   if (halfLife === null) return 1.0;
   const ageDays = Math.max(0, (now - createdAt) / DAY_MS);
@@ -53,7 +52,7 @@ export function hasCJKCharacters(text: string): boolean {
 // Clowder F200 HW-6: FTS Progressive Relaxation (AND-all -> Strong-AND + Weak-OR -> OR-all).
 function isStrongToken(token: string): boolean {
   if (/^(?:F|ADR|LL|KD|TD|AC|HW)-?\d+[a-zA-Z]?$/i.test(token)) return true;
-  if (/^(?:top|msg|plan|note|atlas_event|atlas_profile)_[\w-]+$/i.test(token)) return true;
+  if (/^(?:top|msg|plan|note)_[\w-]+$/i.test(token)) return true;
   if (/^Phase[A-Z]$/i.test(token)) return true;
   if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token)) return true;
   return token.length >= 4;
@@ -204,16 +203,16 @@ function hydrateEntityMentionDocs(
   scope: ReturnType<typeof filters>,
   separateNotes = false,
 ) {
-  type EntityHit = MatchRow & { entityId: string; kindTag: string };
+  type EntityHit = MatchRow & { entityId: string };
   if (!ids.length) return { main: [] as EntityHit[], notes: [] as EntityHit[] };
-  const find = db.prepare(`WITH bindings AS (
-      SELECT source AS item,NULL AS passage,'about' AS kind FROM relations WHERE target=? AND kind='about' AND visible=1
-      UNION ALL
-      SELECT item,passage,'mentions' FROM entity_mentions WHERE entity=? AND first_hit=1
-    ) SELECT b.item,b.passage,b.kind FROM bindings b JOIN items m ON m.id=b.item WHERE 1` +
-    scope.sql + ' ORDER BY b.kind, ' + ORDER + ' LIMIT 32');
+  const find = db.prepare(
+    `SELECT em.item, em.passage
+     FROM entity_mentions em JOIN items m ON m.id = em.item
+     WHERE em.entity = ? AND em.first_hit = 1` +
+    scope.sql + ' ORDER BY ' + ORDER + ' LIMIT 32',
+  );
   const findNotes = separateNotes ? db.prepare(
-    `SELECT em.item, em.passage, 'mentions' AS kind
+    `SELECT em.item, em.passage
      FROM entity_mentions em JOIN items m ON m.id = em.item
      WHERE em.entity = ? AND em.first_hit = 1 AND m.family = 'corpus' AND m.kind = 'note' AND m.state = 'active'` +
     scope.sql + ' ORDER BY ' + ORDER + ' LIMIT 32',
@@ -224,14 +223,14 @@ function hydrateEntityMentionDocs(
   const main: EntityHit[] = [];
   const notes: EntityHit[] = [];
   for (const id of ids) {
-    for (const binding of find.all(id, id, ...scope.args)) {
+    for (const binding of find.all(id, ...scope.args)) {
       const row = read.get(binding.passage ?? null, String(binding.item)) as MatchRow | undefined;
-      if (row) main.push({ ...row, entityId: id, kindTag: String(binding.kind) });
+      if (row) main.push({ ...row, entityId: id });
     }
     if (findNotes) {
       for (const binding of findNotes.all(id, ...scope.args)) {
         const row = read.get(binding.passage ?? null, String(binding.item)) as MatchRow | undefined;
-        if (row) notes.push({ ...row, entityId: id, kindTag: String(binding.kind) });
+        if (row) notes.push({ ...row, entityId: id });
       }
     }
   }
@@ -330,12 +329,6 @@ export function search(
     return doc;
   };
 
-  if (/^atlas_(?:event|profile)_[\w-]+$/.test(query)) {
-    const rows = db.prepare('SELECT ' + cols + ' FROM items m WHERE m.id = ?' + scope.sql + ' ORDER BY ' + ORDER)
-      .all(query, ...scope.args) as IndexRow[];
-    return { by: 'exact', total: rows.length, hits: rows.slice(0, opts.limit).map((row) => hit({ ...row, score: 1 }, queryTokens, parsedDocs)) };
-  }
-
   // Layer 13: semantic NN ordering (main pool + active-note pool, ranked by true similarity * recency)
   if (mode === 'semantic' && vectorQuery) {
     const nn = searchVectorsWithNotes(db, vectorQuery.model, vectorQuery.vector, scope, poolSize, separateNotes);
@@ -345,7 +338,7 @@ export function search(
       if (seen.has(item.id)) continue;
       const row = read.get(item.id) as IndexRow | undefined;
       if (!row) continue;
-      const score = item.score * recencyFactor(row.family, row.kind, row.createdAt, now);
+      const score = item.score * recencyFactor(row.kind, row.createdAt, now);
       seen.set(item.id, { ...row, score });
     }
     const ordered = [...seen.values()].sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
@@ -442,35 +435,23 @@ export function search(
     const entityIds = [...new Set([...(resolved ? [resolved.id] : []), ...catalog.matches(words(query, false))])].slice(0, MAX_SEEDS);
     const entityHits = hydrateEntityMentionDocs(db, entityIds, scope, separateNotes);
     type EntityEntry = { row: MatchRow; focus: string[]; hits: number };
-    const aboutDocs = new Map<string, EntityEntry>();
     const mentionMain = new Map<string, EntityEntry>();
     const mentionNotes = new Map<string, EntityEntry>();
-    const accumulate = (rows: typeof entityHits.main, mentions: Map<string, EntityEntry>, collectAbout: boolean) => {
+    const accumulate = (rows: typeof entityHits.main, mentions: Map<string, EntityEntry>) => {
       for (const row of rows) {
         const focus = words(catalog.get(row.entityId)!.name);
-        if (row.kindTag === 'about') {
-          if (!collectAbout) continue;
-          const existing = aboutDocs.get(row.id);
-          if (!existing) aboutDocs.set(row.id, { row, focus, hits: 1 });
-          else existing.hits++;
-        } else {
-          const existing = mentions.get(row.id);
-          if (!existing) mentions.set(row.id, { row, focus, hits: 1 });
-          else existing.hits++;
-        }
+        const existing = mentions.get(row.id);
+        if (!existing) mentions.set(row.id, { row, focus, hits: 1 });
+        else existing.hits++;
       }
     };
-    accumulate(entityHits.main, mentionMain, true);
-    accumulate(entityHits.notes, mentionNotes, false);
+    accumulate(entityHits.main, mentionMain);
+    accumulate(entityHits.notes, mentionNotes);
     const orderEntity = (entries: Iterable<EntityEntry>) =>
       [...entries].sort((a, b) => b.hits - a.hits || b.row.createdAt - a.row.createdAt || a.row.id.localeCompare(b.row.id));
-    for (const [rank, { row, focus }] of orderEntity(aboutDocs.values()).entries()) {
-      addScore(row, 1.35 / (RRF_K + rank), focus);
-    }
     const mentionRrf = new Map<string, { row: MatchRow; score: number; focus: string[] }>();
     const scoreMentions = (entries: EntityEntry[]) => {
       for (const [rank, { row, focus }] of entries.entries()) {
-        if (aboutDocs.has(row.id)) continue;
         // When a multi-token query already has strong BM25 hits, gate entity-only mentions
         // by query-token coverage so a brand-new note matching only a single anchor entity
         // cannot outrank documents that match the full multi-term query.
@@ -540,10 +521,10 @@ export function search(
       const entityHits = hydrateEntityMentionDocs(db, entityIds, scope, separateNotes);
       for (const row of [...entityHits.main, ...entityHits.notes]) {
         const focus = words(catalog.get(row.entityId)!.name);
-        setMaxScore(row, row.kindTag === 'about' ? 1 : 0.78, focus);
+        setMaxScore(row, 0.78, focus);
       }
       if (mode === 'timeline' && query === '*') {
-        for (const row of db.prepare('SELECT ' + cols + " FROM items m WHERE m.family IS NOT 'profile'" + scope.sql + ' ORDER BY ' + ORDER)
+        for (const row of db.prepare('SELECT ' + cols + ' FROM items m WHERE 1' + scope.sql + ' ORDER BY ' + ORDER)
           .all(...scope.args) as IndexRow[]) setMaxScore(row, 1);
       }
     }
@@ -553,28 +534,16 @@ export function search(
   // Applied only after relevance gating so recency adjusts relative order among relevant candidates.
   if (mode !== 'timeline') {
     for (const candidate of candidates.values()) {
-      candidate.score *= recencyFactor(candidate.family, candidate.kind, candidate.createdAt, now);
+      candidate.score *= recencyFactor(candidate.kind, candidate.createdAt, now);
     }
   }
 
-  const eventSources = new Set([...candidates.values()].filter(({ family }) => family === 'event').map((row) => parseDoc(row).id));
-  const order = [...candidates.values()].filter((row) => mode !== 'timeline' || (
-    row.family !== 'profile' && (row.family === 'event' || !eventSources.has(row.id))
-  )).sort((a, b) =>
+  const order = [...candidates.values()].sort((a, b) =>
     mode === 'timeline'
-      ? b.createdAt - a.createdAt || Number(b.family === 'event') - Number(a.family === 'event') || a.id.localeCompare(b.id)
+      ? b.createdAt - a.createdAt || a.id.localeCompare(b.id)
       : b.score - a.score || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
 
-  const anchored = new Map<string, RankedDoc>();
-  for (const row of order) {
-    const doc = hit(row, queryTokens, parsedDocs);
-    const previous = anchored.get(doc.id);
-    if (!previous) anchored.set(doc.id, doc);
-    else if (row.family !== 'corpus' && mode !== 'timeline' && previous.match?.text && previous.match.text.length < 220) {
-      previous.match.text += '\n' + doc.match!.text;
-    }
-  }
-  const ranked = [...anchored.values()];
+  const ranked = order.map((row) => hit(row, queryTokens, parsedDocs));
   if (mode !== 'atlas') return { by: mode, total: ranked.length, hits: ranked.slice(0, opts.limit) };
   // Diversify first so changing a tie cannot displace a protected item through MMR.
   const selected = shouldDiversify(ranked.length, opts.limit) ? applyMMR(ranked, opts.limit) : ranked;

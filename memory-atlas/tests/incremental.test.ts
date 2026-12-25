@@ -25,7 +25,7 @@ async function* stream(items: MemoryDoc[]) { yield* items; }
 
 async function fixture(run: (index: AtlasIndex, facts: Facts, dir: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'atlas-projection-'));
-  const facts: Facts = { people: [], entities: [], profiles: [], events: [] };
+  const facts: Facts = { people: [], entities: [] };
   const index = new AtlasIndex(() => facts);
   try {
     await index.open({ dir, changed() {} });
@@ -56,7 +56,7 @@ function projection(dir: string) {
 
 test('optional read accounting does not send to a missing worker or uninitialized database', async () => {
   const event = { action: 'get' as const, actor: 'mem_a', at: 1, items: { note_1: null } };
-  const index = new AtlasIndex(() => ({ people: [], entities: [], profiles: [], events: [] }));
+  const index = new AtlasIndex(() => ({ people: [], entities: [] }));
   await index.consume(event);
   await fixture(async opening => { await opening.consume(event); });
 });
@@ -256,6 +256,10 @@ test('all public reads after upsert succeed with SQLite writes locked out', asyn
       assert.equal((await index.fingerprints()).size, 1);
       const entity = index.catalog().resolve('probeentry')!;
       assert.equal((await index.mentions(entity.id, 5))[0]?.docId, 'msg_a');
+      assert.deepEqual(await index.entityNotes(entity.id, { limit: 5, offset: 0, scope: 'all' }), {
+        global: { total: 0, items: [] },
+        topic: { total: 0, items: [] },
+      });
       assert.ok((await index.graph(entity.id, 1, 10)).nodes.some(({ id }) => id === 'msg_a'));
       assert.ok((await index.graph(undefined, 1, 10)).edges.length);
     } finally {

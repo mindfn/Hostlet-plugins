@@ -1,23 +1,17 @@
 const api = '/api/memory-atlas';
-const atlasTabs = { profiles: '人物画像', entities: '实体与别名', events: '事件时间线', graph: '知识图谱' };
-const records = { profiles: '画像', entities: '实体', events: '认知事件' };
-const dimensions = { taste: '品味', principle: '原则', fact: '事实', habit: '习惯' };
 const entityTypes = { person: '人物', project: '项目主题', concept: '概念', tool: '工具组件', artifact: '产物文件' };
-const eventKinds = { decision: '决定', correction: '纠错', milestone: '里程碑', preference: '偏好' };
-const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', belongs: '所属主题', thread: '同楼回复', chat_link: '文内链接', mentions: '实体提及', about: '认知关联' };
-const nodeKinds = { entity: '实体', document: '文档', profile: '画像', event: '事件' };
+const edgeKinds = { parent: '父子主题', topic_ref: '主题引用', belongs: '所属主题', thread: '同楼回复', chat_link: '文内链接', mentions: '实体提及' };
+const nodeKinds = { entity: '实体', document: '文档' };
 const kindKeys = [['topic', 'kindTopic'], ['message', 'kindMessage'], ['note', 'kindNote'], ['page', 'kindPage'], ['file', 'kindFile']];
 const values = (map) => Object.entries(map).map(([id, label]) => ({ id, label }));
 const field = (key, label, value = '', opts) => ({ id: 'atlas-edit-' + key, label, value, ...opts });
 const required = { req: true };
 const names = (text) => text.split(/[,，、\n]/).map((name) => name.trim()).filter(Boolean);
-const dateTime = (at) => new Date(at - new Date(at).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-const localDay = (day, end = false) => new Date(day + (end ? 'T23:59:59.999' : 'T00:00:00')).toISOString();
-const shortDate = (at) => new Date(at).toLocaleDateString();
 const indexReady = (status) => status?.available && status.sync?.state === 'ready';
 const countsEqual = (a, b) => a === b || (!!a && !!b
   && a.topic === b.topic && a.message === b.message && a.note === b.note && a.page === b.page && a.file === b.file);
 const pageSize = 24;
+const notesPageSize = 20;
 const corpusRefreshMs = 10_000;
 const corpusQuietMs = 1_000;
 const graphWidth = 720, graphHeight = 520;
@@ -47,27 +41,35 @@ function layout({ nodes, edges, focus }) {
   return new Map([...points].map(([id, [x, y]]) => [id, [Math.round(x / spread), Math.round(y / spread)]]));
 }
 
-function recordRow(tab, item, formatTime) {
-  const profile = tab === 'profiles', entity = tab === 'entities';
-  const descriptor = profile ? dimensions[item.dimension] : entity ? entityTypes[item.type] : eventKinds[item.kind];
-  const body = profile ? item.text : item.summary;
-  const details = entity ? item.aliases : profile ? [] : [formatTime(item.at), item.whoName, ...item.entityNames];
+function entityRow(item) {
   return {
-    id: item.id, body, entity, editable: item.state === 'active', mergeable: entity && item.state === 'active',
-    title: profile ? item.text.slice(0, 100) : entity ? item.name : item.title,
-    sub: [descriptor, ...details, item.state === 'retired' ? '已退役' : '',
+    id: item.id, body: item.summary, editable: item.state === 'active', mergeable: item.state === 'active',
+    title: item.name,
+    sub: [entityTypes[item.type], ...item.aliases, item.state === 'retired' ? '已退役' : '',
       item.version ? 'v' + item.version : '自动引导'].filter(Boolean).join(' · '),
-    address: item.origin?.url,
   };
 }
 
 function evidenceRow({ id, title, text, source, origin, heading, line, endLine, excerpt }, i) {
   const location = source?.doc && line ? source.doc + (heading ? ' §' + heading : '') +
     ' L' + line + (endLine > line ? '–L' + endLine : '') : source?.doc;
+  const address = origin?.url || source?.url;
   return {
     id: id || source?.messageId || (source?.doc ?? '') + ':' + i, title: title || text || location || '查看原消息',
     sub: title || text ? location : '', body: excerpt || (title && text),
-    address: origin?.url || source?.url,
+    address: address && address !== '#memory' ? address : undefined,
+  };
+}
+
+function noteEvidenceRow(item, formatTime) {
+  const place = item.topicPath?.length ? item.topicPath.join(' › ') : '';
+  const tags = item.tags?.length ? item.tags.join(' / ') : '';
+  return {
+    id: item.id,
+    title: item.title || item.excerpt.slice(0, 90),
+    sub: [place, tags, 'v' + item.version, formatTime(item.updatedAt)].filter(Boolean).join(' · '),
+    body: item.excerpt,
+    address: item.url,
   };
 }
 
@@ -81,8 +83,9 @@ export default function (ui) {
   let status, overview, notesList = [], found, submitted, mode, searchReq, searchRefresh = false, busyAction = false;
   let embedCtl = { on: false, locked: true, editable: false, missing: true, removable: false, retryable: false };
   let graph, graphKey, points, focus = '', depth = '1', camera = initialCamera(), selected, detail, detailSerial = 0;
+  let personSelected, personDetail, personDetailSerial = 0, personPending = false, personLoadingMore = false;
 
-  const validTabs = new Set(['overview', 'search', 'notes', ...Object.keys(atlasTabs)]);
+  const validTabs = new Set(['overview', 'search', 'notes', 'people', 'entities', 'graph']);
   const modeOf = () => mode ?? status?.modes[0]?.id;
   const ready = () => indexReady(overview);
   const get = (name, params) => ui.request('GET', api + '/' + name + (params ? '?' + new URLSearchParams(params) : ''));
@@ -92,33 +95,20 @@ export default function (ui) {
   });
   const conditions = (key) => ui.search.value('atlas-' + key, { defaultScope: false });
   const stateFilter = { id: 'state', label: '状态', icon: 'filter', values: values({ retired: '已退役' }) };
-  const listTypes = {
-    profiles: [{ id: 'dimension', label: '画像维度', icon: 'tag', values: values(dimensions) }, stateFilter],
-    entities: [{ id: 'type', label: '实体类型', icon: 'tag', values: values(entityTypes) }, stateFilter],
-    events: [
-      { id: 'kind', label: '事件类型', icon: 'tag', values: values(eventKinds) },
-      { id: 'since', label: '起始日期', icon: 'clock', date: true, values: [
-        { id: 'today', label: '今天', days: 0 }, { id: 'week', label: '近 7 天', days: 6 }, { id: 'month', label: '近 30 天', days: 29 },
-      ] },
-      { id: 'until', label: '结束日期', icon: 'clock', date: true, values: [] }, stateFilter,
-    ],
-  };
-  const listQuery = (kind) => {
-    const { q, conds } = conditions(kind), params = { limit: pageSize, offset: offsets.get(kind) ?? 0 };
-    if (kind === 'events') params.includeFilters = true;
-    if (q.trim()) params[{ profiles: 'subject', entities: 'query', events: 'who' }[kind]] = q.trim();
-    for (const cond of conds) {
-      params[cond.type] = cond.since ? localDay(cond.since, cond.type === 'until') : cond.id;
-    }
+  const entityFilterTypes = [{ id: 'type', label: '实体类型', icon: 'tag', values: values(entityTypes) }, stateFilter];
+
+  const peopleQuery = () => {
+    const { q } = conditions('people');
+    const params = { type: 'person', limit: pageSize, offset: offsets.get('people') ?? 0 };
+    if (q.trim()) params.query = q.trim();
     return params;
   };
-  const eventFilterTypes = ({ entities = [], topicIds = [] } = {}) => [
-    ...listTypes.events,
-    { id: 'entity', label: '关联实体', icon: 'link', values: entities },
-    { id: 'topicId', label: '出处主题', icon: 'layers', values: topicIds.map((id) => ({
-      id, label: ui.topicPath(id).map(({ title }) => title).join(' › ') || id,
-    })) },
-  ];
+  const entityQuery = () => {
+    const { q, conds } = conditions('entities'), params = { limit: pageSize, offset: offsets.get('entities') ?? 0 };
+    if (q.trim()) params.query = q.trim();
+    for (const cond of conds) params[cond.type] = cond.id;
+    return params;
+  };
   const graphSearch = searchProps('graph', '聚焦实体、别名或主题编号', [
     { id: 'node', label: '节点类型', icon: 'tag', multiple: true, values: values(nodeKinds) },
     { id: 'edge', label: '关系类型', icon: 'tag', multiple: true, values: values(edgeKinds) },
@@ -148,13 +138,22 @@ export default function (ui) {
       label: 'Atlas 知识图谱', fill: true, nodes, view: [camera.x - width / 2, camera.y - height / 2, width, height],
       edges: graph.edges.filter(({ source, target, kind }) =>
         ids.has(source) && ids.has(target) && (!relations.size || relations.has(kind)))
-        .map(({ source, target, kind }) => ({ from: source, to: target, dash: kind === 'about' })),
+        .map(({ source, target }) => ({ from: source, to: target })),
       pan: { act: ui.key('pan') },
       empty: focus ? '没有符合条件的节点。' : '索引中暂时没有关系。',
     };
   }
 
   function entityEvidence(data, withFocus = false, withClose = false) {
+    const topicItems = (data.topicSummaries ?? []).map((item) => ({
+      id: item.topicId,
+      title: item.title,
+      sub: [item.path?.join(' › '), item.archived ? '已归档' : ''].filter(Boolean).join(' · '),
+      body: item.summary,
+      address: item.url,
+    }));
+    const globalItems = (data.notes?.global?.items ?? []).map((item) => noteEvidenceRow(item, ui.formatTime));
+    const topicNoteItems = (data.notes?.topic?.items ?? []).map((item) => noteEvidenceRow(item, ui.formatTime));
     return {
       title: data.name, meta: [entityTypes[data.type], ...data.aliases].join(' · '), text: data.summary,
       listId: 'atlas-evidence-' + data.id,
@@ -165,10 +164,61 @@ export default function (ui) {
       ],
       groups: [
         ...(data.canonical ? [{ title: '已合并到', items: [{ id: data.canonical.id, title: data.canonical.name }] }] : []),
-        { title: '人物画像', items: data.profileItems.map((item, i) => evidenceRow(item, i)) },
-        { title: '关联事件', items: data.events.map((item, i) => evidenceRow({ ...item, text: item.summary }, i)) },
-        { title: '文档提及', items: data.mentions.map((item, i) => evidenceRow(item, i)) },
+        ...(topicItems.length ? [{ title: '专属主题摘要', items: topicItems }] : []),
+        ...(globalItems.length ? [{ title: '全局笔记 · ' + data.notes.global.total, items: globalItems }] : []),
+        ...(topicNoteItems.length ? [{ title: '主题笔记 · ' + data.notes.topic.total, items: topicNoteItems }] : []),
+        { title: '文档提及', items: (data.mentions ?? []).map((item, i) => evidenceRow(item, i)) },
       ],
+    };
+  }
+
+  function personDetailModel() {
+    if (!personSelected) return null;
+    const item = personDetail?.id === personSelected ? personDetail
+      : lists.get('people')?.items.find((entry) => entry.id === personSelected);
+    if (!item) return null;
+    const loaded = personDetail?.id === personSelected;
+    const topicSummaries = (loaded ? personDetail.topicSummaries ?? [] : []).map((entry) => {
+      const parentPath = entry.path?.length > 1 ? entry.path.slice(0, -1).join(' › ') : '';
+      return {
+        topicId: entry.topicId,
+        title: entry.title,
+        sub: [parentPath, entry.archived ? '已归档' : ''].filter(Boolean).join(' · '),
+        summary: entry.summary,
+        url: entry.url,
+      };
+    });
+    const globalTotal = loaded ? personDetail.notes?.global?.total ?? 0 : 0;
+    const topicTotal = loaded ? personDetail.notes?.topic?.total ?? 0 : 0;
+    const globalNotes = (loaded ? personDetail.notes?.global?.items ?? [] : []).map((entry) => noteEvidenceRow(entry, ui.formatTime));
+    const topicNotes = (loaded ? personDetail.notes?.topic?.items ?? [] : []).map((entry) => noteEvidenceRow(entry, ui.formatTime));
+    const mentions = (loaded ? personDetail.mentions ?? [] : []).map((entry, i) => evidenceRow(entry, i));
+    return {
+      id: item.id,
+      title: item.name,
+      meta: item.aliases?.length ? item.aliases.join(' · ') : (item.automatic ? '自动识别' : '已登记'),
+      summary: item.summary,
+      canFocus: item.state === 'active' && status?.sync?.state === 'ready',
+      pending: personPending && !loaded,
+      ready: loaded,
+      loadingMore: personLoadingMore,
+      hasTopics: loaded && topicSummaries.length > 0,
+      topicSummaries,
+      globalNotesTitle: t('globalNotesTitle', globalTotal),
+      globalListId: 'atlas-person-global-' + item.id,
+      globalNotes,
+      hasMoreGlobal: loaded && globalNotes.length < globalTotal,
+      topicNotesKey: 'atlas-person-topic-notes-' + item.id,
+      topicNotesTotal: topicTotal,
+      hasTopicNotes: loaded && topicTotal > 0,
+      topicListId: 'atlas-person-topic-' + item.id,
+      topicNotes,
+      hasMoreTopic: loaded && topicNotes.length < topicTotal,
+      mentionsKey: 'atlas-person-mentions-' + item.id,
+      mentionsCount: mentions.length,
+      hasMentions: loaded && mentions.length > 0,
+      mentionsListId: 'atlas-person-mentions-' + item.id,
+      mentions,
     };
   }
 
@@ -182,7 +232,7 @@ export default function (ui) {
     return {
       title: node.label, meta: nodeKinds[node.kind], text: node.text, listId: 'atlas-node-' + node.id,
       controls: [
-        ...(address ? [control('打开出处', 'openSource', { address }, 'jump')] : []),
+        ...(address && address !== '#memory' ? [control('打开出处', 'openSource', { address }, 'jump')] : []),
         control('收起详情', 'closeNode', {}),
       ],
       pending: node.kind === 'entity' && !detail,
@@ -200,17 +250,14 @@ export default function (ui) {
         ...(overview.available ? [{ key: 'm:passages', label: '段落块', value: String(overview.passages) }] : []),
         { key: 'm:entities', label: '实体', value: String(overview.entities) },
         { key: 'm:aliases', label: '别名', value: String(overview.aliases) },
-        { key: 'm:profiles', label: '人物画像', value: String(overview.profiles) },
-        { key: 'm:events', label: '认知事件', value: String(overview.events) },
       ],
       relations: overview.available ? Object.entries(overview.edges.byKind).map(([kind, value]) => ({
         key: 'r:' + kind, label: edgeKinds[kind], value: String(value),
       })) : null,
-      healthGroups: [
-        { title: '出处待核查 · ' + overview.missingSources.length, keep: true, items: overview.missingSources.slice(0, 12).map(evidenceRow) },
-        ...(overview.available ? [{ title: '孤立实体 · ' + overview.orphans.length, keep: true,
-          items: overview.orphans.slice(0, 12).map(({ id, name }) => ({ id, title: name })) }] : []),
-      ],
+      healthGroups: overview.available ? [
+        { title: '孤立实体 · ' + overview.orphans.length, keep: true,
+          items: overview.orphans.slice(0, 12).map(({ id, name }) => ({ id, title: name })) },
+      ] : null,
     };
   }
 
@@ -276,16 +323,21 @@ export default function (ui) {
     });
 
     const showOverview = tab === 'overview', showSearch = tab === 'search', showNotes = tab === 'notes';
-    const showRecords = Object.hasOwn(records, tab), showGraph = tab === 'graph';
-    const data = lists.get(tab), offset = offsets.get(tab) ?? 0;
-    const rows = data ? data.items.map((item) => recordRow(tab, item, ui.formatTime)) : [];
-    const grouped = data && (tab === 'profiles' || tab === 'events');
-    const groups = grouped ? [...Map.groupBy(rows, (_row, i) =>
-      tab === 'profiles' ? data.items[i].subjectName : shortDate(data.items[i].at))].map(([title, items]) => ({ title, items }))
-      : [{ items: rows }];
+    const showPeople = tab === 'people', showEntities = tab === 'entities', showGraph = tab === 'graph';
+
+    const peopleData = lists.get('people'), peopleOffset = offsets.get('people') ?? 0;
+    const peopleRows = (peopleData?.items ?? []).map((item) => ({
+      id: item.id,
+      title: item.name,
+      sub: [...item.aliases.slice(0, 4), item.automatic ? '自动识别' : '已登记'].filter(Boolean).join(' · '),
+      cur: item.id === personSelected,
+    }));
+    const personView = showPeople ? personDetailModel() : null;
+
+    const entityData = lists.get('entities'), entityOffset = offsets.get('entities') ?? 0;
+    const entityRows = entityData ? entityData.items.map(entityRow) : [];
     const g = showGraph && ready() && graph ? graphModel() : null;
     const nodeDetail = g && nodeEvidence();
-    const types = tab === 'events' ? eventFilterTypes(data?.filters) : listTypes[tab];
 
     return {
       tab,
@@ -293,9 +345,11 @@ export default function (ui) {
         { v: 'overview', label: t('tabOverview') },
         { v: 'search', label: t('tabSearch') },
         { v: 'notes', label: t('tabNotes') },
-        ...Object.entries(atlasTabs).map(([v, label]) => ({ v, label })),
+        { v: 'people', label: t('tabPeople') },
+        { v: 'entities', label: t('tabEntities') },
+        { v: 'graph', label: t('tabGraph') },
       ],
-      showOverview, showSearch, showNotes, showRecords, showGraph, error,
+      showOverview, showSearch, showNotes, showPeople, showEntities, showGraph, error,
       loaded: !!m, busy,
       engineTitle: m?.title, engineAbout: m?.about, engineState: e?.label, engineTone: e?.tone,
       syncText: m ? states[m.sync.state] : t('loading'),
@@ -327,16 +381,54 @@ export default function (ui) {
       by: f && t(f.partial ? 'searchPartial' : 'searchStats', byLabel, f.total, hits.length),
       hits: hits || [],
       notes,
-      search: showRecords && searchProps(tab, { profiles: '按人物找画像', entities: '搜索实体或别名', events: '按当事人找事件' }[tab], types),
-      groups, listId: 'atlas-list-' + tab, addLabel: '登记' + records[tab], loading: pending && !data, recordsLoaded: !!data,
-      pages: data && data.total > pageSize ? (offset + 1) + '–' + Math.min(offset + pageSize, data.total) + ' / ' + data.total : '',
-      firstPage: !offset, lastPage: data && offset + pageSize >= data.total,
+      peopleSearch: showPeople && searchProps('people', '搜索人物或别名', []),
+      peopleRows,
+      peopleLoading: showPeople && pending && !peopleData,
+      peopleLoaded: !!peopleData,
+      peoplePages: peopleData && peopleData.total > pageSize
+        ? (peopleOffset + 1) + '–' + Math.min(peopleOffset + pageSize, peopleData.total) + ' / ' + peopleData.total : '',
+      peopleFirstPage: !peopleOffset,
+      peopleLastPage: peopleData && peopleOffset + pageSize >= peopleData.total,
+      personPicked: !!personView,
+      personView,
+      search: showEntities && searchProps('entities', '搜索实体或别名', entityFilterTypes),
+      groups: [{ items: entityRows }],
+      loading: showEntities && pending && !entityData,
+      recordsLoaded: !!entityData,
+      pages: entityData && entityData.total > pageSize
+        ? (entityOffset + 1) + '–' + Math.min(entityOffset + pageSize, entityData.total) + ' / ' + entityData.total : '',
+      firstPage: !entityOffset,
+      lastPage: entityData && entityOffset + pageSize >= entityData.total,
       graphSearch, depth, graph: g, graphVisible: !!g, graphSolo: !!g && !nodeDetail, graphSplit: !!g && !!nodeDetail, hasNodes: !!g?.nodes.length,
       graphLoading: showGraph && pending && !g, nodeDetail, pickNode: g?.nodes.length && !selected,
       indexReady: ready(), overview,
       indexNotice: !overview ? (pending ? '正在读取索引状态' : '')
         : overview.sync?.state === 'error' ? overview.sync.error : !ready() ? 'Atlas 索引正在同步' : '',
     };
+  }
+
+  async function loadPersonDetail(id) {
+    const request = ++personDetailSerial;
+    const same = personDetail?.id === id;
+    const loaded = same
+      ? Math.max(notesPageSize, personDetail.notes?.global?.items?.length ?? 0, personDetail.notes?.topic?.items?.length ?? 0)
+      : notesPageSize;
+    const notesLimit = Math.min(200, loaded);
+    personPending = true;
+    ui.render();
+    try {
+      const data = await get('entities', { id, limit: 8, notesLimit, notesOffset: 0, notesScope: 'all' });
+      if (request === personDetailSerial && personSelected === id && tab === 'people') {
+        personDetail = data;
+      }
+    } catch (reason) {
+      if (request === personDetailSerial) error = reason.message;
+    } finally {
+      if (request === personDetailSerial) {
+        personPending = false;
+        ui.render();
+      }
+    }
   }
 
   async function pickNode(id) {
@@ -470,13 +562,21 @@ export default function (ui) {
     error = undefined;
     ui.render();
     try {
-      if (Object.hasOwn(records, kind)) {
-        const data = await get(kind, listQuery(kind));
+      if (kind === 'people' || kind === 'entities') {
+        const data = await get('entities', kind === 'people' ? peopleQuery() : entityQuery());
         if (request === serial) {
           lists.set(kind, data);
           if (data.total > 0 && (offsets.get(kind) ?? 0) >= data.total) {
             offsets.set(kind, Math.floor((data.total - 1) / pageSize) * pageSize);
             return refreshTab();
+          }
+          if (kind === 'people' && personSelected) {
+            if (data.items.some((entry) => entry.id === personSelected)) {
+              void loadPersonDetail(personSelected);
+            } else {
+              personSelected = undefined;
+              personDetail = undefined;
+            }
           }
         }
       } else {
@@ -538,7 +638,6 @@ export default function (ui) {
 
   let graphTab;
   function tabTo(next) {
-    if (next === 'health') next = 'overview';
     if (!validTabs.has(next)) return;
     cancelCorpusRefresh();
     graphTab?.abort();
@@ -554,46 +653,7 @@ export default function (ui) {
     return refreshTab();
   }
 
-  const record = (id) => lists.get(tab)?.items.find((item) => item.id === id);
-  const sourceFields = (source) => [
-    field('source-topic', '出处主题编号', source?.topicId, required),
-    field('source-message', '出处消息编号', source?.messageId, { placeholder: 'msg_…' }),
-    field('source-doc', '出处文件路径', source?.doc, { placeholder: '原件在主题中的相对路径' }),
-  ];
-  const sourceValue = () => {
-    const messageId = entered('source-message'), doc = entered('source-doc');
-    return { topicId: entered('source-topic'), ...(messageId ? { messageId } : {}), ...(doc ? { doc } : {}) };
-  };
-  const getEditor = (kind, item) => {
-    if (kind === 'profiles') return {
-      fields: [field('subject', '人物', item?.subjectName, required),
-        field('dimension', '维度', item?.dimension || 'fact', { options: Object.entries(dimensions) }),
-        field('text', '画像内容', item?.text, { ...required, area: true, rows: 4 }), ...sourceFields(item?.source)],
-      body: () => ({ subject: entered('subject'), dimension: entered('dimension'), text: entered('text'), source: sourceValue() }),
-    };
-    if (kind === 'entities') return {
-      fields: [field('name', '名称', item?.name, required),
-        field('type', '类型', item?.type || 'person', { options: Object.entries(entityTypes) }),
-        field('aliases', '别名', item?.aliases.join('、'), { placeholder: '用逗号或顿号分隔' }),
-        field('summary', '简介', item?.summary, { area: true, rows: 3 })],
-      body: () => ({ name: entered('name'), type: entered('type'), aliases: names(entered('aliases')), summary: entered('summary') }),
-    };
-    return {
-      fields: [field('title', '标题', item?.title, required),
-        field('kind', '类型', item?.kind || 'decision', { options: Object.entries(eventKinds) }),
-        field('at', '发生时间', dateTime(item?.at ?? Date.now()), { ...required, type: 'datetime-local' }),
-        field('who', '当事人', item?.whoName), field('entities', '关联实体', item?.entityNames.join('、'), { placeholder: '实体名称或别名，用顿号分隔' }),
-        field('summary', '摘要', item?.summary, { ...required, area: true, rows: 3 }), ...sourceFields(item?.source)],
-      body: () => {
-        const at = new Date(entered('at')).getTime(), who = entered('who');
-        if (!Number.isFinite(at)) throw new Error('请填写发生时间。');
-        return {
-          title: entered('title'), kind: entered('kind'), at, ...(who ? { who } : {}),
-          entities: names(entered('entities')), summary: entered('summary'), source: sourceValue(),
-        };
-      },
-    };
-  };
+  const entityItem = (id) => lists.get('entities')?.items.find((item) => item.id === id);
 
   async function save(method, path, body) {
     const result = await ui.request(method, api + '/' + path, body);
@@ -609,6 +669,50 @@ export default function (ui) {
     ui.closeDialog();
     if (ui.route().panelWide) ui.setPanelWide(false);
     return ui.go(address);
+  };
+  actions.pickPerson = ({ id }) => {
+    if (!id) return;
+    if (personSelected !== id) personDetail = undefined;
+    personSelected = id;
+    return loadPersonDetail(id);
+  };
+  actions.clearPerson = () => {
+    personDetailSerial++;
+    personSelected = undefined;
+    personDetail = undefined;
+    personPending = false;
+    ui.render();
+  };
+  actions.morePersonNotes = async ({ scope }) => {
+    if (!personSelected || !personDetail || personLoadingMore || (scope !== 'global' && scope !== 'topic')) return;
+    const current = personDetail.notes?.[scope]?.items ?? [];
+    personLoadingMore = true;
+    ui.render();
+    try {
+      const more = await get('entities', {
+        id: personSelected, limit: 1, notesLimit: notesPageSize, notesOffset: current.length, notesScope: scope,
+      });
+      if (personDetail?.id === personSelected && more.notes?.[scope]) {
+        const seen = new Set(current.map((entry) => entry.id));
+        const merged = [...current, ...more.notes[scope].items.filter((entry) => !seen.has(entry.id))];
+        personDetail = {
+          ...personDetail,
+          notes: { ...personDetail.notes, [scope]: { total: more.notes[scope].total, items: merged } },
+        };
+      }
+    } catch (reason) {
+      ui.fail(reason);
+    } finally {
+      personLoadingMore = false;
+      ui.render();
+    }
+  };
+  actions.openEntityTab = ({ name }) => {
+    if (name) {
+      conditions('entities').q = name;
+      offsets.set('entities', 0);
+    }
+    return tabTo('entities');
   };
   actions.memSearch = () => {
     if (busyAction || status?.sync.state !== 'ready') return;
@@ -662,25 +766,33 @@ export default function (ui) {
   actions.filter = () => { offsets.set(tab, 0); return refreshTab(); };
   actions.page = ({ v }) => { offsets.set(tab, (offsets.get(tab) ?? 0) + Number(v) * pageSize); return refreshTab(); };
   actions.edit = ({ id } = {}) => {
-    const kind = tab, item = record(id), editor = getEditor(kind, item);
+    const item = entityItem(id);
+    const fields = [
+      field('name', '名称', item?.name, required),
+      field('type', '类型', item?.type || 'person', { options: Object.entries(entityTypes) }),
+      field('aliases', '别名', item?.aliases.join('、'), { placeholder: '用逗号或顿号分隔' }),
+      field('summary', '简介', item?.summary, { area: true, rows: 3 }),
+    ];
     ui.dialog({
-      title: (item ? '编辑' : '登记') + records[kind], ok: '保存', fields: editor.fields,
-      on: () => save(item ? 'PATCH' : 'POST', kind + (item ? '/' + item.id : ''),
-        { ...editor.body(), ...(item ? { baseVersion: item.version } : {}) }),
+      title: (item ? '编辑' : '登记') + '实体', ok: '保存', fields,
+      on: () => save(item ? 'PATCH' : 'POST', 'entities' + (item ? '/' + item.id : ''), {
+        name: entered('name'), type: entered('type'), aliases: names(entered('aliases')), summary: entered('summary'),
+        ...(item ? { baseVersion: item.version } : {}),
+      }),
     });
   };
   actions.retire = ({ id }) => {
-    const kind = tab, item = record(id), hasReason = kind !== 'entities';
+    const item = entityItem(id);
+    if (!item) return;
     ui.dialog({
-      title: '退役' + records[kind], ok: '退役', danger: true,
-      fields: [{ label: '记录', text: item.name || item.title || item.text },
-        ...(hasReason ? [field('reason', '退役说明', '', { area: true, rows: 2 })] : [])],
-      on: () => save('PATCH', kind + '/' + id, { state: 'retired', baseVersion: item.version,
-        ...(hasReason ? { reason: entered('reason') } : {}) }),
+      title: '退役实体', ok: '退役', danger: true,
+      fields: [{ label: '记录', text: item.name }],
+      on: () => save('PATCH', 'entities/' + id, { state: 'retired', baseVersion: item.version }),
     });
   };
   actions.merge = ({ id }) => {
-    const item = record(id);
+    const item = entityItem(id);
+    if (!item) return;
     ui.dialog({
       title: '合并同义实体', ok: '合并', fields: [{ label: '来源实体', text: item.name },
         field('target', '目标实体名称或编号', '', required)],
@@ -799,13 +911,12 @@ export default function (ui) {
         let tabSwitched = false;
         if (typeof location !== 'undefined') {
           const url = new URL(location.href);
-          const legacy = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
-          if (legacy !== null) {
+          const requested = url.hash === '#memory' ? url.searchParams.get('memory-atlas') : null;
+          if (requested !== null) {
             url.searchParams.delete('memory-atlas');
             history.replaceState(history.state, '', url);
-            const mapped = legacy === 'health' ? 'overview' : legacy;
-            if (validTabs.has(mapped) && mapped !== tab) {
-              tab = mapped;
+            if (validTabs.has(requested) && requested !== tab) {
+              tab = requested;
               tabSwitched = true;
             }
           }
@@ -820,7 +931,7 @@ export default function (ui) {
         if (loads.length) return Promise.all(loads);
         const needsData = tabDirty || tabSwitched
           || (tab === 'overview' && !overview && status?.sync.state === 'ready')
-          || (Object.hasOwn(records, tab) && !lists.has(tab))
+          || ((tab === 'people' || tab === 'entities') && !lists.has(tab))
           || (tab === 'graph' && !graph && status?.sync.state === 'ready');
         if (needsData) {
           tabDirty = false;
@@ -834,7 +945,8 @@ export default function (ui) {
       graphTab = undefined;
       serial++;
       detailSerial++;
-      for (const key of [...Object.keys(records), 'graph']) ui.search.clear('atlas-' + key);
+      personDetailSerial++;
+      for (const key of ['people', 'entities', 'graph']) ui.search.clear('atlas-' + key);
     },
   };
 }

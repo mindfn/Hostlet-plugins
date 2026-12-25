@@ -2,20 +2,20 @@ import { join } from 'node:path';
 import { fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { setImmediate as yieldToIo, setTimeout as wait } from 'node:timers/promises';
-import { resolveSource, whereOf } from 'hostlet/sdk';
-import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode, MemoryOrigin } from 'hostlet/sdk';
+import { whereOf } from 'hostlet/sdk';
+import type { MemoryDoc, MemoryEngine, MemoryEngineContext, MemorySearchFilters, MemorySearchMode } from 'hostlet/sdk';
 import { Directory } from './catalog.ts';
 import type { VectorProvider } from './embedding-service.ts';
 import type { ConsumptionEvent } from './consumption.ts';
-import type { Mention } from './model.ts';
+import type { EntityNote, EntityNotesPage, EntityNotesScope, Mention } from './model.ts';
 import type { SearchVectorQuery } from './search.ts';
-import type { Facts, Snapshot, Store } from './store.ts';
+import type { EntityNoteRow, Facts, Store } from './store.ts';
 
 const ATLAS_HYBRID: MemorySearchMode = { id: 'atlas', label: '认知混合', about: '融合实体别名、关键词 BM25、语义向量与关系图谱' };
-const ATLAS_GRAPH: MemorySearchMode = { id: 'atlas', label: '图谱综合', about: '关键词召回叠加实体别名、画像、事件与关系' };
+const ATLAS_GRAPH: MemorySearchMode = { id: 'atlas', label: '图谱综合', about: '关键词召回叠加实体别名与关系图谱' };
 const SEMANTIC: MemorySearchMode = { id: 'semantic', label: '语义', about: '按语义向量相似度匹配' };
-const ENTITY: MemorySearchMode = { id: 'entity', label: '实体与人物', about: '沿实体及其别名找画像、事件与提及' };
-const TIMELINE: MemorySearchMode = { id: 'timeline', label: '时间线', about: '按事件和文档时间回放，输入 * 可浏览最新记录' };
+const ENTITY: MemorySearchMode = { id: 'entity', label: '实体与人物', about: '沿实体及其别名查找关联笔记与文档提及' };
+const TIMELINE: MemorySearchMode = { id: 'timeline', label: '时间线', about: '按文档时间顺序回放，输入 * 可浏览最新记录' };
 const LEXICAL: MemorySearchMode = { id: 'lexical', label: '关键词', about: '加权全文检索' };
 
 type State = NonNullable<ReturnType<Store['snapshot']>>;
@@ -24,7 +24,7 @@ type Reply = { id: number; snapshot?: State; value?: unknown; error?: Error };
 export class AtlasIndex implements MemoryEngine {
   readonly id = 'atlas';
   readonly title = '认知图谱记忆';
-  readonly about = '从出处检索人物画像、认知事件、文档和关系，装好本地模型后叠加语义混合检索。';
+  readonly about = '以笔记为唯一事实源，按实体别名、主题摘要与文档关系检索记忆，装好本地模型后叠加语义混合检索。';
   private readonly facts: () => Facts;
   private readonly vectors?: VectorProvider;
   private notify?: MemoryEngineContext['changed'];
@@ -34,7 +34,6 @@ export class AtlasIndex implements MemoryEngine {
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   private directory = new Directory();
   private stats?: State['stats'];
-  private origins = new Map<string, MemoryOrigin>();
   private vectorized = 0;
   private vectorFill?: Promise<void>;
   private vectorEpoch = 0;
@@ -45,11 +44,7 @@ export class AtlasIndex implements MemoryEngine {
     this.vectors = vectors;
   }
 
-  private inputs(): Snapshot {
-    const facts = this.facts();
-    const sources = new Map([...facts.profiles, ...facts.events].map((item) => [item.id, resolveSource(item.source)]));
-    return { ...facts, sources };
-  }
+  private inputs(): Facts { return this.facts(); }
 
   private call<K extends keyof Store>(method: K, ...args: Parameters<Store[K]>): Promise<Awaited<ReturnType<Store[K]>>> {
     return new Promise((resolve, reject) => {
@@ -129,7 +124,6 @@ export class AtlasIndex implements MemoryEngine {
       if (error) return request.reject(error);
       if (snapshot) {
         if (snapshot.patch) this.directory.apply(snapshot.patch);
-        this.origins = snapshot.origins;
         this.stats = snapshot.stats;
       }
       request.resolve(value);
@@ -172,7 +166,6 @@ export class AtlasIndex implements MemoryEngine {
       }
       this.worker = undefined;
       this.directory = new Directory();
-      this.origins.clear();
       this.stats = undefined;
       this.vectorized = 0;
     }
@@ -191,7 +184,6 @@ export class AtlasIndex implements MemoryEngine {
   }
 
   catalog() { return this.directory; }
-  origin(id: string) { return this.origins.get(id); }
   needsRebuild() { return !this.stats; }
   fingerprints() { return this.call('fingerprints'); }
 
@@ -264,6 +256,32 @@ export class AtlasIndex implements MemoryEngine {
     });
   }
 
+  async entityNotes(id: string, opts: { limit: number; offset: number; scope: EntityNotesScope }): Promise<EntityNotesPage> {
+    const raw = await this.call('entityNotes', id, opts);
+    const format = (row: EntityNoteRow): EntityNote => {
+      const url = whereOf(row.origin).url;
+      const clean = row.text.trim();
+      const excerpt = clean.length > 240 ? clean.slice(0, 239) + '…' : clean;
+      return {
+        id: row.id,
+        topicId: row.topicId,
+        topicPath: row.topicPath,
+        title: row.title,
+        excerpt,
+        tags: row.tags,
+        who: row.who,
+        version: row.version,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        ...(url && url !== '#memory' ? { url } : {}),
+      };
+    };
+    return {
+      global: { total: raw.global.total, items: raw.global.items.map(format) },
+      topic: { total: raw.topic.total, items: raw.topic.items.map(format) },
+    };
+  }
+
   async overview() {
     const orphans = await this.call('orphans');
     await this.refreshVectorCount();
@@ -306,8 +324,6 @@ export class AtlasIndex implements MemoryEngine {
         { label: '语料条目', value: String(stats.documents) },
         { label: '段落块数', value: String(stats.passages) },
         { label: '实体数', value: stats.entities + ' · 自动 ' + stats.automatic + ' · 登记 ' + curated },
-        { label: '人物画像数', value: String(stats.profiles) },
-        { label: '认知事件数', value: String(stats.events) },
         { label: '关系边数', value: stats.edges.total + ' · ' + Object.entries(stats.edges.byKind).map(([kind, n]) => kind + ' ' + n).join(' · ') },
         ...(embedRow ? [{ label: '语义模型', value: embedRow }] : []),
         { label: '索引体积', value: (stats.indexBytes / 1024).toFixed(0) + ' KB' },
