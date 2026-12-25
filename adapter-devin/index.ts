@@ -58,7 +58,7 @@ export const devinAdapterPlugin = acpClientPlugin(
       return { args: [...global, ...config, ...args.slice(subcommand, end), ...inProcess, ...args.slice(end)] };
     },
     skillsDir: '.agents/skills',   // `devin skills paths`: project skills are read from here
-    memberTemplate: { name: 'Cog', color: { primary: '#FFD389' }, avatarPath: '/avatars/devin.svg', options: { handoffAt: 0.85 } },
+    memberTemplate: { name: 'Cog', color: { primary: '#FFD389' }, options: { handoffAt: 0.85 } },
     icon: '/clients/devin.svg',
     async modelWindows(env) {
       const args = ['models', 'list', '--format', 'json'];

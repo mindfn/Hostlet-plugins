@@ -412,7 +412,7 @@ test('external adapter-devin registers capabilities, exposes isolated managed ac
   const { h, entry, wasBuiltin } = await installedHost(t);
   const adapters = await (await fetch(`${h.host.url}/api/adapters`)).json() as {
     name: string; icon?: string;
-    memberTemplate?: { name: string; avatarPath?: string; options?: Record<string, unknown> };
+    memberTemplate?: { name: string; options?: Record<string, unknown> };
     capabilities: { quota: boolean; sessions: boolean; append: boolean; accountMethods?: { id: string; name: string }[] };
   }[];
   const devin = adapters.find((adapter) => adapter.name === 'devin');

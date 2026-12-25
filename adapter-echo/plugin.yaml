@@ -1,5 +1,5 @@
 pluginId: adapter-echo
-version: 0.1.0-alpha.3
+version: 0.1.0-alpha.4
 implements: [adapter]
 icon: icon.svg
 name: 回声
