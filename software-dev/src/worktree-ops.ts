@@ -1,16 +1,19 @@
 // worktree.create / worktree.list / worktree.sweep: isolated worktrees under a topic's tmp/, and their safe removal.
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { address, ArgsError, HttpError, object, topicPathResource } from 'hostlet/sdk';
+import { address, ArgsError, HttpError, log as say, object, topicPathResource } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { originalApproval } from './approval.ts';
-import { ancestorAsync, branchRefAsync, commitOfAsync, fromOriginAsync, git, gitAsync, gitDirs, repoKeyOf, repositoryAsync, within } from './git.ts';
+import { ancestor, branchRef, commitOf, git, gitDirs, publishedAt, repository, within } from './git.ts';
 import type { Repository } from './git.ts';
-import { idleHours, instanceOf, inUse, inUseNow, linkDependencies, mainTips, merged, mergedBy, nestedGit, nestedNow, tipsReadable, unsaved, unsavedNow, worktrees } from './worktree.ts';
+import { exists, homeOf, putBack, setAside, setAsideIn, settle, whole } from './isolate.ts';
+import { locate, unmoved } from './scope.ts';
+import { idleHours, instanceOf, inUse, linkDependencies, mainTips, merged, mergedBy, nestedGit, tipsReadable, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
 
 const STALE_HOURS = 24;
 const NAG_HOURS = 7 * 24;
+const RECLAIMING = '正在回收';
 const SCHEDULE_KEY = 'software-dev:worktree-inventory';
 
 export interface Item {
@@ -37,17 +40,33 @@ interface Snapshot { path: string; repo: string; head: string | null; gitdir: st
 interface Deps {
   home: Home;
   ext: ExternalPluginContext;
+  /** The repository a caller names, within what their topic references. */
+  scoped(dir: string, caller: Caller): Repository;
   /** The reviewed-merge receipt for this update, if the gate recorded one. */
   mergedReceipt(repo: string, old: string, next: string): { turnId?: string } | undefined;
 }
 
-const real = (path: string) => { try { return realpathSync.native(path); } catch { return undefined; } };
+const attempt = <T>(read: () => T) => { try { return read(); } catch { return undefined; } };
+const real = (path: string) => attempt(() => realpathSync.native(path));
 const text = { type: 'string', minLength: 1 } as const;
 const paths = { type: 'array', items: text, minItems: 1, maxItems: 50 } as const;
 
-export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
+export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps) {
   const entry = ctx.get('entry'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   const log = home.path('data', ext.id, 'sweeps.jsonl');
+
+  /** Worktrees being reclaimed right now: registration → the path everyone knows. In memory only; see `isolate.ts`. */
+  const leaving = new Map<string, string>();
+  const isLeaving = (path: string) => [...leaving.values()].includes(path);
+  /** Removals under way, each up to its receipt. The plugin stops only when they are done, and starts no more. */
+  const removals = new Set<Promise<unknown>>();
+  let stopping = false;
+  const removal = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (stopping) throw new HttpError(409, '插件正在停止，请稍后再试');
+    const done = work();
+    removals.add(done);
+    try { return await done; } finally { removals.delete(done); }
+  };
 
   /**
    * The live turn that actually originated this direct member call: requires `caller.messageId` matching that live
@@ -65,34 +84,25 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   };
 
   /**
-   * Live topics with their real tmp/ folders and the repository keys they reference (own and inherited), read from
-   * files only so a synchronous check can use it.
+   * Live topics with their real tmp/ folders and the repositories they reference (own and inherited), read from files
+   * only so a synchronous check can use it. Most topics share the same few references: each folder is read once.
    */
-  const places = () => topics.list().flatMap((topic) => {
-    if (topic.archivedAt !== null || topic.deletedAt !== null) return [];
-    const dir = real(topic.dir);
-    if (!dir) return [];
-    const repos = new Set<string>();
-    for (const { path } of topics.refsOf(topic.id)) {
+  const places = () => {
+    const known = new Map<string, Repository | undefined>();
+    const at = (path: string) => {
       // One unreadable reference (here or in any topic) must not break the rest: it just names no repository.
-      try {
-        const at = real(path);
-        const key = at && repoKeyOf(at);
-        if (key) repos.add(key);
-      } catch { /* not identifiable: nothing owned through it */ }
-    }
-    return [{ topic, dir, tmp: join(dir, 'tmp'), repos, refs: topics.refsOf(topic.id).map(({ path }) => path) }];
-  });
-  /** The main working tree for each referenced repository, asked of Git without blocking. */
-  const repositories = async (scope: ReturnType<typeof places>) => {
-    const out = new Map<string, Repository>();
-    for (const place of scope) {
-      for (const path of place.refs) {
-        try { const repo = await repositoryAsync(path); out.set(repo.key, repo); } catch { /* not a repository */ }
-      }
-    }
-    return out;
+      if (!known.has(path)) known.set(path, attempt(() => repository(path)));
+      return known.get(path);
+    };
+    return topics.list().flatMap((topic) => {
+      if (topic.archivedAt !== null || topic.deletedAt !== null) return [];
+      const dir = real(topic.dir);
+      if (!dir) return [];
+      const repos = new Map(topics.refsOf(topic.id).flatMap(({ path }) => { const repo = at(path); return repo ? [[repo.key, repo] as const] : []; }));
+      return [{ topic, dir, tmp: join(dir, 'tmp'), repos }];
+    });
   };
+  const repositories = (scope: ReturnType<typeof places>) => new Map(scope.flatMap((place) => [...place.repos]));
 
   /** Reasons the host's storage rules protect this path (kept, pinned, mounted, or holding another checkout). */
   const guarded = async (topicId: string, topicDir: string, path: string): Promise<string[]> => {
@@ -112,19 +122,24 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
    * Inspect worktrees. `topicId` limits to worktrees under that topic's tmp/; `paths` to those worktrees (idle time is
    * then not required); `exempt` is the one turn that may still be live in the owning topic (the requester's).
    */
-  async function inventory({ topicId, only, exempt, processes = true }: { topicId?: string; only?: string[]; exempt?: string; processes?: boolean }): Promise<Found[]> {
+  async function inventory({ topicId, only, exempt }: { topicId?: string; only?: string[]; exempt?: string }): Promise<Found[]> {
     const all = places();
     const scope = topicId ? all.filter((place) => place.topic.id === topicId) : all;
     if (topicId && !scope.length) throw new HttpError(404, '找不到这个主题，或它已归档');
-    const repos = await repositories(scope);
     const wanted = only && new Set(only.map((path) => real(path) ?? path));
+    const keys = wanted && new Set([...wanted].map((path) => gitDirs(path)?.common));
     const found: Found[] = [];
-    for (const repo of repos.values()) {
+    for (const repo of repositories(scope).values()) {
+      if (keys && !keys.has(repo.key)) continue;
       let trees;
       try { trees = await worktrees(repo.dir); } catch { continue; }
       for (const tree of trees) {
         if (tree.main || tree.bare) continue;
-        const path = real(tree.path);
+        const at = real(tree.path);
+        const instance = at && instanceOf(at);
+        // One being reclaimed right now goes by the path everyone knows.
+        const from = instance && leaving.get(instance.gitdir);
+        const path = from ?? at;
         if (!path || (wanted && !wanted.has(path))) continue;
         const owner = all.find((place) => within(place.tmp, path) && path !== place.tmp);
         if (topicId && owner?.topic.id !== topicId) continue;
@@ -132,11 +147,11 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
         const reasons: string[] = [];
         if (!owner) reasons.push('不在任何主题的 tmp/ 下（位置不合规，不会自动回收）');
         else if (!owner.repos.has(repo.key)) reasons.push('归属主题没有引用这个仓库');
-        const instance = instanceOf(path);
+        if (from) reasons.push(RECLAIMING);
         found.push({
           path, topic: owner?.topic.id ?? null, repo: repo.dir, mainDir: repo.dir, repoKey: repo.key,
           branch: tree.branch ?? null, head: tree.head ?? null, action: 'kept', reasons,
-          idleHours: instance ? idleHours(instance.gitdir) : null, instance,
+          idleHours: instance ? idleHours(instance.gitdir) : null, ...(instance ? { instance } : {}),
         });
         // Never removable here, so the costly checks below would only add reasons nobody acts on.
         if (reasons.length) continue;
@@ -155,15 +170,13 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
         }
       }
     }
-    if (processes) {
-      for (const one of found.filter((item) => !item.reasons.length)) one.reasons.push(...occupied(await inUse(one.path)));
-    }
+    for (const one of found.filter((item) => !item.reasons.length)) one.reasons.push(...occupied(await inUse(one.path)));
     for (const one of found) one.action = one.reasons.length ? 'kept' : 'removable';
     if (wanted) {
       for (const path of wanted) {
         if (!found.some((one) => one.path === path)) {
           found.push({ path, topic: null, repo: '', mainDir: '', repoKey: '', branch: null, head: null, action: 'kept',
-            reasons: ['不是本主题引用仓库里的 worktree'], idleHours: null });
+            reasons: [isLeaving(path) ? RECLAIMING : '不是本主题引用仓库里的 worktree'], idleHours: null });
         }
       }
     }
@@ -173,12 +186,13 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   const occupied = (used: boolean | undefined) => used === undefined ? ['无法确认是否有进程占用'] : used ? ['有进程正在使用其中的目录或文件'] : [];
 
   /**
-   * The gate right before removal: synchronous, and starting no process, so nothing on the host runs between it and
-   * the removal. It confirms what the asynchronous recheck relied on, from memory and the repository's own files:
+   * The gate right before a worktree is set aside: synchronous, and starting no process, so nothing on the host runs
+   * between the two. It confirms what the asynchronous recheck relied on, from memory and the repository's own files:
    * the recorded keep marks, ownership and repository references, live turns and jobs, the checked instance and its
    * HEAD, the main tips "merged" was judged against and, for the daily run, the raw idle timestamps.
    */
   const gate = (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): string | undefined => {
+    if (isLeaving(one.path)) return RECLAIMING;
     const place = places().find((item) => item.topic.id === one.topic);
     if (!place || !within(place.tmp, one.path) || one.path === place.tmp) return '归属主题已不在或位置已变';
     if (!place.repos.has(one.repoKey)) return '归属主题已不再引用这个仓库';
@@ -195,43 +209,44 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   };
 
   /**
-   * The last look and the removal. Everything slow runs asynchronously first: the host's full protection query, merge
-   * state, processes, then unsaved work and nested repositories. Then the synchronous gate, and in the
-   * same stretch `git worktree remove` (with untracked files always counted, so Git itself refuses unsaved ones).
+   * Remove a worktree that has just been judged removable, called in the same synchronous stretch as that judgement.
+   * It is set aside first: from then on nothing can reach it by its path, so what it holds is checked, and removed by
+   * Git, without holding the host. A process that already had something in it open is still seen, processes being
+   * looked for first. Whatever stops the removal, the worktree gets its own name back. Returns why it is kept.
    */
-  const lookAndRemove = async (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): Promise<string | undefined> => {
-    const owner = one.topic ? topics.get(one.topic) : undefined;
-    const topicDir = owner && real(owner.dir);
-    if (!owner || !topicDir) return '归属主题已不在';
-    const guard = await guarded(owner.id, topicDir, one.path);
-    if (guard.length) return guard.join('；');
-    const tree = (await worktrees(one.mainDir)).find((item) => !item.main && real(item.path) === one.path);
-    if (!tree) return 'worktree 已不在';
-    if (tree.head !== bound.head) return '提交已变';
-    const judged = await merged(one.mainDir, one.repoKey, tree.head);
-    if (judged.unreadable) return '无法读取 main 的当前提交';
-    if (!judged.merged) return '提交还没有合入 main';
-    one.tips = judged.tips;
-    // Asynchronous prechecks: whatever fails here fails without holding the host.
-    const busy = occupied(await inUse(one.path));
-    if (busy.length) return busy.join('；');
-    const left = [...await nestedGit(one.path), ...await unsaved(one.path, one.mainDir, tree.locked)];
-    if (left.length) return left.join('；');
-    // The last look, synchronous up to the removal (RFC 7.11 phase 1): until the host offers a path hold, nothing
-    // on the host may run between the final content and occupancy checks and the removal. Bounded by this worktree.
-    const why = gate(one, bound, exempt, minIdle) ?? lastContent(one.path, one.mainDir);
-    if (why) return why;
-    // Phase 1 of RFC §7.11: the one bounded synchronous Git call left on the host, so the gate and the removal stay
-    // one stretch until the host offers a path hold (phase 2).
-    const out = git(one.mainDir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', one.path], { timeout: 120_000 });
-    return out.status === 0 ? undefined : (out.stderr?.trim() || 'git worktree remove 失败');
-  };
-
-  /** The final content and occupancy look, synchronous, scoped to the one worktree. */
-  const lastContent = (path: string, mainDir: string): string | undefined => {
-    const locked = statSync(join(gitDirs(path)?.gitdir ?? '/nonexistent', 'locked'), { throwIfNoEntry: false }) !== undefined;
-    const reasons = [...occupied(inUseNow(path)), ...nestedNow(path), ...unsavedNow(path, mainDir, locked)];
-    return reasons.length ? reasons.join('；') : undefined;
+  const retire = async (bound: Snapshot, mainDir: string): Promise<string | undefined> => {
+    const { path, gitdir } = bound;
+    const topic = topicOf(path);
+    if (!topic) return '归属主题已不在或位置已变';
+    let aside: string;
+    try { aside = setAside(path, gitdir); } catch (error) { return '没能移开 worktree：' + (error as Error).message; }
+    leaving.set(gitdir, homeOf(path));
+    let cut = false;
+    const remove = async () => {
+      const busy = occupied(await inUse(aside));
+      if (busy.length) return busy.join('；');
+      const left = [...await nestedGit(aside), ...await unsaved(aside, mainDir, exists(join(gitdir, 'locked')))];
+      if (left.length) return left.join('；');
+      const marks = markedNow(topic.id, topic.dir, path);
+      if (marks.length) return marks.join('；');
+      const now = identify(aside);
+      if (!now || !same({ ...now, path }, bound)) return '核对期间 worktree 已变';
+      // Untracked files always counted, whatever the repository's settings: Git itself refuses to lose them.
+      const out = await git(mainDir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', aside]);
+      if (out.status === 0) return undefined;
+      // Git that gave up by itself with the registration still there refused before it deleted anything.
+      cut = out.status === null || !exists(gitdir);
+      return out.stderr.trim() || 'git worktree remove 失败';
+    };
+    try {
+      const why = await remove().catch((error: Error) => error.message || '核对失败');
+      if (!why) return undefined;
+      if (cut && !await whole(aside, gitdir)) return `${why}；可能已删除一部分，剩下的在 ${aside}`;
+      try { putBack(aside, gitdir); } catch (error) {
+        return `${why}；没能恢复原名（${(error as Error).message}），worktree 现在在 ${exists(aside) ? aside : homeOf(aside)}`;
+      }
+      return why;
+    } finally { leaving.delete(gitdir); }
   };
 
   /** The keep marks recorded right now, read synchronously from the host's storage rules. */
@@ -268,42 +283,25 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   ctx.effect(entry.group('worktree', '在主题 tmp/ 下建隔离 worktree，盘点并回收已合入的 worktree'));
 
   /**
-   * Undo what a failed create left, as far as Git allows, and say what actually happened. The folder goes only with
-   * a single --force (Git still refuses a locked worktree); the branch only if the folder went, the branch still points
-   * at the commit it was made at, and Git agrees it is checked out nowhere.
+   * Undo what a failed create left, by the same removal as a reclaim, and say what actually happened. The branch is
+   * kept: another process may already have moved it.
    */
   const undo = async (repo: Repository, path: string, ref: string, commit: string, made: Instance | undefined) => {
-    const now = instanceOf(path);
-    const tree = (await worktrees(repo.dir)).find((one) => !one.main && (one.path === path || real(one.path) === path));
-    if (!made || !now || !tree || now.gitdir !== made.gitdir || now.ino !== made.ino || now.birth !== made.birth) {
-      return '无法确认现在的 worktree 就是本次建立的那个，目录和分支都保留，请检查后处理';
-    }
+    const kept = (why: string) => `新建的 worktree 未撤销（${why}），目录和分支都保留，请检查后处理`;
+    if (!made) return kept('读不到它的 Git 目录');
     // Only what this call made, still on the commit it started from, with nothing anyone put in it.
-    const left = [...await nestedGit(path), ...await unsaved(path, repo.dir, tree.locked)];
-    if (tree.head !== commit) left.push('HEAD 已不是起点提交');
-    // Same as a reclaim: the host's protection, then the last look and the removal in one synchronous stretch.
-    if (!left.length) {
-      const topic = topicOf(path);
-      if (!topic) left.push('不在主题的 tmp/ 下');
-      else left.push(...await guarded(topic.id, topic.dir, path));
-    }
-    if (!left.length) {
-      const topic = topicOf(path);
-      const again = instanceOf(path);
-      if (!topic) left.push('不在主题的 tmp/ 下');
-      else if (!again || again.gitdir !== made.gitdir || again.ino !== made.ino || again.birth !== made.birth || again.head !== commit) left.push('核对期间 worktree 已变');
-      else {
-        left.push(...markedNow(topic.id, topic.dir, path));
-        const content = left.length ? undefined : lastContent(path, repo.dir);
-        if (content) left.push(content);
-      }
-    }
-    if (left.length) return `新建的 worktree 未撤销（${left.join('；')}），目录和分支都保留，请检查后处理`;
-    const removed = git(repo.dir, ['-c', 'status.showUntrackedFiles=all', 'worktree', 'remove', path], { timeout: 120_000 });
-    if (removed.status !== 0) return `新建的 worktree 未能撤销（${removed.stderr?.trim() || 'git worktree remove 失败'}），目录和分支都保留，请检查后处理`;
-    // Branches are never deleted here (another process may already have moved it); say where it stands.
+    const bound: Snapshot = { path, repo: repo.key, head: commit, gitdir: made.gitdir, ino: made.ino, birth: made.birth };
+    const topic = topicOf(path);
+    if (!topic) return kept('不在主题的 tmp/ 下');
+    const left = [...await unsaved(path, repo.dir, exists(join(made.gitdir, 'locked'))), ...await guarded(topic.id, topic.dir, path)];
+    if (left.length) return kept(left.join('；'));
+    const marks = markedNow(topic.id, topic.dir, path);
+    if (marks.length) return kept(marks.join('；'));
+    if (!same(identify(path), bound)) return kept('核对期间 worktree 已变');
+    const why = await retire(bound, repo.dir);
+    if (why) return `新建的 worktree 未能撤销（${why}），分支保留，请检查后处理`;
     const branch = ref.slice('refs/heads/'.length);
-    const tip = await commitOfAsync(repo.dir, ref);
+    const tip = await commitOf(repo.dir, ref);
     return `已撤销新建的 worktree；分支 ${branch} 保留（${tip === commit ? '仍在起点提交' : tip ? '已指向 ' + tip.slice(0, 12) : '已不在'}），${await branchHint(repo.dir, branch)}`;
   };
 
@@ -311,26 +309,6 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   const topicOf = (path: string) => {
     const place = places().find((item) => within(item.tmp, path) && path !== item.tmp);
     return place && { id: place.topic.id, dir: place.dir };
-  };
-
-  /** The entry rule: the input folder and the repository's main working tree both inside the caller's current references. */
-  const referenced = (caller: Caller, input: string, repo: Repository) => {
-    if (!caller.member) return undefined;
-    const roots = caller.topicId ? topics.refsOf(caller.topicId).flatMap(({ path }) => { const at = real(path); return at ? [at] : []; }) : [];
-    if (!roots.some((root) => within(root, input))) return '仓库不在当前主题的引用目录范围内';
-    if (!roots.some((root) => within(root, repo.dir))) return '仓库主目录不在当前主题的引用范围内';
-    return undefined;
-  };
-
-  /** The caller's topic references this repository and its main working tree; asked of Git without blocking. */
-  const scopedAsync = async (dir: string, caller: Caller) => {
-    let repo: Repository;
-    let input: string;
-    try { input = realpathSync.native(dir); } catch { throw new ArgsError('找不到仓库目录'); }
-    try { repo = await repositoryAsync(input); } catch { throw new ArgsError('dir 必须指向可读取的 Git 仓库'); }
-    const outside = referenced(caller, input, repo);
-    if (outside) throw new HttpError(403, outside);
-    return { ...repo, input };
   };
 
   ctx.effect(entry.op({
@@ -347,39 +325,39 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
       if (!caller.topicId) throw new ArgsError('请从主题里建 worktree');
       const topic = topics.get(caller.topicId);
       if (!topic || topic.archivedAt !== null || topic.deletedAt !== null) throw new HttpError(409, '主题不可写');
-      const repo = await scopedAsync(dir, caller);
+      const repo = scoped(dir, caller);
       const topicDir = realpathSync.native(topic.dir);
       const expected = join(topicDir, 'tmp');
       mkdirSync(expected, { recursive: true });
       if (realpathSync.native(expected) !== expected) throw new HttpError(409, '主题的 tmp/ 指向主题目录以外，拒绝在那里建 worktree');
       const path = join(expected, name);
-      if (lstatSync(path, { throwIfNoEntry: false })) throw new HttpError(409, `tmp/${name} 已存在`);
+      if (exists(path)) throw new HttpError(409, `tmp/${name} 已存在`);
       // Git keeps registrations whose folder went missing; one at this path is someone's, not ours to replace.
       if ((await worktrees(repo.dir)).some((one) => one.path === path || real(one.path) === path)) {
         throw new HttpError(409, `tmp/${name} 已有一条 worktree 登记（目录可能已移走），请先处理那条登记`);
       }
 
       let ref: string;
-      try { ref = await branchRefAsync(repo.dir, branch); } catch (error) { throw new ArgsError((error as Error).message); }
-      if (await commitOfAsync(repo.dir, ref)) throw new HttpError(409, `分支 ${branch} 已存在`);
-      const commit = await commitOfAsync(repo.dir, base);
+      try { ref = await branchRef(repo.dir, branch); } catch (error) { throw new ArgsError((error as Error).message); }
+      if (await commitOf(repo.dir, ref)) throw new HttpError(409, `分支 ${branch} 已存在`);
+      const commit = await commitOf(repo.dir, base);
       if (!commit) throw new ArgsError(`无法把 ${base} 解析成提交`);
       // A base that tracks node_modules brings its own; only an untracked one is linked from the main checkout.
-      const tracked = (await gitAsync(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules'])).stdout.trim();
+      const tracked = (await git(repo.dir, ['ls-tree', '--name-only', commit, '--', 'node_modules'])).stdout.trim();
       // Things may have changed while Git was asked: confirm, in the same stretch as starting `worktree add`, that the
       // topic is live, still references this repository, and its tmp/ is still inside it.
       const now = topics.get(topic.id);
       if (!now || now.archivedAt !== null || now.deletedAt !== null) throw new HttpError(409, '主题已归档或删除，没有建 worktree');
       if (real(now.dir) !== topicDir || real(expected) !== expected) throw new HttpError(409, '主题的 tmp/ 已变化，没有建 worktree');
-      const outside = referenced(caller, repo.input, repo);
-      if (outside) throw new HttpError(409, outside + '，没有建 worktree');
-      if (lstatSync(path, { throwIfNoEntry: false })) throw new HttpError(409, `tmp/${name} 已存在`);
-      const added = await gitAsync(repo.dir, ['worktree', 'add', '-b', branch, path, commit]);
+      try { unmoved(repo, scoped(dir, caller)); } catch (error) { throw new HttpError(409, (error as Error).message + '，没有建 worktree'); }
+      if (exists(path)) throw new HttpError(409, `tmp/${name} 已存在`);
+      if (isLeaving(path)) throw new HttpError(409, `tmp/${name} 正在回收，请稍后再建`);
+      const added = await git(repo.dir, ['worktree', 'add', '-b', branch, path, commit]);
       if (added.status !== 0) {
         // Git said no: what is there now may be another process's work, so nothing is undone, only reported.
         const left = [
           ...(await worktrees(repo.dir)).some((one) => !one.main && (one.path === path || real(one.path) === path)) ? [`tmp/${name} 有 worktree 登记`] : [],
-          ...(await commitOfAsync(repo.dir, ref)) ? [`分支 ${branch} 存在`] : [],
+          ...(await commitOf(repo.dir, ref)) ? [`分支 ${branch} 存在`] : [],
         ];
         throw new HttpError(409, (added.stderr.trim() || 'git worktree add 失败') + '；未做任何撤销' + (left.length ? `，现有：${left.join('、')}，请检查后处理` : ''));
       }
@@ -387,7 +365,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
       const made = instanceOf(path);
       if (!tracked) {
         try { linkDependencies(repo.dir, path); } catch (error) {
-          throw new HttpError(409, '接入依赖失败：' + (error as Error).message + '；' + await undo(repo, path, ref, commit, made));
+          throw new HttpError(409, '接入依赖失败：' + (error as Error).message + '；'
+            + await removal(() => undo(repo, path, ref, commit, made)).catch((failed: Error) => '新建的 worktree 未撤销（' + failed.message + '）'));
         }
       }
       return { path, branch, base, commit, dependencies: tracked ? 'tracked' : 'linked' };
@@ -420,7 +399,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
     http: ['POST', '/api/plugins/software-dev/worktree/reclaim'],
     async run(_args, caller) {
       if (caller.member) throw new HttpError(403, 'worktree.reclaim 只给日程和机主');
-      return autoReclaim('daily', await inventory({}));
+      const found = await inventory({});
+      return removal(() => autoReclaim('daily', found));
     },
   }));
 
@@ -433,11 +413,10 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
     http: ['POST', '/api/plugins/software-dev/worktree/merged'],
     async run({ dir, old, new: next }, caller) {
       if (caller.member) throw new HttpError(403, 'worktree.merged 只给合入脚本');
-      let repo: Repository;
-      try { repo = await repositoryAsync(dir); } catch { throw new ArgsError('dir 必须指向可读取的 Git 仓库'); }
+      const repo = locate(dir);
       const receipt = mergedReceipt(repo.key, old, next);
       if (!receipt) throw new HttpError(404, '没有这次复核合入的回执');
-      if (!await fromOriginAsync(repo.dir, next)) throw new HttpError(409, 'origin/main 还没有这次合入，推送成功后再回收');
+      if (!await publishedAt(repo, next)) throw new HttpError(409, 'origin/main 还没有这次合入，推送成功后再回收');
       const heads = new Map((await mergedBy(repo.dir, old, next)).flatMap((tree) => {
         const path = real(tree.path);
         return path && tree.head ? [[path, tree.head] as const] : [];
@@ -451,7 +430,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
           one.reasons.push('提交已变，不属于这次合入');
         }
       }
-      return autoReclaim('merge', found, receipt.turnId);
+      return removal(() => autoReclaim('merge', found, receipt.turnId));
     },
   }));
 
@@ -506,6 +485,8 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
     validate({ paths: list }, caller) {
       // Synchronous fast check: identity and topic/repo scope only (reads files only, no child process).
       // Also refuses unrecognizable worktrees before an owner-tightened approval card is sent or replayed.
+      const going = list.filter(isLeaving);
+      if (going.length) throw new HttpError(409, '这些 worktree 正在回收：' + going.join('、'));
       const missing = list.filter((path) => !identify(path));
       if (missing.length) throw new HttpError(409, '这些不是可识别的 worktree：' + missing.join('、'));
       if (caller.member) {
@@ -575,41 +556,45 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
         throw new HttpError(409, '没有回收任何 worktree，这些不满足条件或已变化：\n'
           + blocked.map((one) => `- ${one.path}：${one.reasons.join('；')}`).join('\n'));
       }
-      const targets = list.map((path, i) => ({ path, bound: bound[i]! }));
-      const { removed, failure, stopped } = await reclaim(targets, { scope, exempt });
-      const result = summary(removed);
-      const hints = new Map(await Promise.all(removed.map(async (one) =>
-        [one.path, one.branch ? await branchHint(one.repo, one.branch) : ''] as const)));
-      const withHints = {
-        removed: result.removed,
-        branches: removed.flatMap((one) => one.branch
-          ? [{ repo: one.repo, branch: one.branch, head: one.head, hint: hints.get(one.path) ?? '' }]
-          : []),
-      };
-      record({
-        by: caller.member?.id ?? 'owner',
-        ...(approvalCardId ? { card: approvalCardId, origin: 'approval' } : { origin: 'manual' }),
-      }, result, failure);
-      if (removed.length) {
-        if (approvalCardId) deliver(result, hints, caller, approvalCardId, removed, failure);
-        else sweepNotice(removed, hints, caller, failure, stopped?.topic);
-      }
-      if (failure) throw new HttpError(409, `已回收 ${removed.length} 个：${result.removed.join('、') || '无'}；${failure}`);
-      return withHints;
+      return removal(async () => {
+        const targets = list.map((path, i) => ({ path, bound: bound[i]! }));
+        const { removed, failure, stopped } = await reclaim(targets, { scope, exempt });
+        const result = summary(removed);
+        const hints = new Map(await Promise.all(removed.map(async (one) =>
+          [one.path, one.branch ? await branchHint(one.repo, one.branch) : ''] as const)));
+        const withHints = {
+          removed: result.removed,
+          branches: removed.flatMap((one) => one.branch
+            ? [{ repo: one.repo, branch: one.branch, head: one.head, hint: hints.get(one.path) ?? '' }]
+            : []),
+        };
+        record({
+          by: caller.member?.id ?? 'owner',
+          ...(approvalCardId ? { card: approvalCardId, origin: 'approval' } : { origin: 'manual' }),
+        }, result, failure);
+        if (removed.length) {
+          if (approvalCardId) deliver(result, hints, caller, approvalCardId, removed, failure);
+          else sweepNotice(removed, hints, caller, failure, stopped?.topic);
+        }
+        if (failure) throw new HttpError(409, `已回收 ${removed.length} 个：${result.removed.join('、') || '无'}；${failure}`);
+        return withHints;
+      });
     },
   }));
 
   /**
-   * Remove these worktrees one by one, each right after its own last look. Stops at the first that does not pass and
+   * Remove these worktrees one by one, each judged again right before it goes. Stops at the first that does not pass and
    * returns what was removed so far. `bound` is the instance checked during precheck; a different one is kept.
    */
   async function reclaim(list: { path: string; bound: Snapshot }[], { scope, exempt, minIdle }: { scope?: string; exempt?: string; minIdle?: number }) {
     const removed: Item[] = [];
     for (const { path, bound } of list) {
       let one: Found | undefined;
+      if (stopping) return { removed, failure: `${path} 停止：插件正在停止`, stopped: one };
       try {
-        one = (await inventory({ topicId: scope, only: [path], exempt, processes: false }))[0]!;
-        const why = one.action === 'kept' ? one.reasons.join('；') : await lookAndRemove(one, bound, exempt, minIdle);
+        one = (await inventory({ topicId: scope, only: [path], exempt }))[0]!;
+        const why = one.action === 'kept' ? one.reasons.join('；')
+          : gate(one, bound, exempt, minIdle) ?? await retire(bound, one.mainDir);
         if (why) return { removed, failure: `${path} 停止：${why}`, stopped: one };
         removed.push(shown(one));
       } catch (error) {
@@ -656,12 +641,12 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
   const branchHint = async (repo: string, branch: string) => {
     try {
       const ref = 'refs/heads/' + branch;
-      const tip = await commitOfAsync(repo, ref);
+      const tip = await commitOf(repo, ref);
       if (!tip) return `分支 ${branch} 已不在`;
       const trees = await worktrees(repo);
       const user = trees.find((one) => one.branch === branch);
       if (user) return `分支 ${branch} 仍在 ${user.path} 检出，保留`;
-      if (!await ancestorAsync(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
+      if (!await ancestor(repo, tip, 'refs/heads/main')) return `分支 ${branch} 有未合入 main 的提交，保留`;
       // Checked again against main when run (branch -d prefers an upstream when one is set), then branch -d for "in use".
       const onMain = trees.find((one) => one.branch === 'main');
       const at = onMain ? `git -C ${quote(onMain.path)}` : 'git';
@@ -728,6 +713,31 @@ export function worktreeOps(ctx: Ctx, { home, ext, mergedReceipt }: Deps) {
     key: SCHEDULE_KEY, when: { kind: 'daily', time: '04:00' }, op: 'worktree.reclaim', args: {},
     about: '自动回收主题 tmp/ 下已合入、闲置超过 24 小时且通过全部检查的 worktree（分支保留，按主题发知会）',
   }, 'plugin:' + ext.id));
+
+  /** Give back the worktrees a removal had set aside when the last run of this host ended. */
+  const giveBack = async () => {
+    const topicAt = (path: string) => topics.list().find((topic) => { const dir = real(topic.dir); return dir && within(join(dir, 'tmp'), path); });
+    // Another host may share the repository, and be reclaiming right now: only what lies under this one's topics.
+    const left = [...repositories(places()).keys()].flatMap(setAsideIn).flatMap((one) => { const topic = topicAt(one.path); return topic ? [{ ...one, topic }] : []; });
+    for (const { gitdir, path } of left) leaving.set(gitdir, homeOf(path));
+    for (const { gitdir, path, topic } of left) {
+      try { await settle(path, gitdir); } catch (error) {
+        const why = (error as Error).message;
+        say(ext.id, `could not give back ${path}: ${why}`);
+        ctx.get('notices').add({ from: { kind: 'system', id: '协作开发' }, key: `software-dev:worktrees:left:${path}`, open: address.topic(topic.id),
+          text: `「${topic.title}」上次回收 worktree 时中断，没能恢复原名（${why}），请检查后处理：${path}` });
+      } finally { leaving.delete(gitdir); }
+    }
+  };
+  // Not waited for: a host that is starting does not depend on it, and it takes Git a moment.
+  if (!home.checkOnly) ctx.onReady(() => { void removal(giveBack).catch((error) => say(ext.id, 'could not look for interrupted removals', error)); });
+
+  return {
+    async stop() {
+      stopping = true;
+      await Promise.allSettled(removals);
+    },
+  };
 }
 
 export type { Topic };

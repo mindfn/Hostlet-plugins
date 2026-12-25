@@ -1,9 +1,9 @@
 // Worktree inspection shared by the plugin and the merge helper. Plain Node and Git: no host imports.
-import { lstatSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { join, relative } from 'node:path';
-import { ancestorAsync, git, gitAsync, gitDirs, headAt, refAt, run, within } from './git.ts';
-import { spawnSync } from 'node:child_process';
+import { dirname, join, relative, resolve } from 'node:path';
+import { ancestor, broughtIn, git, gitDirs, headAt, main, originMain, refAt, run, within } from './git.ts';
+import { homeOf } from './isolate.ts';
 
 export interface Worktree {
   /** As Git records it. */
@@ -18,7 +18,7 @@ export interface Worktree {
 
 /** Every worktree Git lists for the repository at `dir`, main working tree first. */
 export async function worktrees(dir: string): Promise<Worktree[]> {
-  const output = await gitAsync(dir, ['worktree', 'list', '--porcelain', '-z']);
+  const output = await git(dir, ['worktree', 'list', '--porcelain', '-z']);
   if (output.status !== 0) throw new Error(output.stderr.trim() || '无法列出 worktree');
   const out: Worktree[] = [];
   let current: Worktree | undefined;
@@ -48,8 +48,11 @@ export function dependencyLayout(worktree: string, mainDir: string): string | un
   const root = join(worktree, 'node_modules');
   const top = lstatSync(root, { throwIfNoEntry: false });
   if (!top) return undefined;
+  // Links into the worktree itself name the path it was made at. For one set aside, follow them to where it is now.
+  const home = homeOf(worktree);
   const linked = (path: string) => {
-    const target = real(path);
+    const text = resolve(dirname(path), readlinkSync(path));
+    const target = real(home !== worktree && within(home, text) ? join(worktree, relative(home, text)) : path);
     return !!target && (within(mainDir, target) || within(worktree, target));
   };
   if (top.isSymbolicLink()) return linked(root) ? undefined : 'node_modules';
@@ -104,17 +107,18 @@ export function linkDependencies(mainDir: string, worktree: string) {
   }
 }
 
-type Output = { status: number | null; stdout?: string | null; stderr?: string | null };
-
-/** Reasons the worktree holds work, from `git status --ignored` and `git ls-files -v` output. */
 const IGNORED_EXAMPLES = 3;
-function unsavedFrom(worktree: string, mainDir: string, locked: boolean, status: Output, flags: Output): string[] {
+
+/** Reasons the worktree holds work that removing it would lose, from `git status --ignored` and `git ls-files -v`. */
+export async function unsaved(worktree: string, mainDir: string, locked: boolean): Promise<string[]> {
+  const status = await git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored']);
+  const flags = await git(worktree, ['ls-files', '-v', '-z']);
   const reasons: string[] = [];
   if (locked) reasons.push('已用 git worktree lock 锁定');
   if (status.status !== 0) return [...reasons, '无法读取工作区状态'];
   let changed = false, dependencies = false, ignored = 0;
   const examples: string[] = [];
-  for (const entry of (status.stdout ?? '').split('\0')) {
+  for (const entry of status.stdout.split('\0')) {
     if (!entry) continue;
     if (!entry.startsWith('!! ')) { changed = true; continue; }
     const path = entry.slice(3).replace(/\/$/, '');
@@ -128,63 +132,13 @@ function unsavedFrom(worktree: string, mainDir: string, locked: boolean, status:
   if (bad) reasons.push('依赖目录不是生成的链接布局：' + bad);
   if (changed) reasons.push('有未提交或未跟踪的改动');
   if (flags.status !== 0) reasons.push('无法读取索引标记');
-  else if ((flags.stdout ?? '').split('\0').some((entry) => entry && (entry[0] === 'S' || entry[0] !== entry[0]!.toUpperCase()))) {
+  else if (flags.stdout.split('\0').some((entry) => entry && (entry[0] === 'S' || entry[0] !== entry[0]!.toUpperCase()))) {
     reasons.push('有 skip-worktree 或 assume-unchanged 标记的文件');
   }
   return reasons;
 }
-const statusArgs = ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored'];
-const flagArgs = ['ls-files', '-v', '-z'];
 
-/** Reasons the worktree holds work that removing it would lose, asked without blocking (inventory and prechecks). */
-export async function unsaved(worktree: string, mainDir: string, locked: boolean): Promise<string[]> {
-  return unsavedFrom(worktree, mainDir, locked, await gitAsync(worktree, statusArgs), await gitAsync(worktree, flagArgs));
-}
-
-/**
- * The same, synchronously, for the last look right before a removal: nothing on the host may run in between until
- * the host offers a path hold (RFC 7.11 phase 2). Bounded by this one worktree.
- */
-export function unsavedNow(worktree: string, mainDir: string, locked: boolean): string[] {
-  return unsavedFrom(worktree, mainDir, locked, git(worktree, statusArgs), git(worktree, flagArgs));
-}
-
-/** Any repository nested inside, walked synchronously for the last look. */
-export function nestedNow(worktree: string): string[] {
-  const stack = [worktree];
-  while (stack.length) {
-    const dir = stack.pop()!;
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return ['无法读取目录：' + relative(worktree, dir)]; }
-    for (const entry of entries) {
-      if (entry.name.toLowerCase() === '.git') {
-        if (dir !== worktree) return ['里面还有别的 Git 仓库或检出：' + relative(worktree, dir)];
-        continue;
-      }
-      if (entry.isDirectory()) stack.push(join(dir, entry.name));
-    }
-  }
-  return [];
-}
-
-/** The occupancy rule of `inUse`, from one lsof run's result. */
-function usedFrom(output: Output): boolean | undefined {
-  // Any reported file is a use, whatever the status (lsof exits 1 with findings when the folder holds symlinks).
-  if ((output.stdout ?? '').split('\n').some((line) => line[0] === 'n')) return true;
-  if (output.status === 1 && !output.stdout && !output.stderr) return false;
-  return undefined;
-}
-// `-x f`: also descend into file systems mounted below the folder (+D skips them by default); links still are not followed.
-const lsofArgs = (folder: string) => ['-n', '+w', '-Fn', '-x', 'f', '+D', folder];
-const lsofable = (folder: string) => process.platform !== 'win32' && /^[\x20-\x5b\x5d-\x7e]+$/.test(folder);
-
-/** `inUse`, synchronously, for the last look. Scoped to this one worktree. */
-export function inUseNow(folder: string): boolean | undefined {
-  if (!lsofable(folder)) return undefined;
-  const output = spawnSync('lsof', lsofArgs(folder), { encoding: 'utf8', timeout: 120_000 });
-  return output.error || output.signal ? undefined : usedFrom(output);
-}
-
+/** Any repository nested inside. */
 export async function nestedGit(worktree: string): Promise<string[]> {
   const stack = [worktree];
   while (stack.length) {
@@ -204,7 +158,7 @@ export async function nestedGit(worktree: string): Promise<string[]> {
 }
 
 /** The tips that decide "merged": local and remote main, read from the repository's files. */
-export const mainTips = (common: string) => ({ main: refAt(common, 'refs/heads/main'), origin: refAt(common, 'refs/remotes/origin/main') });
+export const mainTips = (common: string) => ({ main: refAt(common, main), origin: refAt(common, originMain) });
 /** Both tips readable (each a commit or certainly absent): only then can "merged" be judged or confirmed. */
 export const tipsReadable = (tips: ReturnType<typeof mainTips>) => tips.main !== undefined && tips.origin !== undefined;
 
@@ -217,7 +171,7 @@ export async function merged(mainDir: string, common: string, head: string | und
   // An unreadable side cannot vouch for "merged", and might hide a newer tip than the other one shows.
   if (!tipsReadable(tips)) return { merged: false, tips, unreadable: true };
   let yes = false;
-  if (head) for (const tip of [tips.main, tips.origin]) if (tip && !yes) yes = await ancestorAsync(mainDir, head, tip);
+  if (head) for (const tip of [tips.main, tips.origin]) if (tip && !yes) yes = await ancestor(mainDir, head, tip);
   return { merged: yes, tips, unreadable: false };
 }
 
@@ -251,15 +205,16 @@ export function idleHours(gitdir: string, now = Date.now()) {
  * escape). Callers keep what they cannot check.
  */
 export async function inUse(folder: string): Promise<boolean | undefined> {
-  if (!lsofable(folder)) return undefined;
-  return usedFrom(await run('lsof', lsofArgs(folder)));
+  if (process.platform === 'win32' || !/^[\x20-\x5b\x5d-\x7e]+$/.test(folder)) return undefined;
+  // `-x f`: also descend into file systems mounted below the folder (+D skips them by default); links still are not followed.
+  const { status, stdout, stderr } = await run('lsof', ['-n', '+w', '-Fn', '-x', 'f', '+D', folder]);
+  // Any reported file is a use, whatever the status (lsof exits 1 with findings when the folder holds symlinks).
+  if (stdout.split('\n').some((line) => line[0] === 'n')) return true;
+  return status === 1 && !stdout && !stderr ? false : undefined;
 }
 
 /** Worktrees of this repository whose commit arrived with the update old → next: merged now, not before. */
 export async function mergedBy(dir: string, old: string, next: string): Promise<Worktree[]> {
-  const out: Worktree[] = [];
-  for (const tree of await worktrees(dir)) {
-    if (!tree.main && !tree.bare && tree.head && await ancestorAsync(dir, tree.head, next) && !await ancestorAsync(dir, tree.head, old)) out.push(tree);
-  }
-  return out;
+  const arrived = await broughtIn(dir, old, next);
+  return (await worktrees(dir)).filter((tree) => !tree.main && !tree.bare && tree.head && arrived.has(tree.head));
 }

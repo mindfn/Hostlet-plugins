@@ -8,34 +8,7 @@ import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
 import { dependencyLayout, inUse, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
 import { devHost, installDev } from './dev-host.ts';
-
-const a2a = (t: { a2a: unknown }) => t.a2a as { live: (topicId: string) => LiveTurn[] };
-
-/** A repository with installed dependencies, including a `file:` package with a command, as Hostlet has. */
-function fixtureRepo(name = 'repo') {
-  const root = realpathSync(testDirectory('worktree-'));
-  const dir = join(root, name);
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  mkdirSync(join(dir, 'packages/local'), { recursive: true });
-  git(root, 'init', '--initial-branch=main', dir);
-  git(dir, 'config', 'user.name', 'Fixture');
-  git(dir, 'config', 'user.email', 'fixture@example.invalid');
-  writeFileSync(join(dir, '.gitignore'), 'node_modules/\n*.log\n');
-  writeFileSync(join(dir, 'packages/local/cli.js'), "#!/usr/bin/env node\nconsole.log('main checkout')\n", { mode: 0o755 });
-  writeFileSync(join(dir, 'tracked.txt'), 'tracked\n');
-  git(dir, 'add', '.');
-  git(dir, 'commit', '-m', 'base');
-  const modules = join(dir, 'node_modules');
-  mkdirSync(join(modules, 'dep'), { recursive: true });
-  writeFileSync(join(modules, 'dep/index.js'), 'module.exports = 1;\n');
-  mkdirSync(join(modules, '@scope'));
-  symlinkSync('../../packages/local', join(modules, '@scope/local'));
-  mkdirSync(join(modules, '@other/pkg'), { recursive: true });
-  mkdirSync(join(modules, '.bin'));
-  symlinkSync('../@scope/local/cli.js', join(modules, '.bin/local-cli'));
-  writeFileSync(join(modules, '.package-lock.json'), '{}\n');
-  return { root, dir, git: (...args: string[]) => git(dir, ...args), at: git };
-}
+import { a2a, eventually, fixtureHost, fixtureRepo, holding, hook, realTool, withLsof, withTool } from './worktree-host.ts';
 
 test('linked dependencies point local packages and their commands at the new checkout and pass the layout check', () => {
   const r = fixtureRepo();
@@ -99,31 +72,6 @@ test('the merge helper names only worktrees the update brought into main', async
   r.git('merge', '--ff-only', 'done');
   assert.deepEqual((await mergedBy(r.dir, old, r.git('rev-parse', 'main'))).map((tree) => tree.branch), ['done']);
 });
-
-async function fixtureHost(repoName?: string) {
-  const r = fixtureRepo(repoName);
-  const t = await devHost();
-  const topic = t.topics.create({ title: '协作开发', refs: [{ path: r.dir }] });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }) as Member;
-  const entry = t.host.runtime.get('entry'), cards = t.host.runtime.get('cards');
-  const resume = pauseTurnInput(t);
-  t.say(topic.id, `${mention('ann')} 开工`);
-  await until(() => t.a2a.live(topic.id).length === 1, 'a live turn');
-  const turn = t.a2a.live(topic.id).find((one) => one.memberId === ann.id)!;
-  const caller = { member: ann, topicId: topic.id, messageId: turn.replyTo ?? turn.read.at(-1) ?? turn.messageId };
-  const create = (name: string) => entry.invoke('worktree.create', { dir: r.dir, name }, caller) as Promise<{ path: string; branch: string }>;
-  const commitAndMerge = (path: string, file: string) => {
-    writeFileSync(join(path, file), file + '\n');
-    r.at(path, 'add', file);
-    r.at(path, 'commit', '-m', file);
-    r.git('merge', '--ff-only', r.at(path, 'rev-parse', 'HEAD'));
-  };
-  const list = async (paths: string[]) => (await entry.invoke('worktree.list', { paths }, caller) as { items: { path: string; action: string; reasons: string[] }[] }).items;
-  const sweep = (paths: string[], who: { member?: Member; topicId?: string; messageId?: string } = caller) =>
-    entry.invoke('worktree.sweep', { paths }, who) as Promise<{ removed: string[]; branches: { repo: string; branch: string; head: string | null; hint: string }[] }>;
-  return { ...t, resume, r, topic, ann, entry, cards, caller, create, commitAndMerge, list, sweep,
-    async stop() { resume(); await t.close(); } };
-}
 
 test('a worktree created in a topic is merged and then removed directly without approval, keeping its branch', { timeout: 120_000 }, async (suite) => {
   const t = await fixtureHost();
@@ -210,7 +158,7 @@ test('removal is refused for protection, dirty tree, nested repositories, proces
   t.commitAndMerge(busy.path, 'b.txt');
   const child = spawn('sleep', ['30'], { cwd: busy.path, stdio: 'ignore' });
   suite.after(() => { child.kill(); });
-  await until(async () => /有进程正在使用/.test(await reasons(busy.path)), 'lsof to see the process');
+  await eventually(async () => /有进程正在使用/.test(await reasons(busy.path)), 'lsof to see the process');
   await assert.rejects(t.sweep([busy.path]), /有进程正在使用/);
   child.kill();
   await once(child, 'exit');
@@ -287,7 +235,7 @@ test('occupancy is scoped to the folder: inside counts, outside does not, and an
   const holder = spawn('/bin/sh', ['-c', 'exec 3<"$1"; sleep 30', 'sh', join(inside, 'open.txt')], { cwd: outside, stdio: 'ignore' });
   suite.after(() => { holder.kill(); });
   await once(holder, 'spawn');
-  await until(async () => await inUse(inside) === true, 'an open file inside to count');
+  await eventually(async () => await inUse(inside) === true, 'an open file inside to count');
 });
 
 test('direct sweep requires no approval card, enforces topic scope, and blocks other turns or background jobs', { timeout: 120_000 }, async (suite) => {
@@ -397,29 +345,6 @@ test('a base that tracks node_modules gets no links', { timeout: 60_000 }, async
   assert.equal(readFileSync(join(made.path, 'node_modules/dep/index.js'), 'utf8'), 'module.exports = 1;\n');
 });
 
-/** Where the real command is: `lsof` is in /usr/sbin on macOS and in /usr/bin on Linux. */
-const realTool = (tool: string) => execFileSync('/usr/bin/which', [tool], { encoding: 'utf8' }).trim();
-/** Run `check` with a fake command first on PATH. */
-const withLsof = <T>(script: string, env: Record<string, string>, check: () => T | Promise<T>) => withTool('lsof', script, env, check);
-async function withTool<T>(tool: string, script: string, env: Record<string, string>, check: () => T | Promise<T>): Promise<T> {
-  const bin = realpathSync(testDirectory('tool-'));
-  writeFileSync(join(bin, tool), '#!/bin/sh\nset -eu\n' + script + '\n', { mode: 0o755 });
-  const patch: Record<string, string> = { ...env, PATH: bin + ':' + process.env.PATH };
-  const before = Object.fromEntries(Object.keys(patch).map((key) => [key, process.env[key]]));
-  Object.assign(process.env, patch);
-  try { return await check(); } finally {
-    for (const [key, value] of Object.entries(before)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-}
-
-const hook = (repo: string, body: string) => {
-  mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
-  writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 });
-};
-
 test('a failed create undoes only what Git lets it, and says what is left', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
@@ -506,10 +431,11 @@ test('a repository that appears inside during the last process scan stops the re
   const made = await t.create('nested-late');
   const mark = join(realpathSync(testDirectory('scan-')), 'scan');
   const inner = join(made.path, 'packages');
-  await assert.rejects(withLsof('if test -f "$SCAN"; then\n'
+  // The second of three scans: the last before the worktree is set aside.
+  await assert.rejects(withLsof('echo x >> "$SCAN"; if test "$(wc -l < "$SCAN")" -eq 2; then\n'
     + '  git -C "$INNER" init -q\n  git -C "$INNER" add -A\n'
     + '  git -C "$INNER" -c user.name=F -c user.email=f@example.invalid commit -q -m nested\n'
-    + 'else : > "$SCAN"; fi\nexec "$REAL" "$@"', { SCAN: mark, INNER: inner, REAL: realTool('lsof') }, () => t.sweep([made.path])),
+    + 'fi\nexec "$REAL" "$@"', { SCAN: mark, INNER: inner, REAL: realTool('lsof') }, () => t.sweep([made.path])),
     /nested-late 停止：里面还有别的 Git 仓库/);
   assert.equal(existsSync(join(inner, '.git')), true);
 });
@@ -540,7 +466,7 @@ test('a process that enters during the last protection query stops the removal',
   let child: ReturnType<typeof spawn> | undefined;
   service.protection = async (topicId, resource) => {
     const result = await original(topicId, resource);
-    if (resource.endsWith('/tmp/late-occupant') && ++checks === 3) {
+    if (resource.endsWith('/tmp/late-occupant') && ++checks === 2) {
       child = spawn('/bin/sleep', ['30'], { cwd: made.path, stdio: 'ignore' });
       await once(child, 'spawn');
     }
@@ -548,7 +474,7 @@ test('a process that enters during the last protection query stops the removal',
   };
   suite.after(() => { service.protection = original; child?.kill(); });
   await assert.rejects(t.sweep([made.path]), /late-occupant 停止：有进程正在使用/);
-  assert.equal(checks, 3);
+  assert.equal(checks, 2);
   assert.equal(existsSync(made.path), true);
 });
 
@@ -570,7 +496,7 @@ test('content written during the asynchronous recheck is seen, and the host keep
   service.protection = async (topicId, resource) => {
     const result = await original(topicId, resource);
     // A draft written while the last recheck is under way, before its content checks.
-    if (resource.endsWith('/tmp/final-await') && ++checks === 3) writeFileSync(join(made.path, 'arrived.log'), 'draft\n');
+    if (resource.endsWith('/tmp/final-await') && ++checks === 2) writeFileSync(join(made.path, 'arrived.log'), 'draft\n');
     return result;
   };
   suite.after(() => { service.protection = original; });
@@ -693,7 +619,7 @@ test('a keep mark saved while the last protection query runs, on the worktree or
     service.protection = async (topicId, resource) => {
       const pending = original(topicId, resource);
       // The mark lands while the real query is still running: the answer it gives is already out of date.
-      if (resource.endsWith('/tmp/' + name) && ++calls === 3) {
+      if (resource.endsWith('/tmp/' + name) && ++calls === 2) {
         await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/${target}`, on: true });
         saved = true;
       }
@@ -718,7 +644,7 @@ test('a manual sweep that fails on its second worktree still records and reports
   const original = service.protection.bind(service);
   let calls = 0;
   service.protection = async (topicId, resource) => {
-    if (resource.endsWith('/tmp/two') && ++calls === 3) throw new Error('storage unavailable');
+    if (resource.endsWith('/tmp/two') && ++calls === 2) throw new Error('storage unavailable');
     return original(topicId, resource);
   };
   suite.after(() => { service.protection = original; });
@@ -745,7 +671,7 @@ test('a topic that stops referencing the repository during the last protection q
   let calls = 0;
   service.protection = async (topicId, resource) => {
     const pending = original(topicId, resource);
-    if (resource.endsWith('/tmp/unref') && ++calls === 3) t.topics.update(t.topic.id, { refs: [] }, 'owner');
+    if (resource.endsWith('/tmp/unref') && ++calls === 2) t.topics.update(t.topic.id, { refs: [] }, 'owner');
     return pending;
   };
   suite.after(() => { service.protection = original; });
@@ -784,17 +710,6 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   const flakyNotice = t.host.runtime.get('notices').list().find((m) => m.key === `software-dev:worktrees:manual:${t.topic.id}`);
   assert.match(flakyNotice!.text, /已回收 1 个[\s\S]*分支 flaky 保留，状态未能确认/);
 });
-
-/** A shim that, for calls whose arguments contain `match`, signals READY and waits for RELEASE before running the tool. */
-const holdingShim = (tool: string, match: string) =>
-  `case " $* " in *"${match}"*) echo x >> "$COUNT"; if test "$(wc -l < "$COUNT")" -eq "$AT"; then : > "$READY"; while ! test -f "$RELEASE"; do sleep 0.02; done; fi;; esac\nexec "$REAL" "$@"`;
-/** Hold the `at`-th matching call of `tool` until released. */
-async function holding<T>(tool: string, match: string, during: (ready: () => Promise<void>, release: () => void) => Promise<T>, at = 1) {
-  const dir = realpathSync(testDirectory('hold-'));
-  const ready = join(dir, 'ready'), release = join(dir, 'release');
-  return withTool(tool, holdingShim(tool, match), { COUNT: join(dir, 'count'), AT: String(at), READY: ready, RELEASE: release, REAL: realTool(tool) },
-    () => during(() => until(() => existsSync(ready), tool + ' to be reached'), () => writeFileSync(release, '')));
-}
 
 test('the host answers light requests while list and merged each wait on lsof', { timeout: 90_000 }, async (suite) => {
   const r = fixtureRepo();
@@ -851,7 +766,7 @@ test('an ignored draft written while the last content check runs keeps the workt
     writeFileSync(join(made.path, 'draft.log'), 'draft\n');
     release();
     return pending;
-  }, 3), /late-draft 停止：有被忽略的内容：draft.log/); // The batch inventory, the per-path inventory, then the asynchronous precheck; the synchronous last look sees it.
+  }, 2), /late-draft 停止：有被忽略的内容：draft.log/); // The batch inventory, then the per-path one; the check after setting it aside sees it.
   assert.equal(readFileSync(join(made.path, 'draft.log'), 'utf8'), 'draft\n');
 });
 
@@ -897,7 +812,7 @@ test('a tracked change hidden by assume-unchanged after the asynchronous prechec
     writeFileSync(join(made.path, 'h.txt'), 'changed\n');
     release();
     return pending;
-  }, 3), /hidden 停止：有 skip-worktree 或 assume-unchanged 标记的文件/);
+  }, 2), /hidden 停止：有 skip-worktree 或 assume-unchanged 标记的文件/);
   assert.equal(readFileSync(join(made.path, 'h.txt'), 'utf8'), 'changed\n');
 });
 
