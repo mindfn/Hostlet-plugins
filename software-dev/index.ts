@@ -142,22 +142,15 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       };
       const byCommit = (repo: Repository, branch: string, commit: string) => ledger.reviews.findLast((row) =>
         row.repo === repo.key && row.branch === branch && row.commit === commit && approved(row));
-      /**
-       * What only Git can tell about an update of main. Both ends are commits, so the answers hold for good; whatever
-       * can change while they are awaited (refs, signatures, the ledger, the caller) is read afterwards, in one
-       * synchronous stretch up to the decision. origin/main is such a ref: it counts only if it is still the tip asked.
-       */
-      const factsOf = async (repo: Repository, old: string, next: string) => {
-        const [tip, commits] = await Promise.all([publishedAt(repo, next), candidates(repo.dir, old, next)]);
-        return {
-          published: () => tip !== undefined && refAt(repo.key, originMain) === tip,
-          review: () => {
-            for (const commit of commits) {
-              const row = byCommit(repo, 'main', commit);
-              if (row) return row;
-            }
-          },
-        };
+      // An update of main is judged in two steps. What only Git can tell about its two commits is awaited first, and
+      // holds for good. Whatever can change meanwhile (refs, signatures, the ledger, the caller) is read after that, in
+      // one synchronous stretch up to the decision. origin/main is such a ref: it counts only if still the tip asked.
+      const stillPublished = (repo: Repository, tip: string | undefined) => tip !== undefined && refAt(repo.key, originMain) === tip;
+      const reviewOf = (repo: Repository, commits: string[]) => {
+        for (const commit of commits) {
+          const row = byCommit(repo, 'main', commit);
+          if (row) return row;
+        }
       };
       const allowed = (row: Review) => {
         const card = cardOf(row.card);
@@ -309,10 +302,10 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           let row: Review | undefined;
           if (old === undefined) row = byCommit(repo, branch, commit);
           else {
-            const facts = await factsOf(repo, old, commit);
+            const [tip, commits] = await Promise.all([publishedAt(repo, commit), candidates(repo.dir, old, commit)]);
             unmoved(repo, scoped(dir, caller));
-            if (facts.published()) return { ok: true, kind: 'remote' };
-            row = facts.review();
+            if (stillPublished(repo, tip)) return { ok: true, kind: 'remote' };
+            row = reviewOf(repo, commits);
           }
           return row ? allowed(row) : denied;
         },
@@ -324,13 +317,13 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           const turnId = roundOf(caller);
           if (!turnId || !caller.member) throw new HttpError(403, '请在发起合入的成员回合登记');
           const repo = scoped(input.dir, caller);
-          const facts = await factsOf(repo, input.old, input.new);
+          const commits = await candidates(repo.dir, input.old, input.new);
           // From here to the ledger nothing else on the host runs.
           unmoved(repo, scoped(input.dir, caller));
           if (roundOf(caller) !== turnId) throw new HttpError(409, '发起合入的回合已结束，请重新登记');
           recover();
           if (refAt(repo.key, main) !== input.old) throw new HttpError(409, '主干已变化，请重做合入验证');
-          const row = facts.review();
+          const row = reviewOf(repo, commits);
           if (!row) throw new HttpError(409, denied.reason);
           if (row.author === caller.member.id) throw new HttpError(403, '请由独立复核成员发起合入');
           const id = randomBytes(12).toString('hex');
@@ -364,16 +357,16 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
             if (!observed(existing)) throw new HttpError(409, 'Git 引用日志尚未确认本次更新');
             return { ok: true, receipt: finish(existing) };
           }
-          const facts = await factsOf(repo, old, next);
+          const [tip, commits] = await Promise.all([token ? undefined : publishedAt(repo, next), candidates(repo.dir, old, next)]);
           // From here to the ledger nothing else on the host runs.
           unmoved(repo, locate(dir));
           recover();
-          if (!token && facts.published()) return { ok: true, kind: 'remote' };
+          if (stillPublished(repo, tip)) return { ok: true, kind: 'remote' };
           // Git holds this lock from before it asks until the transaction ends. A transaction that gave up waiting has
           // already reported `aborted`: recording it now would keep the next one out.
           if (!refLocked(repo.key)) throw new HttpError(409, '这次 Git 引用事务已经结束');
           if (refAt(repo.key, main) !== old) throw new HttpError(409, '主干已变化，请重做合入验证');
-          const row = facts.review();
+          const row = reviewOf(repo, commits);
           if (!row) throw new HttpError(409, denied.reason);
           const intent = token ? ledger.intents.find((one) => one.hash === tokenHash(token)) : undefined;
           if (token && (!intent || Date.now() >= intent.expiresAt || !sameUpdate(intent, update) || intent.card !== row.card)) {

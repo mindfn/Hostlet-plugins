@@ -3,7 +3,6 @@ import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync
 import { readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { ancestor, broughtIn, git, gitDirs, headAt, main, originMain, refAt, run, within } from './git.ts';
-import { homeOf } from './isolate.ts';
 
 export interface Worktree {
   /** As Git records it. */
@@ -43,13 +42,13 @@ const real = (path: string) => { try { return realpathSync.native(path); } catch
  * Whether `node_modules` at the worktree root is the layout `linkDependencies` makes: at the top only `.bin` and `@*`
  * may be real folders, everything inside them and everything else is a link, and every link resolves into the main
  * working tree or this worktree. Returns the first offending entry, or undefined when the layout is acceptable.
+ * `home` is the worktree's own path, when it is somewhere else for now.
  */
-export function dependencyLayout(worktree: string, mainDir: string): string | undefined {
+export function dependencyLayout(worktree: string, mainDir: string, home = worktree): string | undefined {
   const root = join(worktree, 'node_modules');
   const top = lstatSync(root, { throwIfNoEntry: false });
   if (!top) return undefined;
-  // Links into the worktree itself name the path it was made at. For one set aside, follow them to where it is now.
-  const home = homeOf(worktree);
+  // Links into the worktree itself name its own path: follow them to where it is now.
   const linked = (path: string) => {
     const text = resolve(dirname(path), readlinkSync(path));
     const target = real(home !== worktree && within(home, text) ? join(worktree, relative(home, text)) : path);
@@ -110,7 +109,7 @@ export function linkDependencies(mainDir: string, worktree: string) {
 const IGNORED_EXAMPLES = 3;
 
 /** Reasons the worktree holds work that removing it would lose, from `git status --ignored` and `git ls-files -v`. */
-export async function unsaved(worktree: string, mainDir: string, locked: boolean): Promise<string[]> {
+export async function unsaved(worktree: string, mainDir: string, locked: boolean, home?: string): Promise<string[]> {
   const status = await git(worktree, ['status', '--porcelain', '-z', '--untracked-files=all', '--ignored']);
   const flags = await git(worktree, ['ls-files', '-v', '-z']);
   const reasons: string[] = [];
@@ -128,7 +127,7 @@ export async function unsaved(worktree: string, mainDir: string, locked: boolean
   }
   // One reason however many files: a large checkout lists hundreds of thousands of ignored files.
   if (ignored) reasons.push('有被忽略的内容：' + examples.join('、') + (ignored > examples.length ? ` 等 ${ignored} 项` : ''));
-  const bad = dependencies ? dependencyLayout(worktree, mainDir) : undefined;
+  const bad = dependencies ? dependencyLayout(worktree, mainDir, home) : undefined;
   if (bad) reasons.push('依赖目录不是生成的链接布局：' + bad);
   if (changed) reasons.push('有未提交或未跟踪的改动');
   if (flags.status !== 0) reasons.push('无法读取索引标记');

@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import type { Member } from 'hostlet/sdk';
 import { testDirectory, until } from '../../../hostlet/tests/helpers.ts';
 import { gitDirs } from '../src/git.ts';
-import { setAside } from '../src/isolate.ts';
+import { asideFor, setAside } from '../src/isolate.ts';
 import { linkDependencies } from '../src/worktree.ts';
 import { devHost, installDev } from './dev-host.ts';
 import { a2a, fixtureHost, fixtureRepo, holding, hook, realTool, withLsof, withTool } from './worktree-host.ts';
@@ -45,9 +47,15 @@ test('while a worktree is checked and removed nothing on the host can reach it b
     const aside = asideOf(made.path);
     assert.throws(() => writeFileSync(join(made.path, 'draft.log'), 'draft\n'), /ENOENT/);
     // It still goes by the name people know, as being reclaimed; nobody else can take it, or that name.
-    for (const items of [await t.list([made.path]), (await t.entry.invoke('worktree.list', {}, t.caller) as { items: { path: string; reasons: string[] }[] }).items]) {
-      assert.deepEqual(items.map((one) => [one.path, one.reasons]), [[made.path, ['正在回收']]]);
+    for (const items of [await t.list([made.path]), (await t.entry.invoke('worktree.list', {}, t.caller) as { items: { path: string }[] }).items]) {
+      assert.deepEqual(items.map((one) => ({ ...one, idleHours: undefined })), [{ path: made.path, topic: t.topic.id, repo: t.r.dir, branch: 'away',
+        head: t.r.git('rev-parse', 'away'), action: 'kept', reasons: ['正在回收'], idleHours: undefined }]);
     }
+    // Members elsewhere learn nothing about it.
+    const elsewhere = { member: t.ann, topicId: t.topics.create({ title: '别的主题', refs: [{ path: t.r.dir }] }).id };
+    const seen = (await t.entry.invoke('worktree.list', { paths: [made.path] }, elsewhere) as { items: { topic: string | null; reasons: string[] }[] }).items;
+    assert.deepEqual(seen.map((one) => [one.topic, one.reasons]), [[null, ['不是本主题引用仓库里的 worktree']]]);
+    await assert.rejects(t.sweep([made.path], elsewhere), /只能回收所在主题 tmp\/ 下/);
     await assert.rejects(t.sweep([made.path]), /正在回收/);
     await assert.rejects(again(), /tmp\/away 正在回收/);
     await assert.rejects(t.entry.invoke('files.retain', { id: t.topic.id, resource, on: true }));
@@ -107,6 +115,17 @@ test('whatever stops a removal, the worktree gets its own name back', { timeout:
     return pending;
   }), /returns 停止：有人保留或置顶了它/);
   await t.entry.invoke('files.retain', { id: t.topic.id, resource: parent, on: false });
+  atHome(t, made.path);
+
+  // A keep mark on the name it has for the moment, which it is about to lose.
+  await assert.rejects(holding('git', ASIDE, async (ready, release) => {
+    const pending = t.sweep([made.path]);
+    await ready();
+    const name = asideOf(made.path).slice(tmpOf(t).length + 1);
+    await t.entry.invoke('files.retain', { id: t.topic.id, resource: `res:topic/${t.topic.id}/tmp/${name}`, on: true });
+    release();
+    return pending;
+  }), /returns 停止：回收期间有人保留了临时目录 returns\.reclaiming-[0-9a-f]{12}，要继续保留请对原目录操作/);
   atHome(t, made.path);
 
   // A commit made where it is now, by someone who had it open.
@@ -197,7 +216,8 @@ test('stopping the plugin waits for the removal under way, up to its receipt, an
   assert.deepEqual((await t.sweep([second.path])).removed, [second.path], 'the reloaded plugin works');
 });
 
-test('a starting host gives back what the last one had set aside, but only under its own topics', { timeout: 60_000 }, async (suite) => {
+/** A host whose last run ended with these worktrees set aside, not yet running the plugin again. */
+async function interrupted(suite: TestContext, names: string[]) {
   const r = fixtureRepo();
   const t = await devHost({ install: false });
   suite.after(() => t.close());
@@ -207,18 +227,70 @@ test('a starting host gives back what the last one had set aside, but only under
   const cut = (path: string) => {
     r.git('worktree', 'add', '-q', '--detach', path, 'main');
     linkDependencies(r.dir, path);
-    return setAside(path, gitDirs(path)!.gitdir);
+    const one = asideFor(path, gitDirs(path)!.gitdir);
+    setAside(one, path);
+    return { ...one, repo: realpathSync.native(join(r.dir, '.git')), topic: topic.id };
   };
-  const mine = join(tmp, 'mine'), theirs = join(r.root, 'theirs');
-  const away = cut(mine), elsewhere = cut(theirs);
-  await installDev(t);
-  await until(() => existsSync(mine) && !existsSync(away), 'the worktree to come home');
-  assert.equal(execFileSync(join(mine, 'node_modules/.bin/local-cli'), { encoding: 'utf8' }).trim(), 'main checkout');
-  const items = (await t.host.runtime.get('entry').invoke('worktree.list', { scope: 'all', paths: [mine] }) as { items: { action: string; reasons: string[] }[] }).items;
-  assert.equal(items[0]!.action, 'removable', items[0]!.reasons.join());
+  const left = names.map((name) => cut(join(tmp, name)));
+  const file = join(t.home, 'data/software-dev/reclaiming.json');
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, JSON.stringify(left));
+  const allHome = () => until(() => left.every((one) => existsSync(one.path) && !existsSync(one.aside)) && readFileSync(file, 'utf8').trim() === '[]', 'the worktrees to come home');
+  return { ...t, r, topic, tmp, cut, left, file, allHome };
+}
+
+test('a starting host gives back what the last run had set aside, and nothing else', { timeout: 60_000 }, async (suite) => {
+  const t = await interrupted(suite, ['mine']);
   // Another host sharing the repository may be removing this one right now.
-  assert.equal(existsSync(elsewhere), true);
-  assert.equal(existsSync(theirs), false);
+  const theirs = t.cut(join(t.r.root, 'theirs'));
+  // While it is looked at, it is being reclaimed: nothing else may touch it or take its name. The host does not wait.
+  await holding('git', 'ls-files -d', async (ready, release) => {
+    await installDev(t);
+    await ready();
+    const entry = t.host.runtime.get('entry'), [mine] = t.left;
+    const who = { member: t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' }) as Member, topicId: t.topic.id };
+    const { items } = await entry.invoke('worktree.list', {}, who) as { items: { path: string; reasons: string[] }[] };
+    assert.deepEqual(items.map((one) => [one.path, one.reasons]), [[mine!.path, ['正在回收']]]);
+    await assert.rejects(entry.invoke('worktree.create', { dir: t.r.dir, name: 'mine' }, who), /tmp\/mine 正在回收/);
+    await assert.rejects(entry.invoke('worktree.sweep', { paths: [mine!.path] }, who), /正在回收/);
+    assert.deepEqual(await entry.invoke('worktree.reclaim', {}), { removed: [], branches: [], failures: [] });
+    release();
+  });
+  await t.allHome();
+  const { path } = t.left[0]!;
+  assert.equal(execFileSync(join(path, 'node_modules/.bin/local-cli'), { encoding: 'utf8' }).trim(), 'main checkout');
+  const items = (await t.host.runtime.get('entry').invoke('worktree.list', { scope: 'all', paths: [path] }) as { items: { action: string; reasons: string[] }[] }).items;
+  assert.equal(items[0]!.action, 'removable', items[0]!.reasons.join());
+  assert.equal(existsSync(theirs.aside), true);
+  assert.equal(existsSync(theirs.path), false);
+});
+
+test('what was set aside comes home whatever has become of its topic and references', { timeout: 60_000 }, async (suite) => {
+  const t = await interrupted(suite, ['unreferenced', 'also.reclaiming-0123456789ab']);
+  t.topics.update(t.topic.id, { refs: [] }, 'owner');
+  t.topics.archive(t.topic.id);
+  assert.ok(t.topics.get(t.topic.id)!.archivedAt);
+  await installDev(t);
+  await t.allHome();
+});
+
+test('a worktree named like one set aside is a worktree like any other', { timeout: 60_000 }, async (suite) => {
+  const t = await quiet(suite);
+  const made = await t.create('plain.reclaiming-0123456789ab');
+  t.commitAndMerge(made.path, 'p.txt');
+  await assert.rejects(holding('git', ASIDE + '0123456789ab' + ASIDE, async (ready, release) => {
+    const pending = t.sweep([made.path]);
+    await ready();
+    writeFileSync(join(asideOf(made.path), 'draft.log'), 'draft\n');
+    release();
+    return pending;
+  }), /停止：有被忽略的内容：draft.log/);
+  assert.equal(readFileSync(join(made.path, 'draft.log'), 'utf8'), 'draft\n');
+  await t.entry.invoke('host.plugin_reload', { name: 'software-dev' });
+  assert.equal((await t.list([made.path]))[0]!.reasons.join(), '有被忽略的内容：draft.log');
+  rmSync(join(made.path, 'draft.log'));
+  assert.deepEqual((await t.sweep([made.path])).removed, [made.path]);
+  assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'data/software-dev/reclaiming.json'), 'utf8')), []);
 });
 
 test('a create that cannot link dependencies is undone the same way', { timeout: 60_000 }, async (suite) => {
