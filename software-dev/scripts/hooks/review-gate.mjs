@@ -1,7 +1,7 @@
 import { accessSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ancestor, commitOf, fromOrigin, git, main, oid, refLogSize, repository, within } from '../../src/git.ts';
+import { ancestor, git, main, oid, publishedAt, refAt, refLogSize, repository, within } from '../../src/git.ts';
 
 const apiRoot = '/api/plugins/review/';
 
@@ -24,11 +24,10 @@ async function request(op, args, method = 'GET') {
   return result;
 }
 
-function runGit(dir, ...args) {
-  // A merge waits for its hooks, and an atomic push waits for the remote.
-  const result = git(dir, args, { timeout: 0 });
+async function runGit(dir, ...args) {
+  const result = await git(dir, args);
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(result.stderr?.trim() || 'Git 操作失败');
+  if (result.status !== 0) throw new Error(result.stderr.trim() || 'Git 操作失败');
   return result.stdout.trim();
 }
 
@@ -41,9 +40,9 @@ const hookFile = 'scripts/hooks/reference-transaction';
 const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
 const activeHook = (dir) => runGit(dir, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/reference-transaction');
 
-function install(dir = process.cwd()) {
+async function install(dir = process.cwd()) {
   const repo = repository(dir);
-  const path = activeHook(repo.dir);
+  const path = await activeHook(repo.dir);
   const parent = dirname(path);
   const folder = lstatSync(parent, { throwIfNoEntry: false }) ? realpathSync.native(parent) : parent;
   if (!within(repo.key, folder)) throw new Error('请为本仓库使用 Git 元数据目录下的钩子目录');
@@ -52,7 +51,7 @@ function install(dir = process.cwd()) {
     throw new Error('请为本仓库使用 Git 元数据目录下的钩子目录');
   }
   if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('已存在同名钩子，请先核对其用途');
-  if (refLogSize(repo.dir) === undefined) throw new Error('主干须开启 Git 引用日志');
+  if (refLogSize(repo.key) === undefined) throw new Error('主干须开启 Git 引用日志');
   // Keep the installed code outside the checkout. Git may update checked-out files before it asks the hook.
   const snapshot = mkdtempSync(join(repo.key, 'hostlet-review-'));
   try {
@@ -70,8 +69,8 @@ function install(dir = process.cwd()) {
   process.stdout.write(path + '\n');
 }
 
-function requireHook(repo) {
-  const path = activeHook(repo.dir);
+async function requireHook(repo) {
+  const path = await activeHook(repo.dir);
   accessSync(path, constants.X_OK);
   const [snapshot, ...rest] = relative(repo.key, realpathSync.native(path)).split(sep);
   if (!snapshot.startsWith('hostlet-review-') || rest.join('/') !== hookFile) {
@@ -81,10 +80,10 @@ function requireHook(repo) {
 
 async function hook(phase, old, next) {
   if (!['prepared', 'committed', 'aborted'].includes(phase)) throw new Error('无法识别 Git 引用事务阶段');
-  const { dir } = repository(process.cwd());
+  const repo = repository(process.cwd());
   const token = process.env.HOSTLET_REVIEW_TOKEN;
-  if (!token && fromOrigin(dir, next)) return;
-  await request('updated', { dir, old, new: next, phase, transaction: String(process.ppid), ...(token ? { token } : {}) }, 'POST');
+  if (!token && await publishedAt(repo, next)) return;
+  await request('updated', { dir: repo.dir, old, new: next, phase, transaction: String(process.ppid), ...(token ? { token } : {}) }, 'POST');
 }
 
 async function prepare(dir, old, next, logFile, receiptFile) {
@@ -107,19 +106,19 @@ async function apply(receiptFile) {
   const intent = match[1];
   const { old, new: next } = prepared;
   if (!oid.test(old) || !oid.test(next) || !Array.isArray(prepared.tests)) throw new Error('验收文件内容无效');
-  if (runGit(dir, 'symbolic-ref', 'HEAD') !== main || runGit(dir, 'status', '--porcelain')) {
+  if (await runGit(dir, 'symbolic-ref', 'HEAD') !== main || await runGit(dir, 'status', '--porcelain')) {
     throw new Error('主工作区须在干净的 main 分支上');
   }
-  const current = commitOf(dir, main);
+  const current = refAt(repo.key, main);
   if (current === old) {
     const checked = await check(dir, next, old);
     if (checked.kind !== 'review' || checked.card !== prepared.card) throw new Error('复核对象已变化，请重新验证');
-    requireHook(repo);
+    await requireHook(repo);
     process.env.GIT_REFLOG_ACTION = 'hostlet-review:' + intent;
-    const output = runGit(dir, 'merge', '--ff-only', next);
+    const output = await runGit(dir, 'merge', '--ff-only', next);
     delete process.env.HOSTLET_REVIEW_TOKEN;
     if (output) process.stdout.write(output + '\n');
-  } else if (!current || !ancestor(dir, next, current)) {
+  } else if (!current || !await ancestor(dir, next, current)) {
     throw new Error('验证期间 main 已变化，请重新验证');
   }
   // After the ref moved, retrying this command can finish the note and push for the same observed update.
@@ -131,13 +130,13 @@ async function apply(receiptFile) {
     card: update.card, plan: update.plan, commit: update.commit,
     intent, via: checked.via, approvedBy: checked.approvedBy, signers: checked.signs, tests: prepared.tests,
   }, null, 2);
-  const existing = git(dir, ['notes', '--ref=review', 'show', next]);
-  if (!existing.stdout?.includes('"intent": "' + intent + '"')) {
-    runGit(dir, 'notes', '--ref=review', existing.status === 0 ? 'append' : 'add', '-m', note, next);
+  const existing = await git(dir, ['notes', '--ref=review', 'show', next]);
+  if (!existing.stdout.includes('"intent": "' + intent + '"')) {
+    await runGit(dir, 'notes', '--ref=review', existing.status === 0 ? 'append' : 'add', '-m', note, next);
   }
-  const pushNotes = git(dir, ['config', '--type=bool', '--get', 'hostlet.pushReviewNotes']).stdout?.trim() === 'true';
+  const pushNotes = (await git(dir, ['config', '--type=bool', '--get', 'hostlet.pushReviewNotes'])).stdout.trim() === 'true';
   const pushRefs = pushNotes ? [next + ':' + main, 'refs/notes/review'] : [next + ':' + main];
-  const push = runGit(dir, 'push', '--atomic', 'origin', ...pushRefs);
+  const push = await runGit(dir, 'push', '--atomic', 'origin', ...pushRefs);
   if (push) process.stdout.write(push + '\n');
   process.stdout.write(JSON.stringify(update) + '\n');
   await mergedWorktrees(dir, old, next);
@@ -165,7 +164,7 @@ async function mergedWorktrees(dir, old, next) {
 const [mode, ...args] = process.argv.slice(2);
 try {
   if (mode === 'hook') await hook(...args);
-  else if (mode === 'install') install(...args);
+  else if (mode === 'install') await install(...args);
   else if (mode === 'check') process.stdout.write(JSON.stringify(await check(...args)) + '\n');
   else if (mode === 'prepare') await prepare(...args);
   else if (mode === 'apply') await apply(...args);

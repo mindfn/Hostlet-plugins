@@ -54,7 +54,7 @@ async function waitUntil(fn, timeoutMs = 10_000, stepMs = 25) {
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
 }
 
-function runCli(args, env) {
+function runCli(args, env, onStderr = () => {}) {
   return new Promise((resolvePromise) => {
     const child = spawn(process.execPath, [slotScript, ...args], {
       env,
@@ -63,9 +63,19 @@ function runCli(args, env) {
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); onStderr(stderr); });
     child.once('exit', (code, signal) => resolvePromise({ code, signal, stdout, stderr }));
   });
+}
+
+/** Start a run that has to queue, and wait until it says so: how long that takes depends on how busy the machine is. */
+async function runQueued(args, env) {
+  let done;
+  await new Promise((queued) => {
+    done = runCli(args, env, (stderr) => { if (/等待槽位/.test(stderr)) queued(); });
+    done.then(queued);
+  });
+  return { done };
 }
 
 async function findDeadPid() {
@@ -137,8 +147,7 @@ test('slots=1 serializes concurrent runs and writes waiting notices only to stde
     assert.equal(status.code, 0);
     assert.match(status.stdout, /#1 pid=\d+\(alive\).*label=job-a/);
 
-    const runB = runCli(['--label', 'job-b', '--', process.execPath, '--input-type=module', '-e', script, 'B', '', '', activeFile], env);
-    await sleep(350);
+    const { done: runB } = await runQueued(['--label', 'job-b', '--', process.execPath, '--input-type=module', '-e', script, 'B', '', '', activeFile], env);
     // B must still be waiting while A holds slot-1.
     const logMid = readFileSync(activeFile, 'utf8');
     assert.equal(logMid, 'A:start\n');
@@ -182,8 +191,7 @@ test('slots=2 allows 2 concurrent runs and queues the 3rd', async () => {
     const p2 = runCli(['--label', 'w2', '--', process.execPath, '--input-type=module', '-e', worker, r2, go2], env);
     await waitUntil(() => existsSync(r1) && existsSync(r2));
 
-    const p3 = runCli(['--label', 'w3', '--', process.execPath, '--input-type=module', '-e', worker, r3, ''], env);
-    await sleep(300);
+    const { done: p3 } = await runQueued(['--label', 'w3', '--', process.execPath, '--input-type=module', '-e', worker, r3, ''], env);
     assert.equal(existsSync(r3), false, '3rd worker must wait when 2/2 slots are occupied');
 
     writeFileSync(go1, '1');
@@ -1117,9 +1125,8 @@ test('high-load admission gates concurrent runs, allows single empty-pool progre
       { ...baseOpts, getLoad1m: () => dynLoad, stderr: { write: (s) => { h2Err.push(s); } } },
       { command: process.execPath, args: ['-e', worker, h2Ready, ''] },
     );
-    await sleep(180);
+    await waitUntil(() => /高负载暂缓启动/.test(h2Err.join('')));
     assert.equal(existsSync(h2Ready), false, '2nd run must wait under high load while 1st holds slot-1');
-    assert.match(h2Err.join(''), /高负载暂缓启动/);
 
     dynLoad = 10.0;
     await waitUntil(() => existsSync(h2Ready));

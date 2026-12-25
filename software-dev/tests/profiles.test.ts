@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, Member, ReviewRecord } from 'hostlet/sdk';
@@ -211,13 +211,17 @@ test('review source attributes full responsibility chain, handles withdraw/super
   assert.equal(c1Highlight.workId, cardC1);
   assert.deepEqual(c1Highlight.judge, { member: bob.id, model: 'gpt-6.2-sol' });
 
+  // As the hook reports it: Git holds the lock of main while it asks.
+  const prepared = async (update: object) => {
+    const lock = join(repo.dir, '.git/refs/heads/main.lock');
+    writeFileSync(lock, '');
+    try { await entry.invoke('review.updated', { dir: repo.dir, phase: 'prepared', ...update }); } finally { rmSync(lock); }
+  };
   // Merge C1 WITH review.intent by Geo (gemini-4-neon) -> merger model is recorded from intent turnId.
   const intentC1 = await entry.invoke('review.intent', {
     dir: repo.dir, old: repo.base, new: c1,
   }, caller(geo)) as { id: string; token: string };
-  await entry.invoke('review.updated', {
-    dir: repo.dir, old: repo.base, new: c1, phase: 'prepared', transaction: '101', token: intentC1.token,
-  });
+  await prepared({ old: repo.base, new: c1, transaction: '101', token: intentC1.token });
   repo.git('switch', 'main');
   repo.gitWithEnv({ GIT_REFLOG_ACTION: `hostlet-review:${intentC1.id}` }, 'merge', '--ff-only', c1);
   await entry.invoke('review.updated', {
@@ -268,9 +272,7 @@ test('review source attributes full responsibility chain, handles withdraw/super
   );
 
   // Manual merge of C2 WITHOUT review.intent -> review.merged has no turnId -> merger model is null (unknown).
-  await entry.invoke('review.updated', {
-    dir: repo.dir, old: c1, new: c2, phase: 'prepared', transaction: '102',
-  });
+  await prepared({ old: c1, new: c2, transaction: '102' });
   repo.git('switch', 'main');
   repo.git('merge', '--ff-only', c2);
   await entry.invoke('review.updated', {

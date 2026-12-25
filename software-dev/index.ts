@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, Phase, readJson, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
 import { originalApproval } from './src/approval.ts';
-import { ancestor, branchRef, candidates, commitOf, fromOrigin, main, oid, refLocked, refLogSize, repository, sawUpdate, within } from './src/git.ts';
+import { ancestor, branchRef, commitOf } from './src/git-sync.ts';
+import { candidates, main, oid, originMain, publishedAt, refAt, refLocked, refLogSize, sawUpdate, within } from './src/git.ts';
 import type { Repository } from './src/git.ts';
 import { principlesFor } from './src/principles.ts';
+import { locate, repositoryScope, unmoved } from './src/scope.ts';
 import { worktreeOps } from './src/worktree-ops.ts';
 
 const requestName = 'review.request';
@@ -69,10 +70,6 @@ const sameUpdate = (a: Update, b: Omit<Update, 'card'>) => a.repo === b.repo && 
 const reviewKey = (repo: string, branch: string, commit: string) => JSON.stringify([repo, branch, commit]);
 const requestOf = ({ dir, branch, commit, plan, reviewer, fixes, supersedes }: Request): Request =>
   ({ dir, branch, commit, plan, reviewer, ...(fixes ? { fixes } : {}), ...(supersedes ? { supersedes } : {}) });
-const locate = (dir: string) => {
-  try { return repository(dir); }
-  catch { throw new ArgsError('dir 必须指向可读取的 Git 仓库'); }
-};
 const commitAt = (dir: string, ref: string) => {
   const found = commitOf(dir, ref);
   if (!found) throw new ArgsError(`无法把 ${ref} 解析成完整的 Git 提交号`);
@@ -80,8 +77,10 @@ const commitAt = (dir: string, ref: string) => {
 };
 
 export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  let stopWorktrees: (() => Promise<void>) | undefined;
   return {
     name: ext.id,
+    stop: () => stopWorktrees?.(),
     start(ctx) {
       const entry = ctx.get('entry'), topics = ctx.get('topics');
       const a2a = ctx.get('a2a');
@@ -93,19 +92,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         ledger = next;
       };
       const cardOf = (id: string) => ctx.when('cards')?.get(id)?.parts.find((part): part is Card & { type: 'card' } => part.type === 'card');
-      const refs = (caller: Caller) => caller.topicId ? topics.refsOf(caller.topicId).flatMap(({ path }) => {
-        try { return [realpathSync.native(path)]; } catch { return []; }
-      }) : [];
-      const scoped = (dir: string, caller: Caller) => {
-        if (!caller.member) return locate(dir);
-        const roots = refs(caller);
-        let input: string;
-        try { input = realpathSync.native(dir); } catch { throw new ArgsError('找不到仓库目录'); }
-        if (!roots.some((root) => within(root, input))) throw new HttpError(403, '仓库不在当前主题的引用目录范围内');
-        const repo = locate(input);
-        if (!roots.some((root) => within(root, repo.dir))) throw new HttpError(403, '仓库主目录不在当前主题的引用范围内');
-        return repo;
-      };
+      const { refs, scoped } = repositoryScope(topics);
       const roundOf = ({ member, topicId }: Caller) => topicId && member
         ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
       const status = (row: Review): ReviewRecord['status'] => {
@@ -155,8 +142,12 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
       };
       const byCommit = (repo: Repository, branch: string, commit: string) => ledger.reviews.findLast((row) =>
         row.repo === repo.key && row.branch === branch && row.commit === commit && approved(row));
-      const gateReview = (repo: Repository, old: string, next: string) => {
-        for (const commit of candidates(repo.dir, old, next)) {
+      // An update of main is judged in two steps. What only Git can tell about its two commits is awaited first, and
+      // holds for good. Whatever can change meanwhile (refs, signatures, the ledger, the caller) is read after that, in
+      // one synchronous stretch up to the decision. origin/main is such a ref: it counts only if still the tip asked.
+      const stillPublished = (repo: Repository, tip: string | undefined) => tip !== undefined && refAt(repo.key, originMain) === tip;
+      const reviewOf = (repo: Repository, commits: string[]) => {
+        for (const commit of commits) {
           const row = byCommit(repo, 'main', commit);
           if (row) return row;
         }
@@ -180,7 +171,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         ctx.runtime.emit('review.merged', receipt);
         return receipt;
       };
-      const observed = (prepared: Prepared) => sawUpdate(prepared.dir, prepared.old, prepared.new, prepared.offset,
+      const observed = (prepared: Prepared) => sawUpdate(prepared.repo, prepared.old, prepared.new, prepared.offset,
         prepared.intent ? actionOf(prepared.intent) : undefined);
       const recover = () => {
         const now = Date.now();
@@ -190,7 +181,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         }
         const prepared = ledger.prepared.filter((one) => {
           if (now < one.at + transactionWindow) return true;
-          try { return refLocked(one.dir); } catch { return false; }
+          try { return refLocked(one.repo); } catch { return false; }
         });
         const reserved = new Set(prepared.map((one) => one.intent));
         const intents = ledger.intents.filter((one) => now < one.expiresAt || reserved.has(one.id));
@@ -217,8 +208,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         save({ ...ledger, reviews: ledger.reviews.map((row) => row.card === event.card
           ? { ...row, decision: { resolution, via, answer, note } } : row) });
       });
-      worktreeOps(ctx, { home, ext,
-        mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) });
+      stopWorktrees = worktreeOps(ctx, { home, ext, scoped,
+        mergedReceipt: (repo, old, next) => ledger.updates.findLast((one) => one.repo === repo && one.old === old && one.new === next) }).stop;
       ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
       ctx.use({
         phase: Phase.SESSION_INIT,
@@ -304,26 +295,35 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         name: 'review.check', about: '查验提交的复核结论。传 old 时查验主干从 old 到 commit 的完整更新。',
         input: object({ dir: text, branch: text, commit: text, old: text }, ['dir', 'branch', 'commit']),
         http: ['GET', '/api/plugins/review/check'], agent: true,
-        run({ dir, branch, commit, old }, caller) {
+        async run({ dir, branch, commit, old }, caller) {
           const repo = scoped(dir, caller);
-          branchRef(repo.dir, branch);
           if (!oid.test(commit)) throw new ArgsError('查验须传完整提交号');
           if (old !== undefined && (branch !== 'main' || !oid.test(old))) throw new ArgsError('分支更新查验须传 main 和完整的旧提交号');
-          if (old !== undefined && fromOrigin(repo.dir, commit)) return { ok: true, kind: 'remote' };
-          const row = old === undefined ? byCommit(repo, branch, commit) : gateReview(repo, old, commit);
+          let row: Review | undefined;
+          if (old === undefined) row = byCommit(repo, branch, commit);
+          else {
+            const [tip, commits] = await Promise.all([publishedAt(repo, commit), candidates(repo.dir, old, commit)]);
+            unmoved(repo, scoped(dir, caller));
+            if (stillPublished(repo, tip)) return { ok: true, kind: 'remote' };
+            row = reviewOf(repo, commits);
+          }
           return row ? allowed(row) : denied;
         },
       }));
       ctx.effect(entry.op({
         name: 'review.intent', about: '在当前成员回合登记一次已复核的主干更新，返回供本次 Git 合入使用的凭据。',
         input: updateInput, http: ['POST', '/api/plugins/review/intent'], agent: true,
-        run(input, caller) {
+        async run(input, caller) {
           const turnId = roundOf(caller);
           if (!turnId || !caller.member) throw new HttpError(403, '请在发起合入的成员回合登记');
           const repo = scoped(input.dir, caller);
+          const commits = await candidates(repo.dir, input.old, input.new);
+          // From here to the ledger nothing else on the host runs.
+          unmoved(repo, scoped(input.dir, caller));
+          if (roundOf(caller) !== turnId) throw new HttpError(409, '发起合入的回合已结束，请重新登记');
           recover();
-          if (commitOf(repo.dir, main) !== input.old) throw new HttpError(409, '主干已变化，请重做合入验证');
-          const row = gateReview(repo, input.old, input.new);
+          if (refAt(repo.key, main) !== input.old) throw new HttpError(409, '主干已变化，请重做合入验证');
+          const row = reviewOf(repo, commits);
           if (!row) throw new HttpError(409, denied.reason);
           if (row.author === caller.member.id) throw new HttpError(403, '请由独立复核成员发起合入');
           const id = randomBytes(12).toString('hex');
@@ -340,14 +340,14 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         input: object({ ...updateFields, phase: { type: 'string', enum: ['prepared', 'committed', 'aborted'] },
           transaction: text, token: text }, ['dir', 'old', 'new', 'phase', 'transaction']),
         http: ['POST', '/api/plugins/review/updated'],
-        run({ dir, old, new: next, phase, transaction, token }) {
+        async run({ dir, old, new: next, phase, transaction, token }) {
           if (!transactionId.test(transaction) || !oid.test(old) || !oid.test(next)) throw new ArgsError('Git 引用事务参数无效');
           const repo = locate(dir);
           const update = { dir: repo.dir, repo: repo.key, old, new: next };
           // Hook processes can have different parents across phases on Windows.
           const existing = ledger.prepared.find((one) => sameUpdate(one, update));
           if (phase === 'aborted') {
-            if (existing && !refLocked(repo.dir) && !observed(existing)) {
+            if (existing && !refLocked(repo.key) && !observed(existing)) {
               save({ ...ledger, prepared: ledger.prepared.filter((one) => one !== existing) });
             }
             return { ok: true };
@@ -357,10 +357,16 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
             if (!observed(existing)) throw new HttpError(409, 'Git 引用日志尚未确认本次更新');
             return { ok: true, receipt: finish(existing) };
           }
+          const [tip, commits] = await Promise.all([token ? undefined : publishedAt(repo, next), candidates(repo.dir, old, next)]);
+          // From here to the ledger nothing else on the host runs.
+          unmoved(repo, locate(dir));
           recover();
-          if (!token && fromOrigin(repo.dir, next)) return { ok: true, kind: 'remote' };
-          if (commitOf(repo.dir, main) !== old) throw new HttpError(409, '主干已变化，请重做合入验证');
-          const row = gateReview(repo, old, next);
+          if (stillPublished(repo, tip)) return { ok: true, kind: 'remote' };
+          // Git holds this lock from before it asks until the transaction ends. A transaction that gave up waiting has
+          // already reported `aborted`: recording it now would keep the next one out.
+          if (!refLocked(repo.key)) throw new HttpError(409, '这次 Git 引用事务已经结束');
+          if (refAt(repo.key, main) !== old) throw new HttpError(409, '主干已变化，请重做合入验证');
+          const row = reviewOf(repo, commits);
           if (!row) throw new HttpError(409, denied.reason);
           const intent = token ? ledger.intents.find((one) => one.hash === tokenHash(token)) : undefined;
           if (token && (!intent || Date.now() >= intent.expiresAt || !sameUpdate(intent, update) || intent.card !== row.card)) {
@@ -371,7 +377,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
             if (prepared.transaction === transaction && sameUpdate(prepared, update) && prepared.intent === intent?.id) return allowed(row);
             throw new HttpError(409, '这份仓库的主干更新正在确认，请稍后重试');
           }
-          const offset = refLogSize(repo.dir);
+          const offset = refLogSize(repo.key);
           if (offset === undefined) throw new HttpError(409, '主干须开启 Git 引用日志');
           save({ ...ledger, prepared: [...ledger.prepared, { ...update, transaction, offset, card: row.card, at: Date.now(),
             ...(intent ? { intent: intent.id } : {}) }] });
