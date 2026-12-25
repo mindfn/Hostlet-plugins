@@ -1089,6 +1089,41 @@ test('existing-proxy inspection warns when nginx or Caddy blocks the same-origin
   }`;
   assert.deepEqual(nginxSites(reportOnly), [{ host: 'report.example.com', port: 443, upstream: 24185 }]);
 
+  const modifiers = `server {
+    listen 443 ssl;
+    server_name modifiers.example.com;
+    location /.well-known/ { root /var/www; }
+    location ~ ^/ { proxy_pass http://127.0.0.1:24186; }
+  }`;
+  assert.deepEqual(nginxSites(modifiers), [{ host: 'modifiers.example.com', port: 443, upstream: 24186 }]);
+  const caret = `server {
+    listen 443 ssl;
+    server_name caret.example.com;
+    location /static { root /var/www; }
+    location ^~ / { proxy_pass http://127.0.0.1:24187; }
+  }`;
+  assert.deepEqual(nginxSites(caret), [{ host: 'caret.example.com', port: 443, upstream: 24187 }]);
+  const nested = `http {
+    map $http_upgrade $cu { default upgrade; }
+    server {
+      listen 443 ssl;
+      server_name nested.example.com;
+      location / { proxy_pass http://127.0.0.1:24188; }
+      add_header X-Frame-Options DENY;
+    }
+    add_header X-Frame-Options DENY;
+  }`;
+  assert.deepEqual(nginxSites(nested), [{ host: 'nested.example.com', port: 443, upstream: 24188,
+    frameWarnings: ['x-frame-options-deny'] }]);
+  const moreIndependent = `server {
+    listen 443 ssl;
+    server_name more-independent.example.com;
+    more_set_headers "X-Frame-Options: DENY";
+    location / { add_header X-A b; proxy_pass http://127.0.0.1:24189; }
+  }`;
+  assert.deepEqual(nginxSites(moreIndependent), [{ host: 'more-independent.example.com', port: 443, upstream: 24189,
+    frameWarnings: ['x-frame-options-deny'] }]);
+
   const caddy = { apps: { http: { servers: {
     srv: { listen: [':8443'], routes: [{ match: [{ host: ['hostlet.example.com'] }], handle: [
       { handler: 'headers', response: { set: {

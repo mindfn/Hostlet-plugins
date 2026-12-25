@@ -334,7 +334,7 @@ function topLevelStatements(text: string): string[] {
     }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === '{') { depth++; continue; }
-    if (ch === '}') { depth--; continue; }
+    if (ch === '}') { depth--; if (depth === 0) start = i + 1; continue; }
     if (ch === ';' && depth === 0) {
       const statement = text.slice(start, i).trim();
       if (statement) out.push(statement);
@@ -369,6 +369,53 @@ function headerStatements(text: string): string[] {
   return topLevelStatements(text).filter(statement => /^(?:add_header|more_set_headers)\b/i.test(statement));
 }
 
+function locationBlocks(text: string) {
+  const out: { name: string; body: string }[] = [];
+  const re = /\blocation\s+([^\{]+)\{/g;
+  for (let match; (match = re.exec(text));) {
+    let depth = 1, i = re.lastIndex;
+    for (; i < text.length && depth; i++) depth += text[i] === '{' ? 1 : text[i] === '}' ? -1 : 0;
+    out.push({ name: match[1]!.trim(), body: text.slice(re.lastIndex, i - 1) });
+    re.lastIndex = i;
+  }
+  return out;
+}
+
+function locationMatches(name: string, path: string) {
+  const tokens = name.trim().split(/\s+/), modifier = tokens[0], value = modifier === '=' || modifier === '^~'
+    || modifier === '~' || modifier === '~*' ? tokens.slice(1).join(' ') : name.trim();
+  if (modifier === '=') return value === path;
+  if (modifier === '~' || modifier === '~*') {
+    try { return new RegExp(value.replace(/^['"]|['"]$/g, ''), modifier === '~*' ? 'i' : '').test(path); } catch { return false; }
+  }
+  return path.startsWith(value);
+}
+
+function selectedLocation(locations: { name: string; body: string }[], path: string) {
+  const exact = locations.find(location => location.name.trim().startsWith('= ') && locationMatches(location.name, path));
+  if (exact) return exact;
+  const prefixes = locations.filter(location => {
+    const first = location.name.trim().split(/\s+/)[0]!;
+    return first === '/' || first === '^~' || first.startsWith('/');
+  }).filter(location => locationMatches(location.name, path)).sort((a, b) => b.name.length - a.name.length);
+  const longest = prefixes[0];
+  if (longest?.name.trim().startsWith('^~ ')) return longest;
+  const regex = locations.find(location => /^(?:~|~\*)\s/.test(location.name) && locationMatches(location.name, path));
+  return regex ?? longest;
+}
+
+function effectiveFrameWarnings(location: string | undefined, server: string, http: string) {
+  const scopes = [location ?? '', server, http].map(headerStatements);
+  const effective = (prefix: string) => {
+    for (const statements of scopes) {
+      const selected = statements.filter(statement => new RegExp('^' + prefix + '\\b', 'i').test(statement));
+      if (selected.length) return selected;
+    }
+    return [];
+  };
+  return frameWarnings([...effective('add_header'), ...effective('more_set_headers')].join(';'));
+}
+
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/;
 const portOf = (address: string) => { const m = /(?:^|:)(\d+)$/.exec(address.trim()); return m ? Number(m[1]) : undefined; };
 
@@ -393,7 +440,6 @@ export function nginxSites(text: string): ProxySite[] {
     if (port) upstreams.set(name, Number(port));
   }
   const httpBody = blocks(clean, 'http')[0]?.body ?? clean;
-  const httpHeaders = headerStatements(httpBody);
   const sites: ProxySite[] = [];
   for (const { body } of blocks(clean, 'server')) {
     const ports = [...body.matchAll(/\blisten\s+([^;]+);/g)].flatMap(([, value]) => {
@@ -402,26 +448,19 @@ export function nginxSites(text: string): ProxySite[] {
     });
     const names = (/\bserver_name\s+([^;]+);/.exec(body)?.[1] ?? '').trim().split(/\s+/)
       .filter(n => n && n !== '_' && n !== 'localhost' && !/[*~]/.test(n));
-    const serverHeaders = headerStatements(body);
-    const locations = blocks(body, 'location');
-    const routes = locations.length ? locations : [{ name: '', body }];
-    for (const route of routes) {
-      const ups = [...route.body.matchAll(/\bproxy_pass\s+https?:\/\/([^/;\s]+)/g)].flatMap(([, target]) => {
-        const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
-        return port ? [Number(port)] : [];
-      });
-      if (!ups.length) continue;
-      // nginx only inherits add_header when the current level has no add_header at all.
-      const headers = headerStatements(route.body).length ? headerStatements(route.body)
-        : serverHeaders.length ? serverHeaders : httpHeaders;
-      const warnings = /^(?:=\s*)?\/pair(?:\/|$)/.test(route.name) ? [] : frameWarnings(headers.join(';'));
-      for (const port of new Set(ports)) for (const upstream of new Set(ups)) {
-        sites.push({ host: names[0] ?? '', port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
-      }
+    const locations = locationBlocks(body);
+    const ups = [...body.matchAll(/\bproxy_pass\s+https?:\/\/([^/;\s]+)/g)].flatMap(([, target]) => {
+      const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
+      return port ? [Number(port)] : [];
+    });
+    if (!ups.length) continue;
+    const selected = selectedLocation(locations, '/works/view.html');
+    const warnings = effectiveFrameWarnings(selected?.body, body, httpBody);
+    for (const port of new Set(ports)) for (const upstream of new Set(ups)) {
+      sites.push({ host: names[0] ?? '', port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
     }
   }
-  return sites.filter((site, index) => sites.findIndex(other => other.host === site.host && other.port === site.port
-    && other.upstream === site.upstream && JSON.stringify(other.frameWarnings ?? []) === JSON.stringify(site.frameWarnings ?? [])) === index);
+  return sites;
 }
 
 export function caddySites(config: unknown): ProxySite[] {
