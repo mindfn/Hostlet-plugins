@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/voice",
-  "version": "0.1.0-alpha.7",
+  "version": "0.1.0-alpha.8",
   "license": "MIT",
   "type": "module",
   "files": ["plugin.yaml", "index.ts", "src", "runtime", "console", "skills", "scripts", "README.md", "icon.svg"],

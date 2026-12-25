@@ -10,13 +10,27 @@ import { speakable } from '../src/speech-text.ts';
 
 type Handler = (req: any) => unknown;
 
-function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?: any) {
+const defaultTestExec = async (file: string, args: string[]) => {
+  if (file === '/usr/bin/swiftc') {
+    const out = args[args.indexOf('-o') + 1];
+    if (out) writeFileSync(out, '');
+    return { stdout: '', stderr: '' };
+  }
+  if (args[0] === 'locales') return { stdout: 'zh_CN\nen_US\n', stderr: '' };
+  if (file === '/usr/bin/say' && args[0] === '-v') return { stdout: 'Tingting zh_CN # 你好\nMeijia zh_TW # 你好\n', stderr: '' };
+  if (file === 'powershell.exe' && args.at(-1) === 'voices') return { stdout: '[{"id":"Huihui","locale":"zh-CN"}]', stderr: '' };
+  return { stdout: '', stderr: '' };
+};
+
+function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec: any = defaultTestExec) {
   const dir = mkdtempSync(join(tmpdir(), 'hostlet-voice-test-'));
   const topic = { id: 'top_1', title: 'T', dir: join(dir, 'top_1'), parentId: null, archivedAt: null } as any;
   mkdirSync(join(topic.dir, 'attachments'), { recursive: true });
   const ops = new Map<string, any>();
   const routes = new Map<string, Handler>();
   const messages = new Map<string, any>();
+  const disposers: (() => unknown)[] = [];
+  const pushes: { event: string; data: unknown }[] = [];
   const keys = new Map([
     ['k', { name: 'OpenAI 测试', protocol: 'openai', apiKey: 'sk-test' }],
     ['k2', { name: 'OpenAI 备用', protocol: 'openai-responses', apiKey: 'test-two' }],
@@ -38,7 +52,7 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
         return [...keys].map(([id, k]) => ({ id, name: k.name, protocol: k.protocol }));
       },
     },
-    push: { send() {} },
+    push: { send(event: string, data: unknown) { pushes.push({ event, data }); } },
     topics: { get: (id: string) => (id === topic.id ? topic : undefined) },
     members: { list: () => roster, get: (id: string) => roster.find(m => m.id === id) },
     messages: {
@@ -58,14 +72,23 @@ function harness(config: Record<string, unknown>, fetchImpl: typeof fetch, exec?
   const ctx = {
     name: 'voice',
     get: (n: string) => services[n],
-    effect: () => {},
+    effect: (fn: () => unknown) => { disposers.push(fn); },
     on: () => {},
     when: () => () => {},
     runtime: { has: () => false },
   } as any;
   const plugin = voicePlugin(home, ext, { fetch: fetchImpl, exec });
   (plugin.start as any)(ctx);
-  return { dir, topic, ops, routes, messages, keys, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return {
+    dir, topic, ops, routes, messages, keys, pushes,
+    done: () => {
+      for (const dispose of disposers.splice(0).reverse()) {
+        const res = dispose();
+        if (res && typeof (res as Promise<unknown>).catch === 'function') void (res as Promise<unknown>).catch(() => {});
+      }
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
 }
 
 test('voice management opens from Settings and is absent from the workbench catalogue', () => {

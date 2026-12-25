@@ -35,7 +35,7 @@ export interface SpeakRequest {
 }
 
 export type Fetch = typeof fetch;
-export type Exec = (file: string, args: string[], opts?: { timeout?: number }) => Promise<{ stdout: string; stderr: string }>;
+export type Exec = (file: string, args: string[], opts?: { timeout?: number; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>;
 
 export interface ProviderEnv {
   fetch: Fetch;
@@ -44,7 +44,11 @@ export interface ProviderEnv {
   key(): Promise<ApiKey>;
 }
 
-export const defaultExec: Exec = (file, args, opts) => run(file, args, { timeout: opts?.timeout ?? 120_000, maxBuffer: 16 * 1024 * 1024 });
+export const defaultExec: Exec = (file, args, opts) => run(file, args, {
+  timeout: opts?.timeout ?? 120_000,
+  maxBuffer: 16 * 1024 * 1024,
+  ...(opts?.signal ? { signal: opts.signal } : {}),
+});
 
 const EXT: Record<string, string> = {
   'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a', 'audio/aac': 'aac',

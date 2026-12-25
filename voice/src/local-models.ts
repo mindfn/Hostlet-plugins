@@ -31,10 +31,16 @@ const wheels: Record<Backend, string[]> = {
   'mlx-lm': ['mlx-lm>=0.30,<1'],
   transformers: ['transformers>=4.50,<5', 'torch>=2.4', 'accelerate>=1,<2'],
 };
-const mlx = process.platform === 'darwin' && process.arch === 'arm64';
-const supported = (m: Model, nativeMlx: boolean) => {
+export interface LocalModelsOptions {
+  onPath?: (command: string) => Promise<boolean>;
+  probePython?: (executable: string, code: string, signal: AbortSignal) => Promise<string>;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}
+
+const supported = (m: Model, nativeMlx: boolean, platform: NodeJS.Platform, arch: string) => {
   if (['qwen-asr', 'kokoro', 'mlx-lm'].includes(m.backend)) return nativeMlx;
-  return !(process.platform === 'win32' && process.arch === 'arm64');
+  return !(platform === 'win32' && arch === 'arm64');
 };
 
 function command(exe: string, args: string[], signal: AbortSignal, log: (s: string) => void, env: NodeJS.ProcessEnv = {}) {
@@ -81,36 +87,52 @@ function weightBytes(dir: string): number {
 /** Only directories named by the built-in catalogue are ever created or removed. */
 export class LocalModels {
   private readonly root: string;
-  private nativeMlx = mlx;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
+  private readonly mlx: boolean;
+  private readonly checkOnPath: (command: string) => Promise<boolean>;
+  private readonly probePython?: (executable: string, code: string, signal: AbortSignal) => Promise<string>;
+  private nativeMlx: boolean;
   private cuda = false;
-  readonly deviceReady: Promise<void>;
+  private deviceTask: Promise<void>;
+  get deviceReady() { return this.deviceTask; }
   private pythonProbe(executable: string, code: string) {
-    return new Promise<string>(resolve => execFile(executable, ['-c', code], { timeout: 4000, windowsHide: true },
+    if (this.probePython) return this.probePython(executable, code, this.stop.signal);
+    return new Promise<string>(resolve => execFile(executable, ['-c', code], { timeout: 4000, windowsHide: true, signal: this.stop.signal },
       (err, out) => resolve(err ? '' : out.trim())));
   }
   private async detectDevice() {
-    const python = process.platform === 'win32' ? 'python' : 'python3';
-    if (mlx && !await onPath('uv')) {
-      this.nativeMlx = (await this.pythonProbe(python, 'import platform; print(platform.machine())')) === 'arm64';
+    if (this.stop.signal.aborted) return;
+    const python = this.platform === 'win32' ? 'python' : 'python3';
+    if (this.mlx) {
+      const hasMlx = await this.checkOnPath('uv') ||
+        (await this.pythonProbe(python, 'import platform; print(platform.machine())')) === 'arm64';
+      if (!this.stop.signal.aborted) this.nativeMlx = hasMlx;
     }
-    if (!['win32', 'linux'].includes(process.platform)) return;
+    if (this.stop.signal.aborted || !['win32', 'linux'].includes(this.platform)) return;
     // A display driver alone does not establish that CTranslate2 can run on its GPU.
     const whisper = models.find(m => m.backend === 'whisper' && this.ready(m.id));
     const runtime = whisper ? this.python(whisper) : python;
     const probe = 'import ctranslate2 as ct; print(int(ct.get_cuda_device_count() > 0 and bool(ct.get_supported_compute_types("cuda"))))';
-    this.cuda = (await this.pythonProbe(runtime, probe)) === '1';
+    const hasCuda = (await this.pythonProbe(runtime, probe)) === '1';
+    if (!this.stop.signal.aborted) this.cuda = hasCuda;
+  }
+  refreshDevice() {
+    const next = this.deviceTask.catch(() => {}).then(() => this.stop.signal.aborted ? undefined : this.detectDevice());
+    this.deviceTask = next;
+    return next;
   }
   async recommendations() {
     const available = this.describe().filter(m => m.ready || m.fits);
     const pick = (order: string[]) => order.find(id => available.some(m => m.id === id));
     const asr = this.nativeMlx ? ['qwen-asr-8bit', 'qwen-asr-4bit', 'whisper-base'] :
-      (this.cuda || process.platform === 'darwin' ? ['whisper-turbo', 'whisper-base'] : ['whisper-base']);
+      (this.cuda || this.platform === 'darwin' ? ['whisper-turbo', 'whisper-base'] : ['whisper-base']);
     return new Set([pick(asr), pick(this.nativeMlx ? ['kokoro', 'piper'] : ['piper']),
       pick(this.nativeMlx ? ['qwen-polish-35b', 'qwen-polish-14b', 'qwen-polish-7b'] : ['qwen-polish-3b'])]);
   }
   device() {
     const fs = statfsSync(this.root);
-    return [process.platform + ' / ' + process.arch, Math.round(totalmem() / 1024 ** 3) + ' GiB 内存',
+    return [this.platform + ' / ' + this.arch, Math.round(totalmem() / 1024 ** 3) + ' GiB 内存',
       Math.floor(fs.bavail * fs.bsize / 1024 ** 3) + ' GiB 可用空间'].join(' · ');
   }
   private readonly stop = new AbortController();
@@ -119,28 +141,37 @@ export class LocalModels {
   private readonly logs = new Map<string, string>();
   private readonly running = new Map<string, number>();
   private readonly changed: () => void;
-  constructor(root: string, changed: () => void = () => {}) {
+  constructor(root: string, changed: () => void = () => {}, opts: LocalModelsOptions = {}) {
     this.root = root; this.changed = changed;
-    mkdirSync(root, { recursive: true }); this.deviceReady = this.detectDevice();
+    this.platform = opts.platform ?? process.platform;
+    this.arch = opts.arch ?? process.arch;
+    this.mlx = this.platform === 'darwin' && this.arch === 'arm64';
+    this.nativeMlx = this.mlx;
+    this.checkOnPath = opts.onPath ?? onPath;
+    this.probePython = opts.probePython;
+    mkdirSync(root, { recursive: true }); this.deviceTask = this.detectDevice();
   }
 
   model(id: string) { return models.find(m => m.id === id); }
   private dir(m: Model) { return join(this.root, m.id); }
   private python(m: Model) {
-    return join(this.dir(m), 'venv', ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
+    return join(this.dir(m), 'venv', ...(this.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
   }
   private weights(m: Model) { return join(this.dir(m), m.repo.split('/')[1]!); }
   ready(id: string) {
     const m = this.model(id);
     return !!m && existsSync(join(this.dir(m), 'ready')) && existsSync(this.python(m)) && existsSync(this.weights(m));
   }
+  firstReady(service: Service) {
+    return models.find(m => m.service === service && this.ready(m.id))?.id;
+  }
   describe() {
     const fs = statfsSync(this.root);
     const disk = fs.bavail * fs.bsize / 1024 ** 3;
     const memory = totalmem() / 1024 ** 3;
-    return models.filter(m => supported(m, this.nativeMlx) || this.ready(m.id)).map(m => ({
+    return models.filter(m => supported(m, this.nativeMlx, this.platform, this.arch) || this.ready(m.id)).map(m => ({
       id: m.id, label: m.label, service: m.service, size: m.size, backend: m.backend,
-      fits: supported(m, this.nativeMlx) && disk >= m.disk && memory >= m.memory, memory: m.memory, disk: m.disk,
+      fits: supported(m, this.nativeMlx, this.platform, this.arch) && disk >= m.disk && memory >= m.memory, memory: m.memory, disk: m.disk,
       ready: this.ready(m.id), busy: this.installs.has(m.id), inUse: !!this.running.get(m.id),
       log: this.logs.get(m.id) || '', step: this.steps.get(m.id) ?? 0,
       bytes: this.steps.get(m.id) === 3 ? weightBytes(this.weights(m)) : 0,
@@ -148,7 +179,7 @@ export class LocalModels {
   }
   install(id: string) {
     const m = this.model(id);
-    if (!m || !supported(m, this.nativeMlx)) throw new HttpError(400, '此设备不支持该模型');
+    if (!m || !supported(m, this.nativeMlx, this.platform, this.arch)) throw new HttpError(400, '此设备不支持该模型');
     if (this.ready(id) || this.installs.has(id)) return;
     if (!this.describe().find(x => x.id === id)?.fits) throw new HttpError(409, '本机内存或模型目录可用空间不足');
     this.logs.set(id, '准备安装 ' + m.label + '\n');
@@ -172,12 +203,12 @@ export class LocalModels {
     const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(30 * 60_000)]);
     const run = (exe: string, args: string[]) => command(exe, args, signal, log);
     this.steps.set(m.id, 1);
-    const uv = await onPath('uv');
+    const uv = await this.checkOnPath('uv');
     if (uv) {
-      const python = mlx ? 'cpython-3.12-macos-aarch64-none' : '3.12';
+      const python = this.mlx ? 'cpython-3.12-macos-aarch64-none' : '3.12';
       await run('uv', ['venv', '--python', python, join(dir, 'venv')]);
     } else {
-      const exe = process.platform === 'win32' ? 'python' : 'python3';
+      const exe = this.platform === 'win32' ? 'python' : 'python3';
       await run(exe, ['-m', 'venv', join(dir, 'venv')]);
     }
     this.steps.set(m.id, 2);
@@ -188,7 +219,7 @@ export class LocalModels {
     await run(py, [pythonScript, 'install', m.backend, m.repo, this.weights(m)]);
     writeFileSync(join(dir, 'ready.tmp'), m.repo + '\n');
     renameSync(join(dir, 'ready.tmp'), join(dir, 'ready'));
-    if (m.backend === 'whisper') await this.detectDevice();
+    if (m.backend === 'whisper') await this.refreshDevice();
   }
   remove(id: string) {
     const m = this.model(id);
@@ -216,5 +247,5 @@ export class LocalModels {
       rmSync(dir, { recursive: true, force: true });
     }
   }
-  async close() { this.stop.abort(); await Promise.allSettled(this.installs.values()); }
+  async close() { this.stop.abort(); await Promise.allSettled([this.deviceTask, ...this.installs.values()]); }
 }

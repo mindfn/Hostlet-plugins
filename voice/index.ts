@@ -33,12 +33,13 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         set(k: string, value: Setting | null) { if (value === null) memory.delete(k); else memory.set(k, value); },
         declare: () => () => {}, applyOperation: async () => ({ saved: true, scope: 'plugin:voice' }) };
       const read = <T>(name: string, fallback: T) => (config.get(name) ?? fallback) as T;
-      const local = new LocalModels(home.path('data', 'voice', 'models'),
-        () => ctx.get('push').send('voice.settings.changed', { stop: false }));
-      const native = new NativeSpeech(home.path('data', 'voice', 'native'), opts.exec);
+      const notifyChanged = () => ctx.get('push').send('voice.settings.changed', { stop: false });
+      const local = new LocalModels(home.path('data', 'voice', 'models'), notifyChanged);
+      const native = new NativeSpeech(home.path('data', 'voice', 'native'), { exec: opts.exec, onChanged: notifyChanged });
       const manager = new VoiceManagement(config, members, local, native,
         () => entry.invoke('keys.list', {}) as Promise<{ id: string; protocol?: string }[]>);
-      ctx.effect(() => local.close());
+      ctx.effect(() => manager.close());
+      manager.warm();
       if (ext) ctx.when('skills', (skills) => skills.registerDir(join(ext.dir, 'skills')));
 
       async function resolveKey(id: string, provider: string) {
@@ -190,9 +191,7 @@ export default function voicePlugin(home: Home, ext?: ExternalPluginContext, opt
         run: speakFor, text: (v: { path: string; chars: number }) => '已生成音频 ' + v.path + '（' + v.chars + ' 字）',
       }));
       registerPanel(ctx, manager, config, (p, v) => synthesize('语音服务已就绪，草稿等你确认后再发送。', p, v));
-      ctx.effect(entry.route('GET', API + '/state', async () => ({
-        asr: await manager.effective('asr') !== 'off', tts: await manager.effective('tts') !== 'off', autoRead: read('autoRead', false),
-      })));
+      ctx.effect(entry.route('GET', API + '/state', () => manager.state()));
     },
   };
 }

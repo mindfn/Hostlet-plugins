@@ -15,7 +15,8 @@ export function registerPanel(ctx: Ctx, manager: VoiceManagement, config: Extern
   const effect = (disposer: () => void) => ctx.effect(disposer);
   effect(entry.op({
     name: 'voice.dashboard', about: '语音服务、已安装模型和成员声线', http: ['GET', API + '/dashboard'],
-    input: { type: 'object', properties: {} }, run: () => manager.snapshot(),
+    input: { type: 'object', properties: { fresh: { type: 'boolean', description: '重新探测本机语音和设备能力' } }, additionalProperties: false },
+    run: ({ fresh }: { fresh?: boolean } = {}) => manager.snapshot({ fresh: fresh === true }),
   }));
   effect(entry.op({
     name: 'voice.capability_set', about: '启用或停用转写、朗读或纠正', http: ['POST', API + '/capability'],

@@ -22,10 +22,24 @@ export class VoiceManagement {
   readonly local: LocalModels;
   readonly native: NativeSpeech;
   private readonly listKeys: () => Promise<{ id: string; protocol?: string }[]>;
+  private closed = false;
   constructor(config: ExternalPluginContext['config'], members: Services['members'], local: LocalModels, native: NativeSpeech,
     listKeys: () => Promise<{ id: string; protocol?: string }[]>) {
     this.config = config; this.members = members; this.local = local; this.native = native;
     this.listKeys = listKeys;
+  }
+  warm() {
+    queueMicrotask(() => {
+      if (this.closed) return;
+      if (this.selected('asr') === 'auto') void this.native.appleLocales();
+      const tts = this.selected('tts');
+      if (tts === 'auto' || tts === nativeTts) void this.native.systemVoices();
+    });
+  }
+  close() {
+    this.closed = true;
+    this.native.close();
+    return this.local.close();
   }
   choice(service: Service) {
     if (service === 'polish' && !this.config.get('polish')) return 'off';
@@ -52,14 +66,17 @@ export class VoiceManagement {
     return (await this.native.appleLocales()).some(locale => locale.toLowerCase().split(/[-_]/)[0] === requested);
   }
   async resolve(service: Service, picked: string) {
-    await this.local.deviceReady;
     if (picked !== 'auto') return picked;
     if (service === 'asr' && await this.appleReady()) return 'apple';
     if (service === 'tts' && (await this.native.systemVoices()).length) return nativeTts;
-    return this.local.describe().find(m => m.service === service && m.ready)?.id || 'off';
+    return this.local.firstReady(service) || 'off';
   }
   effective(service: Service) {
     return this.resolve(service, this.selected(service));
+  }
+  async state() {
+    const [asr, tts] = await Promise.all([this.effective('asr'), this.effective('tts')]);
+    return { asr: asr !== 'off', tts: tts !== 'off', autoRead: this.config.get('autoRead') === true };
   }
   async toggle(service: Service, enabled: boolean) {
     const provider = this.choice(service), vendor = vendorOf(provider);
@@ -125,9 +142,9 @@ export class VoiceManagement {
     const voices = provider === 'kokoro' ? kokoroVoices : provider === 'piper' ? ['zh_CN-huayan-medium'] : provider === 'openai' ? openaiVoices : [];
     return Promise.resolve(voices.map(id => ({ id, locale: provider === 'openai' ? '' : 'zh' })));
   }
-  async resolvedVoice(provider: string, member?: string, inheritGlobal = true): Promise<string> {
+  async resolvedVoice(provider: string, member?: string, inheritGlobal = true, available?: VoiceChoice[]): Promise<string> {
     const profiles = this.profiles();
-    const choices = await this.choices(provider);
+    const choices = available ?? await this.choices(provider);
     const find = (key?: string) => profiles.find(p => p.member === key && p.provider === provider)?.voice;
     const defaultVoice = provider === 'kokoro' ? 'zm_yunjian' : provider === 'openai' ? 'alloy' :
       choices.find(c => /^Tingting\b/i.test(c.id))?.id || choices.find(c => /^zh/.test(c.locale))?.id;
@@ -156,7 +173,16 @@ export class VoiceManagement {
       else this.config.set(keys[model.service], 'auto');
     }
   }
-  async snapshot() {
+  async snapshot(opts?: { fresh?: boolean }) {
+    if (opts?.fresh) {
+      await Promise.all([
+        this.local.refreshDevice(),
+        this.native.appleLocales({ fresh: true }),
+        this.native.systemVoices({ fresh: true }),
+      ]);
+    } else {
+      await this.local.deviceReady;
+    }
     const result = await Promise.all((['asr', 'tts', 'polish'] as const).map(async service => {
       const preferred = this.choice(service);
       const resolved = await this.resolve(service, preferred === 'off' && service !== 'polish' ? 'auto' : preferred);
@@ -165,8 +191,9 @@ export class VoiceManagement {
     }));
     const tts = result[1]!.resolved;
     const recommended = await this.local.recommendations();
-    return { services: result, local: this.local.describe().map(m => ({ ...m, recommended: recommended.has(m.id) })), profiles: this.profiles(), voices: await this.choices(tts),
-      serviceVoice: await this.resolvedVoice(tts, undefined, false), defaultVoice: await this.resolvedVoice(tts), autoRead: this.config.get('autoRead') === true,
+    const voices = await this.choices(tts);
+    return { services: result, local: this.local.describe().map(m => ({ ...m, recommended: recommended.has(m.id) })), profiles: this.profiles(), voices,
+      serviceVoice: await this.resolvedVoice(tts, undefined, false, voices), defaultVoice: await this.resolvedVoice(tts, undefined, true, voices), autoRead: this.config.get('autoRead') === true,
       members: this.members.list().filter(m => m.kind === 'agent').map(m => ({ id: m.id, name: m.name, handle: m.handle })),
       glossary: this.config.get('glossary') !== false, glossaryRecords: this.config.get('glossaryRecords') || [],
       settings: Object.fromEntries(Object.values(parameters).flat()

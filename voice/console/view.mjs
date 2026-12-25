@@ -60,18 +60,22 @@ export default function (ui) {
     const data = await ui.request('GET', api('state'));
     if (revision === stateRevision) updateState(data);
   }
-  function refresh() {
-    if (reading) return reading;
+  async function refresh(fresh = false) {
+    while (reading) {
+      if (!fresh) return reading;
+      await reading;
+    }
     clearTimeout(timer);
     const revision = stateRevision;
-    reading = ui.request('GET', api('dashboard')).then(data => {
+    const path = fresh ? api('dashboard?fresh=true') : api('dashboard');
+    reading = ui.request('GET', path).then(data => {
       board = data; boardError = '';
       if (revision === stateRevision) updateState({ asr: service('asr').effective !== 'off', tts: service('tts').effective !== 'off', autoRead: data.autoRead });
     }, error => { boardError = error.message; }).finally(() => {
       reading = undefined;
       if (!ui.signal.aborted) {
         render(true);
-        if (shown() && board?.local.some(m => m.busy)) timer = setTimeout(refresh, 1000);
+        if (shown() && board?.local.some(m => m.busy)) timer = setTimeout(() => refresh(), 1000);
       }
     });
     return reading;
@@ -434,7 +438,6 @@ export default function (ui) {
     const r = capture = { ...origin, field, phase: 'starting', controller: new AbortController(),
       bytes: 0, seq: 0, upload: Promise.resolve() };
     try {
-      await refreshState();
       if (!enabled.asr) { toast(t('asrOff')); return; }
       if (capture !== r) return;
       r.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
@@ -526,7 +529,7 @@ export default function (ui) {
       },
       readAloud({ mid }) { manual(mid); },
       tab({ v }) { if (v && v !== tab) { tab = v; render(true); } },
-      refresh, memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure: args => configure(args).catch(ui.fail), editTerm,
+      refresh: () => refresh(true), memberVoice: args => memberVoice(args).catch(ui.fail), testVoice, install, configure: args => configure(args).catch(ui.fail), editTerm,
       addKey() { dismissConfiguration?.(); A.hlGo({ a: '#keys' }); },
       toggle({ service: id }) {
         const s = service(id);
