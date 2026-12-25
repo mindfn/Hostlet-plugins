@@ -22,6 +22,6 @@
 
 ## 开发与打包
 
-配套使用支持草稿预览和普通附件接入的 Hostlet 控制台。更新后刷新已打开的页面。
+需要 Hostlet `0.1.0-alpha.8` 及以上版本（使用 SDK `createReadCache`），配套支持草稿预览和普通附件接入的 Hostlet 控制台。更新后刷新已打开的页面。
 
 项目与 hostlet 仓库放在同一父目录。在本目录运行 `npm run typecheck`、`npm test` 及 `npm pack`。在 macOS 26 SDK 上打包会附带 Apple Speech 两种架构的可执行文件。其它系统可安装同一个插件包，并使用与本机兼容的服务。

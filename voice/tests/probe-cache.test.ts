@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalModels } from '../src/local-models.ts';
@@ -458,10 +458,118 @@ test('plugin startup skips native probes when configured for cloud/off and warms
   }
 });
 
-test('console view decouples mic recording from /state and wires the refresh button to dashboard?fresh=true', () => {
-  const view = readFileSync(new URL('../console/view.mjs', import.meta.url), 'utf8');
-  const recordBody = view.slice(view.indexOf('async function record(field)'), view.indexOf('async function finish()'));
-  assert.doesNotMatch(recordBody, /refreshState\(/, 'mic click must not block on /state');
-  assert.match(view, /refresh:\s*\(\)\s*=>\s*refresh\(true\)/, 'refresh button triggers fresh dashboard load');
-  assert.match(view, /dashboard\?fresh=true/, 'fresh dashboard query parameter is sent');
+test('console view coalesces repeated refresh clicks during loading and decouples mic click from /state', async () => {
+  const { default: mountView } = await import(new URL('../console/view.mjs', import.meta.url).href);
+  const g = globalThis as Record<string, any>;
+  const keys = ['S', 'HL', 'HU', 'render', 'toast', 'hlComposerDraft', 'document', 'navigator'];
+  const saved = new Map<string, PropertyDescriptor | undefined>(keys.map(k => [k, Object.getOwnPropertyDescriptor(g, k)]));
+  const setGlobal = (k: string, value: unknown) => Object.defineProperty(g, k, { value, configurable: true, writable: true });
+
+  const requests: string[] = [];
+  const pending = new Map<string, PromiseWithResolvers<any>[]>();
+  const sampleBoard = {
+    services: [
+      { service: 'asr', selected: 'auto', resolved: 'apple', enabled: true, effective: 'apple', options: [] },
+      { service: 'tts', selected: 'auto', resolved: 'system', enabled: true, effective: 'system', options: [] },
+      { service: 'polish', selected: 'off', resolved: 'off', enabled: false, effective: 'off', options: [] },
+    ],
+    local: [],
+    profiles: [],
+    voices: [],
+    autoRead: false,
+    members: [],
+    glossary: true,
+    glossaryRecords: [],
+    settings: {},
+    device: 'darwin / arm64',
+  };
+  const ac = new AbortController();
+  let micDeniedCalls = 0;
+
+  setGlobal('S', { route: 'chat' });
+  setGlobal('HL', { topic: { id: 'top_1' }, members: [] });
+  setGlobal('HU', { floor: null, quote: '' });
+  setGlobal('render', () => {});
+  setGlobal('toast', () => {});
+  setGlobal('hlComposerDraft', () => ({ draft: { sending: false } }));
+  setGlobal('document', {
+    hidden: false,
+    hasFocus: () => true,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelectorAll: () => [],
+    getElementById: () => ({}),
+  });
+  setGlobal('navigator', {
+    mediaDevices: {
+      getUserMedia: async () => {
+        micDeniedCalls++;
+        throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+      },
+    },
+  });
+
+  const view = mountView({
+    t: (k: string) => k,
+    shown: () => true,
+    signal: ac.signal,
+    fail: () => {},
+    refreshDraftPreview: () => {},
+    addDraftAttachment: () => {},
+    request(method: string, path: string) {
+      const key = `${method} ${path}`;
+      requests.push(key);
+      if (path === '/api/plugins/voice/state') return Promise.resolve({ asr: true, tts: true, autoRead: false });
+      const d = Promise.withResolvers<any>();
+      pending.set(key, [...(pending.get(key) ?? []), d]);
+      return d.promise;
+    },
+  });
+
+  try {
+    // Let initial boot refreshState() settle so enabled.asr becomes true.
+    await sleep(10);
+    assert.deepEqual(requests, ['GET /api/plugins/voice/state']);
+
+    // Opening the panel starts one non-fresh dashboard load.
+    view.update();
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard').length, 1);
+
+    // Clicking Refresh 4 times while the non-fresh read is in flight must queue only ONE fresh request.
+    const clicks = [
+      view.actions.refresh({}),
+      view.actions.refresh({}),
+      view.actions.refresh({}),
+      view.actions.refresh({}),
+    ];
+    await sleep(10);
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard?fresh=true').length, 0, 'waits for in-flight non-fresh read');
+
+    // Finish the non-fresh read -> exactly one fresh request fires, and clicking again while fresh is in flight coalesces.
+    pending.get('GET /api/plugins/voice/dashboard')!.shift()!.resolve(sampleBoard);
+    await sleep(10);
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard?fresh=true').length, 1);
+
+    const extraClick = view.actions.refresh({});
+    await sleep(10);
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard?fresh=true').length, 1, 'coincident fresh click reuses in-flight fresh read');
+
+    pending.get('GET /api/plugins/voice/dashboard?fresh=true')!.shift()!.resolve(sampleBoard);
+    await Promise.all([...clicks, extraClick]);
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/dashboard?fresh=true').length, 1);
+
+    // Clicking the mic button must NOT call GET /api/plugins/voice/state again.
+    const stateBeforeMic = requests.filter(r => r === 'GET /api/plugins/voice/state').length;
+    view.actions.mic({ field: 'composer' });
+    await sleep(10);
+    assert.equal(micDeniedCalls, 1, 'mic click proceeded straight to getUserMedia');
+    assert.equal(requests.filter(r => r === 'GET /api/plugins/voice/state').length, stateBeforeMic, 'mic click did not block on /state');
+  } finally {
+    ac.abort();
+    view.dispose();
+    for (const [k, desc] of saved) {
+      if (desc) Object.defineProperty(g, k, desc);
+      else delete g[k];
+    }
+  }
 });

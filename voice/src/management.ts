@@ -142,9 +142,9 @@ export class VoiceManagement {
     const voices = provider === 'kokoro' ? kokoroVoices : provider === 'piper' ? ['zh_CN-huayan-medium'] : provider === 'openai' ? openaiVoices : [];
     return Promise.resolve(voices.map(id => ({ id, locale: provider === 'openai' ? '' : 'zh' })));
   }
-  async resolvedVoice(provider: string, member?: string, inheritGlobal = true, available?: VoiceChoice[]): Promise<string> {
+  async resolvedVoice(provider: string, member?: string, inheritGlobal = true): Promise<string> {
     const profiles = this.profiles();
-    const choices = available ?? await this.choices(provider);
+    const choices = await this.choices(provider);
     const find = (key?: string) => profiles.find(p => p.member === key && p.provider === provider)?.voice;
     const defaultVoice = provider === 'kokoro' ? 'zm_yunjian' : provider === 'openai' ? 'alloy' :
       choices.find(c => /^Tingting\b/i.test(c.id))?.id || choices.find(c => /^zh/.test(c.locale))?.id;
@@ -191,9 +191,8 @@ export class VoiceManagement {
     }));
     const tts = result[1]!.resolved;
     const recommended = await this.local.recommendations();
-    const voices = await this.choices(tts);
-    return { services: result, local: this.local.describe().map(m => ({ ...m, recommended: recommended.has(m.id) })), profiles: this.profiles(), voices,
-      serviceVoice: await this.resolvedVoice(tts, undefined, false, voices), defaultVoice: await this.resolvedVoice(tts, undefined, true, voices), autoRead: this.config.get('autoRead') === true,
+    return { services: result, local: this.local.describe().map(m => ({ ...m, recommended: recommended.has(m.id) })), profiles: this.profiles(), voices: await this.choices(tts),
+      serviceVoice: await this.resolvedVoice(tts, undefined, false), defaultVoice: await this.resolvedVoice(tts), autoRead: this.config.get('autoRead') === true,
       members: this.members.list().filter(m => m.kind === 'agent').map(m => ({ id: m.id, name: m.name, handle: m.handle })),
       glossary: this.config.get('glossary') !== false, glossaryRecords: this.config.get('glossaryRecords') || [],
       settings: Object.fromEntries(Object.values(parameters).flat()

@@ -43,7 +43,7 @@ export default function (ui) {
   const currentTopic = () => S.route === 'chat' ? HL.topic?.id || '' : '';
   const shown = () => ui.shown('voice');
   const draftSupport = typeof ui.refreshDraftPreview === 'function' && typeof ui.addDraftAttachment === 'function';
-  let board, boardError = '', reading, timer, tab = 'services', wasShown = false;
+  let board, boardError = '', reading, readingFresh = false, timer, tab = 'services', wasShown = false;
   let enabled = { asr: false, tts: false, autoRead: false }, stateRevision = 0, preview, dismissConfiguration;
   let topic = currentTopic(), capture;
   let playing, queue = [], seen = new Set();
@@ -62,10 +62,11 @@ export default function (ui) {
   }
   async function refresh(fresh = false) {
     while (reading) {
-      if (!fresh) return reading;
+      if (!fresh || readingFresh) return reading;
       await reading;
     }
     clearTimeout(timer);
+    readingFresh = fresh;
     const revision = stateRevision;
     const path = fresh ? api('dashboard?fresh=true') : api('dashboard');
     reading = ui.request('GET', path).then(data => {
@@ -73,6 +74,7 @@ export default function (ui) {
       if (revision === stateRevision) updateState({ asr: service('asr').effective !== 'off', tts: service('tts').effective !== 'off', autoRead: data.autoRead });
     }, error => { boardError = error.message; }).finally(() => {
       reading = undefined;
+      readingFresh = false;
       if (!ui.signal.aborted) {
         render(true);
         if (shown() && board?.local.some(m => m.busy)) timer = setTimeout(() => refresh(), 1000);
