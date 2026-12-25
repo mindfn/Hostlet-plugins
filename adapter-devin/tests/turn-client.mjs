@@ -41,8 +41,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (!held.length) {
       text('Checking the result.');
       update('agent_thought_chunk', { content: { type: 'text', text: 'A later thought.' } });
-      update('tool_call', { toolCallId: 'lookup', title: 'Lookup', status: 'in_progress' });
+      const _meta = { 'cognition.ai/inferenceToolName': 'mcp__demo__echo_text' };
+      update('tool_call', { toolCallId: 'lookup', title: 'Calling echo_text from demo', rawInput: { text: 'yo' }, _meta });
+      update('tool_call_update', { toolCallId: 'lookup', title: 'Called echo_text from demo', status: 'in_progress', _meta });
       update('tool_call_update', { toolCallId: 'lookup', status: 'completed' });
+      update('tool_call', { toolCallId: 'skill', title: 'Invoked skill demo', rawInput: { command: 'invoke', skill: 'demo' }, _meta: { 'cognition.ai/inferenceToolName': 'skill' } });
+      update('tool_call_update', { toolCallId: 'skill', status: 'completed', _meta: { 'cognition.ai/inferenceToolName': 'skill' } });
+      update('tool_call_update', { toolCallId: 'bb06ef98', status: 'in_progress', _meta: { 'cognition.ai/subagent_started': { title: 'Reply hi' } } });
+      update('tool_call_update', { toolCallId: 'bb06ef98', status: 'completed', _meta: { 'cognition.ai/subagent_completed': { success: true } } });
     }
     for (const delta of command === '!quiet' ? ['NO_', 'REPLY'] : ['An English answer.\n\n', '第二段 [link](/part', '%20one).']) text(delta);
     held.push(id);

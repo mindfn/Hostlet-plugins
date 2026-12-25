@@ -84,6 +84,18 @@ export const devinAdapterPlugin = acpClientPlugin(
         return `这个会话在别的进程里开着${pid ? `（pid ${pid}）` : ''}，先把那边关掉再接`;
       }
     },
+    // Measured (3000.18.2): it leaves out ACP's `name` and titles a call with a sentence; the tool is named here, also on most updates.
+    toolCall({ rawInput, _meta }) {
+      // A sub-agent it started reports on itself in updates of a call that was never announced.
+      const started = _meta?.['cognition.ai/subagent_started'];
+      if (started) return { name: 'subagent', rawInput: started };
+      const name = _meta?.['cognition.ai/inferenceToolName'];
+      if (typeof name !== 'string' || !name) return;
+      if (name !== 'skill' || !rawInput) return { name };
+      // What to do with the skill, not a shell command.
+      const { command: action, ...rest } = rawInput as Record<string, unknown>;
+      return { name, rawInput: { ...rest, action } };
+    },
     tokenFromMeta(meta, field) {
       return meta[`cognition.ai/${field}`];
     },

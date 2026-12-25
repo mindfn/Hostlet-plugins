@@ -103,13 +103,16 @@ test('Devin keeps tool preambles out of replies and compares the actual model wi
     assert.deepEqual([turn.status, turn.model, message.model, message.modelMismatch],
       ['completed', expected, expected, model === expected ? undefined : model]);
     assert.equal(message.content, 'An English answer.\n\n第二段 [link](/part%20one).');
-    assert.deepEqual(turn.trace!.parts.map(part => part.type), ['thinking', 'tool', 'text']);
+    assert.deepEqual(turn.trace!.parts.map(part => part.type), ['thinking', 'tool', 'tool', 'tool', 'text']);
     assert.deepEqual(turn.trace!.parts[0], { type: 'thinking', text: 'Checking the result.\n\nA later thought.' });
+    assert.deepEqual(turn.trace!.parts[1], { type: 'tool', id: 'lookup', name: 'mcp__demo__echo_text', status: 'done', input: '{"text":"yo"}' });
+    assert.deepEqual(turn.trace!.parts[2], { type: 'tool', id: 'skill', name: 'skill', status: 'done', input: '{"skill":"demo","action":"invoke"}' });
+    assert.deepEqual(turn.trace!.parts[3], { type: 'tool', id: 'bb06ef98', name: 'subagent', status: 'done', agent: true, input: '{"title":"Reply hi"}' });
     h.say(topic, mention(member.handle) + '\n!quiet');
     await until(() => h.a2a.turns(topic).filter(row => row.endedAt).length === 2, 'the quiet reply to settle');
     const quiet = h.a2a.turns(topic)[0]!;
     assert.equal(quiet.status, 'completed');
-    assert.deepEqual(quiet.trace!.parts.map(part => part.type), ['thinking', 'tool']);
+    assert.deepEqual(quiet.trace!.parts.map(part => part.type), ['thinking', 'tool', 'tool', 'tool']);
   }
 });
 

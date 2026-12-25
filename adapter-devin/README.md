@@ -3,6 +3,7 @@
 通过 `devin acp` 将 Devin CLI 接入 Hostlet。
 
 - 工具前的说明和被追加输入替代的草稿保存在回合轨迹。最后一段答复进入频道，分块返回的代码与 Markdown 保持原样。
+- 轨迹步骤用 Devin 上报的工具名作标题（如 `exec`、`mcp__hostlet__post_message`、`run_subagent`），不用它的整句描述。
 - 回合元信息显示 Devin 最近确认的模型。配置与实际不同时，回复旁会同时标出两者。
 - 支持运行中追加输入（`append`）与原生 `.agents/skills` 发现。
 - 按目录列举并接管终端里已有的 Devin 会话（筛选空会话、识别进程锁与 PID）；
