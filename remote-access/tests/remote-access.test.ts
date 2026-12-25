@@ -1100,6 +1100,13 @@ test('existing-proxy inspection warns when nginx or Caddy blocks the same-origin
   } } } };
   assert.deepEqual(caddySites(caddy), [{ host: 'hostlet.example.com', port: 8443, upstream: 24180,
     frameWarnings: ['x-frame-options-deny', 'csp-frame-ancestors-none'] }]);
+  const requestOnly = { apps: { http: { servers: {
+    srv: { listen: [':8443'], routes: [{ match: [{ host: ['hostlet.example.com'] }], handle: [
+      { handler: 'headers', request: { set: { 'X-Frame-Options': ['DENY'] } } },
+      { handler: 'reverse_proxy', upstreams: [{ dial: '127.0.0.1:24180' }] },
+    ] }] },
+  } } } };
+  assert.deepEqual(caddySites(requestOnly), [{ host: 'hostlet.example.com', port: 8443, upstream: 24180 }]);
   const read = readInspect(['HOSTLET_SECTION listen', '0.0.0.0:8443', 'HOSTLET_SECTION caddy', JSON.stringify(caddy),
     'HOSTLET_SECTION end'].join('\n'));
   assert.deepEqual(read.sites[0]?.frameWarnings, ['x-frame-options-deny', 'csp-frame-ancestors-none']);

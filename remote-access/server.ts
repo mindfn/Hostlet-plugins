@@ -438,16 +438,17 @@ export function caddySites(config: unknown): ProxySite[] {
     }
     return out;
   };
-  const headerWarnings = (node: unknown, out: string[] = []) => {
-    if (Array.isArray(node)) node.forEach(n => headerWarnings(n, out));
+  const headerWarnings = (node: unknown, out: string[] = [], response = false) => {
+    if (Array.isArray(node)) node.forEach(n => headerWarnings(n, out, response));
     else if (node && typeof node === 'object') {
       const object = node as Record<string, unknown>;
       for (const [key, value] of Object.entries(object)) {
         const lower = key.toLowerCase();
         const values = Array.isArray(value) ? value : [value];
-        if (lower === 'x-frame-options' && values.some(v => typeof v === 'string' && /^\s*deny\s*$/i.test(v))) out.push(FRAME_WARNING_XFO);
-        if (lower === 'content-security-policy' && values.some(v => typeof v === 'string' && /\bframe-ancestors\s+["']?'none'["']?/i.test(v))) out.push(FRAME_WARNING_CSP);
-        headerWarnings(value, out);
+        const nextResponse = lower === 'response' ? true : lower === 'request' ? false : response;
+        if (response && lower === 'x-frame-options' && values.some(v => typeof v === 'string' && /^\s*deny\s*$/i.test(v))) out.push(FRAME_WARNING_XFO);
+        if (response && lower === 'content-security-policy' && values.some(v => typeof v === 'string' && /\bframe-ancestors\s+["']?'none'["']?/i.test(v))) out.push(FRAME_WARNING_CSP);
+        headerWarnings(value, out, nextResponse);
       }
     }
     return [...new Set(out)];
