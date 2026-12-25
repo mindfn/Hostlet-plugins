@@ -322,16 +322,51 @@ export type ProxySite = { host: string; port: number; upstream: number; frameWar
 const FRAME_WARNING_XFO = 'x-frame-options-deny';
 const FRAME_WARNING_CSP = 'csp-frame-ancestors-none';
 
+/** Split nginx directives while respecting quoted semicolons and nested blocks. */
+function topLevelStatements(text: string): string[] {
+  const out: string[] = [];
+  let start = 0, depth = 0, quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote && text[i - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '{') { depth++; continue; }
+    if (ch === '}') { depth--; continue; }
+    if (ch === ';' && depth === 0) {
+      const statement = text.slice(start, i).trim();
+      if (statement) out.push(statement);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail && depth === 0) out.push(tail);
+  return out;
+}
+
+const HEADER_DIRECTIVE = /^(?:add_header\s+([\w-]+)\s+([\s\S]*)|more_set_headers\s+([\s\S]*))$/i;
+
 /** Headers that prevent the same-origin iframe used by the work viewer and previews. */
 export function frameWarnings(text: string): string[] {
   const warnings: string[] = [];
-  if (/\b(?:add_header|more_set_headers)\s+["']?x-frame-options["']?\s+["']?deny\b/i.test(text)) {
-    warnings.push(FRAME_WARNING_XFO);
+  for (const statement of topLevelStatements(text)) {
+    const match = HEADER_DIRECTIVE.exec(statement);
+    if (!match) continue;
+    const name = match[1]?.toLowerCase();
+    const value = match[1] ? match[2]! : match[3]!;
+    if (name === 'x-frame-options' && /(?:^|[\s:"'])deny(?:$|[\s;"'])/i.test(value)) warnings.push(FRAME_WARNING_XFO);
+    if (name === 'content-security-policy' && /\bframe-ancestors\s+(?:'none'|"none"|none)/i.test(value)) warnings.push(FRAME_WARNING_CSP);
+    if (!name && /(?:^|["']?)[\s]*x-frame-options\s*:\s*["']?deny(?:$|[\s"'])/i.test(value)) warnings.push(FRAME_WARNING_XFO);
+    if (!name && /(?:^|["']?)[\s]*content-security-policy\s*:\s*["']?[\s\S]*\bframe-ancestors\s+(?:'none'|"none"|none)/i.test(value)
+      && !/content-security-policy-report-only\s*:/i.test(value)) warnings.push(FRAME_WARNING_CSP);
   }
-  if (/\bcontent-security-policy\b[^\n{}]*\bframe-ancestors\s+(?:'none'|"none"|none)/i.test(text)) {
-    warnings.push(FRAME_WARNING_CSP);
-  }
-  return warnings;
+  return [...new Set(warnings)];
+}
+
+function headerStatements(text: string): string[] {
+  return topLevelStatements(text).filter(statement => /^(?:add_header|more_set_headers)\b/i.test(statement));
 }
 
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/;
@@ -357,6 +392,8 @@ export function nginxSites(text: string): ProxySite[] {
     const m = /\bserver\s+(\S+?)[\s;]/.exec(body), port = m && LOOPBACK.exec(m[1]!)?.[1];
     if (port) upstreams.set(name, Number(port));
   }
+  const httpBody = blocks(clean, 'http')[0]?.body ?? clean;
+  const httpHeaders = headerStatements(httpBody);
   const sites: ProxySite[] = [];
   for (const { body } of blocks(clean, 'server')) {
     const ports = [...body.matchAll(/\blisten\s+([^;]+);/g)].flatMap(([, value]) => {
@@ -365,16 +402,26 @@ export function nginxSites(text: string): ProxySite[] {
     });
     const names = (/\bserver_name\s+([^;]+);/.exec(body)?.[1] ?? '').trim().split(/\s+/)
       .filter(n => n && n !== '_' && n !== 'localhost' && !/[*~]/.test(n));
-    const ups = [...body.matchAll(/\bproxy_pass\s+https?:\/\/([^/;\s]+)/g)].flatMap(([, target]) => {
-      const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
-      return port ? [Number(port)] : [];
-    });
-    const warnings = frameWarnings(body);
-    for (const port of new Set(ports)) for (const upstream of new Set(ups)) {
-      sites.push({ host: names[0] ?? '', port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
+    const serverHeaders = headerStatements(body);
+    const locations = blocks(body, 'location');
+    const routes = locations.length ? locations : [{ name: '', body }];
+    for (const route of routes) {
+      const ups = [...route.body.matchAll(/\bproxy_pass\s+https?:\/\/([^/;\s]+)/g)].flatMap(([, target]) => {
+        const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
+        return port ? [Number(port)] : [];
+      });
+      if (!ups.length) continue;
+      // nginx only inherits add_header when the current level has no add_header at all.
+      const headers = headerStatements(route.body).length ? headerStatements(route.body)
+        : serverHeaders.length ? serverHeaders : httpHeaders;
+      const warnings = /^(?:=\s*)?\/pair(?:\/|$)/.test(route.name) ? [] : frameWarnings(headers.join(';'));
+      for (const port of new Set(ports)) for (const upstream of new Set(ups)) {
+        sites.push({ host: names[0] ?? '', port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
+      }
     }
   }
-  return sites;
+  return sites.filter((site, index) => sites.findIndex(other => other.host === site.host && other.port === site.port
+    && other.upstream === site.upstream && JSON.stringify(other.frameWarnings ?? []) === JSON.stringify(site.frameWarnings ?? [])) === index);
 }
 
 export function caddySites(config: unknown): ProxySite[] {

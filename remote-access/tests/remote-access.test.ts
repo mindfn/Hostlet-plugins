@@ -1046,6 +1046,49 @@ test('existing-proxy inspection warns when nginx or Caddy blocks the same-origin
   assert.deepEqual(nginxSites(nginx), [{ host: 'hostlet.example.com', port: 443, upstream: 24180,
     frameWarnings: ['x-frame-options-deny', 'csp-frame-ancestors-none'] }]);
 
+  const moreHeaders = `http {
+    add_header X-Frame-Options DENY;
+    add_header Content-Security-Policy "default-src 'self';\n      frame-ancestors 'none'";
+    server {
+      listen 443 ssl;
+      server_name inherited.example.com;
+      location / { proxy_pass http://127.0.0.1:24181; }
+    }
+  }`;
+  assert.deepEqual(nginxSites(moreHeaders), [{ host: 'inherited.example.com', port: 443, upstream: 24181,
+    frameWarnings: ['x-frame-options-deny', 'csp-frame-ancestors-none'] }]);
+
+  const moreSet = `server {
+    listen 443 ssl;
+    server_name more.example.com;
+    location / { more_set_headers "X-Frame-Options: DENY"; proxy_pass http://127.0.0.1:24182; }
+  }`;
+  assert.deepEqual(nginxSites(moreSet), [{ host: 'more.example.com', port: 443, upstream: 24182,
+    frameWarnings: ['x-frame-options-deny'] }]);
+
+  const overrides = `server {
+    listen 443 ssl;
+    server_name override.example.com;
+    add_header X-Frame-Options DENY;
+    location / { add_header X-Frame-Options SAMEORIGIN; proxy_pass http://127.0.0.1:24183; }
+  }`;
+  assert.deepEqual(nginxSites(overrides), [{ host: 'override.example.com', port: 443, upstream: 24183 }]);
+
+  const pairOnly = `server {
+    listen 443 ssl;
+    server_name pair.example.com;
+    location /pair { add_header X-Frame-Options DENY; proxy_pass http://127.0.0.1:24184; }
+  }`;
+  assert.deepEqual(nginxSites(pairOnly), [{ host: 'pair.example.com', port: 443, upstream: 24184 }]);
+
+  const reportOnly = `server {
+    listen 443 ssl;
+    server_name report.example.com;
+    add_header Content-Security-Policy-Report-Only "frame-ancestors 'none'";
+    location / { proxy_pass http://127.0.0.1:24185; }
+  }`;
+  assert.deepEqual(nginxSites(reportOnly), [{ host: 'report.example.com', port: 443, upstream: 24185 }]);
+
   const caddy = { apps: { http: { servers: {
     srv: { listen: [':8443'], routes: [{ match: [{ host: ['hostlet.example.com'] }], handle: [
       { handler: 'headers', response: { set: {
