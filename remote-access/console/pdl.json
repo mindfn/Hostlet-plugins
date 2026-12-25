@@ -759,7 +759,7 @@
    "serverMode": "服务器类型",
    "modeDeploy": "空服务器（自动部署）",
    "modeAttach": "已有反代（只转发）",
-   "attachGuide": "输入 SSH 命令后点 ✓，插件会读取 nginx 或 Caddy 配置，回填对外地址和回环端口。找不到匹配项时会建议公网 IP 和空闲端口。插件不改服务器配置。反代需关闭响应缓冲，非 443 端口须保留含端口号的原始 Host。",
+   "attachGuide": "输入 SSH 命令后点 ✓，插件会读取 nginx 或 Caddy 配置，回填对外地址和回环端口。找不到匹配项时会建议公网 IP 和空闲端口。插件不改服务器配置。反代需关闭响应缓冲，非 443 端口须保留含端口号的原始 Host。控制台的产物查看器和预览框依赖同源 iframe，请勿设置 X-Frame-Options: DENY 或 CSP frame-ancestors 'none'；需要加固时使用 SAMEORIGIN 或 frame-ancestors 'self'。",
    "proxyHost": "对外地址（域名或 IP）",
    "proxyPort": "服务器回环端口",
    "attach": "登记服务器",
@@ -772,7 +772,9 @@
    "proxyFound": "已从反代配置读出：{0} → 127.0.0.1:{1}",
    "proxyMissing": "反代里还没有转到空闲回环端口的 HTTPS 站点。请在反代里把 {0} 转到 127.0.0.1:{1}（关闭响应缓冲），再点连接。",
    "proxyChecked": "已登录服务器。",
-   "proxyNoHost": "反代里还没有转到空闲回环端口的 HTTPS 站点，也没能读出服务器的公网 IP。请手动填写对外地址，并在反代里把它转到 127.0.0.1:{1}（关闭响应缓冲）。"
+   "proxyNoHost": "反代里还没有转到空闲回环端口的 HTTPS 站点，也没能读出服务器的公网 IP。请手动填写对外地址，并在反代里把它转到 127.0.0.1:{1}（关闭响应缓冲）。",
+   "proxyXFrameWarning": "警告：反代设置了 X-Frame-Options: DENY，控制台产物查看器和预览框会白屏。请改为 SAMEORIGIN。",
+   "proxyCspWarning": "警告：反代 CSP 设置了 frame-ancestors 'none'，控制台产物查看器和预览框会白屏。请改为 frame-ancestors 'self'。"
   },
   "en": {
    "title": "Remote access",
@@ -876,7 +878,7 @@
    "serverMode": "Server type",
    "modeDeploy": "Blank server (auto deploy)",
    "modeAttach": "Existing proxy (forward only)",
-   "attachGuide": "Enter the SSH command and select ✓ to fill in the public address and loopback port from nginx or Caddy. If no site matches, the plugin suggests a public IP and a free port. It makes no server changes. Disable response buffering for live updates. On ports other than 443, keep the original Host header including the port.",
+   "attachGuide": "Enter the SSH command and select ✓ to fill in the public address and loopback port from nginx or Caddy. If no site matches, the plugin suggests a public IP and a free port. It makes no server changes. Disable response buffering for live updates. On ports other than 443, keep the original Host header including the port. The work viewer and previews use a same-origin iframe. Do not set X-Frame-Options: DENY or CSP frame-ancestors 'none'. Use SAMEORIGIN or frame-ancestors 'self' if you need this protection.",
    "proxyInspect": "Read proxy settings and fill in the fields",
    "proxyHost": "Public address (host or IP)",
    "proxyPort": "Server loopback port",
@@ -889,7 +891,9 @@
    "proxyFound": "Read from the proxy: {0} → 127.0.0.1:{1}",
    "proxyMissing": "No HTTPS site of the proxy forwards to a free loopback port yet. Have it forward {0} to 127.0.0.1:{1} (buffering off), then connect.",
    "proxyChecked": "Signed in to the server. ",
-   "proxyNoHost": "No HTTPS site of the proxy forwards to a free loopback port, and the server's public IP could not be read. Enter the public address yourself and have the proxy forward it to 127.0.0.1:{1} (buffering off)."
+   "proxyNoHost": "No HTTPS site of the proxy forwards to a free loopback port, and the server's public IP could not be read. Enter the public address yourself and have the proxy forward it to 127.0.0.1:{1} (buffering off).",
+   "proxyXFrameWarning": "Warning: the proxy sets X-Frame-Options: DENY. The work viewer and previews will be blank. Change it to SAMEORIGIN.",
+   "proxyCspWarning": "Warning: the proxy CSP sets frame-ancestors 'none'. The work viewer and previews will be blank. Change it to frame-ancestors 'self'."
   }
  }
 }

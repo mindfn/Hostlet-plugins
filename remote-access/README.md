@@ -24,6 +24,8 @@
 | 局域网 | 选择本机网卡地址，同网手机通过 HTTP 访问。只在可信网络使用，HTTP 下无离线页。 |
 | 公网服务器 | 使用可免交互登录的 SSH。空 Linux 服务器可经确认安装 Caddy 和证书，需要可用的 80、443 端口和管理员权限。已有 nginx/Caddy 时可只设置 SSH 反向转发，接入原 HTTPS 地址。 |
 
+已有反代的 HTTPS 响应头必须允许控制台的同源 iframe。`/works/view.html` 查看器和产物预览框依赖它们嵌入控制台页面。不要设置 `X-Frame-Options: DENY` 或 `Content-Security-Policy: frame-ancestors 'none'`，否则远程打开产物会白屏。需要加固时使用 `X-Frame-Options: SAMEORIGIN` 或 `frame-ancestors 'self'`。设置页的只读检查会对命中的 nginx/Caddy 站点给出非阻塞告警。
+
 SSH 或 `cloudflared` 进程在网络波动、休眠唤醒等瞬态异常下退出时，插件保持本机网关端口并按指数退避（2 秒起、上限 60 秒、稳定连接 60 秒后重置）自动重连，设置页可随时「立即重连」或「断开通道」；遇到 SSH 认证被拒、主机指纹校验失败或缺少凭据等永久性错误时自动停止重连并提示排查。
 
 ## 配对与排查
@@ -39,6 +41,8 @@ SSH 或 `cloudflared` 进程在网络波动、休眠唤醒等瞬态异常下退�
 ## English
 
 Install this directory or its `npm pack` archive in the local Hostlet console on Node.js 24+. Open **Settings → Remote access**. Choose a trusted LAN (HTTP), a Cloudflare tunnel (requires cloudflared), or your own HTTPS server over SSH. The channel starts off on a fresh installation. Keep the core port private. Unexpected SSH or `cloudflared` exits automatically reconnect with exponential backoff (2s up to 60s, reset after 60s of stability), while permanent authentication or host-key errors stop retrying until fixed.
+
+An existing HTTPS proxy must allow the same-origin iframe used by `/works/view.html` and artifact previews. Do not set `X-Frame-Options: DENY` or `Content-Security-Policy: frame-ancestors 'none'`, or remote artifact pages will be blank. Use `X-Frame-Options: SAMEORIGIN` or `frame-ancestors 'self'` when you need this protection. The read-only inspection in Settings gives a non-blocking warning for matching nginx/Caddy sites.
 
 **Paired devices have full owner permissions.** Scan the QR code, then enter the five-minute pairing code and optional passphrase. For an iOS Home Screen app, add the HTTPS page to the Home Screen before entering the code. Revoke lost devices in Settings.
 

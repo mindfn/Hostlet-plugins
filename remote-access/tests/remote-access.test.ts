@@ -1034,6 +1034,34 @@ http {
   assert.equal(read.sites.length, 3);
 });
 
+test('existing-proxy inspection warns when nginx or Caddy blocks the same-origin iframe', async () => {
+  const { nginxSites, caddySites, readInspect } = await import('../server.ts');
+  const nginx = `server {
+    listen 443 ssl;
+    server_name hostlet.example.com;
+    add_header X-Frame-Options "DENY" always;
+    add_header Content-Security-Policy "default-src 'self'; frame-ancestors 'none'" always;
+    location / { proxy_pass http://127.0.0.1:24180; }
+  }`;
+  assert.deepEqual(nginxSites(nginx), [{ host: 'hostlet.example.com', port: 443, upstream: 24180,
+    frameWarnings: ['x-frame-options-deny', 'csp-frame-ancestors-none'] }]);
+
+  const caddy = { apps: { http: { servers: {
+    srv: { listen: [':8443'], routes: [{ match: [{ host: ['hostlet.example.com'] }], handle: [
+      { handler: 'headers', response: { set: {
+        'X-Frame-Options': ['DENY'],
+        'Content-Security-Policy': ["default-src 'self'; frame-ancestors 'none'"] },
+      } },
+      { handler: 'reverse_proxy', upstreams: [{ dial: '127.0.0.1:24180' }] },
+    ] }] },
+  } } } };
+  assert.deepEqual(caddySites(caddy), [{ host: 'hostlet.example.com', port: 8443, upstream: 24180,
+    frameWarnings: ['x-frame-options-deny', 'csp-frame-ancestors-none'] }]);
+  const read = readInspect(['HOSTLET_SECTION listen', '0.0.0.0:8443', 'HOSTLET_SECTION caddy', JSON.stringify(caddy),
+    'HOSTLET_SECTION end'].join('\n'));
+  assert.deepEqual(read.sites[0]?.frameWarnings, ['x-frame-options-deny', 'csp-frame-ancestors-none']);
+});
+
 test('existing-proxy attach fills a blank address and port from the proxy, or offers the public IP and a free port', integration, async t => {
   const { home, bin } = await fixture(t);
   const ctl = testDirectory('ssh-inspect-');

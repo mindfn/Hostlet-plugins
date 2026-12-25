@@ -317,7 +317,22 @@ echo "HOSTLET_SECTION end"
 `;
 
 /** One HTTPS site of the server's proxy that forwards to a loopback port: host is '' when it answers any name. */
-export type ProxySite = { host: string; port: number; upstream: number };
+export type ProxySite = { host: string; port: number; upstream: number; frameWarnings?: string[] };
+
+const FRAME_WARNING_XFO = 'x-frame-options-deny';
+const FRAME_WARNING_CSP = 'csp-frame-ancestors-none';
+
+/** Headers that prevent the same-origin iframe used by the work viewer and previews. */
+export function frameWarnings(text: string): string[] {
+  const warnings: string[] = [];
+  if (/\b(?:add_header|more_set_headers)\s+["']?x-frame-options["']?\s+["']?deny\b/i.test(text)) {
+    warnings.push(FRAME_WARNING_XFO);
+  }
+  if (/\bcontent-security-policy\b[^\n{}]*\bframe-ancestors\s+(?:'none'|"none"|none)/i.test(text)) {
+    warnings.push(FRAME_WARNING_CSP);
+  }
+  return warnings;
+}
 
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/;
 const portOf = (address: string) => { const m = /(?:^|:)(\d+)$/.exec(address.trim()); return m ? Number(m[1]) : undefined; };
@@ -354,7 +369,10 @@ export function nginxSites(text: string): ProxySite[] {
       const port = LOOPBACK.exec(target!)?.[1] ?? upstreams.get(target!);
       return port ? [Number(port)] : [];
     });
-    for (const port of new Set(ports)) for (const upstream of new Set(ups)) sites.push({ host: names[0] ?? '', port, upstream });
+    const warnings = frameWarnings(body);
+    for (const port of new Set(ports)) for (const upstream of new Set(ups)) {
+      sites.push({ host: names[0] ?? '', port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
+    }
   }
   return sites;
 }
@@ -373,11 +391,28 @@ export function caddySites(config: unknown): ProxySite[] {
     }
     return out;
   };
+  const headerWarnings = (node: unknown, out: string[] = []) => {
+    if (Array.isArray(node)) node.forEach(n => headerWarnings(n, out));
+    else if (node && typeof node === 'object') {
+      const object = node as Record<string, unknown>;
+      for (const [key, value] of Object.entries(object)) {
+        const lower = key.toLowerCase();
+        const values = Array.isArray(value) ? value : [value];
+        if (lower === 'x-frame-options' && values.some(v => typeof v === 'string' && /^\s*deny\s*$/i.test(v))) out.push(FRAME_WARNING_XFO);
+        if (lower === 'content-security-policy' && values.some(v => typeof v === 'string' && /\bframe-ancestors\s+["']?'none'["']?/i.test(v))) out.push(FRAME_WARNING_CSP);
+        headerWarnings(value, out);
+      }
+    }
+    return [...new Set(out)];
+  };
   for (const s of Object.values(servers)) {
     const ports = new Set(((s?.listen ?? [':443']) as string[]).map(portOf).filter((p): p is number => !!p && p !== 80));
     for (const route of (s?.routes ?? []) as { match?: { host?: string[] }[] }[]) {
       const host = (route.match ?? []).flatMap(m => m.host ?? []).find(h => !/[*{]/.test(h)) ?? '';
-      for (const port of ports) for (const upstream of new Set(dials(route))) sites.push({ host, port, upstream });
+      const warnings = headerWarnings(route);
+      for (const port of ports) for (const upstream of new Set(dials(route))) {
+        sites.push({ host, port, upstream, ...(warnings.length ? { frameWarnings: warnings } : {}) });
+      }
     }
   }
   return sites;

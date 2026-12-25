@@ -429,7 +429,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       try { return host ? server.publicHost(site.port === 443 ? host : host + ':' + site.port, hostname) : ''; } catch { return ''; }
     };
     const sites = found.sites.filter(site => !found.listening.has(site.upstream))
-      .map(site => ({ hostname: address(site), remotePort: site.upstream })).filter(site => site.hostname);
+      .map(site => ({ hostname: address(site), remotePort: site.upstream, warnings: site.frameWarnings })).filter(site => site.hostname);
     let spare = server.remotePort();
     for (let n = 0; n < 50 && found.listening.has(spare); n++) spare = server.remotePort();
     return { sites, ip, spare };
@@ -440,8 +440,9 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     await server.probe(args, dir);
     const { sites, ip, spare } = await suggest(args);
     const site = sites[0];
-    return { hostname: site?.hostname ?? (ip ? server.publicHost(ip, hostname) : ''), remotePort: site?.remotePort ?? spare,
+    const result = { hostname: site?.hostname ?? (ip ? server.publicHost(ip, hostname) : ''), remotePort: site?.remotePort ?? spare,
       detected: !!site, sites };
+    return site?.warnings?.length ? { ...result, warnings: site.warnings } : result;
   }
   // A server whose own reverse proxy already forwards a hostname (or public IP / custom HTTPS port) to a loopback port:
   // check login and that port, then remember it. Nothing on the server is changed. A blank address or port is filled

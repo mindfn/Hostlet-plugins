@@ -220,8 +220,13 @@ export default function (ui) {
   // An existing reverse proxy: checking the SSH command (✓) signs in, reads the proxy configuration (read only) and
   // fills the public address and a free loopback port, saying whether the proxy already forwards there.
   // What the reading found: the matching proxy site, what to forward, or (no site and no public IP) what to fill in.
-  const proxyText = found => !found.hostname ? t('proxyNoHost', '', found.remotePort)
-    : t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort);
+  const proxyText = found => {
+    const text = !found.hostname ? t('proxyNoHost', '', found.remotePort)
+      : t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort);
+    const warnings = (found.warnings || []).map(key => key === 'x-frame-options-deny'
+      ? t('proxyXFrameWarning') : key === 'csp-frame-ancestors-none' ? t('proxyCspWarning') : '').filter(Boolean);
+    return warnings.length ? text + ' ' + warnings.join(' ') : text;
+  };
   async function inspectProxy({ v }) {
     if (inspection || isBusy()) return;
     const command = String(v ?? '').trim();
