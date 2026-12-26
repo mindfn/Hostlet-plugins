@@ -61,16 +61,14 @@ function tarFile(buffer, wanted) {
 async function validatePublishedPackage({ published, local, manifest, fetchImpl }) {
   const localHostlet = typeof local.engines?.hostlet === 'string' && local.engines.hostlet.trim() ? local.engines.hostlet.trim() : undefined;
   const manifestHostlet = manifest.hostlet;
-  if (localHostlet && manifestHostlet && localHostlet !== manifestHostlet) {
+  const sameVersion = local.version === published.version;
+  if (sameVersion && localHostlet && manifestHostlet && localHostlet !== manifestHostlet) {
     throw new Error(`Hostlet range mismatch for ${local.name}: package.json=${localHostlet}, plugin.yaml=${manifest.hostlet}`);
   }
   const publishedHostlet = typeof published.engines?.hostlet === 'string' && published.engines.hostlet.trim() ? published.engines.hostlet.trim() : undefined;
   if (!publishedHostlet) return undefined;
-  if (!localHostlet || !manifestHostlet || publishedHostlet !== localHostlet || publishedHostlet !== manifestHostlet) {
-    throw new Error(`Published Hostlet range mismatch for ${local.name}`);
-  }
   const tarballUrl = published.dist?.tarball;
-  if (!tarballUrl) return;
+  if (!tarballUrl) throw new Error(`Published npm metadata for ${local.name} has no tarball URL`);
   const response = await fetchImpl(tarballUrl, { signal: AbortSignal.timeout(20_000) });
   if (!response.ok) throw new Error(`npm tarball for ${local.name}: HTTP ${response.status}`);
   const archive = Buffer.from(await response.arrayBuffer());
@@ -81,15 +79,19 @@ async function validatePublishedPackage({ published, local, manifest, fetchImpl 
     throw new Error(`Published package identity mismatch for ${local.name}`);
   }
   const tarHostlet = publishedPackage.engines?.hostlet;
-  if (tarHostlet !== localHostlet) {
+  if (tarHostlet !== publishedHostlet) {
     throw new Error(`Published package Hostlet range mismatch for ${local.name}`);
   }
   const manifestText = tarFile(archive, 'plugin.yaml')?.toString('utf8');
   if (!manifestText) throw new Error(`Published npm tarball for ${local.name} has no plugin.yaml`);
   const publishedManifest = readManifestMeta(manifestText);
-  if (publishedManifest.hostlet !== manifestHostlet) {
+  if (publishedManifest.hostlet !== publishedHostlet) {
     throw new Error(`Published plugin.yaml Hostlet range mismatch for ${local.name}`);
   }
+  if (sameVersion && (localHostlet !== publishedHostlet || manifestHostlet !== publishedHostlet)) {
+    throw new Error(`Published Hostlet range mismatch for ${local.name}`);
+  }
+  return publishedHostlet;
 }
 
 function inside(rel) {
