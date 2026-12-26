@@ -414,8 +414,8 @@ test('external adapter-devin registers capabilities, exposes isolated managed ac
   });
   const { h, entry, wasBuiltin } = await installedHost(t);
   const adapters = await (await fetch(`${h.host.url}/api/adapters`)).json() as {
-    name: string; icon?: string;
-    memberTemplate?: { name: string; options?: Record<string, unknown> };
+    name: string; title: string; icon?: string;
+    memberTemplate?: { name?: string; options?: Record<string, unknown> };
     capabilities: { quota: boolean; sessions: boolean; append: boolean; accountMethods?: { id: string; name: string }[] };
   }[];
   const devin = adapters.find((adapter) => adapter.name === 'devin');
@@ -425,7 +425,7 @@ test('external adapter-devin registers capabilities, exposes isolated managed ac
   assert.equal(devin.capabilities.append, true);
   assert.deepEqual(devin.capabilities.accountMethods, [{ id: 'login', name: 'Devin 登录' }]);
   assert.equal(devin.icon, '/clients/devin.svg');
-  assert.equal(devin.memberTemplate?.name, 'Cog');
+  assert.equal(devin.memberTemplate?.name ?? devin.title, 'Devin');
   assert.equal(devin.memberTemplate?.options?.handoffAt, 0.85);
 
   const post = async (path: string, body: object) => {
