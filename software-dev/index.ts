@@ -4,8 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { address, ArgsError, errorText, HttpError, log, object, OWNER_ID, Phase, readJson, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Card, ExternalPluginContext, FromSchema, Home, Plugin, ReviewMergedEvent, ReviewRecord, SignField } from 'hostlet/sdk';
 import { originalApproval } from './src/approval.ts';
-import { ancestor, branchRef, commitOf } from './src/git-sync.ts';
-import { candidates, main, oid, originMain, publishedAt, refAt, refLocked, refLogSize, sawUpdate, within } from './src/git.ts';
+import { ancestor, branchRef, candidates, commitOf, main, oid, originMain, publishedAt, refAt, refLocked, refLogSize, sawUpdate, within } from './src/git.ts';
 import type { Repository } from './src/git.ts';
 import { principlesFor } from './src/principles.ts';
 import { locate, repositoryScope, unmoved } from './src/scope.ts';
@@ -70,8 +69,8 @@ const sameUpdate = (a: Update, b: Omit<Update, 'card'>) => a.repo === b.repo && 
 const reviewKey = (repo: string, branch: string, commit: string) => JSON.stringify([repo, branch, commit]);
 const requestOf = ({ dir, branch, commit, plan, reviewer, fixes, supersedes }: Request): Request =>
   ({ dir, branch, commit, plan, reviewer, ...(fixes ? { fixes } : {}), ...(supersedes ? { supersedes } : {}) });
-const commitAt = (dir: string, ref: string) => {
-  const found = commitOf(dir, ref);
+const commitAt = async (dir: string, ref: string) => {
+  const found = await commitOf(dir, ref);
   if (!found) throw new ArgsError(`无法把 ${ref} 解析成完整的 Git 提交号`);
   return found;
 };
@@ -223,20 +222,30 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           content: principlesFor(true, ctx.runtime.has('i18n') ? ctx.get('i18n').lang() : undefined),
         }),
       });
+      /** Who asks for a review, and in which repository. */
+      const asking = ({ dir }: Request, caller: Caller, inputs?: readonly unknown[]) => {
+        if (inputs?.length) throw new ArgsError('复核提请须先给出完整参数');
+        if (!caller.member) throw new HttpError(403, '请从成员所在主题提请复核');
+        return { member: caller.member, repo: scoped(dir, caller) };
+      };
       ctx.effect(entry.group('review', '记录代码复核、查询签名和确认本地 Git 合入'));
       ctx.effect(entry.op({
         name: requestName, about: '请一位跨系列成员复核候选提交。通过后可用于本地 Git 合入。',
         input: requestInput, http: ['POST', '/api/plugins/review/request'], agent: 'approve',
+        // What only Git can tell is asked once, when a member asks for the review. From then on the request names its
+        // commits in full, and everything that judges it again reads files and the ledger only.
+        async resolve(args, caller, inputs) {
+          const { repo } = asking(args, caller, inputs);
+          const target = await branchRef(repo.dir, args.branch);
+          const commit = await commitAt(repo.dir, args.commit);
+          const fixes = args.fixes && { ...args.fixes, commit: await commitAt(repo.dir, args.fixes.commit) };
+          if (fixes && !await ancestor(repo.dir, fixes.commit, target)) throw new ArgsError('fixes.commit 必须已合入目标分支');
+          unmoved(repo, scoped(args.dir, caller));
+          return { ...args, dir: repo.dir, commit, ...(fixes ? { fixes } : {}) };
+        },
         normalize(args, caller, inputs) {
-          if (inputs?.length) throw new ArgsError('复核提请须先给出完整参数');
-          if (!caller.member) throw new HttpError(403, '请从成员所在主题提请复核');
-          const repo = scoped(args.dir, caller);
-          const commit = commitAt(repo.dir, args.commit);
-          const target = branchRef(repo.dir, args.branch);
-          const fixes = args.fixes && { ...args.fixes, commit: commitAt(repo.dir, args.fixes.commit) };
-          if (fixes && (!commitOf(repo.dir, target) || !ancestor(repo.dir, fixes.commit, target))) {
-            throw new ArgsError('fixes.commit 必须已合入目标分支');
-          }
+          const { repo, member } = asking(args, caller, inputs), { commit, fixes } = args;
+          if (!oid.test(commit) || (fixes && !oid.test(fixes.commit))) throw new ArgsError('复核提请须先解析出完整提交号');
           const plans = ctx.when('plans');
           if (!plans || !ctx.when('cards') || !ctx.when('models')) throw new ArgsError('复核需要启用规划、卡片和模型服务');
           if (!plans.source(args.plan)) throw new ArgsError('找不到这条规划');
@@ -244,14 +253,14 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           if (related.some((row) => row.commit === commit && status(row) === 'rejected')) {
             throw new HttpError(409, '这份提交已被打回，请修改并用新的提交提审');
           }
-          const normalized = { ...args, dir: repo.dir, commit, ...(fixes ? { fixes } : {}) };
+          const normalized = { ...args, dir: repo.dir };
           if (args.supersedes) {
             const prior = related.find((row) => row.card === args.supersedes && row.plan === args.plan);
             const state = prior && status(prior);
             const card = prior && cardOf(prior.card);
             const retry = prior && state === 'approved' && card?.state === 'answered' && card.answer?.approved
               && card.outcome?.ok === false && !card.outcome.unconfirmed
-              && prior.topicId === caller.topicId && prior.author === caller.member.id
+              && prior.topicId === caller.topicId && prior.author === member.id
               && isDeepStrictEqual(normalized, { ...requestOf(prior), supersedes: prior.card });
             if (!retry && state !== 'rejected' && state !== 'revoked') {
               throw new ArgsError('supersedes 须指向同仓库同规划中打回或撤销的卡，或在原主题按原参数重提本人获准但执行失败的卡');
@@ -260,10 +269,17 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           if (!caller.approved) {
             const accepted = byCommit(repo, args.branch, commit);
             if (accepted) throw new HttpError(409, `这份提交已通过复核（${accepted.card}）`);
-            const pending = related.find((row) => row.commit === commit && row.branch === args.branch && status(row) === 'pending'
+            const same = related.filter((row) => row.commit === commit && row.branch === args.branch);
+            // Approved, while its run still asks Git. The host always reports how that ended, so this passes by itself.
+            const running = same.find((row) => {
+              const card = cardOf(row.card);
+              return status(row) === 'approved' && card && !card.outcome;
+            });
+            if (running) throw new HttpError(409, `这份提交刚获批准，正在确认（${running.card}），请稍候查看原卡结果`);
+            const pending = same.find((row) => status(row) === 'pending'
               && cardOf(row.card)?.state === 'pending' && (cardOf(row.card)?.expiresAt ?? Infinity) > Date.now());
             if (pending) {
-              if (pending.author !== caller.member.id || !isDeepStrictEqual(normalized, requestOf(pending))) {
+              if (pending.author !== member.id || !isDeepStrictEqual(normalized, requestOf(pending))) {
                 throw new HttpError(409, `这份提交已在等复核（${pending.card}），请在原卡处理`);
               }
             }
@@ -274,12 +290,12 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         signers: ({ reviewer }) => [reviewer],
         sign: { members: 1, onReject: 'reject', ownerInbox: false, fields },
         grant: ({ dir, branch, commit }) => ({ key: reviewKey(locate(dir).key, branch, commit), label: commit, once: true }),
-        stale: ({ dir, commit }) => commitOf(dir, commit) === commit ? undefined : '候选提交已经不在了',
         approval: ({ dir, branch, commit, plan }) => ({
           title: '复核候选提交', target: `${dir} → ${branch} · ${commit}`,
           impact: `通过后允许合入该提交。关联规划 ${address.item('plans', plan)}`,
         }),
-        run(args, caller) {
+        async run(args, caller) {
+          const there = await commitOf(args.dir, args.commit) === args.commit;
           const cards = ctx.when('cards');
           if (!cards) throw new ArgsError('卡片服务不可用，无法核对复核签名');
           const source = originalApproval(cards, caller);
@@ -289,6 +305,7 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
               || !isDeepStrictEqual(args, requestOf(row)) || !signed(row, source.card)) {
             throw new HttpError(409, '复核须由原审批卡执行');
           }
+          if (!there) throw new HttpError(409, '候选提交已经不在仓库里，这次复核不生效');
         },
       }));
       ctx.effect(entry.op({
