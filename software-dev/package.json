@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/software-dev",
-  "version": "0.1.0-alpha.9",
+  "version": "0.1.0-alpha.10",
   "description": "Multi-member software engineering: cross-family review signatures and a local Git merge gate.",
   "license": "MIT",
   "type": "module",

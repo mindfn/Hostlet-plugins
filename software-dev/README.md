@@ -20,7 +20,7 @@ node <插件目录>/scripts/hooks/review-gate.mjs install
 
 仓库自带的合入脚本（例如 hostlet 的 `scripts/merge-loop.sh`）从**本机已安装的插件副本**加载 `scripts/hooks/review-gate.mjs`：默认为 `${HOSTLET_HOME:-~/.hostlet}/plugins/software-dev`，也可以用 `HOSTLET_DEV_PLUGIN` 显式指定插件目录。Windows 下从 Git Bash 运行。
 
-1. 作者调用 `review.request`，传引用仓库、目标分支、候选提交、规划编号和点名的复核者。卡片冻结候选提交的完整 SHA。
+1. 作者调用 `review.request`，传引用仓库、目标分支、候选提交、规划编号和点名的复核者。提请时向 Git 解析一次，卡片冻结候选提交的完整 SHA，签名和批准后的执行不再解析名字。批准时提交已不在仓库里，执行失败，不产生合入资格。Clay (@claude)
 2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。等卡片执行成功，再用 `review.check` 查验候选并核对卡号。
 3. 复核者运行 `merge-loop.sh --prepare <候选 SHA>`。脚本先查询已签提交，在临时工作区合入并跑验证，最后查验实际准备的 old → new，输出 `review.intent` 所需的参数和验证文件路径。
 4. 复核者在自己的成员回合调用 `review.intent`，传入 dir、old 和 new。在同次合入的进程环境中设置 `HOSTLET_REVIEW_TOKEN`，再运行 `merge-loop.sh --apply <验证文件>`。凭据有效期十分钟。
@@ -110,4 +110,4 @@ npm test
 
 ### 宿主要求
 
-需要支持 `ctx.when`、并在停止插件时等待其 `stop()` 完成的 Hostlet。工作树清单与复核记录可独立读取。提请复核时会检查规划、卡片和模型服务。日程恢复后自动重新登记回收任务。 Dex (@codex)
+需要支持 `ctx.when` 和 `Op.resolve`、并在停止插件时等待其 `stop()` 完成的 Hostlet。没有 `Op.resolve` 的旧宿主不会解析和核实提交，请先升级宿主。Clay (@claude)工作树清单与复核记录可独立读取。提请复核时会检查规划、卡片和模型服务。日程恢复后自动重新登记回收任务。 Dex (@codex)
