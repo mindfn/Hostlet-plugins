@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/adapter-devin",
   "version": "0.1.0-alpha.9",
+  "description": "Connects the Devin CLI over ACP with mid-turn append, external session resume, isolated managed accounts, and quota probing.",
   "license": "MIT",
   "type": "module",
   "files": [

@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/github",
   "version": "0.1.0-alpha.14",
+  "description": "Browse GitHub pull requests and issues and route updates to a tracking topic.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -18,5 +19,15 @@
   "homepage": "https://hostlet.dev",
   "bugs": {
     "url": "https://github.com/mindfn/Hostlet-plugins/issues"
-  }
+  },
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "src",
+    "console",
+    "skills",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ]
 }

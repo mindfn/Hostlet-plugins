@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/computer-use",
   "version": "0.2.0-alpha.2",
+  "description": "Inspect and operate the macOS desktop through owner-approved Hostlet actions.",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -10,7 +11,8 @@
     "bin/desktop",
     "skills",
     "README.md",
-    "icon.svg"
+    "icon.svg",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=24"

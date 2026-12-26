@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/weixin",
   "version": "0.1.0-alpha.8",
+  "description": "Bridge personal WeChat conversations to Hostlet topics for two-way messaging.",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -10,6 +11,7 @@
     "plugin.yaml",
     "icon.svg",
     "skills",
+    "README.md",
     "LICENSE"
   ],
   "scripts": {

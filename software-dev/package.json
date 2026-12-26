@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/software-dev",
   "version": "0.1.0-alpha.9",
+  "description": "Multi-member software engineering: cross-family review signatures and a local Git merge gate.",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -10,7 +11,8 @@
     "scripts",
     "README.md",
     "skills",
-    "icon.svg"
+    "icon.svg",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=24"

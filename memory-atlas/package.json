@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/memory-atlas",
   "version": "0.1.0-alpha.13",
+  "description": "Provide notes-backed cognitive graph memory with entity aliases, read-only people views, and local semantic search.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -18,5 +19,18 @@
   "homepage": "https://hostlet.dev",
   "bugs": {
     "url": "https://github.com/mindfn/Hostlet-plugins/issues"
-  }
+  },
+  "files": [
+    "plugin.yaml",
+    "icon.svg",
+    "index.ts",
+    "src",
+    "console",
+    "web",
+    "skills",
+    "embed.py",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ]
 }

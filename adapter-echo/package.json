@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/adapter-echo",
   "version": "0.1.0-alpha.4",
+  "description": "Zero-model test adapter that echoes input and supports !say / !tool / !ask / !fail / !context / !key directives for trying and testing Hostlet workflows.",
   "license": "MIT",
   "type": "module",
   "files": [

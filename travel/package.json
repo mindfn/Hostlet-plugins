@@ -1,6 +1,7 @@
 {
   "name": "@hostlet-plugins/travel",
   "version": "0.1.0-alpha.11",
+  "description": "Travel itinerary planner with Amap, Google Maps, Open-Meteo, interactive map, table/swimlane views, and mobile map sync.",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -13,7 +14,7 @@
     "skills",
     "scripts",
     "README.md",
-    "icon.svg"
+    "LICENSE"
   ],
   "engines": {
     "node": ">=24"

@@ -17,7 +17,7 @@
 | [协作开发](software-dev/) `software-dev` | `@hostlet-plugins/software-dev` | 由不同模型系列的成员交叉复核并签名，配合本地 Git 快进合入门禁 | Git（需支持 `merge-tree --write-tree`） |
 | [旅行与地图规划](travel/) `travel` | `@hostlet-plugins/travel` | 接入高德、Google Maps 和 Open-Meteo，提供交互地图、行程总表、5 泳道日程和手机地图导出 | 高德或 Google Maps API Key（天气不需要） |
 | [语音输入与朗读](voice/) `voice` | `@hostlet-plugins/voice` | 在输入框旁录音转文字（带术语表校准）、朗读消息；成员也可调用转写和朗读 | macOS 系统语音（内置）；本地模型需 `uv` 或 Python；云端服务需 API 密钥 |
-| [认知图谱记忆](memory-atlas/) `memory-atlas` | `@hostlet-plugins/memory-atlas` | 可选记忆引擎：从出处整理人物画像、实体别名、事件时间线和知识图谱；已并入原 `memory-embed` 的本地语义检索与混合检索 | 无；本地嵌入模型需 `uv` 或 Python（Apple Silicon 可用 MLX） |
+| [认知图谱记忆](memory-atlas/) `memory-atlas` | `@hostlet-plugins/memory-atlas` | 可选认知图谱记忆引擎，以笔记为唯一事实源，提供实体别名、人物只读视图与本地语义 / 混合检索（原 `memory-embed` 已并入） | 无；本地嵌入模型需 `uv` 或 Python（Apple Silicon 可用 MLX） |
 | [飞书 / Lark](feishu/) `feishu` | `@hostlet-plugins/feishu` | 把飞书或 Lark 会话接到 Hostlet 主题，双向收发文本、图片和文件 | 飞书或 Lark 账号（扫码创建应用） |
 | [微信个人号](weixin/) `weixin` | `@hostlet-plugins/weixin` | 扫码连接微信私聊，在当前主题双向收发文本、图片和文件 | 微信账号 |
 | [Devin 适配器](adapter-devin/) `adapter-devin` | `@hostlet-plugins/adapter-devin` | 通过 `devin acp` 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询 | 本机已安装 `devin` CLI |
