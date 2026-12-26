@@ -242,20 +242,23 @@ function readPluginSettingsFile({ configFile, env = process.env, primaryConfigPa
     return { path: target, ...res };
   }
 
-  const primary = primaryConfigPath
-    ? resolve(primaryConfigPath)
-    : join(dirname(dirname(SELF_PATH)), 'settings.json');
-  const first = safeReadJson(primary);
-  // Only fall back to HOSTLET_HOME when the primary implicit settings.json is missing (ENOENT).
-  if (first.status !== 'missing') {
-    return { path: primary, ...first };
+  // Hosts from alpha.11 on keep a plugin's settings in data/<id>/, earlier ones next to its code. The home this copy
+  // is installed in comes before HOSTLET_HOME. The first file that exists decides, even when it cannot be read.
+  const pluginDir = dirname(dirname(SELF_PATH));
+  const home = env.HOSTLET_HOME || join(homedir(), '.hostlet');
+  const candidates = [
+    ...(primaryConfigPath
+      ? [resolve(primaryConfigPath)]
+      : [join(dirname(dirname(pluginDir)), 'data', 'software-dev', 'settings.json'), join(pluginDir, 'settings.json')]),
+    join(home, 'data', 'software-dev', 'settings.json'),
+    join(home, 'plugins', 'software-dev', 'settings.json'),
+  ];
+  let found;
+  for (const path of candidates) {
+    found = { path, ...safeReadJson(path) };
+    if (found.status !== 'missing') break;
   }
-  const fallback = join(env.HOSTLET_HOME || join(homedir(), '.hostlet'), 'plugins', 'software-dev', 'settings.json');
-  if (resolve(fallback) === resolve(primary)) {
-    return { path: primary, ...first };
-  }
-  const second = safeReadJson(fallback);
-  return { path: fallback, ...second };
+  return found;
 }
 
 export function resolveSlotPolicy(options = {}) {

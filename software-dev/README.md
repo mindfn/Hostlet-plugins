@@ -87,7 +87,7 @@ node <插件目录>/scripts/dev-slot.mjs --status
 - **无感接入**：`hostlet` 仓的 `npm test`、`npm run test:host`（经 `scripts/run-test.mjs` 同进程 `import` 调用）与 `scripts/merge-loop.sh --prepare` 会自动解析本机已安装的 `scripts/dev-slot.mjs`；未安装或 `CI` 环境下静默直通。定向单测、`npm run typecheck`、`npm run test:sdk`、`merge-loop.sh --apply` 不排队。
 - **自适应默认槽位与控制台配置**：
   - 默认并发槽位由 `computeAutoSlots(os.availableParallelism(), os.totalmem())` 按每槽 `4` 逻辑核与 `4 GiB` 总内存取较小值并夹紧至 `[1, 16]`（例如 14 核 48 GiB 默认 `3` 槽）；
-  - 机主可在控制台「插件 › software-dev」设置 `devSlots`（`0` 表示自动推导，`1..16` 固定上限）和 `devSlotMaxLoadPercent`（POSIX 系统 1 分钟平均负载准入阈值百分比，默认 `120`，阈值 = `核数 × 百分比 / 100`，`0` 表示关闭），持久化在插件目录 `settings.json`，排队期间修改会在下一轮询周期生效；
+  - 机主可在控制台「插件 › software-dev」设置 `devSlots`（`0` 表示自动推导，`1..16` 固定上限）和 `devSlotMaxLoadPercent`（POSIX 系统 1 分钟平均负载准入阈值百分比，默认 `120`，阈值 = `核数 × 百分比 / 100`，`0` 表示关闭），保存在 `data/software-dev/settings.json`（alpha.10 及更早的宿主在插件目录 `settings.json`），排队期间修改会在下一轮询周期生效；
   - POSIX 高负载（`load1m >= threshold`）且已有活跃占用时暂缓新开；高负载空池时允许单任务经 `slot-1` 推进。抢槽后、放行前会复核最新配置、负载与全池占用，不满足时仅撤销自身预约并换新 token 重新排队；Windows 上跳过负载检查。
 - **配置优先级与环境变量**（由高到低：CLI 参数 > 环境变量 > 插件 `settings.json` > 自动推导/默认值）：
   - `HOSTLET_DEV_SLOTS`（`--slots`）：临时覆盖并发槽位数（`1..16`）；

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   computeAutoSlots, probePgid, probePid, readPoolStatus, reapOrphanScratch, resolveSlotPolicy, runWithSlot,
 } from '../scripts/dev-slot.mjs';
@@ -696,6 +696,28 @@ test('computeAutoSlots derives slots from CPU cores and memory boundaries', () =
   assert.equal(computeAutoSlots(192, 256 * GiB), 16);
 });
 
+test('an installed copy reads the settings of the home it is installed in, where that host keeps them', async () => {
+  const dir = makeTempDir('dev-slot-installed-');
+  try {
+    const home = join(dir, 'home'), plugin = join(home, 'plugins', 'software-dev');
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    mkdirSync(join(home, 'data', 'software-dev'), { recursive: true });
+    copyFileSync(slotScript, join(plugin, 'scripts', 'dev-slot.mjs'));
+    const installed = await import(pathToFileURL(join(plugin, 'scripts', 'dev-slot.mjs')).href) as { resolveSlotPolicy: typeof resolveSlotPolicy };
+    const slots = () => {
+      const policy = installed.resolveSlotPolicy({ env: cleanRawEnv(dir, { HOSTLET_HOME: join(dir, 'other') }), cores: 4, totalMemBytes: 8 * 1024 ** 3, getLoad1m: () => 0 });
+      return [policy.slots, policy.slotsSource];
+    };
+    assert.deepEqual(slots(), [1, 'auto']);
+    writeFileSync(join(plugin, 'settings.json'), JSON.stringify({ devSlots: 2 }));
+    assert.deepEqual(slots(), [2, 'config']);
+    writeFileSync(join(home, 'data', 'software-dev', 'settings.json'), JSON.stringify({ devSlots: 3 }));
+    assert.deepEqual(slots(), [3, 'config']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('resolveSlotPolicy enforces precedence, primary-only fallback, and per-field recovery', async () => {
   const dir = makeTempDir('dev-slot-policy-');
   const GiB = 1024 ** 3;
@@ -708,7 +730,7 @@ test('resolveSlotPolicy enforces precedence, primary-only fallback, and per-fiel
     const primaryCfg = join(dir, 'primary-settings.json');
     const baseEnv = cleanRawEnv(dir, { HOSTLET_HOME: fakeHome });
 
-    // Primary ENOENT falls back to HOSTLET_HOME/plugins/software-dev/settings.json.
+    // Primary ENOENT falls back to HOSTLET_HOME, here one that still keeps settings next to the plugin's code.
     const fromFallback = resolveSlotPolicy({
       env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
     });
@@ -717,6 +739,15 @@ test('resolveSlotPolicy enforces precedence, primary-only fallback, and per-fiel
     assert.equal(fromFallback.maxLoadPercent, 140);
     assert.equal(fromFallback.loadSource, 'config');
     assert.equal(fromFallback.warnings.length, 0);
+
+    // A host that keeps settings in data/<id>/ wins over what an earlier one left next to the plugin's code.
+    const dataCfg = join(fakeHome, 'data', 'software-dev', 'settings.json');
+    mkdirSync(join(fakeHome, 'data', 'software-dev'), { recursive: true });
+    writeFileSync(dataCfg, JSON.stringify({ devSlots: 5, devSlotMaxLoadPercent: 150 }));
+    const fromData = resolveSlotPolicy({
+      env: baseEnv, primaryConfigPath: primaryCfg, cores: 14, totalMemBytes: 48 * GiB, getLoad1m: () => 2,
+    });
+    assert.deepEqual([fromData.slots, fromData.maxLoadPercent, fromData.warnings.length], [5, 150, 0]);
 
     // Primary corrupt warns and falls back to defaults without silently reading HOSTLET_HOME fallback.
     writeFileSync(primaryCfg, '{not-json');
