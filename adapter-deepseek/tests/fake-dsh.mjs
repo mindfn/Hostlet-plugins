@@ -118,8 +118,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     const update = (update) => output({ method: 'session/update', params: { sessionId: params.sessionId, update } });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking the fixture.' } });
-    update({ sessionUpdate: 'tool_call', toolCallId: 'fixture-call', title: 'mcp__fixture__add', rawInput: { a: 2, b: 3 } });
-    update({ sessionUpdate: 'tool_call_update', toolCallId: 'fixture-call', status: 'completed' });
+    // As dsh reports every call: the tool's name only in `title`, always of kind `other`, and no title on the result.
+    update({ sessionUpdate: 'tool_call', toolCallId: 'fixture-call', title: 'mcp__fixture__add', kind: 'other', status: 'in_progress', rawInput: { a: 2, b: 3 } });
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'fixture-call', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '5' } }] });
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: resumed ? 'Remembered' : 'Started' } });
     update({ sessionUpdate: 'usage_update', used: 100, size: 1000 });
     reply({ stopReason: 'end_turn' });

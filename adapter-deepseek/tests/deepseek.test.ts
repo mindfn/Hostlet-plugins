@@ -90,7 +90,8 @@ test('resumes the topic, recovers a missing session, and reports dsh errors as t
   assert.ok(sessionId);
   const reply = h.messages.get(first.replyId);
   assert.equal(reply?.content, 'Started');
-  assert.ok(first.trace?.parts.some((part) => part.type === 'tool' && part.name === 'mcp__fixture__add'));
+  const steps = first.trace?.parts.flatMap((part) => part.type === 'tool' ? [{ name: part.name, input: part.input, output: part.output }] : []);
+  assert.deepEqual(steps, [{ name: 'mcp__fixture__add', input: '{"a":2,"b":3}', output: '5' }]);
   assert.equal(first.usage?.contextUsed, 100);
   assert.equal(first.usage?.contextSize, 1000);
   assert.equal(first.usage?.inputTokens, undefined);

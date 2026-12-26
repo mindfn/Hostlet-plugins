@@ -163,6 +163,8 @@ export function deepseekAdapterPlugin(home: Home, ext?: ExternalPluginContext): 
       memberTemplate: { name: 'DeepSeek' },
       skillsDir: '.dsh/skills',
       textBeforeTools: 'progress',
+      // Read in dsh-acp (0.2.2-rc.5 and 0.3.0-rc.4): it leaves out ACP's `name`, and the title of a call is the tool's name.
+      toolCall: ({ title }) => (title ? { name: title } : undefined),
       account: {
         env: (dir) => ({ ...CLEAN_ACCOUNT_ENV, DSH_HOME: dir }),
         methods: [{

@@ -4,7 +4,7 @@
 
 ## 安装
 
-1. 准备 Node.js 24.9 或更新版本。插件 `0.1.0-alpha.10` 随包附带官方 DeepSeek 图标（`icon.svg`，同时用于能力扩展页与添加成员列表），在插件详情页提供「客户端版本与升级」单按钮状态机（默认「检查更新」，发现 npm `latest` 新版本后原地切换为「升级客户端」，缺命令时提供「安装客户端」，经本地内嵌终端执行 `npm install -g @deepseek-ai/dsh@latest`），并需要宿主同时支持 ACP `session/resume`、`ClientAccount.methods` 和 `adapter-kit` 的 `createClientSetup`（宿主 5c49391 起，升级方案自带 `latest`）。从旧宿主迁移托管账号时，使用宿主的离线账号转换流程。已有 DeepSeek 账号沿用原编号、目录和凭据，「DeepSeek 账号登录」方式登记为 `login`。
+1. 准备 Node.js 24.9 或更新版本。插件 `0.1.0-alpha.11` 随包附带官方 DeepSeek 图标（`icon.svg`，同时用于能力扩展页与添加成员列表），在插件详情页提供「客户端版本与升级」单按钮状态机（默认「检查更新」，发现 npm `latest` 新版本后原地切换为「升级客户端」，缺命令时提供「安装客户端」，经本地内嵌终端执行 `npm install -g @deepseek-ai/dsh@latest`），并需要宿主同时支持 ACP `session/resume`、`ClientAccount.methods` 和 `adapter-kit` 的 `createClientSetup`（宿主 5c49391 起，升级方案自带 `latest`）。从旧宿主迁移托管账号时，使用宿主的离线账号转换流程。已有 DeepSeek 账号沿用原编号、目录和凭据，「DeepSeek 账号登录」方式登记为 `login`。
 2. 安装已验证的 CLI 版本，确认宿主进程的 PATH 能找到 `dsh`。 [官方 CLI](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5/apps/cli)
 
    ```sh
