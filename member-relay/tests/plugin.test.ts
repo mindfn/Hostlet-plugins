@@ -413,8 +413,12 @@ test('a doing plan moves by relay.handoff; the wrong topic is refused', async (c
   await until(() => t.a2a.turns(topic.id, { memberId: bob.id })[0]?.status === 'completed', 'bob settles');
   const asked = t.a2a.send({ topicId: topic.id, from: owner, content: 'task for the plan', targets: [ann.id] });
   await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'completed', 'ann settles');
-  const noted = await entry.invoke('plans.note', { title: '在做的事', topic: topic.id, state: 'doing', message: asked.message.id }, {}) as { id: string };
-  await entry.invoke('plans.set', { id: noted.id, member: ann.id }, {});
+  // The owner names who does it: with two members in the topic and no default, the plan has no one to go to otherwise.
+  const noted = await entry.invoke('plans.note', {
+    title: '在做的事', topic: topic.id, state: 'doing', message: asked.message.id,
+    dispatch: { mode: 'existing', topic: topic.id, member: ann.id },
+  }, {}) as { id: string };
+  assert.equal((await entry.invoke('plans.get', { id: noted.id }, {}) as { assignee?: string }).assignee, ann.id);
   const wrong = t.topics.create({ title: 'wrong topic' });
   await assert.rejects(
     entry.invoke('relay.handoff', { memberId: ann.id, topicId: wrong.id, planId: noted.id, to: bob.id }),
