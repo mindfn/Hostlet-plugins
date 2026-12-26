@@ -17,6 +17,8 @@ export function fixtureRepo(name = 'repo') {
   git(root, 'init', '--initial-branch=main', dir);
   git(dir, 'config', 'user.name', 'Fixture');
   git(dir, 'config', 'user.email', 'fixture@example.invalid');
+  // A commit would start it in the background, and it prunes worktrees while a test has their registrations apart.
+  git(dir, 'config', 'maintenance.auto', 'false');
   writeFileSync(join(dir, '.gitignore'), 'node_modules/\n*.log\n');
   writeFileSync(join(dir, 'packages/local/cli.js'), "#!/usr/bin/env node\nconsole.log('main checkout')\n", { mode: 0o755 });
   writeFileSync(join(dir, 'tracked.txt'), 'tracked\n');
