@@ -212,6 +212,21 @@ test('a signature does not settle a review of a repository the topic has dropped
   assert.equal((await t.check(t.commit)).ok, false);
 });
 
+test('a commit whose approval is being confirmed is not asked about again', { timeout: 120_000 }, async (suite) => {
+  const t = await unasked(suite);
+  await t.request(t.commit);
+  const card = t.latest();
+  const others = t.waiting() - 1;
+  await whileAsking(t.host.url, 'rev-parse --verify', () => t.answer(card), async () => {
+    assert.deepEqual([t.card(card).state, t.card(card).outcome], ['answered', undefined]);
+    await assert.rejects(t.request(t.commit), /正在确认/);
+    await assert.rejects(t.request(t.commit, { reviewer: '@eve' }), /正在确认/);
+  });
+  assert.equal((await t.ended(card)).ok, true, t.card(card).outcome?.text);
+  assert.equal(t.waiting(), others, 'no second card');
+  await assert.rejects(t.request(t.commit), /已通过复核/);
+});
+
 test('an approved review whose commit is gone fails, and allows nothing', { timeout: 120_000 }, async (suite) => {
   const t = await unasked(suite);
   await t.request(t.commit);

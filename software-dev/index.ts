@@ -269,7 +269,14 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
           if (!caller.approved) {
             const accepted = byCommit(repo, args.branch, commit);
             if (accepted) throw new HttpError(409, `这份提交已通过复核（${accepted.card}）`);
-            const pending = related.find((row) => row.commit === commit && row.branch === args.branch && status(row) === 'pending'
+            const same = related.filter((row) => row.commit === commit && row.branch === args.branch);
+            // Approved, while its run still asks Git. The host always reports how that ended, so this passes by itself.
+            const running = same.find((row) => {
+              const card = cardOf(row.card);
+              return status(row) === 'approved' && card && !card.outcome;
+            });
+            if (running) throw new HttpError(409, `这份提交刚获批准，正在确认（${running.card}），请稍候查看原卡结果`);
+            const pending = same.find((row) => status(row) === 'pending'
               && cardOf(row.card)?.state === 'pending' && (cardOf(row.card)?.expiresAt ?? Infinity) > Date.now());
             if (pending) {
               if (pending.author !== member.id || !isDeepStrictEqual(normalized, requestOf(pending))) {
