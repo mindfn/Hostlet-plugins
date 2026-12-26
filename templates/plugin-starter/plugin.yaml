@@ -19,7 +19,7 @@ steps:
       translations:
         zh: 在任意主题的视图切换里选择「便签」，或在工作台面板里打开它。
         en: Pick "Notes" from a topic's view switcher, or open it from the workbench panel.
-# Rendered as the plugin's settings form. Values land in plugins/<id>/settings.json.
+# Rendered as the plugin's settings form. Values land in data/<id>/settings.json.
 configuration:
   - key: maxNotes
     kind: number

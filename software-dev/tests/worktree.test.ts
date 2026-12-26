@@ -1040,7 +1040,7 @@ test('scheduled sweep by the same member and calls without matching turn message
   await t.entry.invoke('cards.answer', { id: cardId, rev: card().rev, approved: true, text: '确认' }, {});
   await until(() => card().outcome !== undefined, 'schedule.create approval');
   assert.equal(card().outcome!.ok, true, card().outcome!.text);
-  const task = JSON.parse(readFileSync(join(t.home, 'plugins', 'schedule', 'tasks.json'), 'utf8'))
+  const task = JSON.parse(readFileSync(join(t.home, 'data', 'schedule', 'tasks.json'), 'utf8'))
     .find((one: { about?: string }) => one.about === 'same-author-sweep') as { id: string; by: string; topicId: string };
   assert.equal(task.by, t.ann.id);
   assert.equal(task.topicId, t.topic.id);

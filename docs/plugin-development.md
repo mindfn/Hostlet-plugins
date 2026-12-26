@@ -63,7 +63,7 @@ runtime:
 新发布包的 `package.json` 也要声明同一条 `engines.hostlet`。宿主用它和当前源码或安装包的版本做 `semver.satisfies` 校验，空版本不会当成通配符。官方目录会保留尚未声明该字段的旧包，声明后的包必须让 `package.json`、`plugin.yaml` 与已发布 npm tarball 三处一致。
 
 - 配置项的 `kind`：`string`、`number`、`url`、`boolean`、`select`、`list`、`member`、`map`、`secret`、`records`、`operation`。`requiredWhen` 可以让一项在另一项取某值时必填。
-- `secret` 不能写默认值。宿主把它存在 `secrets/<id>.json`，插件用 `ext.secrets.get(key)` 读。其余配置存在 `plugins/<id>/settings.json`，用 `ext.config.get(key)` 读。
+- `secret` 不能写默认值。宿主把它存在 `secrets/<id>.json`，插件用 `ext.secrets.get(key)` 读。其余配置存在 `data/<id>/settings.json`，用 `ext.config.get(key)` 读。`plugins/<id>/` 只放安装包，更新时整个替换，不要往里写数据；更新和普通卸载都保留 `data/<id>/`。
 - 需要长期维护一个专属主题时，声明 `topic: { title, summary, pinned?, view? }`，启动时用 `ext.topic()` 取。不要自己建顶层主题，不要保存主题编号，也不要按标题去找主题。
 
 ## 入口与生命周期

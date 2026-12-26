@@ -215,7 +215,7 @@ try {
   const beforePush = await pushSetting();
   assert.equal(beforePush.value, beforePush.default);
   if (initialVersion === '0.5.1') assert.equal(beforePush.value, false);
-  assert.equal(JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8')).allowProactivePush, undefined);
+  assert.equal(JSON.parse(await readFile(join(home, 'data/feishu/settings.json'), 'utf8')).allowProactivePush, undefined);
   await install(true);
   if (previousPath) {
     const version = require('../package.json').version;
@@ -364,7 +364,7 @@ async function verifyRegistration(manualRoutes) {
     return next.state !== 'pending' && next;
   }, 'registration response');
   const credentials = async () => JSON.parse(await readFile(join(home, 'secrets/feishu.json'), 'utf8'));
-  const settings = async () => JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8'));
+  const settings = async () => JSON.parse(await readFile(join(home, 'data/feishu/settings.json'), 'utf8'));
 
   const setRegistration = async (updates) => {
     const file = join(home, 'secrets/feishu.json');
@@ -731,7 +731,7 @@ async function verifyDynamicRouting() {
   passed('扫码人从群中点名仍按表处理，失效提示和发送中途归档的 /where 只给改表指引，旧命令与排队回执均未带出列表');
   const ownerChoice = await select(group, old);
   assert.equal(ownerChoice.saved, true);
-  assert.equal(JSON.parse(await readFile(join(home, 'plugins/feishu/settings.json'), 'utf8')).bindings[1].topicId, old);
+  assert.equal(JSON.parse(await readFile(join(home, 'data/feishu/settings.json'), 'utf8')).bindings[1].topicId, old);
   await command('om_route_group_where', '/where', /路由验收 › 原私聊/, rows[1].chatId);
   await incoming('om_same_dm', scanChat, '同主题的单聊提问');
   await incoming('om_same_group', rows[1].chatId, '@_user_1 同主题的群聊提问');

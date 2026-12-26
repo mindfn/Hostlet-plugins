@@ -203,7 +203,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.deepEqual(host.problems, []);
     assert.equal(members().canReceive(weixin.id), false);
     provider.pause(false);
-    const settings = join(home, 'plugins/weixin/settings.json');
+    const settings = join(home, 'data/weixin/settings.json');
     if (existsSync(settings)) assert.equal(JSON.parse(readFileSync(settings, 'utf8')).allowProactivePush, undefined);
     const upgraded = await install(true);
     assert.equal(upgraded.state, 'stopped');
