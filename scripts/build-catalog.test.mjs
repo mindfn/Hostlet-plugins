@@ -18,7 +18,12 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
         status: 200,
         ok: true,
         async json() {
-          return { name: pkg, version: '0.1.0-alpha.1', description: 'TRUNCATED README SENTENCE SHOULD NEVER APPEAR' };
+          return {
+            name: pkg,
+            version: '0.1.0-alpha.1',
+            description: 'TRUNCATED README SENTENCE SHOULD NEVER APPEAR',
+            engines: { hostlet: '>=0.1.0-alpha.9' },
+          };
         },
       };
     };
@@ -77,15 +82,15 @@ test('buildCatalog rejects icon paths escaping the plugin directory', async () =
   try {
     await writeFile(join(dir, 'secret.svg'), '<svg/>');
     await mkdir(join(dir, 'demo'));
-    await writeFile(join(dir, 'demo/package.json'), JSON.stringify({ name: '@hostlet-plugins/demo', version: '0.1.0' }));
-    await writeFile(join(dir, 'demo/plugin.yaml'), 'pluginId: demo\nname: Demo\nicon: ../secret.svg\n');
+    await writeFile(join(dir, 'demo/package.json'), JSON.stringify({ name: '@hostlet-plugins/demo', version: '0.1.0', engines: { hostlet: '>=0.1.0-alpha.9' } }));
+    await writeFile(join(dir, 'demo/plugin.yaml'), 'pluginId: demo\nhostlet: ">=0.1.0-alpha.9"\nname: Demo\nicon: ../secret.svg\n');
     await assert.rejects(
       () => buildCatalog({
         rootDir: dir,
         output: join(dir, 'out.json'),
         iconDir: join(dir, 'icons'),
         iconBaseUrl: 'https://example.com/icons',
-        fetchImpl: async () => ({ status: 200, ok: true, async json() { return { name: '@hostlet-plugins/demo', version: '0.1.0' }; } }),
+        fetchImpl: async () => ({ status: 200, ok: true, async json() { return { name: '@hostlet-plugins/demo', version: '0.1.0', engines: { hostlet: '>=0.1.0-alpha.9' } }; } }),
       }),
       /escapes plugin directory/,
     );

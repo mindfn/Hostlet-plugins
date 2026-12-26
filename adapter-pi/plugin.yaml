@@ -1,5 +1,6 @@
 pluginId: adapter-pi
 version: 0.1.0-alpha.4
+hostlet: '>=0.1.0-alpha.9'
 implements: [adapter]
 icon: icon.svg
 name: Pi（内置）

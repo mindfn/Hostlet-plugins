@@ -1,5 +1,6 @@
 pluginId: adapter-deepseek
 version: 0.1.0-alpha.11
+hostlet: '>=0.1.0-alpha.9'
 implements: [adapter]
 icon: icon.svg
 name: DeepSeek

@@ -15,7 +15,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "hostlet": ">=0.1.0-alpha.9"
   },
   "scripts": {
     "build": "sh scripts/build.sh",

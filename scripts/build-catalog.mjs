@@ -1,6 +1,7 @@
 import { copyFile, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { parse as parseYaml } from 'yaml';
 
 const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -32,10 +33,64 @@ function readManifestMeta(yamlText) {
   const description = pickLocalizedText(doc.description);
   return {
     pluginId: typeof doc.pluginId === 'string' && doc.pluginId.trim() ? doc.pluginId.trim() : undefined,
+    hostlet: typeof doc.hostlet === 'string' && doc.hostlet.trim() ? doc.hostlet.trim() : undefined,
     name: typeof doc.name === 'string' && doc.name.trim() ? doc.name.trim().slice(0, NAME_LIMIT) : undefined,
     description: description ? description.slice(0, DESCRIPTION_LIMIT) : undefined,
     icon: typeof doc.icon === 'string' && doc.icon.trim() ? doc.icon.trim() : undefined,
   };
+}
+
+function tarFile(buffer, wanted) {
+  let tar;
+  try { tar = gunzipSync(buffer); } catch { tar = buffer; }
+  for (let offset = 0; offset + 512 <= tar.length;) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const name = header.toString('utf8', 0, 100).replace(/\0.*$/, '');
+    const sizeText = header.toString('utf8', 124, 136).replace(/\0.*$/, '').trim();
+    const size = Number.parseInt(sizeText || '0', 8);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid npm tarball entry size');
+    const body = offset + 512;
+    if (body + size > tar.length) throw new Error('Invalid npm tarball entry bounds');
+    if (name === wanted || name === `package/${wanted}`) return tar.subarray(body, body + size);
+    offset = body + Math.ceil(size / 512) * 512;
+  }
+  return undefined;
+}
+
+async function validatePublishedPackage({ published, local, manifest, fetchImpl }) {
+  const localHostlet = local.engines?.hostlet;
+  if (typeof localHostlet !== 'string' || !localHostlet.trim() || !manifest.hostlet) {
+    throw new Error(`Hostlet range missing for ${local.name}: package.json engines.hostlet and plugin.yaml hostlet are required`);
+  }
+  if (localHostlet.trim() !== manifest.hostlet) {
+    throw new Error(`Hostlet range mismatch for ${local.name}: package.json=${localHostlet}, plugin.yaml=${manifest.hostlet}`);
+  }
+  const publishedHostlet = published.engines?.hostlet;
+  if (typeof publishedHostlet !== 'string' || publishedHostlet.trim() !== localHostlet.trim()) {
+    throw new Error(`Published Hostlet range mismatch for ${local.name}`);
+  }
+  const tarballUrl = published.dist?.tarball;
+  if (!tarballUrl) return;
+  const response = await fetchImpl(tarballUrl, { signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) throw new Error(`npm tarball for ${local.name}: HTTP ${response.status}`);
+  const archive = Buffer.from(await response.arrayBuffer());
+  let publishedPackage;
+  try { publishedPackage = JSON.parse(tarFile(archive, 'package.json').toString('utf8')); }
+  catch { throw new Error(`Invalid npm tarball package.json for ${local.name}`); }
+  if (publishedPackage.name !== local.name || publishedPackage.version !== published.version) {
+    throw new Error(`Published package identity mismatch for ${local.name}`);
+  }
+  const tarHostlet = publishedPackage.engines?.hostlet;
+  if (tarHostlet !== localHostlet.trim()) {
+    throw new Error(`Published package Hostlet range mismatch for ${local.name}`);
+  }
+  const manifestText = tarFile(archive, 'plugin.yaml')?.toString('utf8');
+  if (!manifestText) throw new Error(`Published npm tarball for ${local.name} has no plugin.yaml`);
+  const publishedManifest = readManifestMeta(manifestText);
+  if (publishedManifest.hostlet !== manifest.hostlet) {
+    throw new Error(`Published plugin.yaml Hostlet range mismatch for ${local.name}`);
+  }
 }
 
 function inside(rel) {
@@ -117,6 +172,7 @@ export async function buildCatalog({
     if (!PLUGIN_ID.test(pluginId) || pluginId !== id) {
       throw new Error(`plugin.yaml pluginId mismatch in ${id}: ${pluginId}`);
     }
+    await validatePublishedPackage({ published, local, manifest, fetchImpl });
 
     let iconUrl;
     if (manifest.icon) {
@@ -140,6 +196,7 @@ export async function buildCatalog({
     plugins.push({
       id: pluginId,
       package: local.name,
+      ...(manifest.hostlet ? { hostlet: manifest.hostlet } : {}),
       ...(manifest.name ? { name: manifest.name } : {}),
       ...(manifest.description ? { description: manifest.description } : {}),
       ...(iconUrl ? { icon: iconUrl } : {}),

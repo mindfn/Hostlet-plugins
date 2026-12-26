@@ -1,5 +1,6 @@
 pluginId: github
 version: 0.1.0-alpha.14
+hostlet: '>=0.1.0-alpha.9'
 console: console/
 name: GitHub 协作
 icon: icon.svg

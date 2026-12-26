@@ -1,5 +1,6 @@
 pluginId: software-dev
 version: 0.1.0-alpha.10
+hostlet: '>=0.1.0-alpha.9'
 icon: icon.svg
 name: 协作开发
 description:

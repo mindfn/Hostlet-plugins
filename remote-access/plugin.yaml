@@ -1,5 +1,6 @@
 pluginId: remote-access
 version: 0.1.0-alpha.3
+hostlet: '>=0.1.0-alpha.9'
 icon: icon.svg
 topicSwitch: false
 runtime:

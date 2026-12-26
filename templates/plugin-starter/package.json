@@ -4,9 +4,17 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "files": ["plugin.yaml", "index.ts", "src", "console", "skills", "README.md"],
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "src",
+    "console",
+    "skills",
+    "README.md"
+  ],
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "hostlet": ">=0.1.0-alpha.9"
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",

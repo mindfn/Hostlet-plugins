@@ -1,5 +1,6 @@
 pluginId: computer-use
 version: 0.2.0-alpha.2
+hostlet: '>=0.1.0-alpha.9'
 icon: icon.svg
 name: 桌面控制
 description: 查看机主当前的 macOS 窗口，按批批准键鼠操作。网页任务优先使用无头 Playwright。

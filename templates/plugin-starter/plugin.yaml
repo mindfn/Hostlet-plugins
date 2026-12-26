@@ -2,6 +2,7 @@
 # Reference: ../../docs/plugin-development.md#pluginyaml
 pluginId: starter
 version: 0.1.0
+hostlet: '>=0.1.0-alpha.9'
 name: 主题便签
 description:
   default: 在主题里记下简短便签，成员也能读写。这是 Hostlet 插件起始模板。

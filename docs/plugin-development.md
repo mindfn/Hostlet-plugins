@@ -43,6 +43,7 @@ my-notes/
 ```yaml
 pluginId: my-notes          # 小写字母、数字、点、下划线、连字符
 version: 0.1.0
+hostlet: '>=0.1.0-alpha.9' # 与 package.json engines.hostlet 严格相同
 name: 我的便签
 description:                # 也可以只写一个字符串
   default: 在主题里记便签。
@@ -58,6 +59,8 @@ configuration:              # 可选，宿主据此画设置表单
 runtime:
   entrypoint: index.ts
 ```
+
+发布包的 `package.json` 也要声明同一条 `engines.hostlet`。宿主用它和当前源码或安装包的版本做 `semver.satisfies` 校验，空版本不会当成通配符。官方目录只收录 `package.json`、`plugin.yaml` 与已发布 npm tarball 三处声明完全一致的包。
 
 - 配置项的 `kind`：`string`、`number`、`url`、`boolean`、`select`、`list`、`member`、`map`、`secret`、`records`、`operation`。`requiredWhen` 可以让一项在另一项取某值时必填。
 - `secret` 不能写默认值。宿主把它存在 `secrets/<id>.json`，插件用 `ext.secrets.get(key)` 读。其余配置存在 `plugins/<id>/settings.json`，用 `ext.config.get(key)` 读。
