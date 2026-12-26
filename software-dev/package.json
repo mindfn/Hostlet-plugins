@@ -16,7 +16,7 @@
   ],
   "engines": {
     "node": ">=24",
-    "hostlet": ">=0.1.0-alpha.9"
+    "hostlet": ">=0.1.0-alpha.10"
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",

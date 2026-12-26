@@ -59,15 +59,14 @@ function tarFile(buffer, wanted) {
 }
 
 async function validatePublishedPackage({ published, local, manifest, fetchImpl }) {
-  const localHostlet = local.engines?.hostlet;
-  if (typeof localHostlet !== 'string' || !localHostlet.trim() || !manifest.hostlet) {
-    throw new Error(`Hostlet range missing for ${local.name}: package.json engines.hostlet and plugin.yaml hostlet are required`);
-  }
-  if (localHostlet.trim() !== manifest.hostlet) {
+  const localHostlet = typeof local.engines?.hostlet === 'string' && local.engines.hostlet.trim() ? local.engines.hostlet.trim() : undefined;
+  const manifestHostlet = manifest.hostlet;
+  if (localHostlet && manifestHostlet && localHostlet !== manifestHostlet) {
     throw new Error(`Hostlet range mismatch for ${local.name}: package.json=${localHostlet}, plugin.yaml=${manifest.hostlet}`);
   }
-  const publishedHostlet = published.engines?.hostlet;
-  if (typeof publishedHostlet !== 'string' || publishedHostlet.trim() !== localHostlet.trim()) {
+  const publishedHostlet = typeof published.engines?.hostlet === 'string' && published.engines.hostlet.trim() ? published.engines.hostlet.trim() : undefined;
+  if (!publishedHostlet) return undefined;
+  if (!localHostlet || !manifestHostlet || publishedHostlet !== localHostlet || publishedHostlet !== manifestHostlet) {
     throw new Error(`Published Hostlet range mismatch for ${local.name}`);
   }
   const tarballUrl = published.dist?.tarball;
@@ -82,13 +81,13 @@ async function validatePublishedPackage({ published, local, manifest, fetchImpl 
     throw new Error(`Published package identity mismatch for ${local.name}`);
   }
   const tarHostlet = publishedPackage.engines?.hostlet;
-  if (tarHostlet !== localHostlet.trim()) {
+  if (tarHostlet !== localHostlet) {
     throw new Error(`Published package Hostlet range mismatch for ${local.name}`);
   }
   const manifestText = tarFile(archive, 'plugin.yaml')?.toString('utf8');
   if (!manifestText) throw new Error(`Published npm tarball for ${local.name} has no plugin.yaml`);
   const publishedManifest = readManifestMeta(manifestText);
-  if (publishedManifest.hostlet !== manifest.hostlet) {
+  if (publishedManifest.hostlet !== manifestHostlet) {
     throw new Error(`Published plugin.yaml Hostlet range mismatch for ${local.name}`);
   }
 }
@@ -172,7 +171,7 @@ export async function buildCatalog({
     if (!PLUGIN_ID.test(pluginId) || pluginId !== id) {
       throw new Error(`plugin.yaml pluginId mismatch in ${id}: ${pluginId}`);
     }
-    await validatePublishedPackage({ published, local, manifest, fetchImpl });
+    const publishedHostlet = await validatePublishedPackage({ published, local, manifest, fetchImpl });
 
     let iconUrl;
     if (manifest.icon) {
@@ -196,7 +195,7 @@ export async function buildCatalog({
     plugins.push({
       id: pluginId,
       package: local.name,
-      ...(manifest.hostlet ? { hostlet: manifest.hostlet } : {}),
+      ...(publishedHostlet ? { hostlet: publishedHostlet } : {}),
       ...(manifest.name ? { name: manifest.name } : {}),
       ...(manifest.description ? { description: manifest.description } : {}),
       ...(iconUrl ? { icon: iconUrl } : {}),

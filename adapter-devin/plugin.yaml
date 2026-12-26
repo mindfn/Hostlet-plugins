@@ -1,6 +1,6 @@
 pluginId: adapter-devin
 version: 0.1.0-alpha.9
-hostlet: '>=0.1.0-alpha.9'
+hostlet: '>=0.1.0-alpha.10'
 implements: [adapter]
 icon: icon.svg
 name: Devin

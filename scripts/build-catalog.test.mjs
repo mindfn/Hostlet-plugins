@@ -18,12 +18,7 @@ test('buildCatalog reads all repository plugin.yaml files, ignores npm descripti
         status: 200,
         ok: true,
         async json() {
-          return {
-            name: pkg,
-            version: '0.1.0-alpha.1',
-            description: 'TRUNCATED README SENTENCE SHOULD NEVER APPEAR',
-            engines: { hostlet: '>=0.1.0-alpha.9' },
-          };
+          return { name: pkg, version: '0.1.0-alpha.1', description: 'TRUNCATED README SENTENCE SHOULD NEVER APPEAR' };
         },
       };
     };
@@ -94,6 +89,49 @@ test('buildCatalog rejects icon paths escaping the plugin directory', async () =
       }),
       /escapes plugin directory/,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildCatalog keeps legacy published packages without a Hostlet declaration', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hostlet-catalog-legacy-'));
+  try {
+    await mkdir(join(dir, 'demo'));
+    await writeFile(join(dir, 'demo/package.json'), JSON.stringify({
+      name: '@hostlet-plugins/demo', version: '0.1.0', engines: { hostlet: '>=0.1.0-alpha.10' },
+    }));
+    await writeFile(join(dir, 'demo/plugin.yaml'), 'pluginId: demo\nname: Demo\nversion: 0.1.0\nhostlet: ">=0.1.0-alpha.10"\n');
+    const { plugins } = await buildCatalog({
+      rootDir: dir,
+      output: join(dir, 'out.json'),
+      fetchImpl: async () => ({
+        status: 200, ok: true,
+        async json() { return { name: '@hostlet-plugins/demo', version: '0.1.0' }; },
+      }),
+    });
+    assert.deepEqual(plugins, [{ id: 'demo', package: '@hostlet-plugins/demo', name: 'Demo' }]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildCatalog rejects a declared published Hostlet range mismatch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hostlet-catalog-mismatch-'));
+  try {
+    await mkdir(join(dir, 'demo'));
+    await writeFile(join(dir, 'demo/package.json'), JSON.stringify({
+      name: '@hostlet-plugins/demo', version: '0.1.0', engines: { hostlet: '>=0.1.0-alpha.10' },
+    }));
+    await writeFile(join(dir, 'demo/plugin.yaml'), 'pluginId: demo\nname: Demo\nversion: 0.1.0\nhostlet: ">=0.1.0-alpha.10"\n');
+    await assert.rejects(() => buildCatalog({
+      rootDir: dir,
+      output: join(dir, 'out.json'),
+      fetchImpl: async () => ({
+        status: 200, ok: true,
+        async json() { return { name: '@hostlet-plugins/demo', version: '0.1.0', engines: { hostlet: '>=0.1.0-alpha.9' } }; },
+      }),
+    }), /Published Hostlet range mismatch/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
