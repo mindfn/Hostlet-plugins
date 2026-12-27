@@ -4,7 +4,7 @@
 
 ## 安装
 
-需要 Node.js 24 或更高版本，以及支持插件覆盖安装、`hostlet/sdk` 和 `entry.dispatch` 的 Hostlet。在本机控制台「能力扩展」中选择本仓库的 `remote-access` 目录，或在该目录运行 `npm pack` 并上传生成的 `.tgz`。包内已包含二维码生成器和许可，无需另装 npm 依赖。
+需要 Node.js 24 或更高版本，以及支持插件覆盖安装、`hostlet/sdk` 和 `entry.dispatch` 的 Hostlet。在本机控制台进入「设置 → 扩展能力」，从官方插件目录或按 npm 包名 `@hostlet-plugins/remote-access` 一键安装（本地开发时也可选择本仓库的 `remote-access` 目录，或在该目录运行 `npm pack` 并上传生成的 `.tgz`）。包内已包含二维码生成器和许可，无需另装 npm 依赖。
 
 安装并启用后打开「设置 → 远程接入」。首次安装通道默认关闭。「服务」可修改网关端口（默认 4180）和可选的配对口令。公网代理只接网关，保持本机宿主端口 4170 私有。
 
@@ -40,7 +40,7 @@ SSH 或 `cloudflared` 进程在网络波动、休眠唤醒等瞬态异常下退�
 
 ## English
 
-Install this directory or its `npm pack` archive in the local Hostlet console on Node.js 24+. Open **Settings → Remote access**. Choose a trusted LAN (HTTP), a Cloudflare tunnel (requires cloudflared), or your own HTTPS server over SSH. The channel starts off on a fresh installation. Keep the core port private. Unexpected SSH or `cloudflared` exits automatically reconnect with exponential backoff (2s up to 60s, reset after 60s of stability), while permanent authentication or host-key errors stop retrying until fixed.
+Install `@hostlet-plugins/remote-access` from the Official Catalog or by npm package name under **Settings → Extensions** in the local Hostlet console on Node.js 24+ (for local development, you can also install this directory or its `npm pack` archive). Open **Settings → Remote access**. Choose a trusted LAN (HTTP), a Cloudflare tunnel (requires cloudflared), or your own HTTPS server over SSH. The channel starts off on a fresh installation. Keep the core port private. Unexpected SSH or `cloudflared` exits automatically reconnect with exponential backoff (2s up to 60s, reset after 60s of stability), while permanent authentication or host-key errors stop retrying until fixed.
 
 An existing HTTPS proxy must allow the same-origin iframe used by `/works/view.html` and artifact previews. Do not set `X-Frame-Options: DENY` or `Content-Security-Policy: frame-ancestors 'none'`, or remote artifact pages will be blank. Use `X-Frame-Options: SAMEORIGIN` or `frame-ancestors 'self'` when you need this protection. The read-only inspection in Settings gives a non-blocking warning for matching nginx/Caddy sites. Response headers set in separate `include` files are not read, so no warning does not prove the proxy is safe.
 

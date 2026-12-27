@@ -6,12 +6,11 @@ Official external plugins for [Hostlet](https://github.com/mindfn/hostlet), plus
 
 ## Official Plugins
 
-[Remote access](remote-access/) connects a phone over a trusted LAN, a Cloudflare tunnel or your HTTPS server. Install from the directory or upload its `npm pack` archive. If you use the built-in gateway, install the plugin over it before upgrading Hostlet.
-
 The following plugins are published on npm and listed in the official catalog ([`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)):
 
 | Plugin | npm Package | Capabilities | Prerequisites |
 |---|---|---|---|
+| [Remote Access](remote-access/) `remote-access` | `@hostlet-plugins/remote-access` | Connect phones and remote devices as a Home Screen PWA over a Cloudflare tunnel, trusted LAN, or your own HTTPS server | None for LAN; `cloudflared` for Cloudflare; SSH host for public server |
 | [Browser](browser/) `browser` | `@hostlet-plugins/browser` | Shared persistent headless browser (Playwright MCP) with per-topic tab isolation and preserved sign-ins | Google Chrome or Playwright Chromium |
 | [GitHub](github/) `github` | `@hostlet-plugins/github` | Repository board tracking PRs & Issues and routing updates into topics | Signed-in `gh` CLI or GitHub access token |
 | [Software Dev](software-dev/) `software-dev` | `@hostlet-plugins/software-dev` | Cross-model code review signatures and local Git fast-forward merge gate | Git (with `merge-tree --write-tree`) |
@@ -23,6 +22,8 @@ The following plugins are published on npm and listed in the official catalog ([
 | [Devin Adapter](adapter-devin/) `adapter-devin` | `@hostlet-plugins/adapter-devin` | Connect Devin CLI via `devin acp` with mid-turn append, session import, isolated accounts, and quota probing | Local `devin` CLI |
 | [Echo Adapter](adapter-echo/) `adapter-echo` | `@hostlet-plugins/adapter-echo` | Zero-model, zero-token test member supporting `!say`, `!tool`, `!ask`, and `!fail` directives | None |
 | [Computer Use](computer-use/) `computer-use` | `@hostlet-plugins/computer-use` | Optional **macOS-only** desktop inspection and owner-approved keyboard/mouse automation | macOS 14+ and Xcode Command Line Tools |
+
+> Migrating from the legacy built-in remote gateway? Install `@hostlet-plugins/remote-access` locally before upgrading Hostlet to keep existing channels and paired devices.
 
 These plugins are not on npm yet; install them from their directory:
 

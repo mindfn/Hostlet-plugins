@@ -6,12 +6,11 @@
 
 ## 官方插件清单
 
-[远程接入](remote-access/) 让手机通过可信局域网、Cloudflare 隧道或自备公网服务器使用控制台与主屏 PWA。可从目录安装或上传 `npm pack` 生成的离线包。已在使用内置版时，先在本机覆盖安装并验证原设备，再升级宿主。
-
 以下插件已上架 npm 并收录进官方目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）：
 
 | 插件 | npm 包名 | 能力 | 前置依赖 |
 |---|---|---|---|
+| [远程接入](remote-access/) `remote-access` | `@hostlet-plugins/remote-access` | 为手机和远程设备提供本机 Hostlet 接入与主屏 PWA，支持 Cloudflare 隧道、可信局域网或自备公网服务器 | 局域网无额外依赖；Cloudflare 需 `cloudflared`；公网服务器需可 SSH 主机 |
 | [共享浏览器](browser/) `browser` | `@hostlet-plugins/browser` | 给成员一个常驻的无头浏览器（Playwright MCP），标签页按主题隔离，登录状态持久化 | Google Chrome，或 Playwright 安装的 Chromium |
 | [GitHub 协作](github/) `github` | `@hostlet-plugins/github` | 仓库看板，按条目跟踪 PR / Issue，把更新通知送到对应主题 | 本机已执行 `gh auth login`，或填写访问令牌 |
 | [协作开发](software-dev/) `software-dev` | `@hostlet-plugins/software-dev` | 由不同模型系列的成员交叉复核并签名，配合本地 Git 快进合入门禁 | Git（需支持 `merge-tree --write-tree`） |
@@ -23,6 +22,8 @@
 | [Devin 适配器](adapter-devin/) `adapter-devin` | `@hostlet-plugins/adapter-devin` | 通过 `devin acp` 接入 Devin CLI，支持运行中追加、外部会话导入、托管账号隔离与额度查询 | 本机已安装 `devin` CLI |
 | [回声测试适配器](adapter-echo/) `adapter-echo` | `@hostlet-plugins/adapter-echo` | 无需外部 CLI、不消耗模型 token 的测试成员，支持 `!say` / `!tool` / `!ask` / `!fail` 等指令 | 无 |
 | [桌面控制](computer-use/) `computer-use` | `@hostlet-plugins/computer-use` | 可选（**仅限 macOS**）：查看机主当前前台窗口，并在机主逐批批准后操作键盘鼠标 | macOS 14+ 及 Xcode 命令行工具 |
+
+> 若正在使用旧版内置远程网关，请先在本机控制台安装覆盖 `@hostlet-plugins/remote-access` 并验证原设备，再升级宿主，以保留原通道与配对记录。
 
 以下插件尚未上架 npm，从目录安装：
 
