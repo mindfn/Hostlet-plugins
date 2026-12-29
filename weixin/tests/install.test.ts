@@ -14,6 +14,9 @@ import { installEchoAdapter } from '../../shared/test-echo.mjs';
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const hostRepo = process.env.HOSTLET_REPO ?? fileURLToPath(new URL('../../../hostlet', import.meta.url));
 const { startHost } = await import(pathToFileURL(join(hostRepo, 'src/main.ts')).href) as typeof import('hostlet');
+const previousHost = process.env.WEIXIN_PREVIOUS_HOSTLET_REPO
+  ? (await import(pathToFileURL(join(process.env.WEIXIN_PREVIOUS_HOSTLET_REPO, 'src/main.ts')).href)).startHost as typeof startHost
+  : startHost;
 const sentText = (message: { item_list: { text_item?: { text: string } }[] }) => message.item_list[0]?.text_item?.text ?? '';
 
 async function until(check: () => unknown | Promise<unknown>, label: string) {
@@ -50,7 +53,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
   process.env.HOSTLET_TOPICS_DIR = join(root, 'topics');
   process.env.HOSTLET_LOG = 'silent';
   const provider = await ilinkFixture();
-  const home = join(root, 'home');
+  let home = join(root, 'home');
   let host: Awaited<ReturnType<typeof startHost>> | undefined;
   try {
     const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', root], { cwd: repo, encoding: 'utf8' })) as
@@ -58,7 +61,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.ok(packed[0]!.bundled.includes('qrcode'));
     const { filename, version } = packed[0]!;
     const archive = new Uint8Array(readFileSync(join(root, filename)));
-    host = await startHost(['--home', home]);
+    const previous = process.env.WEIXIN_PREVIOUS_ARCHIVE;
+    host = await (previous ? previousHost : startHost)(['--home', home]);
     assert.deepEqual(host.problems, []);
     await installEchoAdapter(host);
 
@@ -81,14 +85,13 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const members = () => get().get('members');
     const topics = () => get().get('topics');
     const messages = () => get().get('messages');
-    const previous = process.env.WEIXIN_PREVIOUS_ARCHIVE;
     const installed = previous ? await install(false, basename(previous), new Uint8Array(readFileSync(previous))) : await install();
     assert.equal(installed.state, 'started');
     if (previous) assert.notEqual(installed.version, version);
     else assert.equal(installed.version, version);
     assert.equal((await status()).state, 'idle');
     const echo = members().save({ name: 'Echo', handle: 'echo', adapter: 'echo' });
-    const target = topics().create({ title: 'WeChat acceptance', defaultMember: echo.id });
+    const target = topics().create({ title: 'WeChat acceptance', routing: { mode: 'fix', target: echo.id } });
     const other = topics().create({ title: 'Other topic' });
     const qr = (action: string, args = {}) => call<ConfigurationOperationResult>('/api/plugins/weixin/qr/' + action, args);
     if (previous && ['0.1.0', '0.1.1', '0.1.2'].includes(String(installed.version))) {
@@ -124,10 +127,11 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const linked = await status();
     assert.equal(linked.topicId, target.id);
     assert.equal(linked.contextReady, false);
-    const weixin = members().list().find((one) => one.handle === linked.handle)!;
-    assert.equal(weixin.kind, 'plugin');
-    assert.equal(members().canReceive(weixin.id), true);
-    const secret = join(home, 'secrets/weixin.json');
+    const oldFrom = previous ? members().list().find((one) => one.handle === linked.handle)?.id : undefined;
+    if (previous) assert.ok(oldFrom);
+    else assert.equal(members().list().some((one) => one.id.startsWith('weixin:')), false);
+    let recipient = oldFrom ?? 'owner';
+    let secret = join(home, 'secrets/weixin.json');
     assert.equal(statSync(secret).mode & 0o777, 0o600);
     const savedAccount = readFileSync(secret, 'utf8');
     assert.ok(savedAccount.includes(token));
@@ -143,13 +147,11 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     ] });
     await until(() => work().length === 1, 'Echo reply subscribed from Hostlet');
     const initial = messages().page(target.id);
-    const floor = initial.find((message) => message.from.id === weixin.id)!;
+    const floor = initial.find((message) => message.from.id === recipient)!;
     const echoReply = initial.find((message) => message.from.id === echo.id)!;
     assert.deepEqual(floor.to, [echo.id]);
     assert.deepEqual([echoReply.thread, echoReply.replyTo], [floor.id, floor.id]);
-    // Only the package under test declares the scanned chat as the owner's own; an older package does not.
-    if (!previous) assert.ok(host!.runtime.get('members').ownerAliases().includes(weixin.id));
-    assert.equal(echoReply.to.includes(weixin.id), false);
+    if (!previous) assert.equal(floor.source, 'weixin');
     assert.equal(sentText(work()[0]!), '【Echo】\nEcho via message event');
     assert.equal(work()[0]!.context_token, 'context-one');
 
@@ -158,10 +160,10 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       inbound('18446744073709551615', 'Test message\n!say Another inbound', 'context-two'),
     ] });
     await until(() => work().length === 2, 'two distinct uint64 IDs and replay deduplication');
-    assert.equal(messages().page(target.id).filter((message) => message.from.id === weixin.id).length, 2);
+    assert.equal(messages().page(target.id).filter((message) => message.from.id === recipient).length, 2);
     await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Human reply in first floor' });
     const direct = await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
-      content: '@' + weixin.handle + '\u2063 Explicit dispatch',
+      content: 'Explicit dispatch', targets: [recipient],
       replyTo: floor.id,
     });
     await until(() => work().length === 4, 'thread and explicit member paths');
@@ -171,7 +173,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await call('/api/topics/' + target.id + '/messages', { targets: [], content: 'Unlinked message' });
     get().get('a2a').send({
       from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Restricted content',
-      visibility: [weixin.id], targets: [weixin.id],
+      visibility: [recipient], targets: [recipient],
     });
     get().get('a2a').send({
       from: { kind: 'member', id: echo.id }, topicId: target.id, replyTo: floor.id, content: 'Approval details',
@@ -181,7 +183,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     assert.equal(workOnly(provider.attempts).length, 4);
 
     const send = async (content: string, replyTo?: string) => (await call<{ message: { id: string } }>('/api/topics/' + target.id + '/messages', {
-      targets: [weixin.id], content, replyTo,
+      targets: [recipient], content, replyTo,
     })).message.id;
     const attempts = (id: string) => provider.attempts.filter((message) => message.client_id === 'hostlet-' + id);
     const reachedWeChat = (id: string) => provider.sent.some((message) => message.client_id === 'hostlet-' + id);
@@ -196,12 +198,19 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     const resumed = await send('Survives reload', floor.id);
     await until(async () => attempts(blocked ?? resumed).length === 1 && (await status()).state === 'recovering', 'a queued send failed before replacing the archive');
     await call('/api/plugins/weixin/switch', { action: 'disable' });
-    assert.equal(members().canReceive(weixin.id), false);
+    if (oldFrom) assert.equal(members().canReceive(oldFrom), false);
     await call('/api/topics/' + target.id + '/messages', { replyTo: floor.id, targets: [], content: 'Wrote while disabled' });
     await host.stop();
+    if (previous && previousHost !== startHost) {
+      // Production restarts in a new process. Give the two source loaders distinct module URLs in this fixture.
+      const upgradedHome = join(root, 'upgraded-home');
+      renameSync(home, upgradedHome);
+      home = upgradedHome;
+      secret = join(home, 'secrets/weixin.json');
+    }
     host = await startHost(['--home', home]);
     assert.deepEqual(host.problems, []);
-    assert.equal(members().canReceive(weixin.id), false);
+    if (oldFrom) assert.equal(members().canReceive(oldFrom), false);
     provider.pause(false);
     const settings = join(home, 'data/weixin/settings.json');
     if (existsSync(settings)) assert.equal(JSON.parse(readFileSync(settings, 'utf8')).allowProactivePush, undefined);
@@ -211,8 +220,9 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await call('/api/plugins/weixin/switch', { action: 'enable' });
     assert.equal(get().get('config').get('plugin:weixin', 'allowProactivePush'), true);
     assert.equal((await status()).topicId, target.id);
-    assert.equal((await status()).handle, 'weixin');
-    assert.equal(members().get(weixin.id)?.handle, 'weixin');
+    assert.equal((await status()).handle, undefined);
+    recipient = 'owner';
+    assert.equal(members().list().some(({ id, enabled }) => id.startsWith('weixin:') && enabled), false);
     assert.equal(readFileSync(secret, 'utf8'), savedAccount);
     await until(() => work().length === 5, 'outbox resumed after stop, restart and overwrite');
     assert.equal(work()[4]!.client_id, 'hostlet-' + resumed);
@@ -225,9 +235,10 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       assert.equal(attempts(resumed).length, 2);
     }
     assert.equal(provider.cursors.at(-1), 'cursor-two');
-    await call('/api/topics/' + other.id + '/messages', { targets: [weixin.id], content: 'Another topic' });
-    await until(() => messages().page(other.id).some((message) =>
-      message.from.id === weixin.id && /请在微信(?:的当前|已绑定的)主题发送。/.test(message.content)), 'unbound topic explains delivery scope');
+    await call('/api/topics/' + other.id + '/messages', { targets: [recipient], content: 'Another topic' });
+    await delay(650);
+    assert.equal(messages().page(other.id).length, 1);
+    assert.equal(work().length, 5);
 
     const quoteAnchor = provider.receipts.get(work()[3]!.client_id)!;
     const quoteTarget = members().save({ name: 'Quote target', handle: 'quoted', adapter: 'echo' });
@@ -242,8 +253,8 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
       'search works with the binding that survived the archive overwrite');
     await until(() => messages().page(target.id).some((message) => message.content === quoteText), 'quoted reply after restart');
     const quoted = messages().page(target.id).find((message) => message.content === quoteText)!;
-    assert.deepEqual([quoted.from.id, quoted.thread, quoted.replyTo, quoted.read], [
-      weixin.id, floor.id, direct.message.id, [direct.message.id],
+    assert.deepEqual([quoted.from.id, quoted.source, quoted.thread, quoted.replyTo], [
+      'owner', 'weixin', floor.id, direct.message.id,
     ]);
     assert.deepEqual(quoted.to, [quoteTarget.id]);
     await until(() => {
@@ -329,7 +340,7 @@ test('an installed archive scans, bridges both Hostlet paths, scopes delivery an
     await disconnecting;
     assert.equal((await qr('state')).step, 'qr-generate');
     assert.equal((await status()).state, 'idle');
-    assert.equal(members().canReceive(weixin.id), false);
+    if (oldFrom) assert.equal(members().canReceive(oldFrom), false);
     assert.ok(!readFileSync(secret, 'utf8').includes(token));
     const nextLogin = await qr('generate');
     assert.equal(nextLogin.state, 'done', nextLogin.label);
@@ -377,7 +388,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
       provider.batches.set(from, { cursor, messages: incoming });
     const before = topics().create({ title: '接入前的主题' });
     const after = topics().create({ title: '接入后的主题' });
-    const restricted = topics().create({ title: '不可接入的主题' });
+    const restricted = topics().create({ title: '限定成员的主题' });
     topics().update(restricted.id, { members: ['other-member'] });
     const assistant = rt().get('members').save({ name: '示例成员', handle: 'assistant', adapter: 'echo' });
     const explicit = rt().get('members').save({ name: '指定成员', handle: 'design', adapter: 'echo' });
@@ -403,13 +414,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await verified;
     assert.equal((await status()).state, 'topic_unavailable');
     assert.equal((await status()).topicId, undefined);
-    const member = rt().get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
-    assert.equal(member.suggest, false);
-    assert.equal(member.name, '微信');
-    assert.ok(member.avatarPath);
-    const avatar = await fetch(host.url + member.avatarPath);
-    assert.match(avatar.headers.get('content-type') ?? '', /^image\/svg\+xml/);
-    assert.match(await avatar.text(), /微信客户端图标/);
+    assert.equal(rt().get('members').list().some(({ id }) => id.startsWith('weixin:')), false);
 
     batch('', 'route1', inbound('51', '未选主题时的普通来信', 'start'), inbound('52', '/topics', 'start'),
       inbound('60', '/help', 'start'), inbound('64', '/search 接入前', 'start'));
@@ -417,8 +422,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     const matchingTopic = /^匹配的主题\n1\. 接入前的主题/;
     await until(() => sent(missingRoute) && sent(/^最近活跃的主题/) &&
       sent(/^支持的命令[\s\S]*\/search <关键词>[\s\S]*\/members/) && sent(matchingTopic), 'an unbound conversation can list and search topics');
-    assert.doesNotMatch(sent(missingRoute)!, /不可接入的主题/);
-    assert.doesNotMatch(sent(matchingTopic)!, /接入后的主题|不可接入的主题/);
+    assert.doesNotMatch(sent(matchingTopic)!, /接入后的主题|限定成员的主题/);
     assert.equal((await status()).topicId, undefined);
     assert.deepEqual(messages(before.id), []);
     assert.deepEqual(messages(after.id), []);
@@ -433,7 +437,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.match(sent(/^当前主题可点名的成员[\s\S]*示例成员 @assistant/)!, /指定成员 @design/);
 
     const sendTo = async (topicId: string, content: string, replyTo?: string) => (await call<{ message: { id: string } }>(
-      '/api/topics/' + topicId + '/messages', { targets: [member.id], content, replyTo },
+      '/api/topics/' + topicId + '/messages', { targets: ['owner'], content, replyTo },
     )).message.id;
     const floor = messages(before.id).find((message) => message.content === ordinary)!;
     const pushed = await sendTo(before.id, '默认开启的主动推送');
@@ -454,7 +458,7 @@ test('an account without an initial topic can choose and switch routes in WeChat
     assert.equal(sentWork(waiting), false);
     assert.equal(messages(before.id).some((message) => message.content === '带旧引用的新话'), false);
     const unanchored = messages(after.id).find((message) => message.content === '带旧引用的新话');
-    assert.deepEqual([unanchored?.from.id, unanchored?.replyTo], [member.id, null]);
+    assert.deepEqual([unanchored?.from.id, unanchored?.replyTo], ['owner', null]);
     await until(() => sent(/^【示例成员】[\s\S]*带旧引用的新话/), 'the new topic also replies through its active route');
 
     await host.stop();
@@ -471,12 +475,12 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await until(() => sent(/^已切到「独立的新主题」$/) && sent(/^【示例成员】\n新主题默认成员回信$/),
       '/new switches after archival and a plain first message gets a reply');
     const created = topics().get(String((await status()).topicId))!;
-    assert.equal(created.defaultMember, assistant.id);
-    assert.deepEqual(created.members, [member.id, assistant.id]);
+    assert.deepEqual(created.routing, { mode: 'fix', target: assistant.id });
+    assert.deepEqual(created.members, ['owner', assistant.id]);
     assert.deepEqual(messages(created.id).find((message) => message.content === firstInNew)?.to, [assistant.id]);
     assert.equal(messages(after.id).some((message) => message.content === '归档后的普通来信'), false);
     assert.equal(provider.sent.map(sentText).filter((text) => missingRoute.test(text)).length, 2);
-    assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: restricted.id })).state, 'error');
+    assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: restricted.id })).state, 'done');
     const beforeSwitch = provider.sent.length;
     assert.equal((await call('/api/plugins/weixin/topic/select', { topicId: before.id })).state, 'done');
     await until(() => provider.sent.slice(beforeSwitch).some((m) => sentText(m) === '已切到「接入前的主题」'),
@@ -488,7 +492,6 @@ test('an account without an initial topic can choose and switch routes in WeChat
     await disabling;
     assert.equal((await call('/api/plugins/install/archive?filename=' + packed[0].filename + '&replace=1', archive)).state, 'started');
     assert.equal(rt().get('config').get('plugin:weixin', 'allowProactivePush'), false);
-    assert.equal(rt().get('members').get(member.id)?.suggest, false);
     const ignored = await sendTo(before.id, '显式关闭后的主动推送');
     const floorReply = await sendTo(before.id, '关闭主动推送后仍回原楼', floor.id);
     await until(() => sentWork(floorReply), 'the original floor still receives replies with proactive push off');
@@ -542,7 +545,6 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     const pushing = nextReload(host, 'weixin');
     await call('/api/config', { scope: 'plugin:weixin', updates: { allowProactivePush: 'true' } }, 'PUT');
     await pushing;
-    const member = host.runtime.get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
 
     // 1. Encrypted inbound image (image_item.aeskey overrides media.aes_key), plaintext image & file from WeChat CDN
     const inPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
@@ -624,9 +626,9 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     assert.equal(onlySent.item_list[0]!.type, 2);
     assert.deepEqual(provider.uploaded.get(onlySent.item_list[0]!.image_item!.media.encrypt_query_param)?.plaintext, outPng);
 
-    // 3. Proactive targeted message -> WeChat quotes it and replies with an image via credentialed member.reply
+    // 3. Proactive targeted message -> WeChat quotes it and replies with an image as the owner
     const proactive = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
-      content: '请用图片回复', targets: [member.id],
+      content: '请用图片回复', targets: ['owner'],
     });
     await until(() => provider.receipts.has('hostlet-' + proactive.message.id), 'proactive prompt delivered');
     const proactiveReceipt = provider.receipts.get('hostlet-' + proactive.message.id)!;
@@ -647,8 +649,8 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
       ],
     });
     await until(() => messages().some((m) => m.replyTo === proactive.message.id && m.attachments.length === 1) &&
-      messages().some((m) => m.content === '引用刚才那张图'), 'WeChat credentialed image reply and image-quote routing');
-    const replyMsg = messages().find((m) => m.replyTo === proactive.message.id && m.from.id === member.id)!;
+      messages().some((m) => m.content === '引用刚才那张图'), 'WeChat owner image reply and image-quote routing');
+    const replyMsg = messages().find((m) => m.replyTo === proactive.message.id && m.from.id === 'owner' && m.source === 'weixin')!;
     assert.equal(replyMsg.content, '');
     assert.equal(replyMsg.thread, proactive.message.id);
     assert.deepEqual(Buffer.from(await (await fetch(host.url + '/api/topics/' + topic.id + '/attachments/' +
@@ -755,7 +757,7 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
 
     // 5. Quoted image-only download failure falls back on the original floor and lets the batch advance
     const proactive2 = await call<{ message: { id: string } }>('/api/topics/' + topic.id + '/messages', {
-      content: '请再发一张图', targets: [member.id],
+      content: '请再发一张图', targets: ['owner'],
     });
     await until(() => provider.receipts.has('hostlet-' + proactive2.message.id), 'second proactive prompt delivered');
     const proactive2Receipt = provider.receipts.get('hostlet-' + proactive2.message.id)!;
@@ -774,7 +776,7 @@ test('WeChat exchanges native image and file attachments with Hostlet in both di
     });
     await until(() => messages().some((m) => m.replyTo === proactive2.message.id && m.content === '［图片下载失败］') &&
       messages().some((m) => m.content === '下载失败后的下一条消息'), 'quoted download failure posts fallback and batch continues');
-    const failedReply = messages().find((m) => m.replyTo === proactive2.message.id && m.from.id === member.id)!;
+    const failedReply = messages().find((m) => m.replyTo === proactive2.message.id && m.from.id === 'owner' && m.source === 'weixin')!;
     assert.deepEqual([failedReply.thread, failedReply.attachments], [proactive2.message.id, []]);
 
     // 6. Topic switch during an in-flight CDN download routes the attachment to the newly selected topic

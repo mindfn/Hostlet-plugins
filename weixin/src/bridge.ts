@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mentions } from 'hostlet/sdk';
-import type { Message, PluginMember, PluginMemberAttachment, Services } from 'hostlet/sdk';
+import { cleanExternalText, mentions, OWNER_ID } from 'hostlet/sdk';
+import type { Message, PluginMemberAttachment, Services } from 'hostlet/sdk';
 import { approvalSummary, awaitingSigners, isOwnerApproval } from '../../shared/im-cards.mts';
 import { isImageName, readTopicAttachment } from '../../shared/im-media.mts';
 import { TopicRouter } from '../../shared/im-routing.mts';
@@ -10,6 +10,8 @@ import type { Account, InboundMedia } from './ilink.ts';
 import type { Store } from './store.ts';
 
 const SEND_RETRY_DELAY_MS = 1_000;
+const owner = { kind: 'member', id: OWNER_ID } as const;
+const source = 'weixin';
 type OutboundPart = { kind: 'text'; text: string } | { kind: 'attachment'; path: string };
 
 interface Host {
@@ -20,8 +22,8 @@ interface Host {
   messages: Services['messages'];
 }
 
-function canForward(message: Message, memberId: string, allowPush: boolean): boolean {
-  return message.from.kind === 'member' && message.from.id !== memberId &&
+function canForward(message: Message, allowPush: boolean): boolean {
+  return message.from.kind === 'member' && message.source !== source && !message.deletedAt &&
     (message.visibility === undefined || message.visibility === 'all') &&
     message.seq !== null && (message.status === null || message.status === 'completed') &&
     (!!message.content.trim() || message.attachments.length > 0) &&
@@ -35,7 +37,7 @@ function downloadFailureText(media: InboundMedia): string {
   return '［文件下载失败］' + (media.fileName ? ' ' + media.fileName : '');
 }
 
-export function bridge(account: Account, member: PluginMember, host: Host, store: Store, allowProactivePush: boolean) {
+export function bridge(account: Account & { sessionId: string }, host: Host, store: Store, allowProactivePush: boolean) {
   const controller = new AbortController();
   const { signal } = controller;
   let expired: string | undefined;
@@ -43,7 +45,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
   let sendingError: string | undefined;
   let transmitting: AbortController | undefined;
   let transportBackoff = SEND_RETRY_DELAY_MS;
-  const router = new TopicRouter(host, member.id, store.route, () => {
+  const router = new TopicRouter(host, OWNER_ID, store.route, () => {
     // A new topic starts with nothing pushed: an unquoted reply there answers nothing until something is sent.
     store.forgetPushed();
     const discarded = store.discardPending();
@@ -94,23 +96,22 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
             store.respond(inbound.id, inbound.context, router.unavailable());
             continue;
           }
-          const content = [inbound.text, ...fallbacks].filter(Boolean).join('\n');
+          const content = cleanExternalText([inbound.text, ...fallbacks].filter(Boolean).join('\n'));
           if (!content && !attachments.length) continue;
           const candidates = router.topicMembers(currentTopic.id).map(({ id, handle }) => ({ memberId: id, handle }));
-          const { targets } = mentions.parse(inbound.text, candidates);
-          const quoted = inbound.quote ? store.quoted(inbound.quote) : undefined;
-          // WeChat has no quote here: the reply answers the latest message pushed to this chat in this topic.
-          const latest = !inbound.quote ? store.lastPushed(currentTopic.id) : undefined;
-          const source = quoted ? host.messages.get(quoted.id) : latest ? host.messages.get(latest) : undefined;
-          const anchor = source?.topicId === currentTopic.id ? source : undefined;
-          const credential = anchor?.to.includes(member.id) ? quoted?.credential : undefined;
-          const message = credential
-            ? member.reply({ credential, content, targets, ...(attachments.length && { attachments }) })
-            : member.send({
-              topicId: currentTopic.id, threadable: true, content, replyTo: anchor?.id,
-              targets, ...(attachments.length && { attachments }),
-            }).message;
-          store.remember(inbound.id, message.thread ?? message.id, inbound.context, credential ? quoted?.id : undefined);
+          const { targets } = mentions.parse(content, candidates);
+          // An unquoted reply answers the latest message pushed to this chat in its current topic.
+          const parentId = inbound.quote ? store.quoted(inbound.quote) : store.lastPushed(currentTopic.id);
+          const parent = parentId ? host.messages.forMember(OWNER_ID).get(parentId) : undefined;
+          const replyTo = parent?.topicId === currentTopic.id ? parent.id : undefined;
+          // If publishing succeeded before the provider cursor was saved, recover the same message.
+          const id = 'msg_' + createHash('sha256').update(account.sessionId + '\0' + inbound.id).digest('hex').slice(0, 32);
+          const previous = host.messages.get(id, { includeDeleted: true });
+          const message = previous ?? host.a2a.send({
+            id, topicId: currentTopic.id, from: owner, source, content, replyTo,
+            targets: targets.length ? targets : undefined, attachments,
+          }).message;
+          store.remember(inbound.id, message.topicId === currentTopic.id ? message.thread ?? message.id : '', inbound.context);
         }
         store.advance(update.cursor);
         backoff = 1_000;
@@ -140,7 +141,7 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
         const message = host.messages.get(item.id);
         const card = message?.parts.find(isOwnerApproval);
         const allowed = item.floor && !card ? !!host.messages.get(item.floor) : allowProactivePush;
-        if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, member.id, allowProactivePush)) {
+        if (!allowed || !message || message.topicId !== topic?.id || !canForward(message, allowProactivePush)) {
           // A queued card may have opened to signers. Leave its id available if they later block.
           if (message?.parts.some(awaitingSigners)) store.holdForSigners(item.id);
           else store.settle(item.id);
@@ -253,13 +254,13 @@ export function bridge(account: Account, member: PluginMember, host: Host, store
     selectTopic(topicId: string) {
       return router.select(topicId, (notice) => store.queueControl('im-' + randomUUID(), notice));
     },
-    queue(message: Message, credential?: string) {
-      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, member.id, allowProactivePush)) return;
-      if (!credential && message.to.includes(member.id)) return; // Explicit deliveries enter through the registered receiver.
+    queue(message: Message) {
+      if (signal.aborted || message.topicId !== router.current()?.id || !canForward(message, allowProactivePush)) return;
       const floor = message.thread ?? message.replyTo;
-      if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor, credential);
-      // An approval card waiting for the owner is pushed to the owner's chat as text, to be answered there.
-      else if (allowProactivePush && (credential || message.parts.some(isOwnerApproval))) store.queue(message.id, null, credential);
+      if (floor && store.hasFloor(floor) && host.messages.get(floor)) store.queue(message.id, floor);
+      else if (allowProactivePush && (message.parts.some(isOwnerApproval) || (!floor && message.to.includes(OWNER_ID)))) {
+        store.queue(message.id, null);
+      }
     },
     status() {
       return {

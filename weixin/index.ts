@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { ConfigurationOperationResult, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
@@ -70,24 +70,6 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
       const store = new Store(home.path('data', ext.id), binding?.sessionId ?? '', binding?.topicId);
       ctx.effect(() => store.close());
       let live: ReturnType<typeof bridge> | undefined;
-      const namespace = binding && createHash('sha256').update(binding.botId + '\0' + binding.peerId).digest('hex').slice(0, 16);
-      const collision = namespace && members.list().some(({ id, handle }) =>
-        id.startsWith(ext.id + ':') && id !== ext.id + ':' + namespace && handle === 'weixin',
-      );
-      const member = namespace && members.register(ctx, {
-        namespace, name: collision ? '微信 ' + namespace.slice(0, 6) : '微信',
-        handle: collision ? 'weixin-' + namespace.slice(0, 6) : 'weixin',
-        color: { primary: '#07c160' }, suggest: false, needsHandling: true,
-        // The bot hears only the scanner's own private chat: what it brings in is the owner's own words.
-        ownerAlias: true,
-        receive: ({ message, credential }) => {
-          if (member && live && message.topicId !== store.route.activeTopicId) {
-            if (allowProactivePush) member.reply({ credential, content: '请在微信的当前主题发送。' });
-            return;
-          }
-          live?.queue(message, credential);
-        },
-      });
       ctx.on('message.appended', ({ message }) => live?.queue(message));
       ctx.on('message.changed', ({ message }) => live?.queue(message));
 
@@ -118,7 +100,6 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
           return {
             ...(live ? live.status() : { state: saved ? 'invalid' : 'idle' }),
             ...(binding && topicId ? { topicId, topicTitle: topics.get(topicId)?.title } : {}),
-            ...(member ? { handle: members.get(member.id)?.handle } : {}),
           };
         },
       }));
@@ -263,7 +244,7 @@ export default function weixin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
 
-      if (binding && member) live = bridge(binding, member, host, store, allowProactivePush);
+      if (binding) live = bridge(binding, host, store, allowProactivePush);
       stop = async () => {
         attempt?.controller.abort();
         await live?.stop();

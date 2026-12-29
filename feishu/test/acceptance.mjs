@@ -202,10 +202,10 @@ try {
   await push('om_unmentioned', 'oc_group', '群内闲聊', undefined, true);
   await push('om_group', 'oc_group', '@_user_1 群内提问', undefined, true);
   assert.equal(timeline(two).length, 1); assert.match(timeline(two)[0].content, /ou_human/); assert.equal(botCalls, 1);
-  topics.update(one, { defaultMember: echo.id });
+  topics.update(one, { routing: { mode: 'fix', target: echo.id } });
   await push('om_to_echo', 'oc_dm', 'Echo 往返\n!say Echo 确认收到');
   const echoed = await until(() => sent.find((m) => m.parent === 'om_to_echo'), 'actual Echo reply');
-  assert.match(echoed.text, /Echo/); topics.update(one, { defaultMember: null });
+  assert.match(echoed.text, /Echo/); topics.update(one, { routing: { mode: 'recent' } });
   assert.equal(sent.filter((m) => !m.parent && m.chat === 'oc_dm').length, 0);
   passed('并发去重、群点名校验、未绑定会话、无自回声、真实 Echo 开轮与飞书引用回发');
 
@@ -448,17 +448,16 @@ async function verifyRegistration(manualRoutes) {
     const connectionIsReady = () => until(async () => socket && (await status()).state === 'connected', 'scanned application WebSocket');
     await connectionIsReady();
     assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
-    assert.equal(host.runtime.get('members').get(memberId).suggest, false);
-    assert.equal(host.runtime.get('members').get(memberId).needsHandling, true);
+    assert.equal(host.runtime.get('members').get(memberId), undefined);
     if (region === 'lark') {
       await host.stop(); host = undefined; socket = undefined;
       await start(); await connectionIsReady();
       assert.equal((await status()).bindings.find((item) => item.topicId === topicId).memberId, memberId);
     }
     const chat = 'oc_scanned';
-    assert.equal(host.runtime.get('members').get(memberId).suggest, false);
+    assert.equal(host.runtime.get('members').get(memberId), undefined);
     const firstWord = region + ' 主动首发';
-    const head = (await say(topicId, firstWord, [memberId])).message;
+    const head = (await say(topicId, firstWord, ['owner'])).message;
     const posted = await until(() => outbound(firstWord), 'direct send before scanner speaks');
     assert.equal(posted.idType, 'open_id'); assert.equal(posted.chat, scanner);
     assert.equal(posted.domain, region === 'lark' ? 'open.larksuite.com' : 'open.feishu.cn');
@@ -475,14 +474,12 @@ async function verifyRegistration(manualRoutes) {
     await sendFrame(event('om_' + region + '_other', 'oc_elsewhere', '陌生人不进入扫码主题'), 'ou_elsewhere');
     await sendFrame(event('om_' + region + '_group', 'oc_unbound', '@_user_1 扫码人在未绑定群里提问', undefined, true));
     assert.ok(!timeline(topicId).some((m) => m.content.includes('陌生人') || m.content.includes('未绑定群')));
-    // Only the scanned single chat is declared as the owner's own; hand-filled chats and groups are not.
-    assert.ok(host.runtime.get('members').ownerAliases().includes(memberId));
     const text = region + ' 我在手机确认了';
     await sendFrame(event('om_' + region + '_in', chat, text, posted.id));
     const message = await until(() => timeline(topicId).find((m) => m.content === text), 'scanner message');
-    assert.equal(message.from.id, memberId); assert.equal(message.replyTo, head.id);
+    assert.deepEqual([message.from, message.source], [owner, 'feishu']); assert.equal(message.replyTo, head.id);
     const followup = region + ' 引用回信';
-    const followMessage = (await say(topicId, followup, [memberId], message.id)).message;
+    const followMessage = (await say(topicId, followup, ['owner'], message.id)).message;
     assert.equal((await until(() => outbound(followup), 'reply to scanner')).parent, 'om_' + region + '_in');
     await delay(200);
     // Without a Feishu quote, a reply answers the latest message pushed to this chat in this topic.
@@ -512,7 +509,7 @@ async function verifyRegistration(manualRoutes) {
     const yes = '可以';
     await sendFrame(event('om_' + region + '_yes', chat, yes));
     const yesReply = await until(() => timeline(topicId).find((m) =>
-      m.seq > original.seq && m.from.id === memberId && m.content === yes), 'owner yes');
+      m.seq > original.seq && m.from.id === 'owner' && m.source === 'feishu' && m.content === yes), 'owner yes');
     assert.equal(yesReply.replyTo, cardId);
     // An ordinary message replied to answers no card; the reply to the card answers it as the owner.
     const rev = original.parts[0].rev;
@@ -530,7 +527,7 @@ async function verifyRegistration(manualRoutes) {
     const quoted = await until(() => sent.find((m) => m.uuid === named.uuid), 'first review receipt');
     await sendFrame(event('om_' + region + '_no', chat, '不行', quoted.id));
     const no = await until(() => timeline(topicId).find((m) =>
-      m.seq > yesReply.seq && m.from.id === memberId && m.content === '不行'), 'owner rejection');
+      m.seq > yesReply.seq && m.from.id === 'owner' && m.source === 'feishu' && m.content === '不行'), 'owner rejection');
     assert.equal(no.replyTo, signing.ids[0]);
     const blocked = host.runtime.get('cards').get(no.replyTo).parts[0];
     assert.match(String(await entry.say('cards.answer', { id: no.replyTo, rev: blocked.rev, approved: false, on: no.id },
@@ -599,15 +596,15 @@ async function verifyDynamicRouting() {
   assert.match(await command('om_route_help', '/help', /支持的命令/), /\/search <关键词>[\s\S]*\/members/);
   const roster = await command('om_route_members', '/members', /当前主题可点名的成员/);
   const handles = roster.split('\n').slice(1).map((line) => line.slice(line.lastIndexOf('@') + 1));
-  assert.ok(handles.includes('echo') && !handles.includes(host.runtime.get('members').get(dm).handle));
-  const choices = await command('om_route_list', '/topics', /最近活跃的主题/);
-  assert.ok(!choices.includes(forbidden));
-  await command('om_route_invalid', '/use ' + forbidden, /所选主题不可用/);
-  assert.equal(await active(dm), old);
+  assert.ok(handles.includes('echo') && !handles.includes(host.runtime.get('members').owner().handle));
+  assert.ok((await command('om_route_list', '/topics', /最近活跃的主题/)).includes(forbidden));
+  await command('om_route_restricted', '/use ' + forbidden, /^已切到/);
+  assert.equal(await active(dm), forbidden);
+  await command('om_route_back', '/use ' + old, /^已切到/);
   await incoming('om_route_anchor', scanChat, '留在旧主题的锚点');
   rejectWord = '模拟旧主题投递失败';
   const oldHead = timeline(old).find((m) => m.content === '留在旧主题的锚点');
-  await say(old, rejectWord + '甲', [dm], oldHead.id);
+  await say(old, rejectWord + '甲', ['owner'], oldHead.id);
   await say(old, rejectWord + '乙', [], oldHead.id);
   await until(() => attempts.filter((a) => a.text.includes(rejectWord)).length >= 2, '两条回信进入重试');
   const search = '/search 路由验收 切换目标';
@@ -639,23 +636,22 @@ async function verifyDynamicRouting() {
   topics().archive(next);
   const unavailable = await command('om_route_archived', '归档后拒收的来信', /当前主题不可用/);
   assert.match(unavailable, /最近活跃的主题/);
-  assert.ok(!unavailable.includes(next) && !unavailable.includes(forbidden));
+  assert.ok(!unavailable.includes(next) && unavailable.includes(forbidden));
   assert.ok(!timeline(next).some((m) => m.content.includes('归档后拒收')));
   await command('om_route_by_id', '/use ' + old, /^已切到「路由验收 › 原私聊」$/);
   await incoming('om_route_archived', scanChat, '归档后拒收的来信');
   assert.ok(!timeline(old).some((m) => m.content.includes('归档后拒收')));
   const denied = await select(dm, forbidden);
-  assert.equal(denied.state, 'error');
+  assert.equal(denied.state, 'done');
   await command('om_route_new', '/new 私聊创建的路由主题', /已切到「私聊创建的路由主题」/);
   const created = await active(dm);
   await incoming('om_route_new', scanChat, '/new 私聊创建的路由主题');
   assert.equal(topics().list().filter((t) => t.title === '私聊创建的路由主题').length, 1);
   const echo = host.runtime.get('members').list().find((profile) => profile.handle === 'echo');
   const routing = host.runtime.get('a2a');
-  assert.ok(routing.worksIn(created, dm) && routing.worksIn(created, echo.id));
+  assert.ok(routing.worksIn(created, 'owner') && routing.worksIn(created, echo.id));
   topics().update(created, { members: ['owner'] });
-  const removed = await command('om_route_member_removed', '成员移除后拒收的来信', /当前主题不可用/);
-  assert.ok(!removed.includes(created));
+  await command('om_route_member_removed', '/where', /私聊创建的路由主题/);
   topics().remove(created);
   await command('om_route_deleted', '/where', /当前主题不可用/);
   const beforeRestore = sent.length;
@@ -667,8 +663,8 @@ async function verifyDynamicRouting() {
   await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': echo.id } }, 'PUT');
   await command('om_route_new_default', '/new 有全局默认的主题', /已切到「有全局默认的主题」/);
   const withDefault = topics().get(await active(dm));
-  assert.equal(withDefault.defaultMember, echo.id);
-  assert.deepEqual(withDefault.members, [dm, echo.id]);
+  assert.deepEqual(withDefault.routing, { mode: 'fix', target: echo.id });
+  assert.deepEqual(withDefault.members, ['owner', echo.id]);
   await incoming('om_route_default_hello', scanChat, '新主题的普通来信');
   assert.deepEqual(timeline(withDefault.id).find((m) => m.content === '新主题的普通来信').to, [echo.id]);
   await http('/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': previousDefault } }, 'PUT');
@@ -735,12 +731,12 @@ async function verifyDynamicRouting() {
   await command('om_route_group_where', '/where', /路由验收 › 原私聊/, rows[1].chatId);
   await incoming('om_same_dm', scanChat, '同主题的单聊提问');
   await incoming('om_same_group', rows[1].chatId, '@_user_1 同主题的群聊提问');
-  const dmHead = timeline(old).find(m => m.from.id === dm && m.content === '同主题的单聊提问');
+  const dmHead = timeline(old).find(m => m.from.id === 'owner' && m.source === 'feishu' && m.content === '同主题的单聊提问');
   const groupHead = timeline(old).find(m => m.from.id === group && m.content.includes('同主题的群聊提问'));
   const marker = '同题转发核对';
   const deliveries = () => sent.filter(m => m.text.includes(marker));
   await say(old, marker + '主线');
-  await say(old, marker + '关闭后点名', [dm]);
+  await say(old, marker + '关闭后点名', ['owner']);
   await say(old, marker + '单聊', [], dmHead.id);
   await say(old, marker + '群聊', [], groupHead.id);
   await until(async () => deliveries().length >= 2 && (await status()).bindings.every(binding =>

@@ -20,9 +20,9 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
       get: (id) => topics.get(id),
       list: () => [...topics.values()],
       path: (id) => topics.has(id) ? [topics.get(id)] : [],
-      create: ({ title, defaultMember }, by) => {
+      create: ({ title, routing, members }, by) => {
         const topic = make('new', title, 10);
-        Object.assign(topic, { defaultMember, by });
+        Object.assign(topic, { routing, members, by });
         return topic;
       },
       update: (id, patch) => Object.assign(topics.get(id), patch),
@@ -55,7 +55,7 @@ test('replays commands, keeps numbered choices stable, and revalidates admission
   assert.equal(command('normal', '/useful'), undefined);
   assert.match(command('new', '/new 新的主题', { defaultMember: 'agent' }), /已切到「新的主题」/);
   assert.deepEqual(router.current().members, ['im-member', 'agent']);
-  assert.equal(router.current().defaultMember, 'agent');
+  assert.deepEqual(router.current().routing, { mode: 'fix', target: 'agent' });
   assert.equal(router.current().by, 'im-member');
   assert.equal(db.prepare('SELECT count(*) AS n FROM im_commands').get().n, 6);
 });

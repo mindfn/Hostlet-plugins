@@ -139,13 +139,7 @@ test('owner replies to a card with push ' + push, async () => {
     await verified;
     assert.equal((await status()).state, 'topic_unavailable');
     assert.equal((await status()).topicId, undefined);
-    const member = rt().get('members').list().find((m) => m.kind === 'plugin' && m.handle === 'weixin')!;
-    assert.equal(member.suggest, false);
-    assert.equal(member.name, '微信');
-    assert.ok(member.avatarPath);
-    const avatar = await fetch(host.url + member.avatarPath);
-    assert.match(avatar.headers.get('content-type') ?? '', /^image\/svg\+xml/);
-    assert.match(await avatar.text(), /微信客户端图标/);
+    assert.equal(rt().get('members').list().some(({ id }) => id.startsWith('weixin:')), false);
 
     batch('', 'route1', inbound('51', '未选主题时的普通来信', 'start'), inbound('52', '/topics', 'start'),
       inbound('60', '/help', 'start'), inbound('64', '/search 接入前', 'start'));
@@ -153,7 +147,6 @@ test('owner replies to a card with push ' + push, async () => {
     const matchingTopic = /^匹配的主题\n1\. 接入前的主题/;
     await until(() => sent(missingRoute) && sent(/^最近活跃的主题/) &&
       sent(/^支持的命令[\s\S]*\/search <关键词>[\s\S]*\/members/) && sent(matchingTopic), 'an unbound conversation can list and search topics');
-    assert.doesNotMatch(sent(missingRoute)!, /不可接入的主题/);
     assert.doesNotMatch(sent(matchingTopic)!, /接入后的主题|不可接入的主题/);
     assert.equal((await status()).topicId, undefined);
     assert.deepEqual(messages(before.id), []);
@@ -166,8 +159,6 @@ test('owner replies to a card with push ' + push, async () => {
       sent(/^【指定成员】\n显式点名回信$/), '/use takes effect in the same batch, with default and explicit replies');
     assert.deepEqual(messages(before.id).find((message) => message.content === ordinary)?.to, [assistant.id]);
     assert.deepEqual(messages(before.id).find((message) => message.content === named)?.to, [explicit.id]);
-    // The scanned chat is declared as the owner's own: no registration step.
-    assert.deepEqual(rt().get('members').ownerAliases(),[member.id]);
     if(!push) {
       const disabling=nextReload(host,'weixin');
       await call('/api/config',{scope:'plugin:weixin',updates:{allowProactivePush:'false'}},'PUT');
@@ -179,8 +170,8 @@ test('owner replies to a card with push ' + push, async () => {
     const sentOnce=(id:string)=>provider.sent.filter((m)=>m.client_id==='hostlet-'+id).length;
     const ownerSays=async(id:string,text:string,cursor:[string,string])=>{
       batch(cursor[0],cursor[1],inbound(id,text,'old-context',{create_time_ms:Date.now()}));
-      await until(()=>messages(before.id).concat(messages(after.id)).some(m=>m.from.id===member.id && m.content===text),'owner reply '+text);
-      return messages(before.id).concat(messages(after.id)).find(m=>m.from.id===member.id && m.content===text)!;
+      await until(()=>messages(before.id).concat(messages(after.id)).some(m=>m.from.id==='owner' && m.source==='weixin' && m.content===text),'owner reply '+text);
+      return messages(before.id).concat(messages(after.id)).find(m=>m.from.id==='owner' && m.source==='weixin' && m.content===text)!;
     };
     // The member relays the owner's words as the owner's answer to the card they reply to.
     const settle=async(words:{id:string},card:string)=>{
@@ -237,7 +228,7 @@ test('owner replies to a card with push ' + push, async () => {
     // Let the member's own replies to earlier messages go out first, so the plain message is the latest pushed.
     await until(()=>rt().get('a2a').live(before.id).length===0,'members idle');
     await delay(800);
-    const floorHead=messages(before.id).find(m=>m.from.id===member.id && m.content===ordinary)!;
+    const floorHead=messages(before.id).find(m=>m.from.id==='owner' && m.source==='weixin' && m.content===ordinary)!;
     const plain=rt().get('a2a').send({topicId:before.id,from:{kind:'member',id:assistant.id},content:'楼内普通回信',replyTo:floorHead.id,targets:[]}).message;
     await until(()=>sentOnce(plain.id)===1,'ordinary floor reply sent');
     await delay(300); // the bridge records what it pushed right after the platform accepts it

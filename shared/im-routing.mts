@@ -12,7 +12,7 @@ const commandUsage = {
 } as const;
 type Command = keyof typeof commandUsage;
 type RouteHost = {
-  topics: Pick<Services['topics'], 'get' | 'list' | 'path' | 'create' | 'update'>;
+  topics: Pick<Services['topics'], 'get' | 'list' | 'path' | 'create'>;
   a2a: Pick<Services['a2a'], 'worksIn'>;
   members: Pick<Services['members'], 'list' | 'people' | 'canReceive'>;
   config?: Pick<Services['config'], 'get'>;
@@ -235,11 +235,12 @@ export class TopicRouter {
         case 'new': {
           if (!argument) return '请发送 /new <标题>。';
           const { topics, members, config } = this.host;
-          const defaultMember = [input.defaultMember, this.current()?.defaultMember, config?.get<string>('settings', 'a2a.defaultMember')]
+          const routing = this.current()?.routing;
+          const target = [input.defaultMember, routing?.mode === 'fix' ? routing.target : undefined, config?.get<string>('settings', 'a2a.defaultMember')]
             .find((id): id is string => !!id && id !== this.memberId && members.canReceive(id));
-          const topic = topics.create({ title: argument, defaultMember }, this.memberId);
-          // A topic without a chosen member must remain eligible for the host's normal recipient selection.
-          if (defaultMember) topics.update(topic.id, { members: [this.memberId, defaultMember] }, this.memberId);
+          const topic = topics.create({ title: argument,
+            ...(target && { routing: { mode: 'fix', target }, members: [this.memberId, target] }),
+          }, this.memberId);
           return this.select(topic.id).text;
         }
       }

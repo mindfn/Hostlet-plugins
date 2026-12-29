@@ -105,11 +105,8 @@ export class Store {
     return this.db.prepare('SELECT 1 FROM inbound WHERE provider_id = ?').get(id) !== undefined;
   }
 
-  remember(id: string, floor: string, context: string, answered?: string) {
-    this.transaction(() => {
-      this.recordInbound(id, floor, context);
-      if (answered) this.db.prepare('UPDATE outbox SET credential = NULL WHERE id = ?').run(answered);
-    });
+  remember(id: string, floor: string, context: string) {
+    this.transaction(() => this.recordInbound(id, floor, context));
   }
 
   private recordInbound(id: string, floor: string, context: string) {
@@ -128,9 +125,9 @@ export class Store {
     return this.db.prepare('SELECT 1 FROM inbound WHERE floor = ? LIMIT 1').get(floor) !== undefined;
   }
 
-  queue(id: string, floor: string | null, credential?: string) {
-    this.db.prepare('INSERT INTO outbox (id, floor, credential) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET done = 0 WHERE done = ?')
-      .run(id, floor, credential ?? null, OUTBOX_SIGNING);
+  queue(id: string, floor: string | null) {
+    this.db.prepare('INSERT INTO outbox (id, floor) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET done = 0 WHERE done = ?')
+      .run(id, floor, OUTBOX_SIGNING);
   }
 
   /** Keep retry history until the same card comes back for the owner to decide. */
@@ -146,7 +143,7 @@ export class Store {
 
   discardPending(): number {
     const { changes } = this.db.prepare(`
-      UPDATE outbox SET done = ?, floor = NULL, credential = NULL
+      UPDATE outbox SET done = ?, floor = NULL
       WHERE done = 0 AND id NOT IN (SELECT id FROM outbox_control)
     `).run(OUTBOX_CLOSED);
     this.db.exec('DELETE FROM outbox_failures WHERE reason IS NULL AND id IN (SELECT id FROM outbox WHERE done <> 0)');
@@ -172,9 +169,8 @@ export class Store {
     const providerId = result?.state === 'sent' ? result.providerId ?? null : null;
     this.transaction(() => {
       this.db.prepare(`
-        UPDATE outbox SET done = ?, floor = NULL, provider_id = ?,
-          credential = CASE WHEN ? IS NULL THEN NULL ELSE credential END WHERE id = ?
-      `).run(done, providerId, providerId, id);
+        UPDATE outbox SET done = ?, floor = NULL, provider_id = ? WHERE id = ?
+      `).run(done, providerId, id);
       this.db.prepare('DELETE FROM outbox_control WHERE id = ?').run(id);
       this.db.prepare('DELETE FROM outbox_failures WHERE id = ?').run(id);
       if (result?.state === 'failed') {
@@ -208,10 +204,10 @@ export class Store {
     return row?.provider_id;
   }
 
-  quoted(providerId: string) {
-    return (this.db.prepare('SELECT id, credential FROM outbox WHERE provider_id = ?').get(providerId)
-      ?? this.db.prepare('SELECT outbox.id, outbox.credential FROM outbox_parts JOIN outbox ON outbox.id = outbox_parts.id WHERE outbox_parts.provider_id = ? LIMIT 1')
-        .get(providerId)) as { id: string; credential: string | null } | undefined;
+  quoted(providerId: string): string | undefined {
+    return (this.db.prepare('SELECT id FROM outbox WHERE provider_id = ?').get(providerId)
+      ?? this.db.prepare('SELECT outbox.id FROM outbox_parts JOIN outbox ON outbox.id = outbox_parts.id WHERE outbox_parts.provider_id = ? LIMIT 1')
+        .get(providerId))?.id as string | undefined;
   }
 
   close() { this.db.close(); }
