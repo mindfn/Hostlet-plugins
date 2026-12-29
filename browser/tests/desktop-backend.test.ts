@@ -587,3 +587,141 @@ test('real forked process-entry worker communicates over parent-child IPC with z
     assert.deepEqual(listenLines, [], `worker pid ${ready.pid} must not listen on any TCP port`);
   }
 });
+
+test('concurrent reconnect on the same binding coalesces into one replacement session with zero leaked views', async () => {
+  let createdViews = 0;
+  let disposedViews = 0;
+  let aliveFirst = true;
+  let openCalls = 0;
+
+  const backend = {
+    running: true,
+    pageCount: 0,
+    view(owner: { topicId: string; binding: string }) {
+      const idx = ++createdViews;
+      let disposed = false;
+      return {
+        owner,
+        isAlive: () => !disposed && (idx > 1 || aliveFirst),
+        async prepare() { return {} as BrowserContext; },
+        async dispose() {
+          if (disposed) return;
+          // Delay disposal of the dead first view so two concurrent callers race inside session().
+          if (idx === 1) await new Promise((r) => setTimeout(r, 40));
+          disposed = true;
+          disposedViews++;
+        },
+      };
+    },
+    async closeTopic() {},
+    async close() {},
+  };
+
+  const host = new BrowserSessionHost(backend, {
+    idleTimeoutMs: 60_000,
+    onPoisoned() { assert.fail('unexpected timeout'); },
+    async open() {
+      const id = ++openCalls;
+      return {
+        async request() { return { jsonrpc: '2.0', id: 0, result: { sessionNum: id } }; },
+        notify() {},
+        async close() {},
+      };
+    },
+  });
+
+  // Establish initial session #1.
+  const first = await host.call({
+    topicId: 'top_c', binding: 'top_c:ann', roots: ['/tmp'],
+    call: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_snapshot', arguments: {} } },
+  });
+  assert.ok('result' in first);
+  assert.equal(createdViews, 1);
+
+  // Mark session #1 dead and fire TWO concurrent calls on the SAME binding!
+  aliveFirst = false;
+  const [r1, r2] = await Promise.all([
+    host.call({
+      topicId: 'top_c', binding: 'top_c:ann', roots: ['/tmp'],
+      call: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_snapshot', arguments: {} } },
+    }),
+    host.call({
+      topicId: 'top_c', binding: 'top_c:ann', roots: ['/tmp'],
+      call: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'browser_snapshot', arguments: {} } },
+    }),
+  ]);
+  assert.ok('result' in r1 && r1.id === 2);
+  assert.ok('result' in r2 && r2.id === 3);
+  assert.equal(createdViews, 2, 'concurrent reconnect must create exactly one replacement view');
+  assert.equal(openCalls, 2, 'both concurrent callers must share the single replacement session');
+  assert.deepEqual(r1.result, { sessionNum: 2 });
+  assert.deepEqual(r2.result, { sessionNum: 2 });
+
+  await host.closeAll();
+  assert.equal(disposedViews, createdViews, 'every created view must be disposed on shutdown');
+});
+
+test('queued desktop call cancelled by timeout/poisoning never opens a lease or executes even when close is delayed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hl-desktop-timeout-queue-'));
+  const topicDir = join(dir, 'topic-q');
+  mkdirSync(topicDir, { recursive: true });
+  const bridge = await startMockBridge(makeEndpoint(dir, 'timeoutq'));
+  t.after(async () => {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const pool = new DesktopBrowserPool(bridge.config, async (transport) => {
+    return new FakeBrowser(transport, 1) as unknown as Browser;
+  }, { connectTimeoutMs: 2000 });
+
+  let releaseFirstCall!: () => void;
+  const executedCalls: unknown[] = [];
+  let poisonedTriggered = false;
+  const host = new BrowserSessionHost(pool, {
+    idleTimeoutMs: 60_000,
+    deadlineMs: 60,
+    onPoisoned() {
+      poisonedTriggered = true;
+      // Intentionally delay closeAll (mirroring real process retire / delayed shutdown).
+      setTimeout(() => { void host.closeAll(); }, 180);
+    },
+    async open() {
+      return {
+        async request(_method, params) {
+          executedCalls.push(params);
+          if (executedCalls.length === 1) {
+            await new Promise<void>((resolve) => { releaseFirstCall = resolve; });
+          }
+          return { jsonrpc: '2.0', id: 0, result: { ok: true } };
+        },
+        notify() {},
+        async close() {},
+      };
+    },
+  });
+
+  const p1 = host.call({
+    topicId: 'top_Q', binding: 'top_Q:ann', roots: [topicDir],
+    call: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser_click', arguments: { step: 1 } } },
+  });
+  // Slight yield so p1 acquires lease #1 and enters request(), then queue p2 behind it on the same topic.
+  await new Promise((r) => setTimeout(r, 15));
+  const p2 = host.call({
+    topicId: 'top_Q', binding: 'top_Q:bob', roots: [topicDir],
+    call: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'browser_click', arguments: { step: 2 } } },
+  });
+
+  const [res1, res2] = await Promise.all([p1, p2]);
+  assert.ok('error' in res1 && res1.error.code === -32001);
+  assert.ok('error' in res2 && (res2.error.code === -32001 || res2.error.code === -32000));
+
+  // Release p1 BEFORE delayed closeAll runs: p2 MUST NOT acquire call.begin or invoke request()!
+  releaseFirstCall?.();
+  await new Promise((r) => setTimeout(r, 250));
+
+  assert.equal(poisonedTriggered, true);
+  assert.equal(bridge.leases.length, 1, `queued timed-out call must never open a second lease: ${JSON.stringify(bridge.leases)}`);
+  assert.equal(executedCalls.length, 1, `queued timed-out call must never execute tool action: ${JSON.stringify(executedCalls)}`);
+  await host.closeAll();
+});

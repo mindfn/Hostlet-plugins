@@ -160,21 +160,55 @@ class DesktopTopicConnection {
     return opening;
   }
 
-  async withCallLease<T>(callId: string, roots: readonly string[], run: () => Promise<T>): Promise<T> {
+  async withCallLease<T>(
+    callId: string,
+    roots: readonly string[],
+    run: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const checkCancelled = () => {
+      if (signal?.aborted || this.disposed || this.dead) {
+        throw new Error('Browser call cancelled before lease acquisition');
+      }
+    };
+    checkCancelled();
     const previous = this.leaseTail;
     let releaseQueue!: () => void;
     this.leaseTail = new Promise<void>((resolve) => { releaseQueue = resolve; });
-    await previous;
     try {
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error('Browser call cancelled while queued'));
+            return;
+          }
+          const onAbort = () => reject(new Error('Browser call cancelled while queued'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          previous.then(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, () => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      } else {
+        await previous;
+      }
+      // Re-check cancellation after acquiring the queue turn and before opening any lease or running the tool.
+      checkCancelled();
       const { transport } = await this.ensureConnected(roots[0]);
+      checkCancelled();
       await transport.control('call.begin', { callId, roots: [...roots] }, this.options.connectTimeoutMs);
       try {
+        checkCancelled();
         return await run();
       } finally {
         await transport.control('call.end', { callId }, this.options.connectTimeoutMs).catch(() => {});
       }
     } finally {
-      releaseQueue();
+      // Preserve FIFO mutual exclusion even if this queued caller aborted while `previous` was still active.
+      void previous.then(() => releaseQueue(), () => releaseQueue());
     }
   }
 
@@ -332,8 +366,8 @@ class DesktopTopicView implements BrowserBackendView {
     return scopedContext;
   }
 
-  withCallLease<T>(callId: string, roots: readonly string[], run: () => Promise<T>): Promise<T> {
-    return this.conn.withCallLease(callId, roots, run);
+  withCallLease<T>(callId: string, roots: readonly string[], run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.conn.withCallLease(callId, roots, run, signal);
   }
 
   async handleToolCall(name: string): Promise<ToolCallOverrideResult | undefined> {

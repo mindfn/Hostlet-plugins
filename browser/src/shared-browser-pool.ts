@@ -21,7 +21,7 @@ export interface BrowserBackendView {
   prepare(): Promise<BrowserContext>;
   dispose(): Promise<void>;
   isAlive?(): boolean;
-  withCallLease?<T>(callId: string, roots: readonly string[], run: () => Promise<T>): Promise<T>;
+  withCallLease?<T>(callId: string, roots: readonly string[], run: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   handleToolCall?(name: string, args: unknown): Promise<ToolCallOverrideResult | undefined>;
 }
 
