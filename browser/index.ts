@@ -1,6 +1,6 @@
 import type { ExternalPluginContext, Home, MountedServer, Plugin, ProbedTool, ToolCaller } from 'hostlet/sdk';
 import { BrowserProcess } from './src/browser-process.ts';
-import type { BrowserSettings } from './src/browser-process.ts';
+import type { BrowserBackendKind, BrowserSettings } from './src/browser-process.ts';
 import { isRequest, rpcError } from './src/loopback-transport.ts';
 import type { Reply } from './src/loopback-transport.ts';
 import { initialize, openPlaywright } from './src/playwright-mcp.ts';
@@ -20,11 +20,14 @@ export default function browser(home: Home, ext: ExternalPluginContext): Plugin 
       });
       const config = ext.config.all();
       const settings: BrowserSettings = {
+        backend: (config.backend as BrowserBackendKind | undefined) ?? 'desktop',
         headless: config.headless as boolean,
         channel: config.channel as BrowserSettings['channel'],
         idleTimeoutMinutes: config.idleTimeoutMinutes as number,
       };
-      const manager = new BrowserProcess(settings, home.path('data', 'browser', 'profile'), entry.url);
+      const manager = new BrowserProcess(settings, home.path('data', 'browser', 'profile'), entry.url, {
+        desktopBrowser: entry.desktopBrowser,
+      });
       let metadata: Promise<Connection> | undefined;
       let catalog: ProbedTool[] = [];
       const discovery = () => metadata ??= openPlaywright(() => [], async () => {
@@ -96,7 +99,7 @@ export default function browser(home: Home, ext: ExternalPluginContext): Plugin 
         http: ['GET', '/api/browser/status'], run: () => manager.status(),
       }));
       ctx.effect(entry.op({
-        name: 'browser.restart', about: '关闭共享浏览器，下次调用时重新启动并沿用已保存的登录资料。',
+        name: 'browser.restart', about: '重启共享浏览器工作进程，下次调用时重新连接或启动并沿用已保存的登录资料。',
         http: ['POST', '/api/browser/restart'],
         async run() {
           await manager.restart();

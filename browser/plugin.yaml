@@ -3,18 +3,29 @@ version: 0.1.4
 hostlet: '>=0.1.0-alpha.9'
 icon: icon.svg
 name: 共享浏览器
-description: 为成员提供常驻共享浏览器（Playwright MCP），按主题隔离标签页并保留登录态。
+description: 为成员提供常驻共享浏览器（Playwright MCP），桌面版默认直连内置浏览器并按主题隔离标签页，非桌面形态使用独立浏览器并保留登录态。
 runtime:
   entrypoint: index.ts
 configuration:
+  - key: backend
+    kind: select
+    label: 浏览器后端
+    description: 桌面版默认使用内置浏览器（支持可视围观与人工接管登录）；源码/CLI/远程 Web 无桌面桥，自动使用独立浏览器。切换后下次调用生效。
+    default: desktop
+    options:
+      - value: desktop
+        label: 桌面内置浏览器
+      - value: standalone
+        label: 独立浏览器（外部 Chrome）
   - key: headless
     kind: boolean
     label: 无头模式
-    description: 关闭后打开可见窗口，便于手动登录或扫码。保存后下次调用生效。
+    description: 仅独立浏览器生效。关闭后打开可见窗口，便于手动登录或扫码。保存后下次调用生效。
     default: true
   - key: channel
     kind: select
     label: 浏览器渠道
+    description: 仅独立浏览器生效。
     default: chrome
     options:
       - value: chrome
@@ -29,4 +40,5 @@ configuration:
     default: 15
 steps:
   - text: 安装后主题默认可用 browser 工具组。在不需要的父主题停用该能力，子主题会继承。
-  - text: 手动登录时可临时关闭无头模式并调用工具打开网页。登录后改回无头模式，继续使用已保存的登录态。
+  - text: 桌面版默认连接内置浏览器（与独立 Chrome 属于不同登录域）；若需沿用旧外部 Chrome 登录态或独立无头环境，可将浏览器后端切为「独立浏览器」。
+  - text: 独立浏览器模式下需要手动登录时，可临时关闭无头模式并调用工具打开网页，登录后再改回无头模式。

@@ -1,43 +1,40 @@
-import { timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { createServer } from 'node:http';
-import type { IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
-import { HEARTBEAT_MS, KEY_HEADER } from './browser-process.ts';
+import { HEARTBEAT_MS } from './browser-process.ts';
+import type { Init, ParentMessage, WorkerEvent } from './browser-process.ts';
+import { DesktopBrowserPool } from './desktop-browser-pool.ts';
+import type { ConnectOverCDP } from './desktop-browser-pool.ts';
+import { desktopBridgeUnavailableError } from './desktop-bridge.ts';
 import { consoleResolverArgs } from './host-boundary.ts';
-import type { Init, WorkerEvent } from './browser-process.ts';
-import { SharedBrowserPool } from './shared-browser-pool.ts';
+import { rpcError } from './loopback-transport.ts';
 import { BrowserSessionHost, CLOSE_GRACE_MS } from './session-host.ts';
-import type { BrowserCall } from './session-host.ts';
+import { SharedBrowserPool } from './shared-browser-pool.ts';
+import type { BrowserBackend } from './shared-browser-pool.ts';
 
-const MAX_BODY = 4 * 1024 * 1024;
-
-async function readCall(req: IncomingMessage): Promise<BrowserCall> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > MAX_BODY) throw new Error('Browser request is too large');
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString()) as BrowserCall;
-}
-
-function start({ key, settings, profileDir, entryUrl }: Init): void {
-  const expected = Buffer.from(key);
+function createBackend(init: Init): BrowserBackend {
   const { chromium } = createRequire(import.meta.resolve('@playwright/mcp/package.json'))('playwright') as typeof import('playwright');
-  const pool = new SharedBrowserPool(() => {
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    return chromium.launchPersistentContext(profileDir, {
-      channel: settings.channel,
-      headless: settings.headless,
+  if (init.effectiveBackend === 'desktop') {
+    if (!init.desktopBrowser) {
+      throw desktopBridgeUnavailableError('desktop backend configured without bridge credentials');
+    }
+    const connectOverCDP = chromium.connectOverCDP.bind(chromium) as unknown as ConnectOverCDP;
+    return new DesktopBrowserPool(init.desktopBrowser, connectOverCDP);
+  }
+  return new SharedBrowserPool(() => {
+    mkdirSync(init.profileDir, { recursive: true, mode: 0o700 });
+    return chromium.launchPersistentContext(init.profileDir, {
+      channel: init.settings.channel,
+      headless: init.settings.headless,
       chromiumSandbox: true,
-      args: consoleResolverArgs(entryUrl),
+      args: consoleResolverArgs(init.entryUrl),
       ignoreDefaultArgs: ['--disable-extensions'],
       handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
     });
   });
+}
 
+function start(init: Init): void {
+  const pool = createBackend(init);
   let retiring = false;
   const send = (message: WorkerEvent) => {
     if (process.connected) process.send!(message, () => {});
@@ -49,42 +46,48 @@ function start({ key, settings, profileDir, entryUrl }: Init): void {
     send({ type: 'retiring' });
     clearInterval(tick);
     const grace = setTimeout(() => process.exit(1), CLOSE_GRACE_MS);
-    const drained = new Promise<void>((resolve) => server.close(() => resolve()));
-    void Promise.allSettled([host.closeAll(), drained]).then(([outcome]) => {
+    void Promise.allSettled([host.closeAll()]).then(([outcome]) => {
       clearTimeout(grace);
       if (outcome.status === 'rejected') console.error('Shared browser shutdown failed', outcome.reason);
       process.exit(outcome.status === 'fulfilled' ? 0 : 1);
     });
   };
-  const host = new BrowserSessionHost(pool, { idleTimeoutMs: settings.idleTimeoutMinutes * 60_000, onPoisoned: retire });
-  const heartbeat = () => send({ type: 'heartbeat', usage: host.status() });
-  const server = createServer(async (req, res) => {
-    const provided = req.headers[KEY_HEADER];
-    const given = Buffer.from(typeof provided === 'string' ? provided : '');
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return res.writeHead(403).end();
-    if (req.method !== 'POST' || req.url !== '/call') return res.writeHead(404).end();
-    if (retiring) return res.writeHead(503).end();
-    let request: BrowserCall;
-    try { request = await readCall(req); } catch { return res.writeHead(400).end(); }
-    try {
-      const result = await host.call(request);
-      heartbeat();
-      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
-    } catch (error) {
-      console.error('Shared browser request failed', error);
-      return res.writeHead(500).end();
-    }
+  const host = new BrowserSessionHost(pool, {
+    idleTimeoutMs: init.settings.idleTimeoutMinutes * 60_000,
+    onPoisoned: retire,
   });
+  const heartbeat = () => send({ type: 'heartbeat', usage: host.status() });
   const tick = setInterval(() => {
     heartbeat();
     void host.reap().then((idle) => { if (idle) retire(); }, (error) => console.error('Shared browser idle cleanup failed', error));
   }, HEARTBEAT_MS);
+
+  process.on('message', (message: ParentMessage) => {
+    if (message?.type !== 'call') return;
+    const { reqId, payload } = message;
+    if (retiring) {
+      send({ type: 'call_result', reqId, reply: rpcError(payload.call.id, -32000, 'The shared browser is shutting down') });
+      return;
+    }
+    void host.call(payload).then((reply) => {
+      send({ type: 'call_result', reqId, reply });
+      heartbeat();
+    }, (error) => {
+      console.error('Shared browser request failed', error);
+      send({ type: 'call_error', reqId, error: error instanceof Error ? error.message : String(error) });
+    });
+  });
+
   process.on('disconnect', retire);
   process.on('SIGTERM', retire);
   process.on('SIGINT', retire);
-  server.listen(0, '127.0.0.1', () => {
-    send({ type: 'ready', port: (server.address() as { port: number }).port });
-  });
+  send({ type: 'ready' });
 }
 
-process.once('message', start);
+process.once('message', (message: ParentMessage) => {
+  if (message?.type !== 'init') {
+    console.error('Shared browser worker expected init message first');
+    process.exit(2);
+  }
+  start(message);
+});

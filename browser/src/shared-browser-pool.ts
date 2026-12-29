@@ -11,8 +11,30 @@ type EventMethod = 'on' | 'once' | 'addListener' | 'off' | 'removeListener';
 type PageEventTarget = Record<EventMethod, (event: string, listener: Listener) => void>;
 const eventMethods = new Set<EventMethod>(['on', 'once', 'addListener', 'off', 'removeListener']);
 
+export interface ToolCallOverrideResult {
+  content: { type: 'text'; text: string }[];
+  isError?: boolean;
+}
+
+export interface BrowserBackendView {
+  readonly owner: Owner;
+  prepare(): Promise<BrowserContext>;
+  dispose(): Promise<void>;
+  isAlive?(): boolean;
+  withCallLease?<T>(callId: string, roots: readonly string[], run: () => Promise<T>): Promise<T>;
+  handleToolCall?(name: string, args: unknown): Promise<ToolCallOverrideResult | undefined>;
+}
+
+export interface BrowserBackend {
+  readonly running: boolean;
+  readonly pageCount: number;
+  view(owner: Owner & { roots?: readonly string[] }): BrowserBackendView;
+  closeTopic(topicId: string): Promise<void>;
+  close(): Promise<void>;
+}
+
 /** One persistent context. Page ownership is for cooperation and prevention of accidental cross-topic use. */
-export class SharedBrowserPool {
+export class SharedBrowserPool implements BrowserBackend {
   private readonly launch: () => Promise<BrowserContext>;
   private readonly owners = new WeakMap<Page, OwnedPage>();
   private readonly pages = new Map<string, Set<Page>>();
@@ -130,7 +152,7 @@ export class SharedBrowserPool {
 }
 
 /** A binding receives its own pages first. Other members of the topic can adopt the same tabs. */
-export class TopicView {
+export class TopicView implements BrowserBackendView {
   readonly owner: Owner;
   private readonly pool: SharedBrowserPool;
   private readonly sharedPages = new EventEmitter();

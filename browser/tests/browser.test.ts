@@ -285,45 +285,57 @@ test('console resolver rules are scoped to the current TCP port', () => {
 });
 
 const worker = fileURLToPath(new URL('./fixtures/worker.ts', import.meta.url));
-const settings = { headless: true, channel: 'chrome', idleTimeoutMinutes: 15 } as const;
+const settings = { backend: 'desktop', headless: true, channel: 'chrome', idleTimeoutMinutes: 15 } as const;
 
-test('the process starts once, holds off a new generation until its profile is free, and stops on unload', async (test) => {
+test('the process starts once over IPC, handles calls without TCP, holds off a new generation until its profile is free, and stops on unload', async (test) => {
   const profile = mkdtempSync(join(tmpdir(), 'hostlet-browser-lock-'));
   let forks = 0;
-  const manager = new BrowserProcess(settings, profile, 'hostlet://app', () => {
-    forks++;
-    return fork(worker, [profile], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const manager = new BrowserProcess(settings, profile, 'hostlet://app', {
+    spawn: () => {
+      forks++;
+      return fork(worker, [profile], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    },
   });
   test.after(async () => { await manager.stop(); rmSync(profile, { recursive: true, force: true }); });
   assert.equal(manager.status().pid, null);
-  const [one, same] = await Promise.all([manager.endpoint(), manager.endpoint()]);
+  assert.equal(manager.status().effectiveBackend, 'standalone');
+  const [one, same] = await Promise.all([manager.ready(), manager.ready()]);
   assert.deepEqual(one, same);
   const firstPid = manager.status().pid;
   assert.equal(forks, 1);
+  const reply = await manager.call(browserCall('alpha', 42));
+  assert.deepEqual(reply, {
+    jsonrpc: '2.0',
+    id: 42,
+    result: { content: [{ type: 'text', text: 'echo:alpha' }] },
+  });
   const retired = manager.restart();
-  const next = manager.endpoint();
+  const next = manager.ready();
   assert.equal(forks, 1);
   assert.equal(manager.status().state, 'retiring');
   await retired;
-  assert.notEqual((await next).key, one.key);
+  assert.notEqual((await next).id, one.id);
   assert.notEqual(manager.status().pid, firstPid);
   assert.equal(forks, 2);
   await manager.stop();
   assert.equal(existsSync(join(profile, 'open-profile')), false);
-  await assert.rejects(manager.endpoint(), /has stopped/);
+  await assert.rejects(manager.ready(), /has stopped/);
 });
 
 test('the watchdog retires a silent worker and the next request starts a fresh generation', async (test) => {
   const profile = mkdtempSync(join(tmpdir(), 'hostlet-browser-watchdog-'));
   let forks = 0;
-  const manager = new BrowserProcess(settings, profile, 'hostlet://app', () => {
-    const mode = forks++ ? 'pulse' : 'silent';
-    return fork(worker, [profile, mode], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-  }, { watchdogMs: 30, hangMs: 700 });
+  const manager = new BrowserProcess(settings, profile, 'hostlet://app', {
+    spawn: () => {
+      const mode = forks++ ? 'pulse' : 'silent';
+      return fork(worker, [profile, mode], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    },
+    timing: { watchdogMs: 30, hangMs: 700 },
+  });
   test.after(async () => { await manager.stop(); rmSync(profile, { recursive: true, force: true }); });
-  const old = await manager.endpoint();
+  const old = await manager.ready();
   for (let i = 0; i < 100 && manager.status().pid !== null; i++) await delay(25);
   assert.equal(manager.status().pid, null);
-  assert.notEqual((await manager.endpoint()).key, old.key);
+  assert.notEqual((await manager.ready()).id, old.id);
   assert.equal(forks, 2);
 });
