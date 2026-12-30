@@ -18,7 +18,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const registeredSchedules: ScheduledTask[] = [];
     const disposers: Array<() => void> = [];
 
-    const makeTopic = (input: { title: string; parentId?: string; defaultMember?: string }): Topic => {
+    const makeTopic = (input: { title: string; parentId?: string; routing?: Topic['routing'] }): Topic => {
       const id = `top_${seq++}`;
       const topic: Topic = {
         id,
@@ -26,7 +26,6 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         parentId: input.parentId ?? null,
         tags: [],
         refs: [],
-        pinned: false,
         caps: {},
         view: null,
         dir: join(dir, id),
@@ -34,7 +33,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
         lastActiveAt: Date.now(),
         archivedAt: null,
         deletedAt: null,
-        ...(input.defaultMember ? { defaultMember: input.defaultMember } : {}),
+        ...(input.routing ? { routing: input.routing } : {}),
       };
       topicsMap.set(id, topic);
       return topic;
@@ -170,6 +169,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     } as unknown as GitHubApiClient;
 
     const services: Record<string, unknown> = {
+      a2a: { handoffRecipient: () => undefined },
       entry: {
         group: () => () => {},
         op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
@@ -181,7 +181,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       topics: {
         get: (id: string) => topicsMap.get(id),
         scopeIds: (id: string) => topicsMap.has(id) ? [id] : [],
-        create: (input: { title: string; parentId?: string; defaultMember?: string }) => makeTopic(input),
+        create: (input: { title: string; parentId?: string; routing?: Topic['routing'] }) => makeTopic(input),
         update: (id: string, patch: Partial<Topic>) => { topicsMap.set(id, { ...topicsMap.get(id)!, ...patch }); },
         uses: (id: string, cap: string, fallback: boolean) => (disabledCaps.get(id)?.has(cap) ? false : fallback),
       },
@@ -247,12 +247,12 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
       },
       secrets: { get: () => undefined },
       reload: () => {},
+      topicOptions: () => { throw new Error('unexpected topic options registration'); },
       topic: () => {
         const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github' && topic.deletedAt === null);
         if (bound) return bound;
         const created = (services.topics as { create(input: { title: string }): Topic }).create({ title: 'GitHub' });
         created.plugin = 'github';
-        created.pinned = true;
         created.view = { main: 'github.board', panel: 'chat' };
         return created;
       },
@@ -329,6 +329,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     const pr22 = q.items.find((i) => i.subjectKey === 'pr:acme/demo#22')!;
     assert.notEqual(issue20.tracking!.topicId, 'top_1'); // Created dedicated new topic!
     assert.equal(issue20.tracking!.autoReply, true);
+    assert.deepEqual(topicsMap.get(issue20.tracking!.topicId)?.routing, { mode: 'fix', target: '@agy' });
     assert.equal(pr22.tracking!.topicId, 'top_1');       // Bound to PR rule linked topic!
     assert.equal(pr22.tracking!.autoReply, false);
     assert.equal(sentMessages.length, 2);
@@ -491,7 +492,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(create.agent, 'approve');
     assert.equal(create.topic, 'topicId');
     assert.deepEqual(create.http, ['POST', '/api/plugins/github/issues']);
-    const project = makeTopic({ title: 'Issue reports', defaultMember: '@agy' });
+    const project = makeTopic({ title: 'Issue reports', routing: { mode: 'fix', target: '@agy' } });
     const agent = { ...caller, topicId: project.id };
     const issueArgs = { repo: 'https://github.com/acme/submissions.git', title: '  New bug  ', body: 'Reproduction steps' };
     const normalized = create.normalize!(issueArgs, agent);
@@ -538,7 +539,7 @@ test('plugin end-to-end: native schedule, maintainer Issue/PR auto-track rules, 
     assert.equal(prCreate.workload, 'external');
     assert.equal(prCreate.topic, 'topicId');
     assert.deepEqual(prCreate.http, ['POST', '/api/plugins/github/pulls']);
-    const prProject = makeTopic({ title: 'PR submissions', defaultMember: '@agy' });
+    const prProject = makeTopic({ title: 'PR submissions', routing: { mode: 'fix', target: '@agy' } });
     const prAgent = { ...caller, topicId: prProject.id };
     const prArgs = {
       repo: 'https://github.com/acme/submissions.git',
@@ -674,7 +675,6 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
         parentId: input.parentId ?? null,
         tags: [],
         refs: [],
-        pinned: false,
         caps: {},
         view: null,
         dir: join(dir, id),
@@ -719,6 +719,7 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
     } as unknown as GitHubApiClient;
 
     const services: Record<string, unknown> = {
+      a2a: { handoffRecipient: () => undefined },
       entry: {
         group: () => () => {},
         op: (def: Op) => { ops.set(def.name, def); return () => { ops.delete(def.name); }; },
@@ -785,6 +786,7 @@ test('inbox notice settings: global default, repo rule & per-item precedence, pa
       },
       secrets: { get: () => undefined },
       reload: () => {},
+      topicOptions: () => { throw new Error('unexpected topic options registration'); },
       topic: () => {
         const bound = [...topicsMap.values()].find((topic) => topic.plugin === 'github');
         if (bound) return bound;

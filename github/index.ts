@@ -146,6 +146,8 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
     start(ctx) {
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
+      // Released alpha.9 and alpha.10 use defaultMember; the routing API arrived in alpha.11.
+      const hasTopicRouting = typeof ctx.get('a2a').handoffRecipient === 'function';
       const members = ctx.get('members');
       const push = ctx.get('push');
       const notices = ctx.get('notices');
@@ -270,11 +272,13 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         if (parentId) needTopic(parentId, true);
         const kindLabel = input.kind === 'pr' ? 'PR' : 'Issue';
         const shortRepo = input.repo.split('/')[1] ?? input.repo;
+        const target = input.memberId;
+        const route = target ? (hasTopicRouting ? { routing: { mode: 'fix' as const, target } } : { defaultMember: target }) : {};
         const created = topics.create({
           title: `${shortRepo}#${input.number} ${input.title}`.slice(0, 64),
           summary: `跟进 GitHub ${kindLabel} [${input.repo}#${input.number}](${input.url})（作者 @${input.author}）。`,
           ...(parentId ? { parentId } : {}),
-          ...(input.memberId ? { defaultMember: input.memberId } : {}),
+          ...route,
         }, input.actor);
         ctx.when('works')?.link(created, { title: `${input.repo}#${input.number} ${input.title}`, url: input.url }, input.actor);
         return created;
@@ -636,9 +640,17 @@ export default function githubPlugin(home: Home, ext: ExternalPluginContext, tes
         try {
           const topic = topicId ? topics.get(topicId) : undefined;
           if (topic && activeTopic(topic)) {
+            const route = topic.routing;
+            let memberId = caller.member?.id;
+            if (memberId === undefined) {
+              if (route?.mode === 'fix' && route.target !== 'topic') memberId = route.target;
+              if (!hasTopicRouting && 'defaultMember' in topic && typeof topic.defaultMember === 'string') {
+                memberId = topic.defaultMember;
+              }
+            }
             const { binding } = await tracker.bind({
               repo, kind, number, topicId: topic.id, snapshot,
-              memberId: caller.member?.id ?? topic.defaultMember ?? null,
+              memberId: memberId ?? null,
               onlyMentioned: false,
             });
             return { ...created, tracking: { topicId: binding.topicId, memberId: binding.memberId } };

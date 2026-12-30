@@ -1,12 +1,12 @@
 {
   "name": "@hostlet-plugins/browser",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Provide a shared Playwright browser with per-topic tab isolation for Hostlet members.",
   "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24",
-    "hostlet": ">=0.1.0-alpha.9"
+    "hostlet": ">=0.1.0-alpha.11"
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",

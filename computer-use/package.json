@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/computer-use",
-  "version": "0.2.0-alpha.2",
+  "version": "0.2.0-alpha.3",
   "description": "Inspect and operate the macOS desktop through owner-approved Hostlet actions.",
   "license": "MIT",
   "type": "module",

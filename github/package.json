@@ -1,6 +1,6 @@
 {
   "name": "@hostlet-plugins/github",
-  "version": "0.1.0-alpha.14",
+  "version": "0.1.0-alpha.15",
   "description": "Browse GitHub pull requests and issues and route updates to a tracking topic.",
   "license": "MIT",
   "type": "module",

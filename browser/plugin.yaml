@@ -1,6 +1,6 @@
 pluginId: browser
-version: 0.1.4
-hostlet: '>=0.1.0-alpha.9'
+version: 0.1.5
+hostlet: '>=0.1.0-alpha.11'
 icon: icon.svg
 name: 共享浏览器
 description: 为成员提供常驻共享浏览器（Playwright MCP），桌面版默认直连内置浏览器并按主题隔离标签页，非桌面形态使用独立浏览器并保留登录态。

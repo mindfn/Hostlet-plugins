@@ -1,6 +1,6 @@
 pluginId: feishu
-version: 0.1.0-alpha.9
-hostlet: '>=0.1.0-alpha.10'
+version: 0.1.0-alpha.10
+hostlet: '>=0.1.0-alpha.11'
 name: 飞书 / Lark
 icon: icon.svg
 description:
