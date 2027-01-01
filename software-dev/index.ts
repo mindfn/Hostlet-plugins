@@ -9,7 +9,7 @@ import { openLedger, reviewLedger, transaction } from './src/ledger.ts';
 import type { Review } from './src/ledger.ts';
 import { principlesFor } from './src/principles.ts';
 import { repositoryScope, unmoved } from './src/scope.ts';
-import { literal, patchId, resolveSubject } from './src/subject.ts';
+import { recheckPatch, resolveSubject, validateSubject } from './src/subject.ts';
 import { worktreeOps } from './src/worktree-ops.ts';
 
 const requestName = 'review.request';
@@ -158,9 +158,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         },
         normalize(args, caller, inputs) {
           const { repo, member } = asking(args, caller, inputs), { commit, fixes } = args;
-          if (repo.git && [commit, fixes?.commit].some((id) => id && !oid.test(id) && !literal(id))) {
-            throw new ArgsError('复核提请须先解析出完整提交号');
-          }
+          validateSubject(commit, repo.git);
+          if (fixes) validateSubject(fixes.commit, repo.git);
           const plans = ctx.when('plans');
           if (!plans || !ctx.when('cards') || !ctx.when('models')) throw new ArgsError('复核需要启用规划、卡片和模型服务');
           if (!plans.source(args.plan)) throw new ArgsError('找不到这条规划');
@@ -214,9 +213,8 @@ export default function softwareDevPlugin(home: Home, ext: ExternalPluginContext
         async run(args, caller) {
           const repo = subject(args.dir, caller);
           const there = !repo.git || !oid.test(args.commit) || await commitOf(repo.dir, args.commit) === args.commit;
-          if (args.commit.startsWith('res:') && await patchId(args.commit, caller.topicId!, topics) !== args.commit) {
-            throw new HttpError(409, '补丁已变化，请按新内容提审');
-          }
+          await recheckPatch(args.commit, caller.topicId!, topics);
+          if (args.fixes) await recheckPatch(args.fixes.commit, caller.topicId!, topics);
           unmoved(repo, subject(args.dir, caller));
           const cards = ctx.when('cards');
           if (!cards) throw new ArgsError('卡片服务不可用，无法核对复核签名');

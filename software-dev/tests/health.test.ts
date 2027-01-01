@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { testDirectory, until } from '../../../hostlet/tests/helpers.ts';
@@ -114,6 +114,70 @@ test('review with no folder stays in the requesting topic, patch identity is com
   await assert.rejects(send(original), /补丁已变化/);
   await send(resource);
   await t.approve(t.latest());
+});
+
+test('patch identifiers use canonical resource addresses and frozen digests in both fields', async (suite) => {
+  const r = fixtureRepo(), t = await fixtureHost(r.dir);
+  suite.after(() => t.stop());
+  const path = join(t.topic.dir, 'artifacts', 'change.patch');
+  const resource = `res:topic/${t.topic.id}/artifacts/change.patch`;
+  writeFileSync(path, '+ ok\n');
+  const announce = (commit: string, fixes?: string) => t.entry.say('review.request', {
+    plan: t.plan.id, reviewer: '@bob', commit, ...(fixes && { fixes: { commit: fixes, stage: '实现' } }),
+  }, t.caller(t.ann));
+  const other = t.topics.create({ title: 'other' });
+  await assert.rejects(announce(resource.replace(t.topic.id, other.id)), { status: 400 });
+  for (const scheme of ['RES:', 'Res:', 'rEs:']) {
+    const noncanonical = resource.replace('res:', scheme);
+    await assert.rejects(announce(noncanonical), { status: 400 });
+    await assert.rejects(t.request(noncanonical), { status: 400 });
+    await assert.rejects(announce('v1.2', noncanonical), { status: 400 });
+  }
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0);
+  await announce(resource);
+  const id = t.latest();
+  const args = (t.card(id).data!.steps as { args: { commit: string } }[])[0]!.args;
+  assert.match(args.commit, /#sha256=[a-f0-9]{64}$/);
+  const op = t.entry.ops().ops.find((one) => one.name === 'review.request')!;
+  for (const commit of [resource, args.commit.replace('res:', 'Res:'), resource + '#sha256=abc']) {
+    assert.throws(() => op.normalize!({ ...args, commit }, t.caller(t.ann)), { status: 400 });
+    assert.throws(() => op.normalize!({ ...args, fixes: { commit, stage: '实现' } }, t.caller(t.ann)), { status: 400 });
+  }
+  await t.approve(id);
+  await t.request('GIT:' + r.base);
+  await t.approve(t.latest());
+  assert.equal((await t.check(r.base)).ok, true);
+});
+
+test('missing files give a public argument error, removal during approval gives a conflict without local paths', async (suite) => {
+  const t = await fixtureHost(folder());
+  suite.after(() => t.stop());
+  const path = join(t.topic.dir, 'artifacts', 'change.diff');
+  const resource = `res:topic/${t.topic.id}/artifacts/change.diff`;
+  const op = t.entry.ops().ops.find((one) => one.name === 'review.request')!;
+  await assert.rejects(t.request(resource), { status: 400, message: '补丁不存在或无法读取' });
+  for (const asFix of [false, true]) {
+    writeFileSync(path, '+ content\n');
+    if (asFix) await t.request('version:2', { fixes: { commit: resource, stage: '实现' } });
+    else await t.request(resource);
+    const id = t.latest();
+    const args = (t.card(id).data!.steps as { args: unknown }[])[0]!.args;
+    unlinkSync(path);
+    if (asFix) {
+      const copy = join(t.topic.dir, 'artifacts', 'copy.diff');
+      writeFileSync(copy, '+ content\n');
+      symlinkSync(copy, path);
+    }
+    const message = '补丁已变化，请按新内容提审';
+    await assert.rejects(op.run(args, t.caller(t.ann)), { status: 409, message });
+    await t.entry.invoke('cards.answer', { id, rev: t.card(id).rev, approved: true });
+    await until(() => !!t.card(id).outcome, 'approval completed');
+    const result = t.card(id).outcome!;
+    assert.equal(result.ok, false);
+    assert.ok(result.text?.includes(message));
+    assert.ok(!JSON.stringify(result).includes(t.topic.dir));
+    assert.doesNotMatch(JSON.stringify(result), /ENOENT/);
+  }
 });
 
 test('candidate report uses the fork point, never the target tip, uncommitted files or the workdir baseline', async (suite) => {
