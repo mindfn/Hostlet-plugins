@@ -1,0 +1,44 @@
+{
+  "ns": "software-dev",
+  "topicViews": [
+    { "id": "software-dev.health", "title": "t:software-dev.title", "view": "software-dev.health", "icon": "code", "group": "code", "requireOp": "health.projects", "places": ["main", "panel"] }
+  ],
+  "i18n": {
+    "zh": { "title": "项目看护", "refresh": "刷新", "empty": "请先给主题引用本机工作目录", "new": "未纳管 · 点击建立基线", "base": "基线", "busy": "正在读取…", "scan": "重新体检", "reset": "更新基线", "remove": "解除纳管", "back": "目录", "confirm": "只修改本机看护数据，不改项目文件。", "changed": "变化", "existing": "存量", "miss": "未解析", "none": "未发现结构风险提示", "help": "点击未纳管目录建立基线，点击已纳管目录比较当前 JS/TS 结构。更新基线会替换上次快照。" },
+    "en": { "title": "Project health", "refresh": "Refresh", "empty": "Reference a local working folder in this topic first", "new": "Unregistered · Click to set a baseline", "base": "Baseline", "busy": "Reading…", "scan": "Scan again", "reset": "Update baseline", "remove": "Unregister", "back": "Folders", "confirm": "This changes local health data only. Project files are unchanged.", "changed": "Changes", "existing": "Existing", "miss": "Unparsed", "none": "No structural warnings found", "help": "Select an unregistered folder to set a baseline or a registered folder to compare JS/TS structure. Updating the baseline replaces the previous snapshot." }
+  },
+  "rows": {
+    "software-dev.project": {
+      "layout": "two", "key": "@dir", "title": "@name",
+      "sub": { "parts": ["@status", "@dir"], "sep": " · " },
+      "act": "plugin:software-dev/open", "args": { "dir": "@dir" }
+    },
+    "software-dev.finding": {
+      "layout": "two", "key": "@id", "title": "@text", "titleWrap": "open", "sub": { "parts": ["@label"] }
+    }
+  },
+  "views": {
+    "software-dev.health": {
+      "vm": "plugin:software-dev/health",
+      "blocks": [
+        { "type": "head", "title": "t:software-dev.title", "help": "t:software-dev.help", "actions": [
+          { "type": "button", "label": "t:software-dev.refresh", "act": "plugin:software-dev/reload", "when": "!$.detail", "disabled": "$.busy" },
+          { "type": "button", "label": "t:software-dev.back", "act": "plugin:software-dev/reload", "when": "$.detail" }
+        ] },
+        { "type": "notice", "tone": "danger", "text": "$.error", "when": "$.error" },
+        { "type": "text", "text": "t:software-dev.busy", "when": "$.busy" },
+        { "type": "list", "id": "sd-projects", "scroll": true, "from": "$.items", "row": "software-dev.project", "empty": "t:software-dev.empty", "when": ["!$.detail","!$.busy","!$.error"] },
+        { "type": "section", "title": "$.dir", "keep": true, "when": "$.detail" },
+        { "type": "toolbar", "when": "$.detail", "items": [
+          { "type": "button", "label": "t:software-dev.scan", "primary": true, "act": "plugin:software-dev/scan", "disabled": "$.busy" },
+          { "type": "button", "label": "t:software-dev.reset", "act": "plugin:software-dev/baseline", "disabled": "$.busy" },
+          { "type": "button", "label": "t:software-dev.remove", "act": "plugin:software-dev/remove", "disabled": "$.busy" }
+        ] },
+        { "type": "text", "text": "$.status", "when": "$.status" },
+        { "type": "text", "text": "$.coverage", "variant": "meta", "when": "$.coverage" },
+        { "type": "text", "text": "$.totals", "when": "$.totals" },
+        { "type": "list", "id": "sd-results", "scroll": true, "from": "$.rows", "row": "software-dev.finding", "empty": "t:software-dev.none", "when": ["$.detail","!$.busy","!$.error"] }
+      ]
+    }
+  }
+}

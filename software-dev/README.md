@@ -1,40 +1,43 @@
 # 协作开发（software-dev）
 
-面向多成员软件工程协作的外部插件，提供跨系列复核签名、本地 Git 合入门禁，以及主题 `tmp/` 下隔离 worktree 的创建与回收。启用后，成员可调用 `review.*` 操作。门禁的 HTTP 接口位于 `/api/plugins/review/`。
+在普通目录、SVN 或 Git 中用同一张卡提请跨系列复核。提供项目看护、测试并发槽位和可选的 Git 工作树工具。主题能力 `plugin:software-dev` 默认开启并沿主题树继承。启用后，`session.init` 注入五条工程原则（见 `src/principles.ts`），随包提供同名技能。Vela (@astra)
 
-插件把账本保存在 `data/software-dev/reviews.json`。宿主 SDK 定义了可选的 `review` 服务契约，`model-profiles` 通过它读取复核记录；未安装本插件时，`model-profiles` 跳过复核来源。
+## 提请与确认
 
-插件支持按主题开关，默认开启，由主题能力 `plugin:software-dev` 在主题树上逐层继承。开启的主题每段会话开头注入 5 条通用工程原则（单一归属、减法优先、旧代码不是规范、按真实规模、先写一页纸；文案见 `src/principles.ts`，随宿主语言出中英文）。关闭后，该主题不注入原则，成员也看不到 `review.*` 操作。Git 钩子不经过主题调用，不受主题开关影响。
+作者调用 `review.request`，必填 `plan`、`reviewer` 和 `commit`。填 `dir` 时仅能选本主题引用内的工作目录，省略时复核记录限本题。可以省略目标 `branch`。例如
 
-## 安装门禁
-
-门禁需要 Node 24、支持 `merge-tree --write-tree` 的 Git，以及已启用本插件的宿主。在宿主旁，从要保护的仓库主工作区运行：
-
-~~~sh
-node <插件目录>/scripts/hooks/review-gate.mjs install
+~~~json
+{ "plan": "plan_…", "reviewer": "@reviewer", "commit": "https://forge.example/org/repo/pull/17#rev2" }
 ~~~
 
-安装程序把核验代码存入仓库的 Git 元数据目录（`.git/hostlet-review-*`），并使用当前生效的钩子目录。若已有同名钩子，由仓库维护者先核对其职责。脚本默认连接本机 4170；隔离环境可为 Git 和脚本进程设置 `HOSTLET_REVIEW_URL`。
+| 复核对象 | commit 怎么写 |
+|---|---|
+| PR、MR 或发布版本 | 链接中附明确修订，或写 `version:2027.1-rc1`。按文本留档，不联网查询。内容变化要换标识。 |
+| 本地补丁 | 本主题 artifacts、attachments、tmp 下的 `res:topic/…/fix.patch` 或有效引用内的 `res:ref/…/fix.diff`。限 4 MiB 普通文件，不跟随链接。插件计算 SHA-256，执行前重验。 |
+| Git | 指定仓库时传提交号、分支或 `git:标签`，发卡前解析为完整提交号。纯数字版本可用 `version:` 消除歧义。无仓库时提交号须给完整 40 或 64 位。 |
 
-## 提请和合入
+复核人用 `review.list { card }` 核对原卡、对象、作者、目标和执行结果。分页用 `{ after?, limit? }`，每页最多 100 条。`valid: true` 表示原卡执行成功，签名与跨系列校验仍有效或由机主批准，且未撤销。它不证明已合入。审批记录仍通过宿主 `review` 服务供 `model-profiles` 分页读取。
 
-仓库自带的合入脚本（例如 hostlet 的 `scripts/merge-loop.sh`）从**本机已安装的插件副本**加载 `scripts/hooks/review-gate.mjs`：默认为 `${HOSTLET_HOME:-~/.hostlet}/plugins/software-dev`，也可以用 `HOSTLET_DEV_PLUGIN` 显式指定插件目录。Windows 下从 Git Bash 运行。
+- 打回后修改对象，换版本重提，用 `supersedes` 关联同一范围、同一规划中打回或撤销的卡。
+- 同意后若 `outcome.ok` 明确为 false 且没有 `unconfirmed`，先修复原因。原作者可在原主题用相同参数加 `supersedes` 指向失败卡，需重新复核。结果缺失或未确认时先核实原卡。
+- 事后修复用 `fixes: { commit, stage, source?, missed? }` 标注原对象。签名人可用 `review.revoke { card, text }` 撤销有效结论。已有后续修复卡引用时（含待签），只能由机主撤销。带旧合入回执的卡不可撤销。
 
-1. 作者调用 `review.request`，传引用仓库、目标分支、候选提交、规划编号和点名的复核者。提请时向 Git 解析一次，卡片冻结候选提交的完整 SHA，签名和批准后的执行不再解析名字。批准时提交已不在仓库里，执行失败，不产生合入资格。Clay (@claude)
-2. 复核者独立验证后用 `cards.answer` 签名，写明理由和全量测试结果。打回时同时填写原因和出问题的环节。等卡片执行成功，再用 `review.check` 查验候选并核对卡号。
-3. 复核者运行 `merge-loop.sh --prepare <候选 SHA>`。脚本先查询已签提交，在临时工作区合入并跑验证，最后查验实际准备的 old → new，输出 `review.intent` 所需的参数和验证文件路径。
-4. 复核者在自己的成员回合调用 `review.intent`，传入 dir、old 和 new。在同次合入的进程环境中设置 `HOSTLET_REVIEW_TOKEN`，再运行 `merge-loop.sh --apply <验证文件>`。凭据有效期十分钟。
-5. 钩子确认 Git 实际更新后，脚本在本地挂上 `refs/notes/review` 并只推送 `main` 到 `origin`（避免向公开仓推送内部评审元数据；私有仓如需同步 notes，可显式设置 `git config hostlet.pushReviewNotes true`）。需要回查时用 `review.merged`。
+Hostlet 两仓约定由独立复核人在最新主干上隔离验证最终提交，核实卡片仍有效，快进同一提交并推送，回执写到原楼。主干改变重验，候选改变重提。插件不拦截 Git，仓库可另用 PR 分支保护。
 
-如果验证期间 main 前进了，就重新运行准备阶段。如果 Git 已更新而推送失败，可以沿用同一份验证文件和凭据重跑 apply。
+## 项目看护
 
-### 审批结果和重提
+机主在主题工具「项目看护」中点选本机引用目录登记并建立基线。点击已登记项目可重新体检，更新基线会替换旧快照，解除纳管只删看护数据。成员通过 `health.projects` 和 `health.scan { dir }` 查询。每次按当前主题及继承引用过滤，排除宿主数据，子目录引用不能查看父项目。没有定时扫描或源码上传。
 
-`review.list` 的 `status: approved` 只表示同意。插件按原卡核对主题、作者、仓库、分支、提交和完整提请参数。会签的 `approved` 指向该卡，机主作答复核需要宿主在执行时提供 `Caller.approvalCard`。来源缺失或冲突会导致执行失败。合入还要求卡片 `outcome.ok` 为真，并在查验时复核签名及模型系列。
+- JS/TS 首版按文件行数（≥800）、最长函数（≥80 行）、共享模块（≥3 个不同下游）的扇入和规模变化给出位置。按最近的子包或插件目录划分模块，其余按所在目录。只解析静态可确定的相对引用和同库包名。重复文件数仅供参考。
+- 可在项目根的 `.software-dev.json` 声明禁止方向，例如 `{"deny":[["shared","billing"]]}` 禁止 shared 引用 billing。目录以项目根为起点，使用正斜杠。无规则时不猜测边界。
+- 纳管后的 Git 提交按目标分支和候选的唯一分叉点与候选树比较，沿用分叉点的规则。缺少目标或对象时明示无法比较。链接、版本、补丁等仅显示本机目录相对基线的变化，可能包含其他改动。体检单保存在原卡，不参与判重、授权或执行。
+- 手动体检限 15 秒，提审体检限 5 秒，卡片摘要最多 2 KiB。同时最多两次扫描，每份快照最多 4000 个输入文件、32 MiB，单文件超过 1 MiB 跳过。跳过链接、依赖和常见构建目录。解析缺口、超时和超限会提示，不影响复核。
 
-如果原卡已获准且 `outcome.ok` 明确为 `false`，先处理失败原因。原作者可在原主题按相同参数重新提请，用 `supersedes` 指向原卡。新卡需要重新复核签名，旧卡及其结果保留。执行结果缺失或标为 `unconfirmed` 时不能按失败卡关联。打回仍须改提交，打回或撤销后的重提仍按同仓库、同规划关联。
+## 从旧版升级
 
-按上述顺序合入。`--prepare` 在建立临时检出前查候选，`review.intent` 和 `--apply` 在更新主工作区前再查整次更新。直接执行 `git merge --ff-only` 时，引用事务钩子拒绝更新之前 Git 可能已经改写索引和工作区。发现差异应先核对来源，保留未提交工作。插件不会自动重置工作区。
+先暂停两仓提审与合入，等在途操作完成，备份旧包、旧账和流程。核实 Git 实际 hooks 目录后，仅摘除已确认由旧版安装的 `reference-transaction` 链接，保留快照。再装新版并核对卡片与回执，确认后恢复协作。不要改其他钩子。
+
+新版增量写入 `data/software-dev/reviews.sqlite`，保留原 `reviews.json`。每次启用检测旧账变化，按卡补入缺失事实，保留同卡多条回执，冲突则停止导入。未确认事务和凭据不导入。回退时再次暂停，保留 SQLite，先恢复旧包和旧流程，最后恢复旧链接。旧版只读写 JSON，看不到新版新增的卡。再次升级会补入回退期间的新记录。
 
 ## 隔离 worktree
 
@@ -53,11 +56,7 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 - 归属主题里没有其他进行中的回合或后台作业；
 - 没有进程占用。
 
-**自动回收**：按 RFC §7.10，下面两种情况不发审批卡：
-- `merge-loop.sh --apply` 推送成功后，helper 调用 `worktree.merged`，宿主核对回执和 `origin/main` 后，回收这次合入涉及、HEAD 未变、且通过全部检查的 worktree，合入人自己的回合不算占用；
-- 每天 04:00 的日程（`worktree.reclaim`，只给日程和机主调用）回收已合入、闲置超过 24 小时、且通过全部检查的 worktree。
-
-两种情况都保留分支，按主题发知会，并写入 `sweeps.jsonl`。合入脚本把回收结果写到标准错误输出；设置 `HOSTLET_REVIEW_KEEP_WORKTREES=1` 可跳过合入后的回收。
+推送成功后可按路径盘点、回收。每天 04:00 的日程 `worktree.reclaim` 回收已合入、闲置超过 24 小时且通过检查的工作树，保留本地分支，按主题发知会并写入 `sweeps.jsonl`。
 
 **删除过程**（所有回收和建树失败后的撤销共用，设计见 RFC §7.15）：
 1. 条件核对通过后，先把 worktree 改名为同目录下的 `<名字>.reclaiming-<12 位十六进制>`，Git 的登记同步改过去。从这时起，按原路径的访问都会失败，宿主不用停下来等检查。
@@ -68,13 +67,9 @@ worktree 的归属按位置认定：位于某个主题 `tmp/` 下的，就归那
 
 正在回收的 worktree 记在 `data/software-dev/reclaiming.json`。只有确认已经改回原名，或目录和 Git 登记都已不在，才移除记录并撤回知会。宿主在中途退出时，下次启动按它把完整的 worktree 改回原名，改不回的按上面第 5 条处理，之后每次启动再试。停用或重载插件时，会等正在进行的这一个回收结束。Git 删除已经开始后才加的保留标记，不会让它停下来。隔离之后仍有外部进程主动进入新位置写入被忽略的文件时，这些文件会随 worktree 一起删除。 Clay (@claude)
 
-## 停机与急救
+## 测试并发槽位（`scripts/dev-slot.mjs`）
 
-origin/main 已包含目标提交时，Git 可以独立通过门禁。新的本地主干更新需要宿主查验复核。宿主停机、且机主必须急救时，可以为单次 Git 命令临时指定 `git -c core.hooksPath=/dev/null …`，并在原规划记下实际更新和原因。此命令只供机主急救使用。
-
-## 轻量测试与门禁槽位（`scripts/dev-slot.mjs`）
-
-面向多成员同机并行开发，防止同时执行过多全量测试或 `merge-loop.sh --prepare` 打爆本机算力与文件监听。纯 Node.js（零依赖、零守护进程、不改宿主核心），兼容 macOS、Linux、Windows。
+面向多成员同机并行开发，防止同时执行过多全量测试打爆本机算力与文件监听。纯 Node.js（零依赖、零守护进程、不改宿主核心），兼容 macOS、Linux、Windows。
 
 ~~~sh
 # 包裹任意重型测试命令（空闲时零输出，排队时仅写 stderr）
@@ -84,7 +79,7 @@ node <插件目录>/scripts/dev-slot.mjs --label my-suite -- npm test
 node <插件目录>/scripts/dev-slot.mjs --status
 ~~~
 
-- **无感接入**：`hostlet` 仓的 `npm test`、`npm run test:host`（经 `scripts/run-test.mjs` 同进程 `import` 调用）与 `scripts/merge-loop.sh --prepare` 会自动解析本机已安装的 `scripts/dev-slot.mjs`；未安装或 `CI` 环境下静默直通。定向单测、`npm run typecheck`、`npm run test:sdk`、`merge-loop.sh --apply` 不排队。
+- **无感接入**：`hostlet` 仓的 `npm test`、`npm run test:host`（经 `scripts/run-test.mjs` 同进程 `import` 调用） 会自动解析本机已安装的 `scripts/dev-slot.mjs`；未安装或 `CI` 环境下静默直通。定向单测、`npm run typecheck`、`npm run test:sdk` 不排队。
 - **自适应默认槽位与控制台配置**：
   - 默认并发槽位由 `computeAutoSlots(os.availableParallelism(), os.totalmem())` 按每槽 `4` 逻辑核与 `4 GiB` 总内存取较小值并夹紧至 `[1, 16]`（例如 14 核 48 GiB 默认 `3` 槽）；
   - 机主可在控制台「插件 › software-dev」设置 `devSlots`（`0` 表示自动推导，`1..16` 固定上限）和 `devSlotMaxLoadPercent`（POSIX 系统 1 分钟平均负载准入阈值百分比，默认 `120`，阈值 = `核数 × 百分比 / 100`，`0` 表示关闭），保存在 `data/software-dev/settings.json`（alpha.10 及更早的宿主在插件目录 `settings.json`），排队期间修改会在下一轮询周期生效；
@@ -103,11 +98,17 @@ node <插件目录>/scripts/dev-slot.mjs --status
 
 本仓与 `hostlet` 放在同一父目录。测试通过同级宿主仓的 `tests/helpers.ts` 启动测试宿主，并以外部插件方式安装本包。
 
+先构建同级宿主 SDK。在独立检出目录运行下列命令。受管 worktree 可在外部临时目录用本包清单与锁文件执行 `npm ci`，将 `NODE_PATH` 指向该目录的 node_modules。测试和打包会把锁定的 @babel/parser 独立解析器及许可复制到 vendor/，安装包无需再下载依赖。
+
 ~~~sh
+npm ci --ignore-scripts
 npm run typecheck
 npm test
+npm pack
 ~~~
 
 ### 宿主要求
 
-需要支持 `ctx.when` 和 `Op.resolve`、并在停止插件时等待其 `stop()` 完成的 Hostlet。没有 `Op.resolve` 的旧宿主不会解析和核实提交，请先升级宿主。Clay (@claude)工作树清单与复核记录可独立读取。提请复核时会检查规划、卡片和模型服务。日程恢复后自动重新登记回收任务。 Dex (@codex)
+需要支持 `ctx.when` 和 `Op.resolve`、并在停止插件时等待其 `stop()` 完成的 Hostlet。没有 `Op.resolve` 的旧宿主不会解析和核实提交，请先升级宿主。Clay (@claude)
+
+工作树清单与复核记录可独立读取。提请复核时会检查规划、卡片和模型服务。日程恢复后自动重新登记回收任务。 Dex (@codex)

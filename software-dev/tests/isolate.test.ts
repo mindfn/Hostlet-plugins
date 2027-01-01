@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { basename, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { testDirectory } from '../../../hostlet/tests/helpers.ts';
-import { gitDirs, publishedAt, refAt, repository } from '../src/git.ts';
+import { gitDirs, refAt, repository } from '../src/git.ts';
 import { asideFor, setAside, settle } from '../src/isolate.ts';
 import type { Aside } from '../src/isolate.ts';
 import { dependencyLayout, linkDependencies, unsaved, worktrees } from '../src/worktree.ts';
@@ -244,23 +244,23 @@ test('a repository is identified from its files exactly as Git identifies it', (
   assert.throws(() => repository(realpathSync(testDirectory('plain-'))), /找不到/);
 });
 
-test('origin/main vouches for a commit only while it can be read', async () => {
+test('worktree checks read origin/main from loose and packed refs and never trust an unreadable loose ref', () => {
   const r = fixture();
   const repo = repository(r.dir);
   const head = r.git('rev-parse', 'main');
-  assert.equal(await publishedAt(repo, head), undefined, 'no origin/main');
+  const origin = () => refAt(repo.key, 'refs/remotes/origin/main');
+  assert.equal(origin(), null, 'no origin/main');
   r.git('update-ref', 'refs/remotes/origin/main', head);
-  assert.equal(await publishedAt(repo, head), head);
+  assert.equal(origin(), head);
   r.git('commit', '-q', '--allow-empty', '-m', 'local');
-  assert.equal(await publishedAt(repo, r.git('rev-parse', 'main')), undefined, 'not pushed');
+  assert.equal(origin(), head, 'not pushed');
   r.git('pack-refs', '--all');
-  assert.equal(await publishedAt(repo, head), head, 'packed');
+  assert.equal(origin(), head, 'packed');
   // A loose file nobody can read hides which tip is current: the packed one, perhaps older, must not answer for it.
   r.git('update-ref', 'refs/remotes/origin/main', r.git('rev-parse', 'main'));
   const loose = join(repo.key, 'refs/remotes/origin/main');
   chmodSync(loose, 0);
   try {
-    assert.equal(refAt(repo.key, 'refs/remotes/origin/main'), undefined);
-    assert.equal(await publishedAt(repo, head), undefined);
+    assert.equal(origin(), undefined);
   } finally { chmodSync(loose, 0o600); }
 });

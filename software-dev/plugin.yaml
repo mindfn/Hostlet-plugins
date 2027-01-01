@@ -1,15 +1,14 @@
 pluginId: software-dev
-version: 0.1.0-alpha.11
+version: 0.1.0-alpha.12
 hostlet: '>=0.1.0-alpha.10'
 icon: icon.svg
 name: 协作开发
+console: console
 description:
-  default: 多成员软件工程协作，提供跨系列复核签名与本地 Git 合入门禁。
+  default: 跨系列复核、项目看护、测试槽位和可选的 Git 工作树。
   translations:
-    zh: 多成员软件工程协作，提供跨系列复核签名与本地 Git 合入门禁。
-    en: "Multi-member software engineering: cross-family review signatures and a local Git merge gate."
-steps:
-  - text: "在要保护的仓库主工作区运行 `node <本插件目录>/scripts/hooks/review-gate.mjs install` 安装 Git 钩子，详见插件 README。"
+    zh: 跨系列复核、项目看护、测试槽位和可选的 Git 工作树。
+    en: Cross-family reviews, project health checks, test slots and optional Git worktrees.
 configuration:
   - key: devSlots
     label:
@@ -25,10 +24,10 @@ configuration:
     unit: count
     presets: [0, 1, 2, 3, 4]
     description:
-      default: 同时运行全量测试 / merge-loop --prepare 的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
+      default: 同时运行全量测试的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
       translations:
-        zh: 同时运行全量测试 / merge-loop --prepare 的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
-        en: Maximum concurrent full test / merge-loop --prepare runs. 0 derives automatically from host logical cores and total memory (1 slot per 4 cores and 4 GiB, clamped 1..16); HOSTLET_DEV_SLOTS overrides temporarily.
+        zh: 同时运行全量测试的槽位上限。0 表示按本机逻辑核数与总内存自动推导（每 4 核且 4 GiB 内存 1 槽，范围 1..16）；环境变量 HOSTLET_DEV_SLOTS 可临时覆盖。
+        en: Maximum concurrent full test runs. 0 derives automatically from host logical cores and total memory (1 slot per 4 cores and 4 GiB, clamped 1..16); HOSTLET_DEV_SLOTS overrides temporarily.
   - key: devSlotMaxLoadPercent
     label:
       default: 系统负载准入阈值（%，0 关闭）

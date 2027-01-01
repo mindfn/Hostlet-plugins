@@ -61,10 +61,6 @@ function createReviewFixtureRepo() {
   const dir = join(root, 'repo');
   const git = (...args: string[]) =>
     execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  const gitWithEnv = (env: Record<string, string>, ...args: string[]) =>
-    execFileSync('git', ['-C', dir, ...args], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env },
-    }).trim();
   mkdirSync(dir);
   git('init', '--initial-branch=main');
   git('config', 'user.name', 'Model Profiles Fixture');
@@ -77,10 +73,10 @@ function createReviewFixtureRepo() {
     return git('rev-parse', 'HEAD');
   };
   const base = commit('base.txt', 'base\n');
-  return { dir, base, git, gitWithEnv, commit };
+  return { dir, base, git, commit };
 }
 
-test('review source attributes full responsibility chain, handles withdraw/supersedes/revoke, merge turns, fixes, and matches rebuild', { timeout: 180_000 }, async (suite) => {
+test('review source attributes full responsibility chain, handles withdraw/supersedes/revoke, fixes, and matches rebuild', { timeout: 180_000 }, async (suite) => {
   const repo = createReviewFixtureRepo();
   const t = await devHost();
   const resume = pauseTurnInput(t);
@@ -211,31 +207,10 @@ test('review source attributes full responsibility chain, handles withdraw/super
   assert.equal(c1Highlight.workId, cardC1);
   assert.deepEqual(c1Highlight.judge, { member: bob.id, model: 'gpt-6.2-sol' });
 
-  // As the hook reports it: Git holds the lock of main while it asks.
-  const prepared = async (update: object) => {
-    const lock = join(repo.dir, '.git/refs/heads/main.lock');
-    writeFileSync(lock, '');
-    try { await entry.invoke('review.updated', { dir: repo.dir, phase: 'prepared', ...update }); } finally { rmSync(lock); }
-  };
-  // Merge C1 WITH review.intent by Geo (gemini-4-neon) -> merger model is recorded from intent turnId.
-  const intentC1 = await entry.invoke('review.intent', {
-    dir: repo.dir, old: repo.base, new: c1,
-  }, caller(geo)) as { id: string; token: string };
-  await prepared({ old: repo.base, new: c1, transaction: '101', token: intentC1.token });
+  // Publishing is independent of the review service.
   repo.git('switch', 'main');
-  repo.gitWithEnv({ GIT_REFLOG_ACTION: `hostlet-review:${intentC1.id}` }, 'merge', '--ff-only', c1);
-  await entry.invoke('review.updated', {
-    dir: repo.dir, old: repo.base, new: c1, phase: 'committed', transaction: '101', token: intentC1.token,
-  });
-
-  const afterMerge1 = await waitForObs(
-    (list) => list.some((o) => o.id.startsWith(`review:${cardC1}:merged:`)),
-    'C1 merged receipt recorded',
-  );
-  const merge1 = afterMerge1.find((o) => o.id.startsWith(`review:${cardC1}:merged:`))!;
-  assert.equal(merge1.role, '发起合入');
-  assert.equal(merge1.member, geo.id);
-  assert.equal(merge1.model, 'gemini-4-neon');
+  repo.git('merge', '--ff-only', c1);
+  assert.equal(afterC1.some((o) => o.kind === 'merged'), false);
 
   // ── 2. Plan P2: NO handoff step (无独立转述) + plain approval WITHOUT highlight + manual merge WITHOUT turnId ──
   const demandMsg2 = t.say(workTopic.id, '实现模块二').message;
@@ -271,21 +246,9 @@ test('review source attributes full responsibility chain, handles withdraw/super
     /正面观察/,
   );
 
-  // Manual merge of C2 WITHOUT review.intent -> review.merged has no turnId -> merger model is null (unknown).
-  await prepared({ old: c1, new: c2, transaction: '102' });
   repo.git('switch', 'main');
   repo.git('merge', '--ff-only', c2);
-  await entry.invoke('review.updated', {
-    dir: repo.dir, old: c1, new: c2, phase: 'committed', transaction: '102',
-  });
-  const afterMerge2 = await waitForObs(
-    (list) => list.some((o) => o.id.startsWith(`review:${cardC2}:merged:`)),
-    'C2 manual merge recorded',
-  );
-  const merge2 = afterMerge2.find((o) => o.id.startsWith(`review:${cardC2}:merged:`))!;
-  assert.equal(merge2.role, '发起合入');
-  assert.equal(merge2.member, 'unknown');
-  assert.equal(merge2.model, null);
+  assert.equal(afterC2.some((o) => o.kind === 'merged'), false);
 
   // ── 3. Proxy submission (代交) & Reassignment (转派) ──
   const demandMsg3 = t.say(domainTopic.id, '实现模块三').message;
@@ -548,6 +511,10 @@ test('review source attributes full responsibility chain, handles withdraw/super
   assert.equal(unknownFix.kind, '事后修复');
   assert.equal(afterFixes.some((o) => o.id.startsWith(`review:${cardFixUnknown}:fix:missed:`)), false);
 
+  // A signer cannot remove an observation by revoking the approval a later fix cites.
+  await assert.rejects(entry.invoke('review.revoke', { card: cardC1, text: 'withdraw' }, caller(bob)), /后续修复/);
+  assert.ok(indexedReviews(t).some((o) => o.id === missedRev.id));
+
   // ── 7. Clear the observation index and run profiles.rebuild -> review observations match live 100%! ──
   const liveReviewSnapshot = [...afterFixes].sort((a, b) => a.id.localeCompare(b.id));
   withIndex(t, (store) => store.replaceAllObservations(new Map()));
@@ -556,6 +523,9 @@ test('review source attributes full responsibility chain, handles withdraw/super
   const rebuiltReviewSnapshot = [...(await reviewObs()).observations].sort((a, b) => a.id.localeCompare(b.id));
   assert.deepEqual(rebuiltReviewSnapshot, liveReviewSnapshot);
   assert.deepEqual(indexedReviews(t).sort((a, b) => a.id.localeCompare(b.id)), liveReviewSnapshot);
+  await entry.invoke('review.revoke', { card: cardC1, text: 'owner correction' });
+  await waitForObs((list) => list.some((o) => o.id === c1Sub.id && o.kind === 'revoked')
+    && !list.some((o) => o.id === missedRev.id), 'owner correction updates missed-review observations');
 });
 
 test('model-profiles attaches to review live when software-dev is installed without restarting model-profiles', { timeout: 120_000 }, async (suite) => {
@@ -575,8 +545,17 @@ test('model-profiles attaches to review live when software-dev is installed with
   const before = await entry.invoke('profiles.evidence', { source: 'turn' }) as { sources: Record<string, boolean> };
   assert.equal(before.sources.review, false);
 
-  // Dynamically enable review plugin WITHOUT reloading/restarting model-profiles!
+  // Load a previous release's two receipts for one card, even if the original topic card is gone.
+  const oldTopic = t.topics.create({ title: 'Legacy review', refs: [{ path: repo.dir }] });
+  const data = join(t.home, 'data', 'software-dev');
+  mkdirSync(data, { recursive: true });
+  const old = { card: 'msg_legacy', topicId: oldTopic.id, at: Date.now(), dir: repo.dir, repo: join(repo.dir, '.git'),
+    branch: 'main', author: 'ann', reviewer: 'bob', plan: 'p', commit: repo.base, source: { message: 'old' } };
+  const updates = ['1', '2'].map((n) => ({ ...old, old: repo.base, new: n.repeat(40), transaction: n }));
+  writeFileSync(join(data, 'reviews.json'), JSON.stringify({ reviews: [old], updates }));
   await installDev(t);
+  await until(() => indexedReviews(t).filter((o) => o.id.startsWith('review:msg_legacy:merged:')).length === 2,
+    'both imported receipts visible without a manual profile rebuild');
   const afterEnable = await entry.invoke('profiles.evidence', { source: 'turn' }) as { sources: Record<string, boolean> };
   assert.equal(afterEnable.sources.review, true);
 
@@ -894,7 +873,7 @@ test('cold-start bootstrap and composite model family tagging unblock cross-fami
     /同属 cognition 系列/,
   );
 
-  // 6. Disjoint family (Dex, openai) succeeds end-to-end through cards.answer and review.check!
+  // 6. Disjoint family (Dex, openai) succeeds end-to-end through cards.answer and review.list!
   await entry.say('review.request', {
     dir: repo.dir, branch: 'main', commit: sha, plan: plan.id, reviewer: '@dex',
   }, { member: pinion, topicId: topic.id, why: '跨系列复核应放行' });
@@ -905,8 +884,8 @@ test('cold-start bootstrap and composite model family tagging unblock cross-fami
     values: { tests: 'passed', highlight: '边界清晰' },
   }, { member: dex, topicId: topic.id });
   await until(() => (cards.get(cardId)?.parts.find((p): p is Card & { type: 'card' } => p.type === 'card'))?.outcome?.ok === true, 'approved review outcome');
-  const checked = await entry.invoke('review.check', { dir: repo.dir, branch: 'main', commit: sha }) as { ok: boolean };
-  assert.equal(checked.ok, true);
+  const checked = await entry.invoke('review.list', { card: cardId }) as { items: { valid: boolean }[] };
+  assert.equal(checked.items[0]?.valid, true);
 
   // 7. Wakeup picks an idle verified member from a disjoint family when pendingFamilies exists,
   //    and immediately wakes a second member from a mutually disjoint family once 1/2 confirms!

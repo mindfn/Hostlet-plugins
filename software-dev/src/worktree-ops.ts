@@ -4,12 +4,12 @@ import { basename, join, relative } from 'node:path';
 import { address, ArgsError, HttpError, log as say, object, readJson, topicPathResource, writeDocuments } from 'hostlet/sdk';
 import type { Caller, Ctx, ExternalPluginContext, Home, Topic } from 'hostlet/sdk';
 import { originalApproval } from './approval.ts';
-import { ancestor, branchRef, commitOf, git, gitDirs, headAt, publishedAt, repository, within } from './git.ts';
+import { ancestor, branchRef, commitOf, git, gitDirs, headAt, repository, within } from './git.ts';
 import type { Repository } from './git.ts';
 import { asideFor, exists, registeredAt, setAside, settle } from './isolate.ts';
 import type { Aside } from './isolate.ts';
-import { locate, unmoved } from './scope.ts';
-import { idleHours, instanceOf, inUse, linkDependencies, mainTips, merged, mergedBy, nestedGit, tipsReadable, unsaved, worktrees } from './worktree.ts';
+import { unmoved } from './scope.ts';
+import { idleHours, instanceOf, inUse, linkDependencies, mainTips, merged, nestedGit, tipsReadable, unsaved, worktrees } from './worktree.ts';
 import type { Instance } from './worktree.ts';
 
 const STALE_HOURS = 24;
@@ -49,8 +49,6 @@ interface Deps {
   ext: ExternalPluginContext;
   /** The repository a caller names, within what their topic references. */
   scoped(dir: string, caller: Caller): Repository;
-  /** The reviewed-merge receipt for this update, if the gate recorded one. */
-  mergedReceipt(repo: string, old: string, next: string): { turnId?: string } | undefined;
 }
 
 const attempt = <T>(read: () => T) => { try { return read(); } catch { return undefined; } };
@@ -58,7 +56,7 @@ const real = (path: string) => attempt(() => realpathSync.native(path));
 const text = { type: 'string', minLength: 1 } as const;
 const paths = { type: 'array', items: text, minItems: 1, maxItems: 50 } as const;
 
-export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps) {
+export function worktreeOps(ctx: Ctx, { home, ext, scoped }: Deps) {
   const entry = ctx.get('entry'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   const log = home.path('data', ext.id, 'sweeps.jsonl');
 
@@ -133,14 +131,15 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
    * Live topics with their real tmp/ folders and the repositories they reference (own and inherited), read from files
    * only so a synchronous check can use it. Most topics share the same few references: each folder is read once.
    */
-  const places = () => {
+  const places = (id?: string) => {
     const known = new Map<string, Repository | undefined>();
     const at = (path: string) => {
       // One unreadable reference (here or in any topic) must not break the rest: it just names no repository.
       if (!known.has(path)) known.set(path, attempt(() => repository(path)));
       return known.get(path);
     };
-    return topics.list().flatMap((topic) => {
+    return (id ? [topics.get(id)] : topics.list()).flatMap((topic) => {
+      if (!topic) return [];
       if (topic.archivedAt !== null || topic.deletedAt !== null) return [];
       const dir = real(topic.dir);
       if (!dir) return [];
@@ -169,8 +168,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
    * then not required); `exempt` is the one turn that may still be live in the owning topic (the requester's).
    */
   async function inventory({ topicId, only, exempt }: { topicId?: string; only?: string[]; exempt?: string }): Promise<Found[]> {
-    const all = places();
-    const scope = topicId ? all.filter((place) => place.topic.id === topicId) : all;
+    const scope = places(topicId);
     if (topicId && !scope.length) throw new HttpError(404, '找不到这个主题，或它已归档');
     const wanted = only && new Set(only.map((path) => real(path) ?? path));
     const keys = wanted && new Set([...wanted].map((path) => gitDirs(path)?.common));
@@ -185,7 +183,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
         if (tree.main || tree.bare) continue;
         const path = real(tree.path) ?? tree.path;
         if (!exists(path) || asides.has(path) || (wanted && !wanted.has(path))) continue;
-        const owner = all.find((place) => within(place.tmp, path) && path !== place.tmp);
+        const owner = scope.find((place) => within(place.tmp, path) && path !== place.tmp);
         if (topicId && owner?.topic.id !== topicId) continue;
         if (found.some((one) => one.path === path)) continue;
         const instance = instanceOf(path);
@@ -254,7 +252,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
   const gate = (one: Found, bound: Snapshot, exempt: string | undefined, minIdle?: number): string | undefined => {
     const leaving = leavingAt(one.path);
     if (leaving) return stateOf(leaving);
-    const place = places().find((item) => item.topic.id === one.topic);
+    const place = places(one.topic ?? undefined).find((item) => item.topic.id === one.topic);
     if (!place || !within(place.tmp, one.path) || one.path === place.tmp) return '归属主题已不在或位置已变';
     if (!place.repos.has(one.repoKey)) return '归属主题已不再引用这个仓库';
     const marks = markedNow(place.topic.id, place.dir, one.path);
@@ -328,7 +326,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
     path: one.path, repo: one.repoKey, head: one.head, gitdir: one.instance.gitdir, ino: one.instance.ino, birth: one.instance.birth,
   };
   /**
-   * Identity for validation, approval binding, and the gate, from the repository's files only (no process). The folder
+   * Identity for validation and approval binding, from the repository's files only (no process). The folder
    * and its registration must name each other: a registration that names something else is not ours to move or remove.
    */
   const identify = (path: string): Snapshot | undefined => {
@@ -466,62 +464,31 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
     async run(_args, caller) {
       if (caller.member) throw new HttpError(403, 'worktree.reclaim 只给日程和机主');
       const found = await inventory({});
-      return removal(() => autoReclaim('daily', found));
+      return removal(() => autoReclaim(found));
     },
   }));
 
-  // Called by the merge helper once `--apply` has pushed: the worktrees whose commits that update brought into main.
-  // The update must be a recorded reviewed merge that origin already has; the merging turn is the one live turn allowed.
-  ctx.effect(entry.op({
-    name: 'worktree.merged',
-    about: '复核合入推送成功后，回收这次更新带进 main、并通过全部检查的 worktree。由合入脚本调用。',
-    input: object({ dir: text, old: text, new: text }, ['dir', 'old', 'new']),
-    http: ['POST', '/api/plugins/software-dev/worktree/merged'],
-    async run({ dir, old, new: next }, caller) {
-      if (caller.member) throw new HttpError(403, 'worktree.merged 只给合入脚本');
-      const repo = locate(dir);
-      const receipt = mergedReceipt(repo.key, old, next);
-      if (!receipt) throw new HttpError(404, '没有这次复核合入的回执');
-      if (!await publishedAt(repo, next)) throw new HttpError(409, 'origin/main 还没有这次合入，推送成功后再回收');
-      const heads = new Map((await mergedBy(repo.dir, old, next)).flatMap((tree) => {
-        const path = real(tree.path);
-        return path && tree.head ? [[called(path), tree.head] as const] : [];
-      }));
-      if (!heads.size) return { removed: [], branches: [], failures: [] };
-      const found = await inventory({ only: [...heads.keys()], exempt: receipt.turnId });
-      for (const one of found) {
-        // Still the commit this update merged, in this repository; anything else is not this merge's to reclaim.
-        if (one.repoKey !== repo.key || one.head !== heads.get(one.path)) {
-          one.action = 'kept';
-          one.reasons.push('提交已变，不属于这次合入');
-        }
-      }
-      return removal(() => autoReclaim('merge', found, receipt.turnId));
-    },
-  }));
-
-  const report = async (origin: 'merge' | 'daily', done: Item[], kept: Found[], failures: { topic: string | null; text: string }[]) => {
+  const report = async (done: Item[], kept: Found[], failures: { topic: string | null; text: string }[]) => {
     const byTopic = new Map<string, { done: Item[]; kept: Found[]; failed: string[] }>();
     const slot = (topic: string) => byTopic.get(topic) ?? byTopic.set(topic, { done: [], kept: [], failed: [] }).get(topic)!;
     for (const one of failures) if (one.topic) slot(one.topic).failed.push(one.text);
     for (const one of done) if (one.topic) slot(one.topic).done.push(one);
-    // Only what someone should look at: merged-but-kept after a merge, long-idle on the daily run.
     for (const one of kept) {
       if (!one.topic) continue;
-      if (origin === 'merge' || (one.idleHours ?? 0) >= NAG_HOURS) slot(one.topic).kept.push(one);
+      if ((one.idleHours ?? 0) >= NAG_HOURS) slot(one.topic).kept.push(one);
     }
     const notices = ctx.get('notices');
     for (const [topicId, { done: removed, kept: left, failed }] of byTopic) {
       if (!removed.length && !left.length && !failed.length) continue;
       const title = topics.get(topicId)?.title ?? topicId;
-      const lines = [`「${title}」${origin === 'merge' ? '合入后' : '每日'}自动回收 worktree：`];
+      const lines = [`「${title}」每日自动回收 worktree：`];
       if (removed.length) {
         const hints = await Promise.all(removed.map((one) => one.branch ? branchHint(one.repo, one.branch) : Promise.resolve('')));
         lines.push(`已回收 ${removed.length} 个：`, ...removed.map((one, i) => `- ${one.path}${hints[i] ? `；${hints[i]}` : ''}`));
       }
       if (left.length) lines.push(`${left.length} 个保留：`, listed(left));
       if (failed.length) lines.push('最后核对时保留：', ...failed.map((line) => '- ' + line));
-      notices.add({ from: { kind: 'system', id: '协作开发' }, key: `software-dev:worktrees:${origin}:${topicId}`, open: address.topic(topicId), text: lines.join('\n') });
+      notices.add({ from: { kind: 'system', id: '协作开发' }, key: `software-dev:worktrees:daily:${topicId}`, open: address.topic(topicId), text: lines.join('\n') });
     }
   };
 
@@ -555,7 +522,7 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
       const missing = list.filter((path) => !repoOf(path));
       if (missing.length) throw new HttpError(409, '这些不是可识别的 worktree：' + missing.join('、'));
       if (caller.member) {
-        const place = places().find((one) => one.topic.id === caller.topicId);
+        const place = places(caller.topicId).find((one) => one.topic.id === caller.topicId);
         const outside = list.filter((path) => {
           const at = real(path) ?? path;
           return !place || !within(place.tmp, at) || at === place.tmp || !place.repos.has(repoOf(path)!);
@@ -686,19 +653,19 @@ export function worktreeOps(ctx: Ctx, { home, ext, scoped, mergedReceipt }: Deps
    * Reclaim without a card: every candidate that passes every check right now, as it is now. Nothing is named ahead,
    * so there is no older approval to outlive; what does not pass is kept and, for the daily run, reported.
    */
-  async function autoReclaim(origin: 'merge' | 'daily', candidates: Found[], exempt?: string) {
+  async function autoReclaim(candidates: Found[]) {
     const done: Item[] = [];
     const kept = candidates.filter((one) => one.action === 'kept');
     const failures: { topic: string | null; text: string }[] = [];
     for (const one of candidates.filter((item) => item.action === 'removable')) {
       const bound = snapshot(one);
       if (!bound) continue;
-      const { removed, failure } = await reclaim([{ path: one.path, bound }], { exempt, minIdle: origin === 'daily' ? STALE_HOURS : undefined });
+      const { removed, failure } = await reclaim([{ path: one.path, bound }], { minIdle: STALE_HOURS });
       done.push(...removed);
       if (failure) failures.push({ topic: one.topic, text: failure });
     }
-    if (done.length || failures.length) record({ by: 'plugin:' + ext.id, origin }, summary(done), failures.map((one) => one.text).join('\n') || undefined);
-    await report(origin, done, kept, failures);
+    if (done.length || failures.length) record({ by: 'plugin:' + ext.id, origin: 'daily' }, summary(done), failures.map((one) => one.text).join('\n') || undefined);
+    await report(done, kept, failures);
     return { ...summary(done), failures: failures.map((one) => one.text) };
   }
 

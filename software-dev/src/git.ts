@@ -1,6 +1,4 @@
-// Git for this plugin, for the host and for the merge helper alike. Two halves: questions answered from the repository's
-// own files (synchronous, no process), and questions only Git can answer (always asynchronous). Nothing here blocks on a
-// process. The merge helper installs a copy of this one file next to the hook, so it imports nothing of ours.
+// Git operations for optional worktrees and local commit reviews.
 import { execFile } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,8 +12,7 @@ export interface Repository {
 
 export const main = 'refs/heads/main';
 export const originMain = 'refs/remotes/origin/main';
-export const oid = /^[0-9a-f]{40}$/;
-const zero = '0'.repeat(40);
+export const oid = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 export function within(root: string, path: string) {
   const from = relative(root, path);
@@ -26,7 +23,7 @@ export function within(root: string, path: string) {
 
 export const gitEnv = () => {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' };
-  // Git sets these in hooks. Each command below names its own checkout explicitly.
+  // Each command below names its own checkout explicitly.
   for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX',
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'] as const) delete env[key];
   return env;
@@ -51,13 +48,6 @@ export function run(command: string, args: string[]): Promise<Ran> {
 
 export const git = (dir: string, args: string[]) => run('git', ['-C', dir, ...args]);
 
-async function result(dir: string, ...args: string[]) {
-  const output = await git(dir, args);
-  if (output.error) throw output.error;
-  if (output.status !== 0) throw new Error(output.stderr.trim() || 'Git 查询失败');
-  return output.stdout.trimEnd();
-}
-
 export async function branchRef(dir: string, branch: string) {
   const ref = 'refs/heads/' + branch;
   if (!branch || (await git(dir, ['check-ref-format', ref])).status !== 0) throw new Error('目标分支名无效');
@@ -72,30 +62,6 @@ export async function commitOf(dir: string, name: string) {
 
 export async function ancestor(dir: string, old: string, next: string) {
   return (await git(dir, ['merge-base', '--is-ancestor', old, next])).status === 0;
-}
-
-/** The exact signed commits that could authorize a local main update, in policy order. */
-export async function candidates(dir: string, old: string, next: string): Promise<string[]> {
-  if (!oid.test(old) || !oid.test(next) || old === zero || next === zero || old === next
-      || await commitOf(dir, next) !== next || !await ancestor(dir, old, next)) return [];
-  const commits = [next];
-  const [parents, tree] = (await result(dir, 'show', '-s', '--format=%P%n%T', next)).split('\n') as [string, string];
-  const [first, candidate, ...more] = parents.split(' ');
-  if (first !== old || !candidate || more.length) return commits;
-  const merge = await git(dir, ['merge-tree', '--write-tree', old, candidate]);
-  if (merge.status === 0 && merge.stdout.trim() === tree) commits.push(candidate);
-  return commits;
-}
-
-/** origin/main as it stands, if it already has this commit. */
-export async function publishedAt({ dir, key }: Repository, commit: string) {
-  const tip = refAt(key, originMain);
-  return tip && await ancestor(dir, commit, tip) ? tip : undefined;
-}
-
-/** The commits an update old → next brought in. */
-export async function broughtIn(dir: string, old: string, next: string): Promise<Set<string>> {
-  return new Set((await result(dir, 'rev-list', next, '^' + old)).split('\n'));
 }
 
 // ── Reading a repository's own files: what a synchronous check may rely on without yielding.
@@ -160,7 +126,7 @@ export function refAt(common: string, ref: string): string | null | undefined {
   if (packed === undefined) return undefined;
   for (const line of (packed ?? '').split('\n')) {
     if (line.endsWith(' ' + ref)) {
-      const commit = line.slice(0, 40);
+      const commit = line.split(' ')[0]!;
       return oid.test(commit) ? commit : undefined;
     }
   }
@@ -175,24 +141,6 @@ export function repository(dir: string): Repository {
   const key = repoKeyOf(realpathSync.native(dir));
   if (!key) throw new Error('找不到这个目录所属的 Git 仓库');
   return { dir: basename(key) === '.git' ? dirname(key) : key, key };
-}
-
-const reflog = (key: string) => join(key, 'logs', main);
-
-export function refLogSize(key: string) {
-  return statSync(reflog(key), { throwIfNoEntry: false })?.size;
-}
-
-export function refLocked(key: string) {
-  return statSync(join(key, main + '.lock'), { throwIfNoEntry: false }) !== undefined;
-}
-
-/** A committed ref update must also appear after the prepared transaction's reflog position. */
-export function sawUpdate(key: string, old: string, next: string, offset: number, action?: string) {
-  if (refLogSize(key) === undefined) return false;
-  const prefix = old + ' ' + next + ' ';
-  return readFileSync(reflog(key)).subarray(offset).toString().split('\n').some((line) => line.startsWith(prefix)
-    && (action === undefined || line.slice(line.indexOf('\t') + 1).startsWith(action + ':')));
 }
 
 /** HEAD of one worktree read from its admin folder: a detached commit, or its branch resolved in the common folder. */

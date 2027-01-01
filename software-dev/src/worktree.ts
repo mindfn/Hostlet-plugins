@@ -1,8 +1,8 @@
-// Worktree inspection shared by the plugin and the merge helper. Plain Node and Git: no host imports.
+// Worktree inspection. Plain Node and Git: no host imports.
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
-import { ancestor, broughtIn, git, gitDirs, headAt, main, originMain, refAt, run, within } from './git.ts';
+import { ancestor, git, gitDirs, headAt, main, originMain, refAt, run, within } from './git.ts';
 
 export interface Worktree {
   /** As Git records it. */
@@ -210,10 +210,4 @@ export async function inUse(folder: string): Promise<boolean | undefined> {
   // Any reported file is a use, whatever the status (lsof exits 1 with findings when the folder holds symlinks).
   if (stdout.split('\n').some((line) => line[0] === 'n')) return true;
   return status === 1 && !stdout && !stderr ? false : undefined;
-}
-
-/** Worktrees of this repository whose commit arrived with the update old → next: merged now, not before. */
-export async function mergedBy(dir: string, old: string, next: string): Promise<Worktree[]> {
-  const arrived = await broughtIn(dir, old, next);
-  return (await worktrees(dir)).filter((tree) => !tree.main && !tree.bare && tree.head && arrived.has(tree.head));
 }

@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Card, LiveTurn, Member } from 'hostlet/sdk';
 import { mention, pauseTurnInput, testDirectory, until } from '../../../hostlet/tests/helpers.ts';
-import { dependencyLayout, inUse, linkDependencies, mergedBy, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
-import { devHost, installDev } from './dev-host.ts';
+import { dependencyLayout, inUse, linkDependencies, nestedGit, unsaved, worktrees } from '../src/worktree.ts';
+import { devHost } from './dev-host.ts';
 import { a2a, eventually, fixtureHost, fixtureRepo, holding, hook, realTool, withLsof, withTool } from './worktree-host.ts';
 
 test('linked dependencies point local packages and their commands at the new checkout and pass the layout check', () => {
@@ -59,18 +59,6 @@ test('many ignored files fold into one reason with a count', async () => {
   const reasons = await unsaved(wt, r.dir, false);
   assert.equal(reasons.length, 1);
   assert.match(reasons[0]!, /^有被忽略的内容：packages\/app\/node_modules\/dep\/f\S+、\S+、\S+ 等 5000 项$/);
-});
-
-test('the merge helper names only worktrees the update brought into main', async () => {
-  const r = fixtureRepo();
-  const old = r.git('rev-parse', 'main');
-  r.git('worktree', 'add', '-b', 'stale', join(r.root, 'stale'), 'main');
-  r.git('worktree', 'add', '-b', 'done', join(r.root, 'done'), 'main');
-  writeFileSync(join(r.root, 'done', 'a.txt'), 'a\n');
-  r.at(join(r.root, 'done'), 'add', 'a.txt');
-  r.at(join(r.root, 'done'), 'commit', '-m', 'a');
-  r.git('merge', '--ff-only', 'done');
-  assert.deepEqual((await mergedBy(r.dir, old, r.git('rev-parse', 'main'))).map((tree) => tree.branch), ['done']);
 });
 
 test('a worktree created in a topic is merged and then removed directly without approval, keeping its branch', { timeout: 120_000 }, async (suite) => {
@@ -504,56 +492,6 @@ test('content written during the asynchronous recheck is seen, and the host keep
   assert.equal(readFileSync(join(made.path, 'arrived.log'), 'utf8'), 'draft\n');
 });
 
-test('after a pushed reviewed merge, the finished worktrees are reclaimed and changed ones kept', { timeout: 90_000 }, async (suite) => {
-  const r = fixtureRepo();
-  const remote = join(r.root, 'origin.git');
-  execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
-  r.git('remote', 'add', 'origin', remote);
-  r.git('push', '-q', 'origin', 'main');
-  const t = await devHost({ install: false });
-  suite.after(() => t.close());
-  const topic = t.topics.create({ title: '合入回收', refs: [{ path: r.dir }] });
-  const tmp = join(realpathSync.native(topic.dir), 'tmp');
-  mkdirSync(tmp, { recursive: true });
-  const commitIn = (name: string) => {
-    const path = join(tmp, name);
-    r.git('worktree', 'add', '-q', '--detach', path, 'main');
-    writeFileSync(join(path, name + '.txt'), name + '\n');
-    r.at(path, 'add', name + '.txt');
-    r.at(path, 'commit', '-q', '-m', name);
-    return { path, head: r.at(path, 'rev-parse', 'HEAD') };
-  };
-  const done = commitIn('done'), moved = commitIn('moved'), dirty = commitIn('dirty');
-  const old = r.git('rev-parse', 'main');
-  r.git('merge', '-q', '--no-edit', done.head, moved.head, dirty.head);
-  const next = r.git('rev-parse', 'main');
-  // dirty keeps a draft; moved goes back to the old main (merged, but not by this update) once the checks have begun.
-  writeFileSync(join(dirty.path, 'draft.md'), 'draft\n');
-  const key = realpathSync.native(join(r.dir, '.git'));
-  mkdirSync(join(t.home, 'data', 'software-dev'), { recursive: true });
-  writeFileSync(join(t.home, 'data', 'software-dev', 'reviews.json'), JSON.stringify({ reviews: [], intents: [], prepared: [],
-    updates: [{ dir: r.dir, repo: key, old, new: next, card: 'card', plan: 'plan', commit: next, at: Date.now(), transaction: '1', turnId: 'turn_merging' }] }));
-  await installDev(t);
-  const entry = t.host.runtime.get('entry');
-  await assert.rejects(entry.invoke('worktree.merged', { dir: r.dir, old, new: next }), /origin\/main 还没有这次合入/);
-  assert.equal(existsSync(done.path), true, 'nothing before the push');
-  r.git('push', '-q', 'origin', 'main');
-  const service = t.host.runtime.get('storage.topicResources');
-  const original = service.protection.bind(service);
-  service.protection = async (topicId, resource) => {
-    if (resource.endsWith('/tmp/moved') && r.at(moved.path, 'rev-parse', 'HEAD') === moved.head) r.at(moved.path, 'checkout', '-q', '--detach', old);
-    return original(topicId, resource);
-  };
-  suite.after(() => { service.protection = original; });
-  const result = await entry.invoke('worktree.merged', { dir: r.dir, old, new: next }) as { removed: string[] };
-  assert.deepEqual(result.removed, [done.path]);
-  assert.equal(existsSync(moved.path), true);
-  assert.equal(existsSync(dirty.path), true);
-  const notice = t.host.runtime.get('notices').list().find((one) => one.key === `software-dev:worktrees:merge:${topic.id}`);
-  assert.match(notice!.text, /已回收 1 个[\s\S]*done[\s\S]*dirty：有未提交或未跟踪的改动[\s\S]*最后核对时保留[\s\S]*moved 停止：(和核对时不是同一个 worktree 或)?提交已变/);
-  assert.match(readFileSync(join(t.home, 'data', 'software-dev', 'sweeps.jsonl'), 'utf8'), /"origin":"merge"/);
-});
-
 test('the daily run reclaims only idle, merged, clean worktrees and is not for members', { timeout: 60_000 }, async (suite) => {
   const t = await fixtureHost();
   suite.after(() => t.stop());
@@ -711,46 +649,21 @@ test('the branch hint runs from the main checkout, quotes paths with spaces, and
   assert.match(flakyNotice!.text, /已回收 1 个[\s\S]*分支 flaky 保留，状态未能确认/);
 });
 
-test('the host answers light requests while list and merged each wait on lsof', { timeout: 90_000 }, async (suite) => {
-  const r = fixtureRepo();
-  const remote = join(r.root, 'origin.git');
-  execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
-  r.git('remote', 'add', 'origin', remote);
-  const t = await devHost({ install: false });
-  suite.after(() => t.close());
-  const topic = t.topics.create({ title: '并发', refs: [{ path: r.dir }] });
-  const tmp = join(realpathSync.native(topic.dir), 'tmp');
-  mkdirSync(tmp, { recursive: true });
-  const path = join(tmp, 'busy');
-  r.git('worktree', 'add', '-q', '--detach', path, 'main');
-  writeFileSync(join(path, 'b.txt'), 'b\n');
-  r.at(path, 'add', 'b.txt');
-  r.at(path, 'commit', '-q', '-m', 'b');
-  const old = r.git('rev-parse', 'main');
-  r.git('merge', '-q', '--ff-only', r.at(path, 'rev-parse', 'HEAD'));
-  const next = r.git('rev-parse', 'main');
-  r.git('push', '-q', 'origin', 'main');
-  mkdirSync(join(t.home, 'data', 'software-dev'), { recursive: true });
-  writeFileSync(join(t.home, 'data', 'software-dev', 'reviews.json'), JSON.stringify({ reviews: [], intents: [], prepared: [],
-    updates: [{ dir: r.dir, repo: realpathSync.native(join(r.dir, '.git')), old, new: next, card: 'c', plan: 'p', commit: next, at: Date.now(), transaction: '1' }] }));
-  await installDev(t);
-  const entry = t.host.runtime.get('entry');
-  for (const [name, call] of [
-    ['list', () => entry.invoke('worktree.list', { scope: 'all', paths: [path] })],
-    ['merged', () => entry.invoke('worktree.merged', { dir: r.dir, old, new: next })],
-  ] as const) {
-    await holding('lsof', '+D', async (ready, release) => {
-      const pending = call();
-      await ready();
-      const started = performance.now();
-      const response = await fetch(t.host.url + '/api/plugins');
-      const answered = performance.now() - started;
-      assert.equal(response.status, 200);
-      release();
-      await pending;
-      assert.ok(answered < 500, `${name}: a light request took ${Math.round(answered)} ms while lsof was held`);
-    });
-  }
+test('the host answers light requests while inventory waits on lsof', { timeout: 60_000 }, async (suite) => {
+  const t = await fixtureHost();
+  suite.after(() => t.stop());
+  const { path } = await t.create('busy');
+  await holding('lsof', '+D', async (ready, release) => {
+    const pending = t.list([path]);
+    await ready();
+    const started = performance.now();
+    const response = await fetch(t.host.url + '/api/plugins');
+    const answered = performance.now() - started;
+    release();
+    await pending;
+    assert.equal(response.status, 200);
+    assert.ok(answered < 500, `a light request took ${Math.round(answered)} ms while lsof was held`);
+  });
 });
 
 test('an ignored draft written while the last content check runs keeps the worktree', { timeout: 60_000 }, async (suite) => {

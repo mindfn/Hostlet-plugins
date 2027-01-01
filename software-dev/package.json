@@ -1,18 +1,22 @@
 {
   "name": "@hostlet-plugins/software-dev",
-  "version": "0.1.0-alpha.11",
-  "description": "Multi-member software engineering: cross-family review signatures and a local Git merge gate.",
+  "version": "0.1.0-alpha.12",
+  "description": "Cross-family reviews, project health checks, test slots and optional Git worktrees.",
   "license": "MIT",
   "type": "module",
   "files": [
     "plugin.yaml",
     "index.ts",
     "src",
-    "scripts",
+    "scripts/dev-slot.mjs",
+    "scripts/scan.mjs",
+    "scripts/structure.mjs",
     "README.md",
     "skills",
     "icon.svg",
-    "LICENSE"
+    "LICENSE",
+    "console",
+    "vendor"
   ],
   "engines": {
     "node": ">=24",
@@ -20,7 +24,9 @@
   },
   "scripts": {
     "typecheck": "node ../../hostlet/node_modules/typescript/bin/tsc --noEmit",
-    "test": "node --conditions=source --test --test-timeout=300000 tests/*.test.ts"
+    "test": "node --conditions=source --test --test-timeout=300000 tests/*.test.ts",
+    "prepack": "node scripts/parser.mjs",
+    "pretest": "node scripts/parser.mjs"
   },
   "repository": {
     "type": "git",
@@ -30,5 +36,8 @@
   "homepage": "https://hostlet.dev",
   "bugs": {
     "url": "https://github.com/mindfn/Hostlet-plugins/issues"
+  },
+  "devDependencies": {
+    "@babel/parser": "7.28.5"
   }
 }

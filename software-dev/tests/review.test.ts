@@ -1,39 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { readdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { test } from 'node:test';
-import type { Events } from 'hostlet/sdk';
 import { until } from '../../../hostlet/tests/helpers.ts';
 import { fixtureHost, fixtureRepo } from './review-host.ts';
-
-const exec = promisify(execFile);
-const helper = realpathSync(new URL('../scripts/hooks/review-gate.mjs', import.meta.url));
-// The merge script lives with the repository it verifies; this one is the sibling hostlet checkout's.
-const mergeLoop = realpathSync(new URL('../../../hostlet/scripts/merge-loop.sh', import.meta.url));
-const main = 'refs/heads/main';
-
-test('review checks and hook callbacks close their HTTP connections', async (suite) => {
-  const r = fixtureRepo();
-  const next = r.add('local', 'unpublished\n');
-  const requests: [string | undefined, string | undefined][] = [];
-  const server = createServer((request, response) => {
-    requests.push([request.method, request.headers.connection]);
-    request.resume();
-    response.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
-  }).listen(0, '127.0.0.1');
-  suite.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  const env = { ...process.env, HOSTLET_REVIEW_URL: `http://127.0.0.1:${address.port}`, HOSTLET_REVIEW_TOKEN: undefined };
-  await exec(process.execPath, [helper, 'check', r.dir, next, r.base], { env });
-  await exec(process.execPath, [helper, 'hook', 'prepared', r.base, next], { env, cwd: r.dir });
-  assert.deepEqual(requests, [['GET', 'close'], ['POST', 'close']]);
-});
 
 test('a failed approval stays ineligible and only an identical resubmission can link it and earn a fresh signature', async (suite) => {
   const r = fixtureRepo();
@@ -42,12 +10,6 @@ test('a failed approval stays ineligible and only an identical resubmission can 
   r.git('switch', 'main');
   const t = await fixtureHost(r.dir);
   suite.after(() => t.stop());
-  const env = { ...process.env, HOSTLET_REVIEW_URL: t.host.url, HOSTLET_DEV_PLUGIN: t.installed,
-    HOSTLET_REPO: r.dir, HOSTLET_REVIEW_TMP: r.root, HOSTLET_REVIEW_TOKEN: undefined, NODE_TEST_CONTEXT: undefined };
-  await exec(process.execPath, [helper, 'install', r.dir], { env });
-  const update = { dir: r.dir, old: r.base, new: commit };
-  const intent = () => t.entry.invoke('review.intent', update, t.caller(t.bob)) as Promise<{ token: string }>;
-  const state = () => [r.git('rev-parse', 'HEAD'), r.git('write-tree'), r.git('diff'), r.git('status', '--porcelain')];
   const op = t.entry.ops().ops.find((one) => one.name === 'review.request')!;
   const run = op.run.bind(op);
   await t.request(commit);
@@ -79,13 +41,7 @@ test('a failed approval stays ineligible and only an identical resubmission can 
     incomplete.mock.restore();
   }
   assert.equal((await t.check(commit)).ok, false);
-  assert.equal((await t.check(commit, r.base)).ok, false);
-  await assert.rejects(intent(), /复核签名/);
   await assert.rejects(t.entry.invoke('review.revoke', { card: failed, text: '失败' }, t.caller(t.bob)), /只有已批准/);
-  const before = state();
-  await assert.rejects(exec('bash', [mergeLoop, '--prepare', commit], { env }), /复核签名/);
-  assert.deepEqual(state(), before);
-  assert.equal(readdirSync(r.root).some((name) => name.startsWith('hostlet-review.')), false);
   await assert.rejects(t.request(r.base, retry), /supersedes/);
   await assert.rejects(t.request(commit, { ...retry, branch: 'other' }), /supersedes/);
   await assert.rejects(t.request(commit, { ...retry, plan: (await t.note('另一项')).id }), /supersedes/);
@@ -105,14 +61,8 @@ test('a failed approval stays ineligible and only an identical resubmission can 
   assert.deepEqual((await history())[0], first);
   assert.equal((await history())[1]!.supersedes, failed);
   assert.equal((await t.check(commit)).card, fresh);
-  assert.equal((await t.check(commit, r.base)).card, fresh);
   await assert.rejects(t.request(commit, { supersedes: fresh }), /supersedes/);
-  const prep = await exec('bash', [mergeLoop, '--prepare', commit], { env });
-  const file = prep.stdout.split(/\r?\n/).find((line) => line.startsWith('验收文件 '))!.slice('验收文件 '.length);
-  const { token } = await intent();
   await t.entry.invoke('review.revoke', { card: fresh, text: '合入前撤销' }, t.caller(t.bob));
-  await assert.rejects(exec('bash', [mergeLoop, '--apply', file], { env: { ...env, HOSTLET_REVIEW_TOKEN: token } }), /复核签名/);
-  assert.deepEqual(state(), before);
   assert.equal((await t.check(commit)).ok, false, 'no fallback to the failed card');
 });
 
@@ -133,98 +83,6 @@ test('owner identity alone does not identify the original approval', async (suit
   assert.equal((await t.check(r.base)).ok, false);
 });
 
-test('review binds the resolved SHA and plan, and gates Git updates on the signed candidate and exact merge tree', { timeout: 180_000 }, async (suite) => {
-  const r = fixtureRepo();
-  r.git('switch', '-c', 'candidate');
-  const candidate = r.add('feature', 'reviewed\n');
-  r.git('switch', 'main');
-  const old = r.add('other', 'parallel work\n');
-  const tree = r.git('merge-tree', '--write-tree', old, candidate);
-  const mechanical = r.git('commit-tree', tree, '-p', old, '-p', candidate, '-m', 'Mechanical merge');
-  const changed = r.git('commit-tree', r.git('rev-parse', old + '^{tree}'), '-p', old, '-p', candidate, '-m', 'Changed merge');
-  const conflict = r.add('feature', 'conflicting main change\n');
-  r.git('reset', '--hard', old);
-  const conflictTree = spawnSync('git', ['-C', r.dir, 'merge-tree', '--write-tree', conflict, candidate], { encoding: 'utf8' });
-  assert.equal(conflictTree.status, 1);
-  const conflictResult = r.git('commit-tree', conflictTree.stdout.split('\n')[0]!, '-p', conflict, '-p', candidate, '-m', 'Conflict result');
-  const ref = join(r.root, 'topic ref');
-  symlinkSync(r.dir, ref, 'junction');
-  const t = await fixtureHost(ref);
-  suite.after(() => t.stop());
-  const events: Events['review.merged'][] = [];
-  t.host.runtime._listen('review.merged', (event) => { events.push(event as Events['review.merged']); });
-  await assert.rejects(t.request('candidate', { reviewer: '@eve' }), /系列/);
-  await assert.rejects(t.request('candidate', { dir: r.remote }), /引用/);
-  await assert.rejects(t.entry.say('review.request', {
-    dir: r.dir, branch: 'main', plan: t.plan.id, reviewer: '@bob',
-  }, t.caller(t.ann), { fill: [{ path: '/commit' }] }), /复核提请须先给出完整参数/);
-  const asked = await t.request('candidate');
-  const card = t.latest();
-  assert.match(asked, new RegExp(card));
-  assert.deepEqual(t.card(card).quorum?.who, [t.bob.id]);
-  assert.equal(t.cards.get(card)?.to.includes('owner'), false);
-  assert.equal((t.card(card).data?.steps as { args: { commit: string } }[])[0]!.args.commit, candidate);
-  r.git('branch', '-f', 'candidate', changed);
-  const env = { ...process.env, HOSTLET_REVIEW_URL: t.host.url, HOSTLET_DEV_PLUGIN: t.installed, HOSTLET_REPO: r.dir, HOSTLET_REVIEW_TMP: r.root, NODE_TEST_CONTEXT: undefined };
-  await exec(process.execPath, [helper, 'install', r.dir], { env });
-  const installed = realpathSync.native(r.git('rev-parse', '--path-format=absolute', '--git-path', 'hooks/reference-transaction'));
-  assert.ok(installed.startsWith(join(realpathSync.native(r.dir), '.git', 'hostlet-review-')));
-  await assert.rejects(exec('git', ['-C', r.dir, 'update-ref', main, mechanical, old], { env }), /复核签名/);
-  await t.approve(card);
-  assert.equal((await t.check(candidate)).card, card);
-  assert.equal((await t.check(changed, old)).ok, false);
-  assert.equal((await t.check(conflictResult, conflict)).ok, false);
-  const prepared = await exec('bash', [mergeLoop, '--prepare', candidate], { env });
-  const preparedFile = prepared.stdout.split(/\r?\n/).find((line) => line.startsWith('验收文件 '))!.slice('验收文件 '.length);
-  const { new: next, tests } = JSON.parse(readFileSync(preparedFile, 'utf8')) as { new: string; tests: string[] };
-  assert.equal(r.git('rev-parse', next + '^{tree}'), tree);
-  assert.ok(tests.includes('ℹ pass 1'));
-  assert.equal(r.git('rev-parse', main), old);
-  const args = { dir: r.dir, old, new: next };
-  await assert.rejects(t.entry.invoke('review.intent', args, t.caller(t.ann)), /独立复核/);
-  const intent = await t.entry.invoke('review.intent', args, t.caller(t.bob)) as { token: string; id: string };
-  const turn = t.a2a.live(t.topic.id).find((row) => row.memberId === t.bob.id)!.turnId;
-  const applyEnv = { ...env, HOSTLET_REVIEW_TOKEN: intent.token };
-  await exec('bash', [mergeLoop, '--apply', preparedFile], { env: applyEnv });
-  assert.equal(r.git('rev-parse', main), next);
-  assert.equal(r.git('rev-parse', 'refs/remotes/origin/main'), next);
-  assert.equal(JSON.parse(r.git('notes', '--ref=review', 'show', next)).card, card);
-  assert.deepEqual(
-    execFileSync('git', ['-C', r.remote, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim().split('\n'),
-    [main],
-  );
-  assert.equal(events.length, 1);
-  assert.deepEqual([events[0]!.by, events[0]!.turnId, events[0]!.old, events[0]!.new], [t.bob.id, turn, old, next]);
-  r.git('config', 'hostlet.pushReviewNotes', 'true');
-  await exec('bash', [mergeLoop, '--apply', preparedFile], { env: applyEnv });
-  assert.equal(events.length, 1);
-  assert.deepEqual(
-    execFileSync('git', ['-C', r.remote, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim().split('\n').sort(),
-    [main, 'refs/notes/review'],
-  );
-  const manual = r.git('commit-tree', tree, '-p', next, '-m', 'A second reviewed change');
-  await t.request(manual);
-  const manualCard = t.latest();
-  await t.approve(manualCard, true);
-  const abort = spawn('git', ['-C', r.dir, 'update-ref', '--stdin'], { env, stdio: ['pipe', 'ignore', 'pipe'] });
-  const aborted = once(abort, 'close');
-  let stderr = '';
-  abort.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-  abort.stdin.end(`start\nupdate ${main} ${manual} ${next}\nprepare\nabort\n`);
-  assert.deepEqual(await aborted, [0, null], stderr);
-  assert.equal(r.git('rev-parse', main), next);
-  assert.equal(events.length, 1);
-  await exec('git', ['-C', r.dir, 'merge', '--ff-only', manual], { env });
-  assert.equal(r.git('rev-parse', main), manual);
-  assert.deepEqual(events.map((event) => [event.card, event.by, event.new]), [[card, t.bob.id, next], [manualCard, undefined, manual]]);
-  await assert.rejects(t.entry.invoke('review.merged', args, t.caller(t.eve)), /合入凭据/);
-  assert.deepEqual(await t.entry.invoke('review.merged', args, t.caller(t.bob)), events[0]);
-  const offline = { ...env, HOSTLET_REVIEW_URL: 'http://127.0.0.1:1' };
-  await exec('git', ['-C', r.dir, 'reset', '--hard', r.base], { env: offline });
-  await exec('git', ['-C', r.dir, 'pull', '--ff-only'], { env: offline });
-  assert.equal(r.git('rev-parse', main), next);
-});
-
 test('review keeps refusals, withdrawals, owner approvals and revocations on the same paged history', async (suite) => {
   const r = fixtureRepo();
   r.git('switch', '-c', 'candidate');
@@ -237,7 +95,7 @@ test('review keeps refusals, withdrawals, owner approvals and revocations on the
   assert.equal((await t.check(first)).ok, false);
   await assert.rejects(t.request(first), /已被打回/);
   const other = await t.note('另一个计划');
-  await assert.rejects(t.request(second, { supersedes: refused, plan: other.id }), /同仓库同规划/);
+  await assert.rejects(t.request(second, { supersedes: refused, plan: other.id }), /同范围同规划/);
   await t.request(second, { supersedes: refused, fixes: { commit: r.base, stage: '实现', missed: true } });
   const withdrawn = t.latest();
   await t.entry.invoke('cards.withdraw', { id: withdrawn }, t.caller(t.ann));
@@ -259,17 +117,15 @@ test('review keeps refusals, withdrawals, owner approvals and revocations on the
   const firstPage = await t.entry.invoke('review.list', { limit: 2 }) as {
     items: { card: string; status: string; source: { message: string } }[]; next: string | null;
   };
-  assert.deepEqual(t.host.runtime.get('review').list({ limit: 2 }), firstPage);
+  assert.deepEqual(t.host.runtime.get('review').list({ limit: 2 }).items.map((row) => row.card), firstPage.items.map((row) => row.card));
   assert.deepEqual(firstPage.items.map((row) => [row.card, row.status]), [[refused, 'rejected'], [withdrawn, 'withdrawn']]);
   assert.equal(firstPage.items[0]!.source.message, 'chat-' + t.topic.id + '/' + t.source.id);
   const last = await t.entry.invoke('review.list', { after: firstPage.next }) as typeof firstPage;
   assert.deepEqual(last.items.map((row) => [row.card, row.status]), [[approved, 'revoked'], [expired, 'expired']]);
   assert.equal(last.next, null);
-  const stored = readFileSync(join(t.home, 'data/software-dev/reviews.json'), 'utf8');
-  assert.match(stored, new RegExp(refused));
 });
 
-test('review.check resolves configured and recent models mid-turn, catches post-turn reroutes, and allows distinct members when families are unknown', async (suite) => {
+test('review.list resolves configured and recent models mid-turn, catches post-turn reroutes, and allows distinct members when families are unknown', async (suite) => {
   const r = fixtureRepo();
   r.git('switch', '-c', 'candidate');
   const first = r.add('m1', 'first\n');
@@ -291,20 +147,20 @@ test('review.check resolves configured and recent models mid-turn, catches post-
   await t.request(first);
   const card1 = t.latest();
   await t.approve(card1);
-  assert.equal((await t.check(first)).ok, true, 'review.check passes via configured + recent model fallback');
+  assert.equal((await t.check(first)).ok, true, 'review.list passes via configured + recent model fallback');
 
-  // 2. If Bob's signing turn later reports a rerouted same-family model, review.check catches it.
+  // 2. If Bob's signing turn later reports a rerouted same-family model, review.list catches it.
   const bobSignTurn = t.card(card1).answer!.signs![0]!.turnId!;
   reportedByTurn[bobSignTurn] = 'claude-y';
-  assert.equal((await t.check(first)).ok, false, 'reported reroute to same family invalidates review.check');
+  assert.equal((await t.check(first)).ok, false, 'reported reroute to same family invalidates review.list');
   delete reportedByTurn[bobSignTurn];
   assert.equal((await t.check(first)).ok, true);
 
-  // 3. When a participant has an untagged model (families []), distinct reviewer still passes review.check.
+  // 3. When a participant has an untagged model (families []), distinct reviewer still passes review.list.
   t.members.save({ ...t.ann, options: { model: 'brand-new-untagged' } });
   delete lastByMember[t.bob.id];
   await t.request(second);
   const card2 = t.latest();
   await t.approve(card2);
-  assert.equal((await t.check(second)).ok, true, 'unknown family downgrades to distinct-member approval in review.check');
+  assert.equal((await t.check(second)).ok, true, 'unknown family downgrades to distinct-member approval in review.list');
 });

@@ -13,7 +13,7 @@
 | [远程接入](remote-access/) `remote-access` | `@hostlet-plugins/remote-access` | 为手机和远程设备提供本机 Hostlet 接入与主屏 PWA，支持 Cloudflare 隧道、可信局域网或自备公网服务器 | 局域网无额外依赖；Cloudflare 需 `cloudflared`；公网服务器需可 SSH 主机 |
 | [共享浏览器](browser/) `browser` | `@hostlet-plugins/browser` | 给成员一个常驻的无头浏览器（Playwright MCP），标签页按主题隔离，登录状态持久化 | Google Chrome，或 Playwright 安装的 Chromium |
 | [GitHub 协作](github/) `github` | `@hostlet-plugins/github` | 仓库看板，按条目跟踪 PR / Issue，把更新通知送到对应主题 | 本机已执行 `gh auth login`，或填写访问令牌 |
-| [协作开发](software-dev/) `software-dev` | `@hostlet-plugins/software-dev` | 由不同模型系列的成员交叉复核并签名，配合本地 Git 快进合入门禁 | Git（需支持 `merge-tree --write-tree`） |
+| [协作开发](software-dev/) `software-dev` | `@hostlet-plugins/software-dev` | 跨系列复核卡、项目看护、测试槽位与可选工作树 | 仅 Git 工具需要 Git |
 | [旅行与地图规划](travel/) `travel` | `@hostlet-plugins/travel` | 接入高德、Google Maps 和 Open-Meteo，提供交互地图、行程总表、5 泳道日程和手机地图导出 | 高德或 Google Maps API Key（天气不需要） |
 | [语音输入与朗读](voice/) `voice` | `@hostlet-plugins/voice` | 在输入框旁录音转文字（带术语表校准）、朗读消息；成员也可调用转写和朗读 | macOS 系统语音（内置）；本地模型需 `uv` 或 Python；云端服务需 API 密钥 |
 | [认知图谱记忆](memory-atlas/) `memory-atlas` | `@hostlet-plugins/memory-atlas` | 可选认知图谱记忆引擎，以笔记为唯一事实源，提供实体别名、人物只读视图与本地语义 / 混合检索（原 `memory-embed` 已并入） | 无；本地嵌入模型需 `uv` 或 Python（Apple Silicon 可用 MLX） |
